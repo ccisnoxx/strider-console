@@ -10,6 +10,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 import sqlalchemy as sa
+from candidate import expected
 from catalog.site import serve
 from catalog.workers import database
 from check_env import worker_env
@@ -240,7 +241,7 @@ def coverage(port, work):
 
 
 def main():
-    initialize("SC-205", framework=COMMIT_VERSION, registry=REGISTRY)
+    initialize("SC-205", framework=expected(COMMIT_VERSION), registry=REGISTRY)
     seed()
     os.environ["CATALOG_MYSQL_DATABASE"] = "catalog"
     with ENGINE.begin() as conn:

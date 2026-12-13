@@ -14,6 +14,7 @@ from tempfile import TemporaryDirectory
 import sqlalchemy as sa
 from alembic import command
 from alembic.config import Config
+from candidate import FINAL_VERSION
 from catalog.site import serve
 from catalog.workers import database
 from check_env import bindings, worker_env
@@ -126,7 +127,7 @@ def register(name, rev, entry, framework, registry, aliases=None):
     os.environ["CATALOG_MYSQL_DATABASE"] = schema(name)
     db = database()
     try:
-        if framework == COMMIT_VERSION:
+        if framework in (COMMIT_VERSION, FINAL_VERSION):
             db.execute("CREATE TABLE IF NOT EXISTS product_mirror LIKE products")
             MysqlReceiptStore(db, commit_table="strider_sink_commits").ensure_schema()
         else:
@@ -161,7 +162,9 @@ def register(name, rev, entry, framework, registry, aliases=None):
         "ready": True,
     }
     ROUTES[dep] = route
-    if framework in (OUTPUT_VERSION, COMMIT_VERSION):
+    if framework == FINAL_VERSION:
+        route["backend"] = "local"
+    if framework in (OUTPUT_VERSION, COMMIT_VERSION, FINAL_VERSION):
         route["catalog"] = {
             "redis": {"host": "queue", "db": 0},
             "mysql": {
@@ -197,7 +200,8 @@ def register(name, rev, entry, framework, registry, aliases=None):
                 bindings={k: v["instance"] for k, v in resolved.items()},
                 readiness={
                     "ready": True,
-                    **({"sink_targets": actual["sink_targets"]} if framework == COMMIT_VERSION else {}),
+                    **({"sink_targets": actual["sink_targets"]} if framework in (COMMIT_VERSION, FINAL_VERSION) else {}),
+                    **({"backend": "local", "strider": framework} if framework == FINAL_VERSION else {}),
                     "resources": {
                         aliases["catalog_redis"]: {
                             "kind": "redis",
@@ -683,7 +687,7 @@ def main(framework=DISPATCH_VERSION):
         row["control_run_id"] for row in REPORT["ac15"]["after"].values()
     )
     for name in LANES:
-        released = framework == OUTPUT_VERSION and name != "unknown"
+        released = framework in (OUTPUT_VERSION, FINAL_VERSION) and name != "unknown"
         row = platform(name, released=released)
         attempts = [
             e
@@ -707,4 +711,6 @@ def main(framework=DISPATCH_VERSION):
 
 
 if __name__ == "__main__":
-    main()
+    from candidate import expected
+
+    main(expected(DISPATCH_VERSION))

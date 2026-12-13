@@ -8,7 +8,7 @@ from redis import RedisError
 
 from strider_console.adapters.strider.dispatch import Conflict, Unavailable, Unconfirmed
 from strider_console.adapters.strider.evidence import settlement
-from strider_console.manifest import CATALOG_TARGETS, RECOVERY_VERSION, catalog_plan
+from strider_console.manifest import CATALOG_TARGETS, catalog_plan
 from strider_console.models import (
     crawl_run,
     deployment,
@@ -20,7 +20,12 @@ from strider_console.models import (
 )
 from strider_console.services import access, resources
 from strider_console.services.delivery import CATALOG_V1, delivery_summaries
-from strider_console.services.snapshots import effective, persist_start, request_digest
+from strider_console.services.snapshots import (
+    effective,
+    local_operations,
+    persist_start,
+    request_digest,
+)
 from strider_console.services.stops import lock_attempt
 from strider_console.services.triggers import attach_claims, verified_entry
 
@@ -276,7 +281,7 @@ def _decide(conn, control, run, operation):
     if (
         run.project_id != "catalog"
         or snapshot.get("spider_kind") not in ("Spider", "AirSpider")
-        or snapshot["release"]["framework_version"] != RECOVERY_VERSION
+        or "recovery" not in local_operations(snapshot)
         or not dep.get("identity")
         or worker.control_run_id != snapshot["control_run_id"]
         or worker.id != snapshot["execution_id"]

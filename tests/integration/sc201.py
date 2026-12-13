@@ -14,6 +14,7 @@ from tempfile import TemporaryDirectory
 from threading import Event
 
 import sqlalchemy as sa
+from candidate import expected, expected_commit
 from fixture import OUTPUT, save
 from sc112 import counts, listen, state
 from sc113 import ENGINE, REPORT, ROUTES, RUNS, cycle, initialize, platform
@@ -620,7 +621,7 @@ def evidence(work):
 
 def main():
     assert (
-        __debug__ and os.environ["C1_STRIDER_COMMIT"] == "dc4055164aab6f190a328f3141da62f99e497bcf"
+        __debug__ and os.environ["C1_STRIDER_COMMIT"] == expected_commit("dc4055164aab6f190a328f3141da62f99e497bcf")
     )
 
     # 只检查本演练启动的子进程参数，不记录命令或环境。
@@ -629,7 +630,7 @@ def main():
             assert all(value not in str(args[1]) for value in SECRETS)
 
     sys.addaudithook(check_argv)
-    initialize("SC-201", framework=OUTPUT_VERSION, registry=REGISTRY)
+    initialize("SC-201", framework=expected(OUTPUT_VERSION), registry=REGISTRY)
     seed()
     with TemporaryDirectory() as tmp:
         work = Path(tmp)

@@ -1,4 +1,4 @@
-"""一份 ST-103 候选的五组跨仓验收。每组只在本批次的新平台库上执行。"""
+"""同一固定候选的五组跨仓验收。每组只在本批次的新平台库上执行。"""
 
 import json
 import os
@@ -15,6 +15,7 @@ import sc114
 import sc115
 import sc117
 import sqlalchemy as sa
+from candidate import expected, expected_commit
 from catalog.site import serve as website
 from check_env import worker_env
 from control import wait_until
@@ -45,7 +46,7 @@ def detail(port, row):
         assert data[field] == row[field]
     assert data["deployment_id"] == row["deployment"]
     assert data["release"]["image_digest"] == REPORT["image"]
-    assert data["release"]["framework_version"] == OUTPUT_VERSION
+    assert data["release"]["framework_version"] == expected(OUTPUT_VERSION)
     assert data["release"]["id"] == row["release"]
     return data
 
@@ -224,7 +225,7 @@ def shared_probe(namespace):
         assert actual["strict"] and actual["runtime_run_id"] == probe_id
         assert actual["queue"] == namespace and actual["P05"] == "leased"
         assert actual["outbox"] == "catalog_list:" + probe_id
-        assert actual["strider"] == OUTPUT_VERSION and actual["threads"] == 8
+        assert actual["strider"] == expected(OUTPUT_VERSION) and actual["threads"] == 8
         return actual
 
 
@@ -242,7 +243,7 @@ def alias_conflict(port, left, namespace):
         assert split.bindings == {"cache43": cache["instance"], "sink43": sink["instance"]}
         assert sink["db"] == "catalog_switch"
         shared["readiness"] = {
-            "ready": True,
+            **split.readiness,
             "resources": {
                 "cache43": {
                     "kind": "redis",
@@ -457,7 +458,7 @@ def negatives(port, work):
 def contracts():
     initialize(
         "SC-118",
-        framework=OUTPUT_VERSION,
+        framework=expected(OUTPUT_VERSION),
         registry=REGISTRY,
         aliases43={"catalog_redis": "cache43", "catalog_mysql": "sink43"},
     )
@@ -474,7 +475,7 @@ def contracts():
 
 if __name__ == "__main__":
     assert (
-        __debug__ and os.environ["C1_STRIDER_COMMIT"] == "dc4055164aab6f190a328f3141da62f99e497bcf"
+        __debug__ and os.environ["C1_STRIDER_COMMIT"] == expected_commit("dc4055164aab6f190a328f3141da62f99e497bcf")
     )
     group = sys.argv[1]
     if group == "contracts":
@@ -482,4 +483,4 @@ if __name__ == "__main__":
     elif group == "logs":
         sc117.main()
     else:
-        {"recovery": sc113, "stops": sc114, "evidence": sc115}[group].main(OUTPUT_VERSION)
+        {"recovery": sc113, "stops": sc114, "evidence": sc115}[group].main(expected(OUTPUT_VERSION))

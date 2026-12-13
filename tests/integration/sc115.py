@@ -567,4 +567,6 @@ def main(framework=EXIT_VERSION):
 
 
 if __name__ == "__main__":
-    main()
+    from candidate import expected
+
+    main(expected(EXIT_VERSION))

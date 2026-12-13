@@ -7,10 +7,9 @@ import sqlalchemy as sa
 from flask import Blueprint, g, request
 
 from strider_console.api.access import body_object, engine
-from strider_console.manifest import RECOVERY_VERSION
 from strider_console.models import crawl_run, execution, run_operation
 from strider_console.services import access
-from strider_console.services.snapshots import request_digest
+from strider_console.services.snapshots import local_operations, request_digest
 from strider_console.services.triggers import authorize_run
 
 api = Blueprint("recovery", __name__)
@@ -22,7 +21,7 @@ def _scope(conn, run_id, action):
     if not row:
         raise access.NotFound
     grant = authorize_run(conn, g.operator, row, action)
-    if row.snapshot["release"]["framework_version"] != RECOVERY_VERSION:
+    if "recovery" not in local_operations(row.snapshot):
         raise access.Denied(
             409,
             reason="unsupported_release",

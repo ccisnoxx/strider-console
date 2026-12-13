@@ -14,12 +14,13 @@ cleanup() {
     dc down -v --timeout 45
     # 探针镜像由 C1 共享；仅移除本轮生成的后端镜像。
     docker image rm "$project-backend:latest"
+    cleanup_probe
 }
 trap cleanup EXIT
 trap 'exit 130' INT TERM
 dc up --wait --wait-timeout 90 -d control queue mysql platform
 dc run --rm -T probe python -m sc116_inputs
-probe_image=$(docker image inspect --format '{{.Id}}' strider-console-c1:7bd66bc)
+probe_image=$(docker image inspect --format '{{.Id}}' "$C1_PROBE_IMAGE")
 dc run --rm -T -e PROBE_IMAGE="$probe_image" backend python sc116.py
 cleanup
 trap - EXIT

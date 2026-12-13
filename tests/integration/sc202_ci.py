@@ -7,6 +7,7 @@ import sys
 from pathlib import Path
 
 from build_release import build_image, output, source_digest
+from candidate import FINAL, expected
 
 
 def main(project, folder, repo):
@@ -16,12 +17,12 @@ def main(project, folder, repo):
     (root / "signals").mkdir()
     for target in ("old", "new", "wrongimage", "wrongdb"):
         (catalog / "live" / target).mkdir(parents=True)
-    ref = "refs/heads/codex/st-103"
+    ref = "refs/heads/codex/st-402" if FINAL else "refs/heads/codex/st-103"
     sha = output("git", "-C", repo, "rev-parse", "--verify", "--end-of-options", ref + "^{commit}")
     if sha != os.environ["C1_STRIDER_COMMIT"]:
         raise SystemExit("CI 引用不再指向要求的提交")
     sample = root / "catalog-crawler"
-    manifest = (sample / "strider.yaml").read_text().replace('"1.0.0a2"', '"1.0.0a2+st103.1"')
+    manifest = (sample / "strider.yaml").read_text().replace("1.0.0a2", expected("1.0.0a2+st103.1"))
     shutil.copytree("backend/src", root / "backend/src")
     shutil.copy("tests/integration/sc202_worker.py", root)
     frozen = source_digest(root, "sc202_worker")

@@ -4,6 +4,7 @@ import json
 import os
 import time
 from contextlib import nullcontext
+from importlib.metadata import version
 from pathlib import Path
 from urllib.request import urlopen
 
@@ -130,6 +131,8 @@ class CatalogWorker(LegacySpiderAdapter):
             pipelines.append(
                 MirrorPipeline(db=self.db, pipeline_id="catalog.mirror", insert_policy="upsert")
             )
+        # 新版单目标清单也要求真实事务提交证据，不能只生成收据。
+        if delivery or version("strider") == "1.0.0a2+st402.1":
             receipts = CatalogReceipts(self.db, commit_table="strider_sink_commits")
         else:
             receipts = CatalogReceipts(self.db)

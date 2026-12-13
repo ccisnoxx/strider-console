@@ -8,6 +8,7 @@ from contextlib import contextmanager
 from pathlib import Path
 
 import sqlalchemy as sa
+from candidate import expected, expected_commit
 from catalog.workers import database
 from fixture import EXPECTED, PREFIX, connect, logs, save
 from redis import Redis
@@ -294,7 +295,8 @@ def finish():
 def report():
     browser = read("browser")
     inputs = read("inputs")
-    assert not browser["errors"] and inputs["strider_commit"].startswith("d19bced")
+    assert not browser["errors"] and inputs["strider_commit"] == expected_commit("d19bcedad788f30ed55dbf1597ec820925390e16")
+    assert inputs["strider"] == expected("1.0.0a2+st301.1")
     with ENGINE.connect() as conn:
         o = diagnostic_operation.c
         ops = conn.execute(

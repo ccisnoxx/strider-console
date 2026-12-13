@@ -19,8 +19,8 @@ from strider_console.manifest import (
     BATCH,
     BATCH_ENTRIES,
     CATALOG_ENTRIES,
+    COOPERATION_VERSION,
     TASK_TABLE,
-    TASK_VERSIONS,
     parse_manifest,
 )
 from strider_console.models import project
@@ -33,7 +33,7 @@ REGISTRY = json.loads(Path("registry.json").read_text())
 def check():
     installed = version("strider")
     manifest = parse_manifest(BAKED["manifest"], framework_version=installed)
-    entries = BATCH_ENTRIES if installed in TASK_VERSIONS else CATALOG_ENTRIES
+    entries = BATCH_ENTRIES if "catalog_task" in REGISTRY else CATALOG_ENTRIES
     if (
         Path("strider.yaml").read_text() != BAKED["manifest"]
         or manifest.project != "catalog"
@@ -57,7 +57,7 @@ def check():
     )
 
 
-def prepare():
+def prepare(*, remote=False):
     from alembic import command
     from alembic.config import Config
     from catalog.workers import database
@@ -136,6 +136,8 @@ def prepare():
             "catalog_mysql": {"instance": instance, "db": schema},
         },
     }
+    if not remote and version("strider") == COOPERATION_VERSION:
+        plan["backend"] = "local"
     path = Path(os.environ["CONSOLE_PUBLICATIONS"])
     plans = {
         key.rsplit("-", 1)[1]: {**plan, "release_id": key}
@@ -152,6 +154,8 @@ def route_for(name, release_id):
         k: plan[k]
         for k in ("namespace", "control_ref", "release_id", "config_revision", "binding_revision")
     }
+    if "backend" in plan:
+        route["backend"] = plan["backend"]
     route.update(
         registry=REGISTRY,
         image_digest=build["image_digest"],

@@ -12,6 +12,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from urllib.parse import urlencode
 
+from candidate import expected, expected_commit
 from catalog.site import serve as website
 from check_env import worker_env
 from control import wait_until
@@ -388,8 +389,8 @@ def pressure(port, work):
 
 
 def main():
-    initialize("SC-117", framework=OUTPUT_VERSION, registry=REGISTRY)
-    assert REPORT["environment"]["strider_commit"] == "dc4055164aab6f190a328f3141da62f99e497bcf"
+    initialize("SC-117", framework=expected(OUTPUT_VERSION), registry=REGISTRY)
+    assert REPORT["environment"]["strider_commit"] == expected_commit("dc4055164aab6f190a328f3141da62f99e497bcf")
     with TemporaryDirectory() as tmp:
         work = Path(tmp)
         os.environ["CONSOLE_LOG_ROOT"] = str(work / "logs")

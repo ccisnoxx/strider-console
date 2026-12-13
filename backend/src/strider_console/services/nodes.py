@@ -3,7 +3,7 @@
 import sqlalchemy as sa
 from sqlalchemy.dialects.mysql import insert
 
-from strider_console.manifest import REMOTE_VERSIONS
+from strider_console.manifest import uses_nodes
 from strider_console.models import deployment, execution_node, resource_claim
 from strider_console.services import access, publications
 from strider_console.services.resources import node_slot
@@ -135,7 +135,7 @@ def manage(conn, actor, deployment_id, operation, node_id=None):
         grant.record(conn, "rejected", reason=reason, pool=target.pool)
         return {"error": reason}, 409
 
-    if target.readiness.get("strider") not in REMOTE_VERSIONS:
+    if not uses_nodes(target.readiness.get("strider"), target.readiness):
         return reject("not_remote_deployment")
     if operation != "list":
         where = sa.and_(_scope(target), c.node_id == node_id)

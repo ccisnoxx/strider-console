@@ -11,6 +11,7 @@ from urllib.request import urlopen
 import sqlalchemy as sa
 from alembic import command
 from alembic.config import Config
+from candidate import expected
 from flask import Flask
 from strider_console.db import platform_engine
 from strider_console.manifest import parse_manifest
@@ -105,8 +106,8 @@ def register(platform, live, inputs):
         assert not sa.inspect(conn).get_table_names()
     command.upgrade(Config("alembic.ini"), "head")
     ids = {name: obs["runtime_run_id"] for name, obs in live.items()} | load("fixed_ids")
-    manifest = Path("strider.yaml").read_text()
-    entry = parse_manifest(manifest).spiders["catalog_list"]
+    manifest = Path("strider.yaml").read_text().replace("1.0.0a2", inputs["strider"])
+    entry = parse_manifest(manifest, framework_version=inputs["strider"]).spiders["catalog_list"]
     with platform.begin() as conn:
         conn.execute(project.insert().values(id="catalog", repository="fixture:catalog-crawler"))
         conn.execute(
@@ -365,7 +366,7 @@ def main():
     if not __debug__:
         raise RuntimeError("验收入口不能禁用断言")
     inputs = load("inputs")
-    assert inputs["stage"] == "sc116" and inputs["strider"] == "1.0.0a2"
+    assert inputs["stage"] == "sc116" and inputs["strider"] == expected("1.0.0a2")
     live = {name: load(name) for name in LIVE}
     platform = platform_engine()
     catalog = sa.create_engine(

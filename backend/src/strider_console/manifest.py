@@ -15,9 +15,17 @@ RECOVERY_VERSION = "1.0.0a2+st302.1"
 REMOTE_VERSION = "1.0.0a2+st401.1"
 COOPERATION_VERSION = "1.0.0a2+st402.1"
 REMOTE_VERSIONS = (REMOTE_VERSION, COOPERATION_VERSION)
-TASK_VERSIONS = (TASK_VERSION, RECOVERY_VERSION)
-COMMIT_VERSIONS = (COMMIT_VERSION, *TASK_VERSIONS, *REMOTE_VERSIONS)
+RECOVERY_VERSIONS = (RECOVERY_VERSION, COOPERATION_VERSION)
+TASK_VERSIONS = (TASK_VERSION, *RECOVERY_VERSIONS)
+COMMIT_VERSIONS = (COMMIT_VERSION, TASK_VERSION, RECOVERY_VERSION, *REMOTE_VERSIONS)
 RECOVERY_MODES = ("checkpoint", "consume_only", "deterministic_reseed")
+
+
+def uses_nodes(version, deployment):
+    # ST-402 同时支持两种后端。既有远程部署缺省仍须走节点，不能因心跳缺失退回本地。
+    return version in REMOTE_VERSIONS and not (
+        version == COOPERATION_VERSION and deployment.get("backend") == "local"
+    )
 
 
 def catalog_plan(mode):
@@ -174,7 +182,7 @@ def _entry(obj, framework_version):
     modes = ()
     if obj["recovery"] != {"mode": "none"}:
         if not (
-            framework_version == RECOVERY_VERSION
+            framework_version in RECOVERY_VERSIONS
             and name == "catalog_list" and obj["kind"] == "Spider"
             and obj["factory"] == "catalog.recovery:build_delivery"
             and obj["recovery"] == {"modes": list(RECOVERY_MODES)}

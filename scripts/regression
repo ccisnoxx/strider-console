@@ -1,0 +1,24 @@
+#!/bin/sh
+# 只在专用隔离环境复跑；分阶段脚本单独调用时仍使用各自的历史版本。
+set -eu
+cd "$(dirname "$0")/.."
+export DOCKER_CONTEXT=colima-strider-c1
+export SC_CANDIDATE=6f96104
+export STRIDER_REPO="${STRIDER_REPO:-$HOME/.codex/worktrees/st-402/feapder}"
+if [ "$#" = 0 ]; then
+    # SC-118 内部调用 SC-113、114、115 和 117，五组使用同一镜像。
+    set -- c1 sc111 sc112 sc116 sc118 \
+        sc201 sc202 sc203 sc204 sc205 sc206 sc207 sc208 sc209 sc210 sc211 \
+        sc301 sc302 sc303 sc304 sc305 sc401 sc402
+fi
+for gate do
+    case "$gate" in
+        c1|sc11[1-8]|sc20[1-9]|sc21[01]|sc30[1-5]|sc40[12]) ;;
+        *) echo "未知验收入口：$gate" >&2; exit 2 ;;
+    esac
+done
+echo "Console $(git rev-parse HEAD), Strider $SC_CANDIDATE"
+for gate do
+    echo "=== $gate ==="
+    "./scripts/$gate"
+done

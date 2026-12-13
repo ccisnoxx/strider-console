@@ -12,6 +12,9 @@ services:
       file: deploy/compose/sc111.yaml
       service: backend
     environment:
+      C1_STRIDER_COMMIT: ${C1_STRIDER_COMMIT}
       CONSOLE_MYSQL_HOST: platform
       CATALOG_MYSQL_HOST: mysql
       CATALOG_MYSQL_PASSWORD: ${C1_PASSWORD}
+    volumes:
+      - ./tests/integration/candidate.py:/console/candidate.py:ro

@@ -35,7 +35,7 @@ def bootstrap():
     from catalog.workers import database
     from strider.pipelines.receipt import MysqlReceiptStore
 
-    prepare()
+    prepare(remote=True)
     if CLUSTER:
         plans = read_file("targets.json")
         plans["next"] = dict(plans["local"], cooperation="catalog_list", config_revision="cluster-1")

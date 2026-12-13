@@ -15,7 +15,7 @@ from catalog.site import serve
 from redis import Redis
 from strider.control import RedisCommandQueue, RedisRunStore, WorkerSupervisor
 from strider_console.adapters.strider.readiness import Reporter, inspect, installed_lock
-from strider_console.manifest import OUTPUT_VERSION, parse_manifest
+from strider_console.manifest import COOPERATION_VERSION, OUTPUT_VERSION, parse_manifest
 from strider_console.services.publications import Rejected, artifact, read_file, target
 
 BAKED = json.loads(Path("build.json").read_text())
@@ -25,8 +25,9 @@ SIGNALS = Path("/signals")
 
 
 def check_image():
-    manifest = parse_manifest(BAKED["manifest"], framework_version=OUTPUT_VERSION)
-    assert manifest.project == "catalog" and version("strider") == OUTPUT_VERSION
+    installed = version("strider")
+    manifest = parse_manifest(BAKED["manifest"], framework_version=installed)
+    assert manifest.project == "catalog" and installed in (OUTPUT_VERSION, COOPERATION_VERSION)
     expected = {k: v.factory for k, v in manifest.spiders.items()}
     for factory in expected.values():
         module, name = factory.split(":")

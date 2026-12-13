@@ -65,7 +65,7 @@ function explain(reason: string) {
     <button class="run-link" @click="$emit('locate', 'delivery')">核对交付与收据</button>
     <button class="run-link" @click="$emit('locate', 'logs')">查看实例日志</button>
   </div>
-  <RunDiagnostics v-if="['1.0.0a2+st301.1', '1.0.0a2+st302.1'].includes(run.release.framework_version) && run.project_id === 'catalog'" :key="run.execution_id" :run="run" />
+  <RunDiagnostics v-if="run.local_operations.includes('diagnostics') && run.project_id === 'catalog'" :key="run.execution_id" :run="run" />
   <h3>{{ run.acceptance_status === 'PENDING' ? '待核对项' : '风险与冲突' }}</h3>
   <p v-if="!run.risks.length && !run.conflicts.length" class="muted">未记录风险或冲突</p>
   <p v-for="reason in new Set([...run.risks, ...run.conflicts])" :key="reason" class="risk">

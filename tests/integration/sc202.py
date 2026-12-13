@@ -10,6 +10,7 @@ from pathlib import Path
 import sqlalchemy as sa
 from alembic import command
 from alembic.config import Config
+from candidate import FINAL
 from check_env import bindings
 from fixture import EXPECTED, OUTPUT, PREFIX, check_result, logs, read_db, save, setup
 from redis import Redis
@@ -66,6 +67,7 @@ def prepare():
             "environment": ENV,
             "release_id": OLD if name == "old" else NEW,
             "pool": "isolated",
+            **({"backend": "local"} if FINAL else {}),
             "control_ref": "control" if name == "old" else "control43",
             "config_revision": "config-" + name,
             "binding_revision": "binding-" + name,
@@ -155,6 +157,7 @@ def routes():
             )
             ROUTES[row.id] = {
                 "control_ref": row.control_ref,
+                **({"backend": "local"} if FINAL else {}),
                 "namespace": row.namespace,
                 "registry": REGISTRY,
                 "redis": {"host": row.control_ref},
@@ -347,7 +350,7 @@ def finish(port, name):
         detail["release"]["id"] == row["release"]
         and detail["release"]["image_digest"] == ROUTES[name]["image_digest"]
     )
-    assert detail["release"]["git_ref"] == "refs/heads/codex/st-103"
+    assert detail["release"]["git_ref"] == ("refs/heads/codex/st-402" if FINAL else "refs/heads/codex/st-103")
     assert (
         read_file("running.json")[name] == read_file("artifacts.json")[row["release"]]["image_id"]
     )

@@ -6,9 +6,9 @@ import sqlalchemy as sa
 
 from strider_console.manifest import (
     COMMIT_VERSIONS,
-    REMOTE_VERSIONS,
     ManifestError,
     parse_manifest,
+    uses_nodes,
     valid_targets,
 )
 from strider_console.models import (
@@ -118,7 +118,7 @@ def verified_entries(conn, target):
         manifest = parse_manifest(version.manifest, framework_version=version.framework_version)
     except ManifestError as exc:
         raise NotReady from exc
-    if version.framework_version in REMOTE_VERSIONS and (
+    if uses_nodes(version.framework_version, target.readiness) and (
         not proof or target.readiness.get("strider") != version.framework_version
     ):
         raise NotReady
@@ -303,7 +303,7 @@ def decide(
         try:
             parameters, keys = _prepare(conn, current, target, supplied, runtime_id)
             node = None
-            if target.readiness.get("strider") in REMOTE_VERSIONS:
+            if uses_nodes(target.readiness.get("strider"), target.readiness):
                 owner = conn.scalar(sa.select(resource_claim.c.crawl_run_id).where(
                     resource_claim.c.resource_key == job_slot(current.id)
                 ))

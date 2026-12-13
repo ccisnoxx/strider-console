@@ -145,6 +145,12 @@ def main(project, folder, *additional):
     if os.environ.get("DISPATCH_CASE") == "sc401":
         manifest_path = root / "strider.yaml"
         manifest_path.write_text(manifest_path.read_text().replace("+st201.1", "+st401.1"))
+    if os.environ.get("SC_CANDIDATE") == "6f96104":
+        path = root / "strider.yaml"
+        text = path.read_text()
+        for tag in ("st201", "st301", "st302", "st401"):
+            text = text.replace("+" + tag + ".1", "+st402.1")
+        path.write_text(text)
     frozen = source_digest(root, "execution")
     releases = {}
     for name in ("local", *additional):

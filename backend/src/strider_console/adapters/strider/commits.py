@@ -5,7 +5,7 @@ from collections import Counter
 import pymysql
 import sqlalchemy as sa
 
-from strider_console.manifest import CATALOG_TARGETS, RECOVERY_VERSION
+from strider_console.manifest import CATALOG_TARGETS, RECOVERY_VERSIONS
 from strider_console.services.resources import mysql_key
 
 
@@ -44,7 +44,7 @@ def read_inputs(conn, snapshot, server, database):
                 ).tuples()
             )
             target["commits"] = store.read_commits(run, sink)
-            if snapshot["release"]["framework_version"] == RECOVERY_VERSION:
+            if snapshot["release"]["framework_version"] in RECOVERY_VERSIONS:
                 if CATALOG_TARGETS.get(sink) != table:
                     target["error"] = "binding_mismatch"
                     continue

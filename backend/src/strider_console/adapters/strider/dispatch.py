@@ -12,8 +12,8 @@ from strider_console.manifest import (
     COOPERATION_VERSION,
     DISPATCH_VERSION,
     EXIT_VERSIONS,
-    RECOVERY_VERSION,
-    REMOTE_VERSIONS,
+    RECOVERY_VERSIONS,
+    uses_nodes,
 )
 from strider_console.services.publications import live, node_namespace
 from strider_console.services.snapshots import request_digest
@@ -62,7 +62,7 @@ class Control:
         dep, release = snapshot["deployment"], snapshot["release"]
         route = self.routes.get(dep["id"])
         node = dep.get("node")
-        if (self.version in REMOTE_VERSIONS) != bool(node):
+        if uses_nodes(self.version, dep) != bool(node):
             raise Unavailable
         base = dep["namespace"]
         if node:
@@ -70,7 +70,8 @@ class Control:
             if dep["namespace"] != node_namespace(base, node["id"]):
                 raise Conflict
         if not isinstance(route, dict) or (
-            route.get("control_ref") != dep["control_ref"]
+            route.get("backend") != dep.get("backend")
+            or route.get("control_ref") != dep["control_ref"]
             or route.get("namespace") != base
             or route.get("release_id") != release["id"]
             or release["framework_version"] != self.version
@@ -221,7 +222,7 @@ class Control:
             plan = snapshot.get("cooperation")
             if record.cooperation != (control.CooperationPlan.from_dict(plan) if plan else None):
                 raise Conflict
-        if snapshot["release"]["framework_version"] == RECOVERY_VERSION:
+        if snapshot["release"]["framework_version"] in RECOVERY_VERSIONS:
             expected = None
             if "recovery_plan" in snapshot:
                 previous = snapshot.get("recovery", {})

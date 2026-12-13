@@ -8,6 +8,7 @@ from concurrent.futures import ThreadPoolExecutor
 from threading import Event
 
 import sqlalchemy as sa
+from candidate import expected, expected_commit
 from catalog.recovery import DRILL_TTL_SECONDS
 from execution import route_for
 from fixture import EXPECTED, HISTORY, PREFIX, compare, connect, logs, read_db, save
@@ -189,8 +190,8 @@ def interleave():
 def report():
     browser = read("browser")
     inputs = read("inputs")
-    assert inputs["strider_commit"] == "0f78dfc184c62180210e60bf8c58f408de2a3c0f"
-    assert inputs["strider"] == "1.0.0a2+st302.1" and not browser["errors"]
+    assert inputs["strider_commit"] == expected_commit("0f78dfc184c62180210e60bf8c58f408de2a3c0f")
+    assert inputs["strider"] == expected("1.0.0a2+st302.1") and not browser["errors"]
     assert len(browser["cases"]) == 5
     assert set(browser["blocks"]) == {
         "exit_unverified",

@@ -10,7 +10,7 @@ prefix=c1
 . ./scripts/probe-env
 dc() { docker compose --env-file /dev/null -f compose.yaml -p "$project" "$@"; }
 dc build probe
-trap 'dc down -v --timeout 45' EXIT
+trap 'dc down -v --timeout 45; cleanup_probe' EXIT
 trap 'exit 130' INT TERM
 if [ "$stage" = unit ]; then
     dc run --rm -T probe python -m unittest discover -v -s backend/tests -p test_manifest.py

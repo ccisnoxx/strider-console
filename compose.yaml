@@ -27,10 +27,10 @@ services:
       timeout: 3s
       retries: 60
   probe:
-    image: strider-console-c1:7bd66bc
+    image: ${C1_PROBE_IMAGE:-strider-console-c1:7bd66bc}
     build:
-      context: .c1/build
-      dockerfile: ../../deploy/compose/Dockerfile
+      context: ${C1_PROBE_CONTEXT:-.c1/build}
+      dockerfile: ${C1_PROBE_DOCKERFILE:-../../deploy/compose/Dockerfile}
     environment:
       CATALOG_MYSQL_HOST: mysql
       CATALOG_MYSQL_PASSWORD: ${C1_PASSWORD:?use scripts/c1}

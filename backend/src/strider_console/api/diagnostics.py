@@ -6,10 +6,10 @@ import sqlalchemy as sa
 from flask import Blueprint, g, request
 
 from strider_console.api.access import body_object, engine
-from strider_console.manifest import TASK_VERSIONS
 from strider_console.models import crawl_run
 from strider_console.models import diagnostic_operation as operations
 from strider_console.services import access
+from strider_console.services.snapshots import local_operations
 
 api = Blueprint("diagnostics", __name__)
 op = operations.c
@@ -23,7 +23,7 @@ def _scope(conn, run_id):
     grant = access.authorize(
         conn, g.operator, "diagnosis.read", run.project_id, run.environment, run.id
     )
-    if snapshot["release"]["framework_version"] not in TASK_VERSIONS or run.project_id != "catalog":
+    if "diagnostics" not in local_operations(snapshot) or run.project_id != "catalog":
         _deny(grant, "unsupported_release")
     return grant, snapshot
 

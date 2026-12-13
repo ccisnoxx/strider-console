@@ -13,6 +13,7 @@ from strider_console.models import (
 )
 from strider_console.services.commits import read_revisions
 from strider_console.services.history import projection, summary, utc_text
+from strider_console.services.snapshots import local_operations
 from strider_console.services.triggers import NotFound, authorize_run
 
 
@@ -125,6 +126,7 @@ def detail(conn, operator, run_id):
         **summary(run, grant.role),
         "parameters": snapshot["parameters"],
         "attempts": attempts,
+        "local_operations": local_operations(snapshot),
         "seeds": seeds,
         "schedule": snapshot.get("schedule"),
         "instance": {

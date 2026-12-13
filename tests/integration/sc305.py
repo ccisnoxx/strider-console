@@ -12,6 +12,7 @@ from pathlib import Path
 import sqlalchemy as sa
 from alembic import command
 from alembic.config import Config
+from candidate import expected
 from catalog.workers import database
 from check_env import bindings
 from cold_worker import BUSINESS_REGISTRY, route_proof
@@ -90,9 +91,9 @@ def prepare_routes():
         USERS["operator"] = (create_account(conn, "operator", other), other)
         for name, project_id, environment, version, commit in (
             ("prior", "catalog", "test", STRIDER_VERSION, os.environ["SC305_PRIOR"]),
-            ("other", "archive", "test", RECOVERY_VERSION, os.environ["C1_STRIDER_COMMIT"]),
-            ("prod", "catalog", "prod", RECOVERY_VERSION, os.environ["C1_STRIDER_COMMIT"]),
-            ("target", "catalog", "test", RECOVERY_VERSION, os.environ["C1_STRIDER_COMMIT"]),
+            ("other", "archive", "test", expected(RECOVERY_VERSION), os.environ["C1_STRIDER_COMMIT"]),
+            ("prod", "catalog", "prod", expected(RECOVERY_VERSION), os.environ["C1_STRIDER_COMMIT"]),
+            ("target", "catalog", "test", expected(RECOVERY_VERSION), os.environ["C1_STRIDER_COMMIT"]),
         ):
             conn.execute(
                 release.insert().values(

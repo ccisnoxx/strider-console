@@ -4,6 +4,8 @@ import json
 import sys
 from pathlib import Path
 
+from candidate import expected
+
 # 每项指向原始结果中的直接证据；一组运行可证明多个验收条件。
 INDEX = {
     "AC01": ("contracts", "workers.normal", "workers.wrong_key"),
@@ -61,7 +63,7 @@ def collect(root, image, commit):
                 or report["image"] != image
                 or report["status"] != "PASS"
                 or env["strider_commit"] != commit
-                or env["strider"] != "1.0.0a2+st103.1"
+                or env["strider"] != expected("1.0.0a2+st103.1")
                 or any(d["framework"] != env["strider"] for d in report["deployments"].values())
             ):
                 raise ValueError(f"{group} 批次、候选或状态不匹配")

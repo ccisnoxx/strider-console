@@ -16,6 +16,7 @@ from tempfile import TemporaryDirectory
 from urllib.parse import urlencode
 
 import sqlalchemy as sa
+from candidate import expected
 from catalog.site import serve
 from check_env import worker_env
 from control import wait_until
@@ -278,7 +279,7 @@ def evidence(received):
 
 
 def main():
-    initialize("SC-206", framework=OUTPUT_VERSION, registry=REGISTRY)
+    initialize("SC-206", framework=expected(OUTPUT_VERSION), registry=REGISTRY)
     seed()
     with TemporaryDirectory() as tmp, receiver() as (hook, received):
         work = Path(tmp)

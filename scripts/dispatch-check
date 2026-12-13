@@ -71,6 +71,10 @@ case "$DISPATCH_CASE" in
         candidate=st101
         export C1_STRIDER_COMMIT=d92ee646153541967357758184ae6d3a7c4eb533 ;;
 esac
+if [ "${SC_CANDIDATE:-}" = 6f96104 ]; then
+    candidate=st402
+    export C1_STRIDER_COMMIT=6f96104d0bd863a8d477f34138f6746d617b8b1f
+fi
 wheel="strider-1.0.0a2+$candidate.1-py3-none-any.whl"
 C1_CONSOLE_BASE=$(git rev-parse HEAD)
 C1_ROOT_PASSWORD=$(python3 -c 'import secrets; print(secrets.token_hex(24))')
@@ -86,21 +90,7 @@ if [ "$DISPATCH_CASE" = sc118 ] || [ "$DISPATCH_CASE" = sc305 ]; then
     # 全部场景使用启动时同一份 Console 和验收代码；不随工作区后续编辑变化。
     cp -R backend tests/integration "$build/"
 fi
-# 固定本地提交而非可移动的分支；不需要将框架仓库挂入容器。
-python3 - "${STRIDER_REPO:-$HOME/.codex/worktrees/st-${candidate#st}/feapder}" "$build/$wheel" <<'PY'
-import io, os, subprocess, sys, tarfile, zipfile
-from pathlib import Path
-
-commit = os.environ["C1_STRIDER_COMMIT"]
-archive = subprocess.check_output(["git", "-C", sys.argv[1], "archive", commit, "strider"])
-wheel = Path(sys.argv[2])
-with tarfile.open(fileobj=io.BytesIO(archive)) as repo, zipfile.ZipFile(wheel) as package:
-    for name in package.namelist():
-        if name.startswith("strider/") and not name.endswith("/"):
-            if package.read(name) != repo.extractfile(name).read():
-                raise SystemExit(f"wheel 与固定提交不符：{name}")
-    print("Strider", package.read("strider/VERSION").decode().strip(), commit)
-PY
+. ./scripts/check-wheel
 if [ "$DISPATCH_CASE" = sc305 ]; then
     . ./scripts/cold-check
     exit 0

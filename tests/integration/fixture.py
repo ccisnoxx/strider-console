@@ -79,7 +79,10 @@ def setup(stage):
     assert servers["queue"]["instance"] != servers["control"]["instance"]
     db = database()
     try:
-        MysqlReceiptStore(db).ensure_schema()
+        if version("strider") == "1.0.0a2+st402.1":
+            MysqlReceiptStore(db, commit_table="strider_sink_commits").ensure_schema()
+        else:
+            MysqlReceiptStore(db).ensure_schema()
     finally:
         db.close()
     with connect() as db, db.cursor() as cur:

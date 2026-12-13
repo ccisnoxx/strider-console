@@ -5,6 +5,7 @@ import os
 import sys
 
 import sqlalchemy as sa
+from candidate import expected, expected_commit
 from catalog.workers import database
 from fixture import EXPECTED, OUTPUT, PREFIX, connect, logs, save
 from sc207 import ENGINE, SIGNALS, rows, wait_for
@@ -223,8 +224,8 @@ def report():
     finally:
         db.close()
     inputs = read("inputs")
-    assert inputs["strider_commit"] == "d19bcedad788f30ed55dbf1597ec820925390e16"
-    assert inputs["strider"] == "1.0.0a2+st301.1"
+    assert inputs["strider_commit"] == expected_commit("d19bcedad788f30ed55dbf1597ec820925390e16")
+    assert inputs["strider"] == expected("1.0.0a2+st301.1")
     save(
         "result",
         {

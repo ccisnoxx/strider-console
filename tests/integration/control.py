@@ -9,7 +9,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from catalog.site import serve
-from check_env import MANIFEST, REGISTRY, bindings, worker_env
+from check_env import FRAMEWORK, MANIFEST, REGISTRY, bindings, worker_env
 from fixture import PREFIX, barrier, check_result, check_sample, logs, observe, save
 from redis import Redis
 from redis.exceptions import TimeoutError as RedisTimeout
@@ -202,7 +202,7 @@ def verify(actual, scenario):
 
 def run(name, scenario):
     namespace = f"{PREFIX}-{name}"
-    entry = parse_manifest(MANIFEST.read_text()).spiders["catalog_list"]
+    entry = parse_manifest(MANIFEST, framework_version=FRAMEWORK).spiders["catalog_list"]
     params = entry.resolve({"threads": 1} if scenario == "stop" else {})
     with (
         TemporaryDirectory() as tmp,
@@ -213,7 +213,7 @@ def run(name, scenario):
         env = worker_env(site, trace)
         if scenario == "no_receipt":
             env["C1_EXIT_BEFORE_RECEIPT"] = "1"
-        checked = preflight(entry, params, registry=REGISTRY, bindings=bindings(), env=env)
+        checked = preflight(entry, params, registry=REGISTRY, bindings=bindings(), env=env, framework_version=FRAMEWORK)
         assert not site.requests and checked["actual"]["seeded"] == 0
         trace.rename(directory / "preflight.jsonl")
         with Redis(host="control", decode_responses=True) as client:

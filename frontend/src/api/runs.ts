@@ -47,6 +47,7 @@ type RecordEvent = {
   delivery_revisions?: Record<string, number>
 }
 export type Detail = Run & {
+  local_operations: ('diagnostics' | 'recovery')[]
   parameters: Record<string, number>; config_revision: string; binding_revision: string
   seeds: { cursor: number | null; complete: boolean } | null
   attempts: {

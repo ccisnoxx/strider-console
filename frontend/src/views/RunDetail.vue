@@ -144,7 +144,7 @@ onUnmounted(() => {
           <span :data-state="run.evidence_status">{{ evidence[run.evidence_status] }}</span>
         </div>
       </div>
-      <RecoveryActions v-if="run.release.framework_version === '1.0.0a2+st302.1' && ['Spider', 'AirSpider'].includes(run.spider_kind ?? '')"
+      <RecoveryActions v-if="run.local_operations.includes('recovery') && ['Spider', 'AirSpider'].includes(run.spider_kind ?? '')"
         :run="run" :operator="role === 'operator'" @refresh="load" @open="$emit('open', $event)" />
       <p v-if="notice" class="warning" role="status">{{ notice }}</p>
       <button v-if="run.risks.length || run.manual_review" class="issue-entry" @click="locate('issues')">

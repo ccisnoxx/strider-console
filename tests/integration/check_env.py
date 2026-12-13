@@ -2,14 +2,16 @@ import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
+from candidate import expected
 from catalog.site import serve
 from fixture import connect, logs, read_db, save
 from redis import Redis
 from strider_console.adapters.strider.preflight import PreflightError, preflight
-from strider_console.manifest import parse_manifest
+from strider_console.manifest import STRIDER_VERSION, parse_manifest
 from supervise import BASE_ENV, REGISTRY
 
-MANIFEST = Path("examples/catalog-crawler/strider.yaml")
+FRAMEWORK = expected(STRIDER_VERSION)
+MANIFEST = Path("examples/catalog-crawler/strider.yaml").read_text().replace(STRIDER_VERSION, FRAMEWORK)
 
 
 def worker_env(site, trace):
@@ -40,7 +42,7 @@ def check(case, expected_error=None):
         env = worker_env(site, trace)
         registry = REGISTRY.copy()
         expected_bindings = bindings()
-        manifest = MANIFEST.read_text()
+        manifest = MANIFEST
         if case == "missing":
             del env["CATALOG_MYSQL_PASSWORD"]
         elif case == "missing_redis":
@@ -54,9 +56,9 @@ def check(case, expected_error=None):
         elif case == "bad_factory":
             registry["catalog_list"] = "catalog.workers:missing"
             manifest = manifest.replace("workers:build_list", "workers:missing")
-        entry = parse_manifest(manifest).spiders["catalog_list"]
+        entry = parse_manifest(manifest, framework_version=FRAMEWORK).spiders["catalog_list"]
         try:
-            report = preflight(entry, {}, registry=registry, bindings=expected_bindings, env=env)
+            report = preflight(entry, {}, registry=registry, bindings=expected_bindings, env=env, framework_version=FRAMEWORK)
         except PreflightError as exc:
             report = exc.report
         events = logs(trace)

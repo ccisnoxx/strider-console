@@ -6,7 +6,7 @@ from uuid import uuid4
 
 from sqlalchemy import Connection, select, text
 
-from strider_console.manifest import catalog_plan
+from strider_console.manifest import RECOVERY_VERSION, TASK_VERSION, catalog_plan
 from strider_console.models import (
     crawl_run,
     deployment,
@@ -24,6 +24,16 @@ def request_digest(value: dict) -> str:
         value, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False
     )
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
+def local_operations(snapshot):
+    """从冻结的本地部署能力决定可用工具；旧快照保持原合同。"""
+    version = snapshot["release"]["framework_version"]
+    if version == RECOVERY_VERSION:
+        return ["diagnostics", "recovery"]
+    if version == TASK_VERSION:
+        return ["diagnostics"]
+    return snapshot["deployment"].get("local_operations", [])
 
 
 def record_initial_run(
@@ -106,6 +116,15 @@ def record_initial_run(
         "execution_id": execution_id,
         "control_run_id": control_run_id,
     }
+    if row.readiness.get("backend") == "local":
+        snapshot["deployment"]["backend"] = "local"
+        operations = []
+        if "task_table" in row.readiness:
+            operations.append("diagnostics")
+        if "recovery_modes" in row.readiness:
+            operations.append("recovery")
+        if operations:
+            snapshot["deployment"]["local_operations"] = operations
     if node:
         from strider_console.services.publications import node_namespace
 

@@ -1,0 +1,15 @@
+# 固定本地提交而非可移动的分支；不需要将框架仓库挂入容器。
+python3 - "${STRIDER_REPO:-$HOME/.codex/worktrees/st-${candidate#st}/feapder}" "$build/$wheel" <<'PY'
+import io, os, subprocess, sys, tarfile, zipfile
+from pathlib import Path
+
+commit = os.environ["C1_STRIDER_COMMIT"]
+archive = subprocess.check_output(["git", "-C", sys.argv[1], "archive", commit, "strider"])
+wheel = Path(sys.argv[2])
+with tarfile.open(fileobj=io.BytesIO(archive)) as repo, zipfile.ZipFile(wheel) as package:
+    for name in package.namelist():
+        if name.startswith("strider/") and not name.endswith("/"):
+            if package.read(name) != repo.extractfile(name).read():
+                raise SystemExit(f"wheel 与固定提交不符：{name}")
+    print("Strider", package.read("strider/VERSION").decode().strip(), commit)
+PY

@@ -10,6 +10,7 @@ from tempfile import TemporaryDirectory
 from urllib.parse import urlencode
 
 import sqlalchemy as sa
+from candidate import expected
 from fixture import OUTPUT, save
 from redis import Redis
 from sc112 import listen, state
@@ -265,7 +266,7 @@ def live(port, work, engine):
 
 
 def main():
-    initialize("SC-204", framework=OUTPUT_VERSION, registry=REGISTRY)
+    initialize("SC-204", framework=expected(OUTPUT_VERSION), registry=REGISTRY)
     seed()
     with TemporaryDirectory() as tmp:
         work = Path(tmp)

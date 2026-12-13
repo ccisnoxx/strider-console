@@ -10,6 +10,7 @@ from tempfile import TemporaryDirectory
 from threading import Event
 
 import sqlalchemy as sa
+from candidate import expected as expected_version
 from clock_db import Clock
 from fixture import save
 from redis import Redis
@@ -552,7 +553,7 @@ def record():
 def main():
     if not __debug__:
         raise RuntimeError("验收不能关闭断言")
-    initialize("SC-203", framework=OUTPUT_VERSION, registry=REGISTRY)
+    initialize("SC-203", framework=expected_version(OUTPUT_VERSION), registry=REGISTRY)
     seed()
     with ENGINE.begin() as conn:
         conn.execute(

@@ -8,7 +8,7 @@ for name in local next; do
 done
 if [ "$DISPATCH_CASE" = sc402 ]; then
     docker run --rm --network none -v "$PWD/backend/tests:/probe/backend/tests:ro" "$project-local:latest" \
-        python -m unittest discover -s backend/tests -p test_manifest.py
+        python -m unittest discover -s backend/tests
 fi
 dc build web
 dc up --wait --wait-timeout 90 -d control queue mysql platform

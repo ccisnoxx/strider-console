@@ -146,7 +146,9 @@ def canary(stage):
 
     prior = stage != "upgrade"
     assert Path(strider.__file__).is_relative_to("/prior") == prior
-    assert version() == ("1.0.0a2" if prior else "1.0.0a2+st302.1")
+    from candidate import expected
+
+    assert version() == ("1.0.0a2" if prior else expected("1.0.0a2+st302.1"))
     db = database()
     if stage == "baseline":
         setup("SC-305")

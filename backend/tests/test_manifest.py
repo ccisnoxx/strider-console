@@ -8,10 +8,12 @@ from strider_console.manifest import (
     COOPERATION_VERSION,
     DISPATCH_VERSION,
     RECOVERY_VERSION,
+    REMOTE_VERSION,
     STRIDER_VERSION,
     TASK_VERSION,
     ManifestError,
     parse_manifest,
+    uses_nodes,
 )
 
 TEXT = (Path(__file__).resolve().parents[2] / "examples/catalog-crawler/strider.yaml").read_text()
@@ -100,6 +102,23 @@ class ManifestTests(unittest.TestCase):
                 parse_manifest(text.replace(before, after), framework_version=COOPERATION_VERSION)
         with self.assertRaises(ManifestError):
             parse_manifest(text.replace(COOPERATION_VERSION, COMMIT_VERSION), framework_version=COMMIT_VERSION)
+
+    def test_local_and_docker_capabilities_are_independent(self):
+        self.assertTrue(uses_nodes(COOPERATION_VERSION, {}))
+        self.assertTrue(uses_nodes(REMOTE_VERSION, {"backend": "local"}))
+        self.assertFalse(uses_nodes(COOPERATION_VERSION, {"backend": "local"}))
+        samples = Path(__file__).resolve().parents[2] / "examples/catalog-crawler"
+        for manifest, old in (("strider-g3.yaml", TASK_VERSION),
+                              ("strider-recovery.yaml", RECOVERY_VERSION)):
+            source = (samples / manifest).read_text()
+            with self.subTest(manifest=manifest):
+                before = parse_manifest(source, framework_version=old)
+                after = parse_manifest(
+                    source.replace(old, COOPERATION_VERSION), framework_version=COOPERATION_VERSION
+                )
+                self.assertEqual(before.spiders, after.spiders)
+                with self.assertRaises(ManifestError):
+                    parse_manifest(source.replace(old, REMOTE_VERSION), framework_version=REMOTE_VERSION)
 
     def test_parameters(self):
         entry = parse_manifest(TEXT).spiders["catalog_list"]

@@ -12,14 +12,16 @@ from strider_console.manifest import (
     CATALOG_ENTRIES,
     CATALOG_TARGETS,
     COMMIT_VERSIONS,
+    COOPERATION_VERSION,
     OUTPUT_VERSIONS,
-    RECOVERY_VERSION,
+    RECOVERY_VERSIONS,
     REMOTE_VERSIONS,
     TASK_ENTRIES,
     TASK_TABLE,
     TASK_VERSIONS,
     ManifestError,
     parse_manifest,
+    uses_nodes,
     valid_targets,
 )
 from strider_console.services.snapshots import request_digest
@@ -116,6 +118,12 @@ def target(target_id, version, environment):
 
 def _target(target_id, plan, version, environment):
     cooperative = isinstance(plan, dict) and "cooperation" in plan
+    local = isinstance(plan, dict) and "backend" in plan
+    if local and (
+        plan["backend"] != "local" or cooperative
+        or version["framework_version"] != COOPERATION_VERSION
+    ):
+        raise Rejected("invalid_target")
     if cooperative:
         entry = parse_manifest(
             version["manifest"], framework_version=version["framework_version"]
@@ -125,7 +133,7 @@ def _target(target_id, plan, version, environment):
     _fields(
         plan,
         "project_id environment release_id pool control_ref config_revision binding_revision bindings"
-        + (" cooperation" if cooperative else ""),
+        + (" cooperation" if cooperative else "") + (" backend" if local else ""),
     )
     if (
         plan["project_id"] != version["project_id"]
@@ -288,7 +296,11 @@ def checked_deployment(target_id, version, environment):
     if "cooperation" in plan:
         # 身份已覆盖整份可信计划，执行配置随部署修订冻结，不能由启动参数覆盖。
         capabilities["cooperation"] = plan.pop("cooperation")
-    if version["framework_version"] in REMOTE_VERSIONS:
+    if "backend" in plan:
+        if report.get("backend") or report.get("node_id"):
+            raise Rejected("invalid_node_route")
+        capabilities["backend"] = plan.pop("backend")
+    if uses_nodes(version["framework_version"], capabilities):
         if report.get("namespace") != node_namespace(plan["namespace"], report.get("node_id", "")):
             raise Rejected("invalid_node_route")
         capabilities["node_checks"] = node_checks(checks)
@@ -299,7 +311,8 @@ def checked_deployment(target_id, version, environment):
         capabilities["batch"] = BATCH
     if "catalog_task" in version["registry"]:
         if (
-            version["framework_version"] not in TASK_VERSIONS
+            "node_checks" in capabilities
+            or version["framework_version"] not in TASK_VERSIONS
             or checks.get("entries") != (BATCH_ENTRIES if batch else TASK_ENTRIES)
             or checks.get("task_table") != TASK_TABLE
         ):
@@ -314,10 +327,16 @@ def checked_deployment(target_id, version, environment):
         targets = checks.get("sink_targets")
         if not valid_targets(targets):
             raise Rejected("preflight_failed")
-    if version["framework_version"] == RECOVERY_VERSION:
-        entry = parse_manifest(version["manifest"], framework_version=RECOVERY_VERSION).spiders.get("catalog_list")
+    if version["framework_version"] in RECOVERY_VERSIONS:
+        entry = parse_manifest(
+            version["manifest"], framework_version=version["framework_version"]
+        ).spiders.get("catalog_list")
         if entry and entry.recovery_modes:
-            if checks.get("recovery_modes") != list(entry.recovery_modes) or targets != CATALOG_TARGETS:
+            if (
+                "node_checks" in capabilities
+                or checks.get("recovery_modes") != list(entry.recovery_modes)
+                or targets != CATALOG_TARGETS
+            ):
                 raise Rejected("preflight_failed")
             capabilities["recovery_modes"] = checks["recovery_modes"]
     if (

@@ -9,6 +9,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 import sqlalchemy as sa
+from candidate import FINAL_VERSION
 from catalog.site import serve
 from check_env import worker_env
 from control import independent_supervisor, wait_until
@@ -319,7 +320,7 @@ def supervised(case, name, scenario):
             check_result(outcome, "normal")
             assert final.status.value == "succeeded"
     cycle(case + "_final")
-    if REPORT["environment"]["strider"] == OUTPUT_VERSION:
+    if REPORT["environment"]["strider"] in (OUTPUT_VERSION, FINAL_VERSION):
         complete = scenario in ("normal", "race", "queued")
         after = state(case, "after_reap", released=complete, compute_only=not complete)
         assert after["exit"] == ("NOT_STARTED" if scenario == "queued" else "VERIFIED")
@@ -382,7 +383,7 @@ def ac07(proc):
     cycle("completed_start")
     with supervised(case, "pending", "normal"):
         pass
-    settled = REPORT["environment"]["strider"] == OUTPUT_VERSION
+    settled = REPORT["environment"]["strider"] in (OUTPUT_VERSION, FINAL_VERSION)
     original = state(case, "before_late_stop", released=settled)
     reply = stop(proc, row)
     REPORT[case]["stop"] = reply
@@ -477,7 +478,7 @@ def ac08(proc, timeout):
         assert actual["result"]["succeeded"] == 4
         actual["risks"] = ["delivery.incomplete", "queue_not_empty", "succeeded_count_conflict"]
     blocked = http(proc, "submit", name=name, key="replacement")
-    if REPORT["environment"]["strider"] == OUTPUT_VERSION:
+    if REPORT["environment"]["strider"] in (OUTPUT_VERSION, FINAL_VERSION):
         view = http(proc, "detail", path="runs/" + row["crawl_run_id"])["json"]
         assert view["exit_code"] == actual["exit_code"] and view["exit_status"] == "VERIFIED"
         assert view["business"]["committed_count"] == len(db["rows"])
@@ -493,7 +494,7 @@ def ac08(proc, timeout):
         REPORT[case]["detail"] = view
         assert blocked["json"]["reason"] == "resource_busy"
     assert (
-        blocked["json"]["decision"] == ("BLOCKED" if REPORT["environment"]["strider"] == OUTPUT_VERSION else "SKIPPED")
+        blocked["json"]["decision"] == ("BLOCKED" if REPORT["environment"]["strider"] in (OUTPUT_VERSION, FINAL_VERSION) else "SKIPPED")
         and blocked["json"]["blocked_by"] == row["crawl_run_id"]
     )
     REPORT[case]["replacement"] = blocked
@@ -518,4 +519,6 @@ def main(framework=DISPATCH_VERSION):
 
 
 if __name__ == "__main__":
-    main()
+    from candidate import expected
+
+    main(expected(DISPATCH_VERSION))

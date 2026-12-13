@@ -9,7 +9,7 @@ import time
 from strider_console.adapters.strider.dispatch import Control
 from strider_console.db import platform_engine
 from strider_console.dispatcher import cycle
-from strider_console.manifest import RECOVERY_VERSION, TASK_VERSIONS
+from strider_console.manifest import RECOVERY_VERSIONS, TASK_VERSIONS
 from strider_console.services import alerts
 
 
@@ -32,7 +32,7 @@ def main():
             from strider_console.dispatcher.diagnostics import process_one
 
             process_one(engine, control)
-        if control.version == RECOVERY_VERSION:
+        if control.version in RECOVERY_VERSIONS:
             from strider_console.dispatcher.recovery import process_recovery
 
             process_recovery(engine, control)
@@ -50,7 +50,7 @@ def main():
             cycle(engine, control, startup=False)
             if control.version in TASK_VERSIONS:
                 process_one(engine, control)
-            if control.version == RECOVERY_VERSION:
+            if control.version in RECOVERY_VERSIONS:
                 process_recovery(engine, control)
     finally:
         if monitor:

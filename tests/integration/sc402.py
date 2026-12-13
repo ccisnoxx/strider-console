@@ -172,6 +172,17 @@ def finish(label, snap):
     run, runtime = snap["crawl_run_id"], snap["runtime_run_id"]
     result = wait_for(lambda: d if (d := api(f"runs/{run}"))["settled"] else None, timeout=65)
     assert result["acceptance_status"] == "PASSED" and not result["held"]
+    assert result["local_operations"] == []
+    if label == "cluster":
+        denied = {}
+        for action in ("diagnostics", "recover", "rerun"):
+            body = {"kind": "command"} if action == "diagnostics" else {
+                "execution_id": snap["execution_id"]
+            }
+            response = api(f"runs/{run}/{action}", body, key=f"deny-{action}", status=409)
+            assert response["error"] == "unsupported_release"
+            denied[action] = response["error"]
+        REPORT["local_operations_denied"] = denied
     assert result["run_result"]["succeeded"] == 10 and result["delivery_status"] == "complete"
     assert snap == snapshot(run) and snap["parameters"] == {"threads": 1}
     assert snap["release"]["id"] == RELEASE

@@ -13,7 +13,13 @@ from redis import Redis
 from strider.control import RedisRunStore
 from strider_console.db import platform_engine
 from strider_console.manifest import CATALOG_ENTRIES, CATALOG_TARGETS, PRIMARY_SINK
-from strider_console.models import crawl_run, dispatch_outbox, execution, resource_claim
+from strider_console.models import (
+    crawl_run,
+    dispatch_outbox,
+    execution,
+    resource_claim,
+    run_operation,
+)
 from strider_console.services.access import create_account
 from strider_console.services.publications import read_file
 
@@ -51,7 +57,7 @@ def call(path, body=None, *, status=200, token=None, key=None, method=None):
             raw = resp.read()
             if path != "auth/login" and token:
                 assert token.encode() not in raw
-            return json.loads(raw) if raw and status != 404 else None
+            return json.loads(raw) if raw else None
     finally:
         conn.close()
 
@@ -111,6 +117,10 @@ def configure():
     view = call("deployments/local", token=token)
     assert view["ready"] and view["checks"]["entries"] == CATALOG_ENTRIES
     assert view["checks"]["sink_targets"] == CATALOG_TARGETS
+    # 即使框架具有 Docker 能力，本地部署也不能登记节点。
+    refused = call("deployments/local/nodes/nodea/register", {}, token=token, status=409)
+    assert refused["error"] == "not_remote_deployment"
+    REPORT["node_registration"] = refused["error"]
     checks = read_file("live/local/status.json")["checks"]
     assert checks["air_preflight_pid"] != checks["preflight_pid"]
     assert not checks["air_seeded"] and not checks["seeded"]
@@ -250,7 +260,16 @@ def run(store, token, jobs, entry, *, loss=False):
         wait_for((SIGNALS / "restarted").exists)
         wait_for(lambda: call(endpoint, token=token)["observed_at"] != detail["observed_at"])
         assert call(path, {}, token=token, key=case, status=202) == trigger
-        call(endpoint + "/recover", {}, token=token, status=404)
+        # P3 已注册恢复接口；用合法请求验证丢失的内存现场不允许接续或重跑。
+        assert not detail["local_operations"]
+        for action in ("recover", "rerun"):
+            denied = call(
+                endpoint + "/" + action, {"execution_id": detail["execution_id"]},
+                token=token, key=case + "-" + action, status=409,
+            )
+            assert denied["error"] == "unsupported_release"
+        with ENGINE.connect() as conn:
+            assert conn.scalar(sa.select(sa.func.count()).select_from(run_operation)) == 0
         assert (
             call(path, {"parameters": {"run_id": rid}}, token=token, key="override", status=400)[
                 "error"
@@ -261,7 +280,10 @@ def run(store, token, jobs, entry, *, loss=False):
         assert retry["decision"] == "BLOCKED" and retry["blocked_by"] == run_id
         REPORT["after_loss"] = {
             "intent_replayed": True,
-            "recover_http": 404,
+            "recover_http": 409,
+            "rerun_http": 409,
+            "reason": "unsupported_release",
+            "operations": 0,
             "override_http": 400,
             "new_trigger": retry,
         }
