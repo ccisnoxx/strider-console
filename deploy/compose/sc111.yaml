@@ -1,0 +1,42 @@
+# 独立平台库，供 scripts/sc111、scripts/sc112 和 sc116.yaml 复用；平台账号与业务账号分开。
+services:
+  mysql:
+    image: mysql:8.4.6
+    # 一次性库不复制；迁移使用 console 库内的 TRIGGER 权限，不授予全局权限。
+    command: ["--skip-log-bin"]
+    environment:
+      MYSQL_DATABASE: console
+      MYSQL_USER: console
+      MYSQL_PASSWORD: ${SC111_PASSWORD:?use scripts/sc111}
+      MYSQL_ROOT_PASSWORD: ${SC111_ROOT_PASSWORD:?use scripts/sc111}
+    tmpfs:
+      - /var/lib/mysql
+    healthcheck:
+      test: ["CMD", "mysqladmin", "ping", "-h", "127.0.0.1", "--silent"]
+      interval: 1s
+      timeout: 3s
+      retries: 60
+  backend:
+    init: true
+    build:
+      context: ../../backend
+      dockerfile: ../deploy/compose/console.Dockerfile
+    environment:
+      CONSOLE_MYSQL_HOST: mysql
+      CONSOLE_MYSQL_DATABASE: console
+      CONSOLE_MYSQL_USER: console
+      CONSOLE_MYSQL_PASSWORD: ${SC111_PASSWORD:?use scripts/sc111}
+      SC111_PREFIX: ${COMPOSE_PROJECT_NAME}
+      CONSOLE_BASE: ${CONSOLE_BASE}
+    volumes:
+      - ../../tests/integration/${PLATFORM_CASE:-sc111}.py:/console/${PLATFORM_CASE:-sc111}.py:ro
+      - ../../examples/catalog-crawler/strider.yaml:/console/strider.yaml:ro
+      - ../../.${PLATFORM_CASE:-sc111}/evidence/${COMPOSE_PROJECT_NAME}:/evidence
+    healthcheck:
+      test: ["CMD", "python", "-c", "from urllib.request import urlopen; urlopen('http://127.0.0.1:5000/healthz',timeout=3).close()"]
+      interval: 1s
+      timeout: 5s
+      retries: 15
+networks:
+  default:
+    internal: true

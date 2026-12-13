@@ -1,0 +1,105 @@
+"""后台进程先对账，再处理到期计划。计划只落 MySQL，不直接派发。"""
+
+from datetime import timedelta
+
+import sqlalchemy as sa
+
+from strider_console.models import deployment, job, schedule, trigger_record
+from strider_console.scheduler.cron import Calendar, utc_text
+from strider_console.services.snapshots import request_digest
+from strider_console.services.triggers import Conflict, decide
+
+s = schedule.c
+
+
+def _trigger(conn, current, target, plan, moment, skip):
+    info = {
+        "id": plan.id,
+        "revision": plan.revision,
+        "environment": plan.environment,
+        "cron": plan.cron,
+        "timezone": plan.timezone,
+        "catch_up_minutes": plan.catch_up_minutes,
+        "scheduled_at": utc_text(moment),
+    }
+    key = f"schedule:{plan.id}:{info['scheduled_at']}"
+    digest = request_digest(info)
+    # 保存点连同本次占用一起撤销，不回滚同一批中更早的跳过记录。
+    try:
+        with conn.begin_nested():
+            return decide(
+                conn,
+                current,
+                target,
+                trigger_key=key,
+                digest=digest,
+                caller="scheduler",
+                supplied={},
+                scheduled_at=moment,
+                schedule_info=info,
+                skip_reason=skip,
+            )
+    except sa.exc.IntegrityError as exc:
+        if exc.orig.args[0] != 1062 or "uq_trigger_key" not in str(exc.orig):
+            raise
+        original = conn.execute(
+            sa.select(trigger_record.c.request_digest, trigger_record.c.response).where(
+                trigger_record.c.job_id == current.id, trigger_record.c.trigger_key == key
+            )
+        ).one()
+        if original.request_digest != digest:
+            raise Conflict
+        return original.response
+
+
+def _advance(conn, job_id):
+    # 与计划编辑统一按作业、计划、资源顺序加锁。候选扫描不能代替锁内复读。
+    current = conn.execute(
+        sa.select(job).where(job.c.id == job_id).with_for_update(skip_locked=True)
+    ).one_or_none()
+    if current is None:
+        return []
+    plan = conn.execute(sa.select(schedule).where(s.job_id == job_id).with_for_update()).one()
+    now = conn.scalar(sa.select(sa.func.utc_timestamp(6)))
+    if not plan.enabled or plan.next_at > now:
+        return []
+    target = conn.execute(
+        sa.select(deployment).where(deployment.c.id == current.deployment_id)
+    ).one()
+    window = timedelta(minutes=plan.catch_up_minutes)
+    moment = plan.next_at
+    upcoming = Calendar(plan.cron, plan.timezone).after(moment)
+    results = []
+    # 长时间停机按批保留每个错过的决定；不能把批末误认为最近一次。
+    for _ in range(120):
+        following = next(upcoming)
+        skip = None
+        if now - moment > window:
+            skip = "misfire_expired"
+        elif following <= now:
+            skip = "misfire_superseded"
+        results.append(_trigger(conn, current, target, plan, moment, skip))
+        moment = following
+        if moment > now:
+            break
+    conn.execute(
+        schedule.update()
+        .where(s.id == plan.id)
+        .values(next_at=moment, last_trigger_id=results[-1]["trigger_id"])
+    )
+    return results
+
+
+def tick(engine):
+    with engine.connect() as conn:
+        candidates = conn.scalars(
+            sa.select(s.job_id)
+            .where(s.enabled.is_(True), s.next_at <= sa.func.utc_timestamp(6))
+            .order_by(s.next_at, s.job_id)
+            .limit(32)
+        ).all()
+    results = []
+    for job_id in candidates:
+        with engine.execution_options(isolation_level="READ COMMITTED").begin() as conn:
+            results.extend(_advance(conn, job_id))
+    return results

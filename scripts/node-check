@@ -1,0 +1,91 @@
+# 仅在专用 VM 内运行，所有容器和临时证书均按本批次隔离。
+python3 deploy/compose/build_release.py "$project" "$build"
+mkdir -p "$build/private" "$build/public"
+openssl req -x509 -nodes -newkey rsa:2048 -days 1 -subj /CN=events -addext subjectAltName=DNS:events \
+    -keyout "$build/private/tls.key" -out "$build/public/tls.crt" 2>/dev/null
+for name in local next; do
+    mkdir -p "$build/catalog/live/$name/nodes/nodea" "$build/catalog/live/$name/nodes/nodeb"
+done
+if [ "$DISPATCH_CASE" = sc402 ]; then
+    docker run --rm --network none -v "$PWD/backend/tests:/probe/backend/tests:ro" "$project-local:latest" \
+        python -m unittest discover -s backend/tests -p test_manifest.py
+fi
+dc build web
+dc up --wait --wait-timeout 90 -d control queue mysql platform
+dc run --rm -T --no-deps bootstrap
+dc create --no-build nodea nodeb dispatcher events site web
+docker inspect --format '{{index .Config.Labels "com.docker.compose.service"}} {{.Image}} {{.Id}} {{range .Mounts}}{{.Destination}} {{end}}' \
+    $(dc ps -aq nodea nodeb dispatcher events site web) > "$evidence/containers.txt"
+python3 - "$evidence/containers.txt" "$build/catalog" <<'PY'
+import json, sys
+from pathlib import Path
+root = Path(sys.argv[2])
+roles = {}
+for line in Path(sys.argv[1]).read_text().splitlines():
+    name, image, cid, *mounts = line.split()
+    assert ("/var/run/docker.sock" in mounts) == (name in {"nodea", "nodeb"})
+    roles[name] = image
+assert len(roles) == 6
+build, = json.loads((root / "artifacts.json").read_text()).values()
+assert roles["nodea"] == roles["nodeb"] == roles["dispatcher"] == build["image_id"] != roles["web"]
+(root / "running.json").write_text(json.dumps(roles))
+PY
+dc start --wait --wait-timeout 70 events site nodea nodeb web || {
+    dc logs --tail 18 nodea nodeb events web
+    exit 1
+}
+dc run --rm -T --no-deps verify > "$evidence/gate.log" 2>&1 &
+runner=$!
+barrier() {
+    end=$(($(date +%s) + ${2:-105}))
+    until [ -s "$build/signals/$1" ]; do
+        if ! kill -0 "$runner" 2>/dev/null || [ "$(date +%s)" -ge "$end" ]; then
+            cat "$evidence/gate.log"
+            dc logs --tail 22 nodea nodeb dispatcher web
+            echo "$label: missing $1" >&2
+            return 1
+        fi
+        sleep 0.2
+    done
+}
+if [ "$DISPATCH_CASE" = sc402 ]; then
+    . ./scripts/cluster-check
+    return
+fi
+barrier start-dispatch
+dc start dispatcher
+barrier suspend-a
+dc pause nodea
+touch "$build/signals/suspended"
+barrier reconcile
+dc restart -t 4 dispatcher
+touch "$build/signals/restarted"
+barrier probe-a
+dc unpause nodea
+rc=0
+wait "$runner" || rc=$?
+cat "$evidence/gate.log"
+if [ "$rc" != 0 ]; then
+    dc logs --tail 20 nodea nodeb dispatcher
+    exit "$rc"
+fi
+docker version --format '{{.Server.Version}}' >"$evidence/docker.txt"
+docker inspect --format '{{index .Config.Labels "sc401.node"}} {{.Id}} {{.Image}} {{.State.Status}} {{.State.ExitCode}} {{.State.FinishedAt}} {{range $k, $v := .NetworkSettings.Networks}}{{$k}} {{end}} {{range .Mounts}}{{.Destination}} {{end}}' \
+    $(docker ps -aq --filter "label=sc401.batch=$project") > "$evidence/workers.txt"
+python3 - "$evidence" "$project" <<'PY'
+import json, sys
+from pathlib import Path
+root = Path(sys.argv[1])
+result = json.loads((root / "result.json").read_text())
+workers = {}
+for line in (root / "workers.txt").read_text().splitlines():
+    name, cid, image, state, code, finished, network, *mounts = line.split()
+    assert state == "exited" and code == "0" and network == sys.argv[2] + "_business"
+    assert sorted(mounts) == ["/cert", "/signals"] and image == result["image"]
+    assert name not in workers and "docker:" + cid == result["runs"][name]["ref"]
+    assert finished == result["runs"][name]["finished_at"]
+    workers[name] = dict(cid=cid, status=state, exit_code=0, network=network, mounts=mounts, finished_at=finished)
+assert set(workers) == {"nodea", "nodeb"}
+result.update(workers=workers, docker=(root / "docker.txt").read_text().strip())
+(root / "result.json").write_text(json.dumps(result, indent=2, sort_keys=True) + "\n")
+PY

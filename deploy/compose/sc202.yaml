@@ -1,0 +1,60 @@
+# 构建器和部署控制器在宿主侧，Web 不挂 Docker socket，不加载业务代码。
+x-lane: &lane
+  init: true
+  pull_policy: never
+  stop_grace_period: 45s
+  environment: &settings
+    CATALOG_MYSQL_HOST: mysql
+    CATALOG_MYSQL_DATABASE: catalog
+    CATALOG_MYSQL_PASSWORD: ${C1_PASSWORD}
+    CATALOG_REDIS_HOST: queue
+    CONSOLE_PUBLICATIONS: /publications
+    LOG_LEVEL: WARNING
+
+services:
+  gate:
+    environment:
+      CONSOLE_PUBLICATIONS: /publications
+    volumes:
+      - ./.sc202/build/${COMPOSE_PROJECT_NAME}/catalog:/publications:ro
+      - ./.sc202/build/${COMPOSE_PROJECT_NAME}/signals:/signals
+  old:
+    <<: *lane
+    image: ${COMPOSE_PROJECT_NAME}-old:latest
+    environment:
+      <<: *settings
+      TARGET: old
+    volumes:
+      - ./.sc202/build/${COMPOSE_PROJECT_NAME}/catalog:/publications:ro
+      - ./.sc202/build/${COMPOSE_PROJECT_NAME}/signals:/signals:ro
+      - ./.sc202/build/${COMPOSE_PROJECT_NAME}/catalog/live/old:/lane
+  new:
+    <<: *lane
+    image: ${COMPOSE_PROJECT_NAME}-new:latest
+    environment:
+      <<: *settings
+      TARGET: new
+    volumes:
+      - ./.sc202/build/${COMPOSE_PROJECT_NAME}/catalog:/publications:ro
+      - ./.sc202/build/${COMPOSE_PROJECT_NAME}/signals:/signals:ro
+      - ./.sc202/build/${COMPOSE_PROJECT_NAME}/catalog/live/new:/lane
+  wrongdb:
+    <<: *lane
+    image: ${COMPOSE_PROJECT_NAME}-new:latest
+    environment:
+      <<: *settings
+      TARGET: wrongdb
+    volumes:
+      - ./.sc202/build/${COMPOSE_PROJECT_NAME}/catalog:/publications:ro
+      - ./.sc202/build/${COMPOSE_PROJECT_NAME}/signals:/signals:ro
+      - ./.sc202/build/${COMPOSE_PROJECT_NAME}/catalog/live/wrongdb:/lane
+  wrongimage:
+    <<: *lane
+    image: ${COMPOSE_PROJECT_NAME}-old:latest
+    environment:
+      <<: *settings
+      TARGET: wrongimage
+    volumes:
+      - ./.sc202/build/${COMPOSE_PROJECT_NAME}/catalog:/publications:ro
+      - ./.sc202/build/${COMPOSE_PROJECT_NAME}/signals:/signals:ro
+      - ./.sc202/build/${COMPOSE_PROJECT_NAME}/catalog/live/wrongimage:/lane

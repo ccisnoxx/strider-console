@@ -1,0 +1,3615 @@
+{
+  "batch": "sc114-997a1dcf4c21",
+  "claimed": {
+    "events": {
+      "intent:START": {
+        "claims": {
+          "[\"job\",\"active\"]": 2,
+          "[\"mysql\",\"10f34137-f6af-11f1-92a2-3aca62ce2ece\",\"catalog\",\"products\"]": 2,
+          "[\"redis\",\"de99e8956e75f8022589fb6aa3e2af2f90cea213\",0,\"outbox\",\"catalog_list:run_2fa8952b47f74e1cb0fd4f78efd855a9\"]": 1,
+          "[\"redis\",\"de99e8956e75f8022589fb6aa3e2af2f90cea213\",0,\"queue\",\"catalog_list:run_2fa8952b47f74e1cb0fd4f78efd855a9\"]": 1
+        }
+      },
+      "intent:STOP": {
+        "start_phase": "CLAIMED"
+      },
+      "not_started": {
+        "reason": "cancelled_before_send",
+        "released": {
+          "[\"job\",\"active\"]": 2,
+          "[\"mysql\",\"10f34137-f6af-11f1-92a2-3aca62ce2ece\",\"catalog\",\"products\"]": 2,
+          "[\"redis\",\"de99e8956e75f8022589fb6aa3e2af2f90cea213\",0,\"outbox\",\"catalog_list:run_2fa8952b47f74e1cb0fd4f78efd855a9\"]": 1,
+          "[\"redis\",\"de99e8956e75f8022589fb6aa3e2af2f90cea213\",0,\"queue\",\"catalog_list:run_2fa8952b47f74e1cb0fd4f78efd855a9\"]": 1
+        }
+      }
+    },
+    "initial": {
+      "claims": {
+        "[\"job\",\"active\"]": 2,
+        "[\"mysql\",\"10f34137-f6af-11f1-92a2-3aca62ce2ece\",\"catalog\",\"products\"]": 2,
+        "[\"redis\",\"de99e8956e75f8022589fb6aa3e2af2f90cea213\",0,\"outbox\",\"catalog_list:run_2fa8952b47f74e1cb0fd4f78efd855a9\"]": 1,
+        "[\"redis\",\"de99e8956e75f8022589fb6aa3e2af2f90cea213\",0,\"queue\",\"catalog_list:run_2fa8952b47f74e1cb0fd4f78efd855a9\"]": 1
+      },
+      "confirmation": null,
+      "control_ref": "ctrl-42",
+      "control_run_id": "run_2fa8952b47f74e1cb0fd4f78efd855a9",
+      "crawl_run_id": "cr_ce83324d5cb94570ba619f27966c5e02",
+      "deployment": "active_42",
+      "desired": "RUN",
+      "digest": "2828771254c15a814e957a2cae375fb6f2683f60a19a00de3ae3434e32bbee2a",
+      "epoch": 0,
+      "execution_id": "exec_db63a50568d2421f85723291e3a1afe6",
+      "intent": "start_a722934e6c014a7aaec98f2af361de00",
+      "namespace": "sc114-997a1dcf4c21:active_42",
+      "parameters": {
+        "threads": 1
+      },
+      "phase": "PENDING",
+      "release": "rel42",
+      "runtime_run_id": "run_2fa8952b47f74e1cb0fd4f78efd855a9",
+      "trigger_id": "tr_78662b7212e84cd08f787708c6c15b65"
+    },
+    "stop": [
+      {
+        "json": {
+          "control_status": null,
+          "crawl_run_id": "cr_ce83324d5cb94570ba619f27966c5e02",
+          "desired_state": "STOP",
+          "exit_status": "NOT_STARTED"
+        },
+        "status": 200
+      },
+      {
+        "json": {
+          "control_status": null,
+          "crawl_run_id": "cr_ce83324d5cb94570ba619f27966c5e02",
+          "desired_state": "STOP",
+          "exit_status": "NOT_STARTED"
+        },
+        "status": 202
+      }
+    ],
+    "timeline": [
+      {
+        "actions": {
+          "START": {
+            "epoch": 1,
+            "id": "start_a722934e6c014a7aaec98f2af361de00",
+            "observation": null,
+            "phase": "CLAIMED",
+            "reason": null
+          }
+        },
+        "at": 1797136729.9396217,
+        "claims": 4,
+        "commands": {
+          "start": null,
+          "stop": null
+        },
+        "control": null,
+        "control_epoch": null,
+        "desired": "RUN",
+        "epoch": null,
+        "exit": "PENDING",
+        "pid": null,
+        "point": "held",
+        "stage": null,
+        "status": null
+      },
+      {
+        "actions": {
+          "START": {
+            "epoch": 2,
+            "id": "start_a722934e6c014a7aaec98f2af361de00",
+            "observation": null,
+            "phase": "CANCELLED",
+            "reason": "cancelled_before_send"
+          }
+        },
+        "at": 1797136730.3310966,
+        "claims": 0,
+        "commands": {
+          "start": null,
+          "stop": null
+        },
+        "control": null,
+        "control_epoch": null,
+        "desired": "STOP",
+        "epoch": null,
+        "exit": "NOT_STARTED",
+        "pid": null,
+        "point": "after_rescan",
+        "stage": null,
+        "status": null
+      }
+    ]
+  },
+  "completed": {
+    "events": {
+      "intent:START": {
+        "claims": {
+          "[\"job\",\"pending\"]": 1,
+          "[\"mysql\",\"10f34137-f6af-11f1-92a2-3aca62ce2ece\",\"catalog_pending\",\"products\"]": 1,
+          "[\"redis\",\"de99e8956e75f8022589fb6aa3e2af2f90cea213\",0,\"outbox\",\"catalog_list:run_e80ee7e45895487bb2b64e9b53b45f6e\"]": 1,
+          "[\"redis\",\"de99e8956e75f8022589fb6aa3e2af2f90cea213\",0,\"queue\",\"catalog_list:run_e80ee7e45895487bb2b64e9b53b45f6e\"]": 1
+        }
+      }
+    },
+    "initial": {
+      "claims": {
+        "[\"job\",\"pending\"]": 1,
+        "[\"mysql\",\"10f34137-f6af-11f1-92a2-3aca62ce2ece\",\"catalog_pending\",\"products\"]": 1,
+        "[\"redis\",\"de99e8956e75f8022589fb6aa3e2af2f90cea213\",0,\"outbox\",\"catalog_list:run_e80ee7e45895487bb2b64e9b53b45f6e\"]": 1,
+        "[\"redis\",\"de99e8956e75f8022589fb6aa3e2af2f90cea213\",0,\"queue\",\"catalog_list:run_e80ee7e45895487bb2b64e9b53b45f6e\"]": 1
+      },
+      "confirmation": null,
+      "control_ref": "ctrl-42",
+      "control_run_id": "run_e80ee7e45895487bb2b64e9b53b45f6e",
+      "crawl_run_id": "cr_88c9b7b085f7436aa9da4e5aedf6754b",
+      "deployment": "pending_42",
+      "desired": "RUN",
+      "digest": "396ca95b6ca146a141404b4ecacc6e7d6d34c61f7a7fc195c61997bb67a3f0c1",
+      "epoch": 0,
+      "execution_id": "exec_148fd1a7edad4895943cbff1ac099ef2",
+      "intent": "start_f3f9c7a67b9e4252b8cae5ca56261d44",
+      "namespace": "sc114-997a1dcf4c21:pending_42",
+      "parameters": {
+        "threads": 1
+      },
+      "phase": "PENDING",
+      "release": "rel42",
+      "runtime_run_id": "run_e80ee7e45895487bb2b64e9b53b45f6e",
+      "trigger_id": "tr_f24feb69346844748c9512e880d14527"
+    },
+    "stop": {
+      "json": {
+        "control_status": "succeeded",
+        "crawl_run_id": "cr_88c9b7b085f7436aa9da4e5aedf6754b",
+        "desired_state": "RUN",
+        "exit_status": "PENDING"
+      },
+      "status": 200
+    },
+    "timeline": [
+      {
+        "actions": {
+          "START": {
+            "epoch": 1,
+            "id": "start_f3f9c7a67b9e4252b8cae5ca56261d44",
+            "observation": "queued",
+            "phase": "CONFIRMED",
+            "reason": null
+          }
+        },
+        "at": 1797136740.7332067,
+        "claims": 4,
+        "commands": {
+          "start": "acked",
+          "stop": null
+        },
+        "control": "succeeded",
+        "control_epoch": 1,
+        "desired": "RUN",
+        "epoch": 1,
+        "exit": "PENDING",
+        "pid": 117,
+        "point": "after_reap",
+        "stage": "activated",
+        "status": "succeeded"
+      },
+      {
+        "actions": {
+          "START": {
+            "epoch": 1,
+            "id": "start_f3f9c7a67b9e4252b8cae5ca56261d44",
+            "observation": "queued",
+            "phase": "CONFIRMED",
+            "reason": null
+          }
+        },
+        "at": 1797136740.7343795,
+        "claims": 4,
+        "commands": {
+          "start": "acked",
+          "stop": null
+        },
+        "control": "succeeded",
+        "control_epoch": 1,
+        "desired": "RUN",
+        "epoch": 1,
+        "exit": "PENDING",
+        "pid": 117,
+        "point": "before_late_stop",
+        "stage": "activated",
+        "status": "succeeded"
+      },
+      {
+        "actions": {
+          "START": {
+            "epoch": 1,
+            "id": "start_f3f9c7a67b9e4252b8cae5ca56261d44",
+            "observation": "queued",
+            "phase": "CONFIRMED",
+            "reason": null
+          }
+        },
+        "at": 1797136740.7375712,
+        "claims": 4,
+        "commands": {
+          "start": "acked",
+          "stop": null
+        },
+        "control": "succeeded",
+        "control_epoch": 1,
+        "desired": "RUN",
+        "epoch": 1,
+        "exit": "PENDING",
+        "pid": 117,
+        "point": "late_stop",
+        "stage": "activated",
+        "status": "succeeded"
+      }
+    ]
+  },
+  "deployments": {
+    "active_42": {
+      "bindings": {
+        "catalog_mysql": {
+          "db": "catalog",
+          "instance": "10f34137-f6af-11f1-92a2-3aca62ce2ece"
+        },
+        "catalog_redis": {
+          "db": 0,
+          "instance": "de99e8956e75f8022589fb6aa3e2af2f90cea213"
+        }
+      },
+      "control": "control",
+      "framework": "1.0.0a2+st101.1",
+      "namespace": "sc114-997a1dcf4c21:active_42",
+      "preflight_pid": 9,
+      "release": "rel42",
+      "threads": 4
+    },
+    "claim_42": {
+      "bindings": {
+        "catalog_mysql": {
+          "db": "catalog_claim",
+          "instance": "10f34137-f6af-11f1-92a2-3aca62ce2ece"
+        },
+        "catalog_redis": {
+          "db": 0,
+          "instance": "de99e8956e75f8022589fb6aa3e2af2f90cea213"
+        }
+      },
+      "control": "control",
+      "framework": "1.0.0a2+st101.1",
+      "namespace": "sc114-997a1dcf4c21:claim_42",
+      "preflight_pid": 18,
+      "release": "rel42",
+      "threads": 4
+    },
+    "conflict_42": {
+      "bindings": {
+        "catalog_mysql": {
+          "db": "catalog_conflict",
+          "instance": "10f34137-f6af-11f1-92a2-3aca62ce2ece"
+        },
+        "catalog_redis": {
+          "db": 0,
+          "instance": "de99e8956e75f8022589fb6aa3e2af2f90cea213"
+        }
+      },
+      "control": "control",
+      "framework": "1.0.0a2+st101.1",
+      "namespace": "sc114-997a1dcf4c21:conflict_42",
+      "preflight_pid": 27,
+      "release": "rel42",
+      "threads": 4
+    },
+    "pending_42": {
+      "bindings": {
+        "catalog_mysql": {
+          "db": "catalog_pending",
+          "instance": "10f34137-f6af-11f1-92a2-3aca62ce2ece"
+        },
+        "catalog_redis": {
+          "db": 0,
+          "instance": "de99e8956e75f8022589fb6aa3e2af2f90cea213"
+        }
+      },
+      "control": "control",
+      "framework": "1.0.0a2+st101.1",
+      "namespace": "sc114-997a1dcf4c21:pending_42",
+      "preflight_pid": 21,
+      "release": "rel42",
+      "threads": 4
+    },
+    "quota_42": {
+      "bindings": {
+        "catalog_mysql": {
+          "db": "catalog_quota",
+          "instance": "10f34137-f6af-11f1-92a2-3aca62ce2ece"
+        },
+        "catalog_redis": {
+          "db": 0,
+          "instance": "de99e8956e75f8022589fb6aa3e2af2f90cea213"
+        }
+      },
+      "control": "control",
+      "framework": "1.0.0a2+st101.1",
+      "namespace": "sc114-997a1dcf4c21:quota_42",
+      "preflight_pid": 24,
+      "release": "rel42",
+      "threads": 4
+    },
+    "switch_42": {
+      "bindings": {
+        "catalog_mysql": {
+          "db": "catalog_switch",
+          "instance": "10f34137-f6af-11f1-92a2-3aca62ce2ece"
+        },
+        "catalog_redis": {
+          "db": 0,
+          "instance": "de99e8956e75f8022589fb6aa3e2af2f90cea213"
+        }
+      },
+      "control": "control",
+      "framework": "1.0.0a2+st101.1",
+      "namespace": "sc114-997a1dcf4c21:switch_42",
+      "preflight_pid": 15,
+      "release": "rel42",
+      "threads": 4
+    },
+    "switch_43": {
+      "bindings": {
+        "catalog_mysql": {
+          "db": "catalog_switch",
+          "instance": "10f34137-f6af-11f1-92a2-3aca62ce2ece"
+        },
+        "catalog_redis": {
+          "db": 0,
+          "instance": "de99e8956e75f8022589fb6aa3e2af2f90cea213"
+        }
+      },
+      "control": "control43",
+      "framework": "1.0.0a2+st101.1",
+      "namespace": "sc114-997a1dcf4c21:switch_43",
+      "preflight_pid": 30,
+      "release": "rel43",
+      "threads": 8
+    },
+    "unknown_42": {
+      "bindings": {
+        "catalog_mysql": {
+          "db": "catalog_unknown",
+          "instance": "10f34137-f6af-11f1-92a2-3aca62ce2ece"
+        },
+        "catalog_redis": {
+          "db": 0,
+          "instance": "de99e8956e75f8022589fb6aa3e2af2f90cea213"
+        }
+      },
+      "control": "control",
+      "framework": "1.0.0a2+st101.1",
+      "namespace": "sc114-997a1dcf4c21:unknown_42",
+      "preflight_pid": 12,
+      "release": "rel42",
+      "threads": 4
+    }
+  },
+  "environment": {
+    "console_base": "7ed4208c900cee78c5f0406787362dc2526ca7f6",
+    "mysql": "8.4.6",
+    "python": "3.12.11",
+    "redis": {
+      "control": {
+        "instance": "ebea456968d17e38d806c8cd9b650ee9516f77b1",
+        "version": "7.4.5"
+      },
+      "control43": {
+        "instance": "53f4f564f6005e88ebca6bdbd73bd199b296a4e2",
+        "version": "7.4.5"
+      },
+      "queue": {
+        "instance": "de99e8956e75f8022589fb6aa3e2af2f90cea213",
+        "version": "7.4.5"
+      }
+    },
+    "sample": "catalog-c1-v2",
+    "strider": "1.0.0a2+st101.1",
+    "strider_commit": "d92ee646153541967357758184ae6d3a7c4eb533"
+  },
+  "grace": {
+    "barrier": {
+      "before": {
+        "duplicates": [],
+        "extra": [],
+        "mismatch": [],
+        "missing": [
+          "P05",
+          "P06",
+          "P07",
+          "P08",
+          "P09",
+          "P10"
+        ],
+        "receipts": [
+          "P01",
+          "P02",
+          "P03",
+          "P04"
+        ],
+        "rows": [
+          [
+            "P01",
+            100
+          ],
+          [
+            "P02",
+            200
+          ],
+          [
+            "P03",
+            300
+          ],
+          [
+            "P04",
+            400
+          ]
+        ]
+      },
+      "blocked_at": 1797136743.6713183,
+      "delayed_at": 1797136744.3642957,
+      "released_at": 1797136744.3643057
+    },
+    "events": {
+      "intent:START": {
+        "claims": {
+          "[\"job\",\"unknown\"]": 1,
+          "[\"mysql\",\"10f34137-f6af-11f1-92a2-3aca62ce2ece\",\"catalog_unknown\",\"products\"]": 1,
+          "[\"redis\",\"de99e8956e75f8022589fb6aa3e2af2f90cea213\",0,\"outbox\",\"catalog_list:run_9dff6151a4684f9682623c87ad4e8fd3\"]": 1,
+          "[\"redis\",\"de99e8956e75f8022589fb6aa3e2af2f90cea213\",0,\"queue\",\"catalog_list:run_9dff6151a4684f9682623c87ad4e8fd3\"]": 1
+        }
+      },
+      "intent:STOP": {
+        "start_phase": "CONFIRMED"
+      }
+    },
+    "initial": {
+      "claims": {
+        "[\"job\",\"unknown\"]": 1,
+        "[\"mysql\",\"10f34137-f6af-11f1-92a2-3aca62ce2ece\",\"catalog_unknown\",\"products\"]": 1,
+        "[\"redis\",\"de99e8956e75f8022589fb6aa3e2af2f90cea213\",0,\"outbox\",\"catalog_list:run_9dff6151a4684f9682623c87ad4e8fd3\"]": 1,
+        "[\"redis\",\"de99e8956e75f8022589fb6aa3e2af2f90cea213\",0,\"queue\",\"catalog_list:run_9dff6151a4684f9682623c87ad4e8fd3\"]": 1
+      },
+      "confirmation": null,
+      "control_ref": "ctrl-42",
+      "control_run_id": "run_9dff6151a4684f9682623c87ad4e8fd3",
+      "crawl_run_id": "cr_53a5a1789cb44ee78fe518c249d00326",
+      "deployment": "unknown_42",
+      "desired": "RUN",
+      "digest": "efc008e2fa91ceb0c78299d62c5d0056c17f04b7273857c822d2fe4cd090f8a2",
+      "epoch": 0,
+      "execution_id": "exec_ebf631f89fd442a3a3a8a1a78834d52e",
+      "intent": "start_3fdf59c41ad44713a36097409c2079f6",
+      "namespace": "sc114-997a1dcf4c21:unknown_42",
+      "parameters": {
+        "threads": 1
+      },
+      "phase": "PENDING",
+      "release": "rel42",
+      "runtime_run_id": "run_9dff6151a4684f9682623c87ad4e8fd3",
+      "trigger_id": "tr_9c2c136fc9bf42ab915f4de2e87348b0"
+    },
+    "replacement": {
+      "json": {
+        "blocked_by": "cr_53a5a1789cb44ee78fe518c249d00326",
+        "crawl_run_id": null,
+        "decision": "SKIPPED",
+        "environment": "test",
+        "job_id": "unknown",
+        "project_id": "catalog",
+        "reason": "job_overlap",
+        "trigger_id": "tr_1db3265b7bb44455a64d71721522c32a"
+      },
+      "status": 200
+    },
+    "stop": [
+      {
+        "json": {
+          "control_status": "queued",
+          "crawl_run_id": "cr_53a5a1789cb44ee78fe518c249d00326",
+          "desired_state": "STOP",
+          "exit_status": "PENDING"
+        },
+        "status": 202
+      },
+      {
+        "json": {
+          "control_status": "queued",
+          "crawl_run_id": "cr_53a5a1789cb44ee78fe518c249d00326",
+          "desired_state": "STOP",
+          "exit_status": "PENDING"
+        },
+        "status": 202
+      }
+    ],
+    "timeline": [
+      {
+        "actions": {
+          "START": {
+            "epoch": 1,
+            "id": "start_3fdf59c41ad44713a36097409c2079f6",
+            "observation": "queued",
+            "phase": "CONFIRMED",
+            "reason": null
+          },
+          "STOP": {
+            "epoch": 0,
+            "id": "stop_aae4d7c4117e4924a63ab47b77ea9c64",
+            "observation": null,
+            "phase": "PENDING",
+            "reason": null
+          }
+        },
+        "at": 1797136743.6761754,
+        "claims": 4,
+        "commands": {
+          "start": "acked",
+          "stop": null
+        },
+        "control": "running",
+        "control_epoch": 1,
+        "desired": "STOP",
+        "epoch": 0,
+        "exit": "PENDING",
+        "pid": 202,
+        "point": "accepted",
+        "stage": "activated",
+        "status": "queued"
+      },
+      {
+        "actions": {
+          "START": {
+            "epoch": 1,
+            "id": "start_3fdf59c41ad44713a36097409c2079f6",
+            "observation": "queued",
+            "phase": "CONFIRMED",
+            "reason": null
+          },
+          "STOP": {
+            "epoch": 1,
+            "id": "stop_aae4d7c4117e4924a63ab47b77ea9c64",
+            "observation": null,
+            "phase": "SENDING",
+            "reason": null
+          }
+        },
+        "at": 1797136743.990641,
+        "claims": 4,
+        "commands": {
+          "start": "acked",
+          "stop": "pending"
+        },
+        "control": "stopping",
+        "control_epoch": 1,
+        "desired": "STOP",
+        "epoch": 1,
+        "exit": "PENDING",
+        "pid": 202,
+        "point": "after_publish",
+        "stage": "activated",
+        "status": "running"
+      },
+      {
+        "actions": {
+          "START": {
+            "epoch": 1,
+            "id": "start_3fdf59c41ad44713a36097409c2079f6",
+            "observation": "queued",
+            "phase": "CONFIRMED",
+            "reason": null
+          },
+          "STOP": {
+            "epoch": 1,
+            "id": "stop_aae4d7c4117e4924a63ab47b77ea9c64",
+            "observation": "stopping",
+            "phase": "CONFIRMED",
+            "reason": null
+          }
+        },
+        "at": 1797136744.363563,
+        "claims": 4,
+        "commands": {
+          "start": "acked",
+          "stop": "pending"
+        },
+        "control": "stopping",
+        "control_epoch": 1,
+        "desired": "STOP",
+        "epoch": 1,
+        "exit": "PENDING",
+        "pid": 202,
+        "point": "blocked_stopping",
+        "stage": "activated",
+        "status": "stopping"
+      },
+      {
+        "actions": {
+          "START": {
+            "epoch": 1,
+            "id": "start_3fdf59c41ad44713a36097409c2079f6",
+            "observation": "queued",
+            "phase": "CONFIRMED",
+            "reason": null
+          },
+          "STOP": {
+            "epoch": 1,
+            "id": "stop_aae4d7c4117e4924a63ab47b77ea9c64",
+            "observation": "stopped",
+            "phase": "CONFIRMED",
+            "reason": null
+          }
+        },
+        "at": 1797136745.0318792,
+        "claims": 4,
+        "commands": {
+          "start": "acked",
+          "stop": "acked"
+        },
+        "control": "stopped",
+        "control_epoch": 1,
+        "desired": "STOP",
+        "epoch": 1,
+        "exit": "PENDING",
+        "pid": 202,
+        "point": "after_reap",
+        "stage": "activated",
+        "status": "stopped"
+      }
+    ]
+  },
+  "handshake": {
+    "events": {
+      "intent:START": {
+        "claims": {
+          "[\"job\",\"claim\"]": 1,
+          "[\"mysql\",\"10f34137-f6af-11f1-92a2-3aca62ce2ece\",\"catalog_claim\",\"products\"]": 1,
+          "[\"redis\",\"de99e8956e75f8022589fb6aa3e2af2f90cea213\",0,\"outbox\",\"catalog_list:run_ae3c98cdf1f443008b664b68cea06c62\"]": 1,
+          "[\"redis\",\"de99e8956e75f8022589fb6aa3e2af2f90cea213\",0,\"queue\",\"catalog_list:run_ae3c98cdf1f443008b664b68cea06c62\"]": 1
+        }
+      },
+      "intent:STOP": {
+        "start_phase": "CONFIRMED"
+      }
+    },
+    "initial": {
+      "claims": {
+        "[\"job\",\"claim\"]": 1,
+        "[\"mysql\",\"10f34137-f6af-11f1-92a2-3aca62ce2ece\",\"catalog_claim\",\"products\"]": 1,
+        "[\"redis\",\"de99e8956e75f8022589fb6aa3e2af2f90cea213\",0,\"outbox\",\"catalog_list:run_ae3c98cdf1f443008b664b68cea06c62\"]": 1,
+        "[\"redis\",\"de99e8956e75f8022589fb6aa3e2af2f90cea213\",0,\"queue\",\"catalog_list:run_ae3c98cdf1f443008b664b68cea06c62\"]": 1
+      },
+      "confirmation": null,
+      "control_ref": "ctrl-42",
+      "control_run_id": "run_ae3c98cdf1f443008b664b68cea06c62",
+      "crawl_run_id": "cr_0d234fa9266b45ef8086637e92966cf2",
+      "deployment": "claim_42",
+      "desired": "RUN",
+      "digest": "288944936a6075e05e7f6165989a09d9a0a9715307f10e66a3db5055762bb6d1",
+      "epoch": 0,
+      "execution_id": "exec_1714957157024a949d3b159f808a5ab8",
+      "intent": "start_4c0d54c2e4da46a6ba926b1d5ee781b0",
+      "namespace": "sc114-997a1dcf4c21:claim_42",
+      "parameters": {
+        "threads": 1
+      },
+      "phase": "PENDING",
+      "release": "rel42",
+      "runtime_run_id": "run_ae3c98cdf1f443008b664b68cea06c62",
+      "trigger_id": "tr_dfa5190ebe6c4e399a9899349690a16b"
+    },
+    "stop": [
+      {
+        "json": {
+          "control_status": "queued",
+          "crawl_run_id": "cr_0d234fa9266b45ef8086637e92966cf2",
+          "desired_state": "STOP",
+          "exit_status": "PENDING"
+        },
+        "status": 202
+      },
+      {
+        "json": {
+          "control_status": "queued",
+          "crawl_run_id": "cr_0d234fa9266b45ef8086637e92966cf2",
+          "desired_state": "STOP",
+          "exit_status": "PENDING"
+        },
+        "status": 202
+      }
+    ],
+    "timeline": [
+      {
+        "actions": {
+          "START": {
+            "epoch": 1,
+            "id": "start_4c0d54c2e4da46a6ba926b1d5ee781b0",
+            "observation": "queued",
+            "phase": "CONFIRMED",
+            "reason": null
+          }
+        },
+        "at": 1797136738.0570066,
+        "claims": 4,
+        "commands": {
+          "start": "claimed",
+          "stop": null
+        },
+        "control": "running",
+        "control_epoch": 1,
+        "desired": "RUN",
+        "epoch": 0,
+        "exit": "PENDING",
+        "pid": null,
+        "point": "ready",
+        "stage": "claimed",
+        "status": "queued"
+      },
+      {
+        "actions": {
+          "START": {
+            "epoch": 1,
+            "id": "start_4c0d54c2e4da46a6ba926b1d5ee781b0",
+            "observation": "queued",
+            "phase": "CONFIRMED",
+            "reason": null
+          },
+          "STOP": {
+            "epoch": 0,
+            "id": "stop_cc3d03635b4144af97b5d077272b6779",
+            "observation": null,
+            "phase": "PENDING",
+            "reason": null
+          }
+        },
+        "at": 1797136738.061969,
+        "claims": 4,
+        "commands": {
+          "start": "claimed",
+          "stop": null
+        },
+        "control": "running",
+        "control_epoch": 1,
+        "desired": "STOP",
+        "epoch": 0,
+        "exit": "PENDING",
+        "pid": null,
+        "point": "accepted",
+        "stage": "claimed",
+        "status": "queued"
+      },
+      {
+        "actions": {
+          "START": {
+            "epoch": 1,
+            "id": "start_4c0d54c2e4da46a6ba926b1d5ee781b0",
+            "observation": "queued",
+            "phase": "CONFIRMED",
+            "reason": null
+          },
+          "STOP": {
+            "epoch": 1,
+            "id": "stop_cc3d03635b4144af97b5d077272b6779",
+            "observation": "stopping",
+            "phase": "CONFIRMED",
+            "reason": null
+          }
+        },
+        "at": 1797136738.431992,
+        "claims": 4,
+        "commands": {
+          "start": "claimed",
+          "stop": "pending"
+        },
+        "control": "stopping",
+        "control_epoch": 1,
+        "desired": "STOP",
+        "epoch": 1,
+        "exit": "PENDING",
+        "pid": null,
+        "point": "before_activation",
+        "stage": "claimed",
+        "status": "stopping"
+      },
+      {
+        "actions": {
+          "START": {
+            "epoch": 1,
+            "id": "start_4c0d54c2e4da46a6ba926b1d5ee781b0",
+            "observation": "queued",
+            "phase": "CONFIRMED",
+            "reason": null
+          },
+          "STOP": {
+            "epoch": 1,
+            "id": "stop_cc3d03635b4144af97b5d077272b6779",
+            "observation": "stopped",
+            "phase": "CONFIRMED",
+            "reason": null
+          }
+        },
+        "at": 1797136739.0376973,
+        "claims": 4,
+        "commands": {
+          "start": "acked",
+          "stop": "acked"
+        },
+        "control": "stopped",
+        "control_epoch": 1,
+        "desired": "STOP",
+        "epoch": 1,
+        "exit": "PENDING",
+        "pid": 99,
+        "point": "after_reap",
+        "stage": "activated",
+        "status": "stopped"
+      }
+    ]
+  },
+  "image": "sha256:0e4db8773b5dfaf8164b320bda19c797d99eee86c343bca58326d4dc0f77858a",
+  "late": {
+    "events": {
+      "intent:START": {
+        "claims": {
+          "[\"job\",\"switch\"]": 1,
+          "[\"mysql\",\"10f34137-f6af-11f1-92a2-3aca62ce2ece\",\"catalog_switch\",\"products\"]": 1,
+          "[\"redis\",\"de99e8956e75f8022589fb6aa3e2af2f90cea213\",0,\"outbox\",\"catalog_list:run_c1de6128c7f148c1a31c934825285ae0\"]": 1,
+          "[\"redis\",\"de99e8956e75f8022589fb6aa3e2af2f90cea213\",0,\"queue\",\"catalog_list:run_c1de6128c7f148c1a31c934825285ae0\"]": 1
+        }
+      },
+      "intent:STOP": {
+        "start_phase": "SENDING"
+      }
+    },
+    "initial": {
+      "claims": {
+        "[\"job\",\"switch\"]": 1,
+        "[\"mysql\",\"10f34137-f6af-11f1-92a2-3aca62ce2ece\",\"catalog_switch\",\"products\"]": 1,
+        "[\"redis\",\"de99e8956e75f8022589fb6aa3e2af2f90cea213\",0,\"outbox\",\"catalog_list:run_c1de6128c7f148c1a31c934825285ae0\"]": 1,
+        "[\"redis\",\"de99e8956e75f8022589fb6aa3e2af2f90cea213\",0,\"queue\",\"catalog_list:run_c1de6128c7f148c1a31c934825285ae0\"]": 1
+      },
+      "confirmation": null,
+      "control_ref": "ctrl-42",
+      "control_run_id": "run_c1de6128c7f148c1a31c934825285ae0",
+      "crawl_run_id": "cr_a8fec9ab120346ceb0d3fbbe4617243e",
+      "deployment": "switch_42",
+      "desired": "RUN",
+      "digest": "bbacd5a302985973307cd5435d982e81fdfdcc31f0d82741990196771c46e86b",
+      "epoch": 0,
+      "execution_id": "exec_750bff4d34ee43e09b8ee2e30b1b64e1",
+      "intent": "start_ea4541e9199449aa962f7f73176366e9",
+      "namespace": "sc114-997a1dcf4c21:switch_42",
+      "parameters": {
+        "threads": 1
+      },
+      "phase": "PENDING",
+      "release": "rel42",
+      "runtime_run_id": "run_c1de6128c7f148c1a31c934825285ae0",
+      "trigger_id": "tr_ac88deff5f5b4548ae541d05ea3ca720"
+    },
+    "stop": [
+      {
+        "json": {
+          "control_status": null,
+          "crawl_run_id": "cr_a8fec9ab120346ceb0d3fbbe4617243e",
+          "desired_state": "STOP",
+          "exit_status": "PENDING"
+        },
+        "status": 202
+      },
+      {
+        "json": {
+          "control_status": null,
+          "crawl_run_id": "cr_a8fec9ab120346ceb0d3fbbe4617243e",
+          "desired_state": "STOP",
+          "exit_status": "PENDING"
+        },
+        "status": 202
+      }
+    ],
+    "timeline": [
+      {
+        "actions": {
+          "START": {
+            "epoch": 1,
+            "id": "start_ea4541e9199449aa962f7f73176366e9",
+            "observation": null,
+            "phase": "SENDING",
+            "reason": null
+          },
+          "STOP": {
+            "epoch": 0,
+            "id": "stop_3b62ddfeb6be443ca688e4e51b3a5891",
+            "observation": null,
+            "phase": "PENDING",
+            "reason": null
+          }
+        },
+        "at": 1797136731.6889763,
+        "claims": 4,
+        "commands": {
+          "start": null,
+          "stop": null
+        },
+        "control": null,
+        "control_epoch": null,
+        "desired": "STOP",
+        "epoch": null,
+        "exit": "PENDING",
+        "pid": null,
+        "point": "accepted",
+        "stage": null,
+        "status": null
+      },
+      {
+        "actions": {
+          "START": {
+            "epoch": 1,
+            "id": "start_ea4541e9199449aa962f7f73176366e9",
+            "observation": null,
+            "phase": "UNKNOWN",
+            "reason": "not_found"
+          },
+          "STOP": {
+            "epoch": 0,
+            "id": "stop_3b62ddfeb6be443ca688e4e51b3a5891",
+            "observation": null,
+            "phase": "UNKNOWN",
+            "reason": "not_found"
+          }
+        },
+        "at": 1797136732.028253,
+        "claims": 4,
+        "commands": {
+          "start": null,
+          "stop": null
+        },
+        "control": null,
+        "control_epoch": null,
+        "desired": "STOP",
+        "epoch": null,
+        "exit": "PENDING",
+        "pid": null,
+        "point": "not_found",
+        "stage": null,
+        "status": null
+      },
+      {
+        "actions": {
+          "START": {
+            "epoch": 1,
+            "id": "start_ea4541e9199449aa962f7f73176366e9",
+            "observation": "queued",
+            "phase": "CONFIRMED",
+            "reason": null
+          },
+          "STOP": {
+            "epoch": 1,
+            "id": "stop_3b62ddfeb6be443ca688e4e51b3a5891",
+            "observation": "stopping",
+            "phase": "CONFIRMED",
+            "reason": null
+          }
+        },
+        "at": 1797136732.464931,
+        "claims": 4,
+        "commands": {
+          "start": "pending",
+          "stop": "pending"
+        },
+        "control": "stopping",
+        "control_epoch": 0,
+        "desired": "STOP",
+        "epoch": 0,
+        "exit": "PENDING",
+        "pid": null,
+        "point": "after_sender",
+        "stage": "unclaimed",
+        "status": "stopping"
+      },
+      {
+        "actions": {
+          "START": {
+            "epoch": 1,
+            "id": "start_ea4541e9199449aa962f7f73176366e9",
+            "observation": "queued",
+            "phase": "CONFIRMED",
+            "reason": null
+          },
+          "STOP": {
+            "epoch": 1,
+            "id": "stop_3b62ddfeb6be443ca688e4e51b3a5891",
+            "observation": "stopped",
+            "phase": "CONFIRMED",
+            "reason": null
+          }
+        },
+        "at": 1797136733.3414311,
+        "claims": 4,
+        "commands": {
+          "start": "acked",
+          "stop": "acked"
+        },
+        "control": "stopped",
+        "control_epoch": 0,
+        "desired": "STOP",
+        "epoch": 0,
+        "exit": "PENDING",
+        "pid": null,
+        "point": "after_reap",
+        "stage": "unclaimed",
+        "status": "stopped"
+      }
+    ]
+  },
+  "pending": {
+    "events": {
+      "intent:START": {
+        "claims": {
+          "[\"job\",\"active\"]": 1,
+          "[\"mysql\",\"10f34137-f6af-11f1-92a2-3aca62ce2ece\",\"catalog\",\"products\"]": 1,
+          "[\"redis\",\"de99e8956e75f8022589fb6aa3e2af2f90cea213\",0,\"outbox\",\"catalog_list:run_f4d83f78b3ab4a15aa2fe3ce1c8080cc\"]": 1,
+          "[\"redis\",\"de99e8956e75f8022589fb6aa3e2af2f90cea213\",0,\"queue\",\"catalog_list:run_f4d83f78b3ab4a15aa2fe3ce1c8080cc\"]": 1
+        }
+      },
+      "intent:STOP": {
+        "start_phase": "PENDING"
+      },
+      "not_started": {
+        "reason": "cancelled_before_send",
+        "released": {
+          "[\"job\",\"active\"]": 1,
+          "[\"mysql\",\"10f34137-f6af-11f1-92a2-3aca62ce2ece\",\"catalog\",\"products\"]": 1,
+          "[\"redis\",\"de99e8956e75f8022589fb6aa3e2af2f90cea213\",0,\"outbox\",\"catalog_list:run_f4d83f78b3ab4a15aa2fe3ce1c8080cc\"]": 1,
+          "[\"redis\",\"de99e8956e75f8022589fb6aa3e2af2f90cea213\",0,\"queue\",\"catalog_list:run_f4d83f78b3ab4a15aa2fe3ce1c8080cc\"]": 1
+        }
+      }
+    },
+    "initial": {
+      "claims": {
+        "[\"job\",\"active\"]": 1,
+        "[\"mysql\",\"10f34137-f6af-11f1-92a2-3aca62ce2ece\",\"catalog\",\"products\"]": 1,
+        "[\"redis\",\"de99e8956e75f8022589fb6aa3e2af2f90cea213\",0,\"outbox\",\"catalog_list:run_f4d83f78b3ab4a15aa2fe3ce1c8080cc\"]": 1,
+        "[\"redis\",\"de99e8956e75f8022589fb6aa3e2af2f90cea213\",0,\"queue\",\"catalog_list:run_f4d83f78b3ab4a15aa2fe3ce1c8080cc\"]": 1
+      },
+      "confirmation": null,
+      "control_ref": "ctrl-42",
+      "control_run_id": "run_f4d83f78b3ab4a15aa2fe3ce1c8080cc",
+      "crawl_run_id": "cr_ee48cc3877c140e983b7c13291384250",
+      "deployment": "active_42",
+      "desired": "RUN",
+      "digest": "963b0ce62dc99268c19a7a73a75936907473db2fd5824dcc8454077ac86630eb",
+      "epoch": 0,
+      "execution_id": "exec_4cb8cf8f6f904c229af28966e3b3b18c",
+      "intent": "start_97988c9a6a8943f190f94556ecb30d78",
+      "namespace": "sc114-997a1dcf4c21:active_42",
+      "parameters": {
+        "threads": 1
+      },
+      "phase": "PENDING",
+      "release": "rel42",
+      "runtime_run_id": "run_f4d83f78b3ab4a15aa2fe3ce1c8080cc",
+      "trigger_id": "tr_1408f118c90c467883f7b52374dc4afd"
+    },
+    "rejected_http": {
+      "None": 401,
+      "other": 404,
+      "override": 400,
+      "project": 404,
+      "stage": 404
+    },
+    "stop": [
+      {
+        "json": {
+          "control_status": null,
+          "crawl_run_id": "cr_ee48cc3877c140e983b7c13291384250",
+          "desired_state": "STOP",
+          "exit_status": "NOT_STARTED"
+        },
+        "status": 200
+      },
+      {
+        "json": {
+          "control_status": null,
+          "crawl_run_id": "cr_ee48cc3877c140e983b7c13291384250",
+          "desired_state": "STOP",
+          "exit_status": "NOT_STARTED"
+        },
+        "status": 202
+      }
+    ],
+    "timeline": [
+      {
+        "actions": {
+          "START": {
+            "epoch": 0,
+            "id": "start_97988c9a6a8943f190f94556ecb30d78",
+            "observation": null,
+            "phase": "CANCELLED",
+            "reason": "cancelled_before_send"
+          }
+        },
+        "at": 1797136729.662879,
+        "claims": 0,
+        "commands": {
+          "start": null,
+          "stop": null
+        },
+        "control": null,
+        "control_epoch": null,
+        "desired": "STOP",
+        "epoch": null,
+        "exit": "NOT_STARTED",
+        "pid": null,
+        "point": "after_rescan",
+        "stage": null,
+        "status": null
+      }
+    ]
+  },
+  "platform": "8.4.6",
+  "quota_cancel": {
+    "events": {
+      "intent:START": {
+        "claims": {
+          "[\"job\",\"active\"]": 3,
+          "[\"mysql\",\"10f34137-f6af-11f1-92a2-3aca62ce2ece\",\"catalog\",\"products\"]": 3,
+          "[\"redis\",\"de99e8956e75f8022589fb6aa3e2af2f90cea213\",0,\"outbox\",\"catalog_list:run_eedba7befc184c1b94bb900c929c17f0\"]": 1,
+          "[\"redis\",\"de99e8956e75f8022589fb6aa3e2af2f90cea213\",0,\"queue\",\"catalog_list:run_eedba7befc184c1b94bb900c929c17f0\"]": 1
+        }
+      },
+      "intent:STOP": {
+        "start_phase": "SENDING"
+      },
+      "not_started": {
+        "reason": "quota",
+        "released": {
+          "[\"job\",\"active\"]": 3,
+          "[\"mysql\",\"10f34137-f6af-11f1-92a2-3aca62ce2ece\",\"catalog\",\"products\"]": 3,
+          "[\"redis\",\"de99e8956e75f8022589fb6aa3e2af2f90cea213\",0,\"outbox\",\"catalog_list:run_eedba7befc184c1b94bb900c929c17f0\"]": 1,
+          "[\"redis\",\"de99e8956e75f8022589fb6aa3e2af2f90cea213\",0,\"queue\",\"catalog_list:run_eedba7befc184c1b94bb900c929c17f0\"]": 1
+        }
+      }
+    },
+    "initial": {
+      "claims": {
+        "[\"job\",\"active\"]": 3,
+        "[\"mysql\",\"10f34137-f6af-11f1-92a2-3aca62ce2ece\",\"catalog\",\"products\"]": 3,
+        "[\"redis\",\"de99e8956e75f8022589fb6aa3e2af2f90cea213\",0,\"outbox\",\"catalog_list:run_eedba7befc184c1b94bb900c929c17f0\"]": 1,
+        "[\"redis\",\"de99e8956e75f8022589fb6aa3e2af2f90cea213\",0,\"queue\",\"catalog_list:run_eedba7befc184c1b94bb900c929c17f0\"]": 1
+      },
+      "confirmation": null,
+      "control_ref": "ctrl-42",
+      "control_run_id": "run_eedba7befc184c1b94bb900c929c17f0",
+      "crawl_run_id": "cr_fa9fb8a406b94017b890de5a1b8c463c",
+      "deployment": "active_42",
+      "desired": "RUN",
+      "digest": "13409b194aff9188fa6cbdbb7c9a18820021aa65d8d14b1c8799aae36bf4877c",
+      "epoch": 0,
+      "execution_id": "exec_4f60b406a16247cd857d6185040f3614",
+      "intent": "start_f9df564d30014d1b8f23e12dbfe32406",
+      "namespace": "sc114-997a1dcf4c21:active_42",
+      "parameters": {
+        "threads": 1
+      },
+      "phase": "PENDING",
+      "release": "rel42",
+      "runtime_run_id": "run_eedba7befc184c1b94bb900c929c17f0",
+      "trigger_id": "tr_e895c0e36ccf45198293b82fd4e96d86"
+    },
+    "stop": [
+      {
+        "json": {
+          "control_status": null,
+          "crawl_run_id": "cr_fa9fb8a406b94017b890de5a1b8c463c",
+          "desired_state": "STOP",
+          "exit_status": "PENDING"
+        },
+        "status": 202
+      },
+      {
+        "json": {
+          "control_status": null,
+          "crawl_run_id": "cr_fa9fb8a406b94017b890de5a1b8c463c",
+          "desired_state": "STOP",
+          "exit_status": "PENDING"
+        },
+        "status": 202
+      }
+    ],
+    "timeline": [
+      {
+        "actions": {
+          "START": {
+            "epoch": 1,
+            "id": "start_f9df564d30014d1b8f23e12dbfe32406",
+            "observation": null,
+            "phase": "SENDING",
+            "reason": null
+          },
+          "STOP": {
+            "epoch": 0,
+            "id": "stop_c7b7021ac1304011a079cb87ffd0fbeb",
+            "observation": null,
+            "phase": "PENDING",
+            "reason": null
+          }
+        },
+        "at": 1797136730.6324306,
+        "claims": 4,
+        "commands": {
+          "start": null,
+          "stop": null
+        },
+        "control": null,
+        "control_epoch": null,
+        "desired": "STOP",
+        "epoch": null,
+        "exit": "PENDING",
+        "pid": null,
+        "point": "accepted",
+        "stage": null,
+        "status": null
+      },
+      {
+        "actions": {
+          "START": {
+            "epoch": 1,
+            "id": "start_f9df564d30014d1b8f23e12dbfe32406",
+            "observation": null,
+            "phase": "UNKNOWN",
+            "reason": "not_found"
+          },
+          "STOP": {
+            "epoch": 0,
+            "id": "stop_c7b7021ac1304011a079cb87ffd0fbeb",
+            "observation": null,
+            "phase": "UNKNOWN",
+            "reason": "not_found"
+          }
+        },
+        "at": 1797136730.9524298,
+        "claims": 4,
+        "commands": {
+          "start": null,
+          "stop": null
+        },
+        "control": null,
+        "control_epoch": null,
+        "desired": "STOP",
+        "epoch": null,
+        "exit": "PENDING",
+        "pid": null,
+        "point": "not_found",
+        "stage": null,
+        "status": null
+      },
+      {
+        "actions": {
+          "START": {
+            "epoch": 1,
+            "id": "start_f9df564d30014d1b8f23e12dbfe32406",
+            "observation": null,
+            "phase": "REJECTED",
+            "reason": "quota"
+          },
+          "STOP": {
+            "epoch": 0,
+            "id": "stop_c7b7021ac1304011a079cb87ffd0fbeb",
+            "observation": null,
+            "phase": "CANCELLED",
+            "reason": "not_created"
+          }
+        },
+        "at": 1797136731.3887253,
+        "claims": 0,
+        "commands": {
+          "start": null,
+          "stop": null
+        },
+        "control": null,
+        "control_epoch": null,
+        "desired": "STOP",
+        "epoch": null,
+        "exit": "NOT_STARTED",
+        "pid": null,
+        "point": "after_sender",
+        "stage": null,
+        "status": null
+      }
+    ]
+  },
+  "race": {
+    "events": {
+      "intent:START": {
+        "claims": {
+          "[\"job\",\"quota\"]": 1,
+          "[\"mysql\",\"10f34137-f6af-11f1-92a2-3aca62ce2ece\",\"catalog_quota\",\"products\"]": 1,
+          "[\"redis\",\"de99e8956e75f8022589fb6aa3e2af2f90cea213\",0,\"outbox\",\"catalog_list:run_cf9f4e8156bc424fbbadcfab9c7bfdab\"]": 1,
+          "[\"redis\",\"de99e8956e75f8022589fb6aa3e2af2f90cea213\",0,\"queue\",\"catalog_list:run_cf9f4e8156bc424fbbadcfab9c7bfdab\"]": 1
+        }
+      },
+      "intent:STOP": {
+        "start_phase": "CONFIRMED"
+      }
+    },
+    "initial": {
+      "claims": {
+        "[\"job\",\"quota\"]": 1,
+        "[\"mysql\",\"10f34137-f6af-11f1-92a2-3aca62ce2ece\",\"catalog_quota\",\"products\"]": 1,
+        "[\"redis\",\"de99e8956e75f8022589fb6aa3e2af2f90cea213\",0,\"outbox\",\"catalog_list:run_cf9f4e8156bc424fbbadcfab9c7bfdab\"]": 1,
+        "[\"redis\",\"de99e8956e75f8022589fb6aa3e2af2f90cea213\",0,\"queue\",\"catalog_list:run_cf9f4e8156bc424fbbadcfab9c7bfdab\"]": 1
+      },
+      "confirmation": null,
+      "control_ref": "ctrl-42",
+      "control_run_id": "run_cf9f4e8156bc424fbbadcfab9c7bfdab",
+      "crawl_run_id": "cr_32272ddadeab4faea58e8a6f0c890166",
+      "deployment": "quota_42",
+      "desired": "RUN",
+      "digest": "dd8ab4420b48a6ed20a8b57e6b55ebaa5faffde0f3568e7254a3b3719944c7f9",
+      "epoch": 0,
+      "execution_id": "exec_ab23f79f78884bb58b4f7a774d4ff33a",
+      "intent": "start_d46e485b9cab40c489fb100978a93b91",
+      "namespace": "sc114-997a1dcf4c21:quota_42",
+      "parameters": {
+        "threads": 1
+      },
+      "phase": "PENDING",
+      "release": "rel42",
+      "runtime_run_id": "run_cf9f4e8156bc424fbbadcfab9c7bfdab",
+      "trigger_id": "tr_eadec578280445deb62f74c1a04cb676"
+    },
+    "stop": [
+      {
+        "json": {
+          "control_status": "queued",
+          "crawl_run_id": "cr_32272ddadeab4faea58e8a6f0c890166",
+          "desired_state": "STOP",
+          "exit_status": "PENDING"
+        },
+        "status": 202
+      },
+      {
+        "json": {
+          "control_status": "queued",
+          "crawl_run_id": "cr_32272ddadeab4faea58e8a6f0c890166",
+          "desired_state": "STOP",
+          "exit_status": "PENDING"
+        },
+        "status": 202
+      }
+    ],
+    "timeline": [
+      {
+        "actions": {
+          "START": {
+            "epoch": 1,
+            "id": "start_d46e485b9cab40c489fb100978a93b91",
+            "observation": "queued",
+            "phase": "CONFIRMED",
+            "reason": null
+          },
+          "STOP": {
+            "epoch": 0,
+            "id": "stop_5a729787f99c4c7480f0527643c3639e",
+            "observation": null,
+            "phase": "PENDING",
+            "reason": null
+          }
+        },
+        "at": 1797136741.6267123,
+        "claims": 4,
+        "commands": {
+          "start": "acked",
+          "stop": null
+        },
+        "control": "running",
+        "control_epoch": 1,
+        "desired": "STOP",
+        "epoch": 0,
+        "exit": "PENDING",
+        "pid": 157,
+        "point": "accepted",
+        "stage": "activated",
+        "status": "queued"
+      },
+      {
+        "actions": {
+          "START": {
+            "epoch": 1,
+            "id": "start_d46e485b9cab40c489fb100978a93b91",
+            "observation": "queued",
+            "phase": "CONFIRMED",
+            "reason": null
+          },
+          "STOP": {
+            "epoch": 1,
+            "id": "stop_5a729787f99c4c7480f0527643c3639e",
+            "observation": null,
+            "phase": "SENDING",
+            "reason": null
+          }
+        },
+        "at": 1797136742.0386093,
+        "claims": 4,
+        "commands": {
+          "start": "acked",
+          "stop": null
+        },
+        "control": "succeeded",
+        "control_epoch": 1,
+        "desired": "STOP",
+        "epoch": 1,
+        "exit": "PENDING",
+        "pid": 157,
+        "point": "won_by_success",
+        "stage": "activated",
+        "status": "running"
+      },
+      {
+        "actions": {
+          "START": {
+            "epoch": 1,
+            "id": "start_d46e485b9cab40c489fb100978a93b91",
+            "observation": "queued",
+            "phase": "CONFIRMED",
+            "reason": null
+          },
+          "STOP": {
+            "epoch": 1,
+            "id": "stop_5a729787f99c4c7480f0527643c3639e",
+            "observation": "succeeded",
+            "phase": "CONFIRMED",
+            "reason": null
+          }
+        },
+        "at": 1797136742.8000655,
+        "claims": 4,
+        "commands": {
+          "start": "acked",
+          "stop": null
+        },
+        "control": "succeeded",
+        "control_epoch": 1,
+        "desired": "STOP",
+        "epoch": 1,
+        "exit": "PENDING",
+        "pid": 157,
+        "point": "after_reap",
+        "stage": "activated",
+        "status": "succeeded"
+      }
+    ]
+  },
+  "retry": {
+    "events": {
+      "intent:START": {
+        "claims": {
+          "[\"job\",\"conflict\"]": 1,
+          "[\"mysql\",\"10f34137-f6af-11f1-92a2-3aca62ce2ece\",\"catalog_conflict\",\"products\"]": 1,
+          "[\"redis\",\"de99e8956e75f8022589fb6aa3e2af2f90cea213\",0,\"outbox\",\"catalog_list:run_77ecb614bdb34ecaaf781f288ad75f2e\"]": 1,
+          "[\"redis\",\"de99e8956e75f8022589fb6aa3e2af2f90cea213\",0,\"queue\",\"catalog_list:run_77ecb614bdb34ecaaf781f288ad75f2e\"]": 1
+        }
+      },
+      "intent:STOP": {
+        "start_phase": "CONFIRMED"
+      }
+    },
+    "initial": {
+      "claims": {
+        "[\"job\",\"conflict\"]": 1,
+        "[\"mysql\",\"10f34137-f6af-11f1-92a2-3aca62ce2ece\",\"catalog_conflict\",\"products\"]": 1,
+        "[\"redis\",\"de99e8956e75f8022589fb6aa3e2af2f90cea213\",0,\"outbox\",\"catalog_list:run_77ecb614bdb34ecaaf781f288ad75f2e\"]": 1,
+        "[\"redis\",\"de99e8956e75f8022589fb6aa3e2af2f90cea213\",0,\"queue\",\"catalog_list:run_77ecb614bdb34ecaaf781f288ad75f2e\"]": 1
+      },
+      "confirmation": null,
+      "control_ref": "ctrl-42",
+      "control_run_id": "run_77ecb614bdb34ecaaf781f288ad75f2e",
+      "crawl_run_id": "cr_bb19a5c8abad40fca548cb26a917bf51",
+      "deployment": "conflict_42",
+      "desired": "RUN",
+      "digest": "740b33dd8367f923aace1dcefad13ff94dcfce27cf3d3c84665dfd0d5ba5b580",
+      "epoch": 0,
+      "execution_id": "exec_6c1367f4dca9466b84091c6e521476d5",
+      "intent": "start_18352fab57c447c8a99cca59376bb23b",
+      "namespace": "sc114-997a1dcf4c21:conflict_42",
+      "parameters": {
+        "threads": 1
+      },
+      "phase": "PENDING",
+      "release": "rel42",
+      "runtime_run_id": "run_77ecb614bdb34ecaaf781f288ad75f2e",
+      "trigger_id": "tr_e85e491720664660acccb0b9201fd8e4"
+    },
+    "stop": [
+      {
+        "json": {
+          "control_status": "queued",
+          "crawl_run_id": "cr_bb19a5c8abad40fca548cb26a917bf51",
+          "desired_state": "STOP",
+          "exit_status": "PENDING"
+        },
+        "status": 202
+      },
+      {
+        "json": {
+          "control_status": "queued",
+          "crawl_run_id": "cr_bb19a5c8abad40fca548cb26a917bf51",
+          "desired_state": "STOP",
+          "exit_status": "PENDING"
+        },
+        "status": 202
+      }
+    ],
+    "timeline": [
+      {
+        "actions": {
+          "START": {
+            "epoch": 1,
+            "id": "start_18352fab57c447c8a99cca59376bb23b",
+            "observation": "queued",
+            "phase": "CONFIRMED",
+            "reason": null
+          },
+          "STOP": {
+            "epoch": 0,
+            "id": "stop_5e4781f139ec48ca9f170fa6c7908576",
+            "observation": null,
+            "phase": "PENDING",
+            "reason": null
+          }
+        },
+        "at": 1797136733.6705816,
+        "claims": 4,
+        "commands": {
+          "start": "pending",
+          "stop": null
+        },
+        "control": "queued",
+        "control_epoch": 0,
+        "desired": "STOP",
+        "epoch": 0,
+        "exit": "PENDING",
+        "pid": null,
+        "point": "accepted",
+        "stage": "unclaimed",
+        "status": "queued"
+      },
+      {
+        "actions": {
+          "START": {
+            "epoch": 1,
+            "id": "start_18352fab57c447c8a99cca59376bb23b",
+            "observation": "queued",
+            "phase": "CONFIRMED",
+            "reason": null
+          },
+          "STOP": {
+            "epoch": 1,
+            "id": "stop_5e4781f139ec48ca9f170fa6c7908576",
+            "observation": null,
+            "phase": "UNKNOWN",
+            "reason": "control_unavailable"
+          }
+        },
+        "at": 1797136736.0433156,
+        "claims": 4,
+        "commands": {
+          "start": "pending",
+          "stop": null
+        },
+        "control": "queued",
+        "control_epoch": 0,
+        "desired": "STOP",
+        "epoch": 0,
+        "exit": "PENDING",
+        "pid": null,
+        "point": "lookup_timeout",
+        "stage": "unclaimed",
+        "status": "queued"
+      },
+      {
+        "actions": {
+          "START": {
+            "epoch": 1,
+            "id": "start_18352fab57c447c8a99cca59376bb23b",
+            "observation": "queued",
+            "phase": "CONFIRMED",
+            "reason": null
+          },
+          "STOP": {
+            "epoch": 2,
+            "id": "stop_5e4781f139ec48ca9f170fa6c7908576",
+            "observation": "stopping",
+            "phase": "CONFIRMED",
+            "reason": null
+          }
+        },
+        "at": 1797136736.4151616,
+        "claims": 4,
+        "commands": {
+          "start": "pending",
+          "stop": "pending"
+        },
+        "control": "stopping",
+        "control_epoch": 0,
+        "desired": "STOP",
+        "epoch": 0,
+        "exit": "PENDING",
+        "pid": null,
+        "point": "after_recheck",
+        "stage": "unclaimed",
+        "status": "stopping"
+      },
+      {
+        "actions": {
+          "START": {
+            "epoch": 1,
+            "id": "start_18352fab57c447c8a99cca59376bb23b",
+            "observation": "queued",
+            "phase": "CONFIRMED",
+            "reason": null
+          },
+          "STOP": {
+            "epoch": 2,
+            "id": "stop_5e4781f139ec48ca9f170fa6c7908576",
+            "observation": "stopped",
+            "phase": "CONFIRMED",
+            "reason": null
+          }
+        },
+        "at": 1797136737.288047,
+        "claims": 4,
+        "commands": {
+          "start": "acked",
+          "stop": "acked"
+        },
+        "control": "stopped",
+        "control_epoch": 0,
+        "desired": "STOP",
+        "epoch": 0,
+        "exit": "PENDING",
+        "pid": null,
+        "point": "after_reap",
+        "stage": "unclaimed",
+        "status": "stopped"
+      }
+    ]
+  },
+  "status": "PASS",
+  "steps": {
+    "completed_final": {
+      "calls": [
+        {
+          "event": "get_run",
+          "namespace": "sc114-997a1dcf4c21:conflict_42",
+          "pid": 148,
+          "run_id": "run_77ecb614bdb34ecaaf781f288ad75f2e"
+        },
+        {
+          "event": "get_run",
+          "namespace": "sc114-997a1dcf4c21:claim_42",
+          "pid": 148,
+          "run_id": "run_ae3c98cdf1f443008b664b68cea06c62"
+        },
+        {
+          "event": "get_run",
+          "namespace": "sc114-997a1dcf4c21:switch_42",
+          "pid": 148,
+          "run_id": "run_c1de6128c7f148c1a31c934825285ae0"
+        },
+        {
+          "event": "get_run",
+          "namespace": "sc114-997a1dcf4c21:pending_42",
+          "pid": 148,
+          "run_id": "run_e80ee7e45895487bb2b64e9b53b45f6e"
+        }
+      ],
+      "exit": 0,
+      "pid": 148
+    },
+    "completed_start": {
+      "calls": [
+        {
+          "event": "get_run",
+          "namespace": "sc114-997a1dcf4c21:conflict_42",
+          "pid": 111,
+          "run_id": "run_77ecb614bdb34ecaaf781f288ad75f2e"
+        },
+        {
+          "event": "get_run",
+          "namespace": "sc114-997a1dcf4c21:claim_42",
+          "pid": 111,
+          "run_id": "run_ae3c98cdf1f443008b664b68cea06c62"
+        },
+        {
+          "event": "get_run",
+          "namespace": "sc114-997a1dcf4c21:switch_42",
+          "pid": 111,
+          "run_id": "run_c1de6128c7f148c1a31c934825285ae0"
+        },
+        {
+          "epoch": 1,
+          "event": "claim",
+          "intent": "start_f3f9c7a67b9e4252b8cae5ca56261d44",
+          "pid": 111
+        },
+        {
+          "event": "create_run_once",
+          "namespace": "sc114-997a1dcf4c21:pending_42",
+          "pid": 111,
+          "run_id": "run_e80ee7e45895487bb2b64e9b53b45f6e"
+        },
+        {
+          "event": "evalsha",
+          "pid": 111
+        },
+        {
+          "created": true,
+          "event": "returned",
+          "pid": 111,
+          "run_id": "run_e80ee7e45895487bb2b64e9b53b45f6e"
+        }
+      ],
+      "exit": 0,
+      "pid": 111
+    },
+    "grace_final": {
+      "calls": [
+        {
+          "event": "get_run",
+          "namespace": "sc114-997a1dcf4c21:conflict_42",
+          "pid": 230,
+          "run_id": "run_77ecb614bdb34ecaaf781f288ad75f2e"
+        },
+        {
+          "event": "get_run",
+          "namespace": "sc114-997a1dcf4c21:unknown_42",
+          "pid": 230,
+          "run_id": "run_9dff6151a4684f9682623c87ad4e8fd3"
+        },
+        {
+          "event": "get_run",
+          "namespace": "sc114-997a1dcf4c21:claim_42",
+          "pid": 230,
+          "run_id": "run_ae3c98cdf1f443008b664b68cea06c62"
+        },
+        {
+          "event": "get_run",
+          "namespace": "sc114-997a1dcf4c21:quota_42",
+          "pid": 230,
+          "run_id": "run_cf9f4e8156bc424fbbadcfab9c7bfdab"
+        },
+        {
+          "event": "get_run",
+          "namespace": "sc114-997a1dcf4c21:switch_42",
+          "pid": 230,
+          "run_id": "run_c1de6128c7f148c1a31c934825285ae0"
+        },
+        {
+          "event": "get_run",
+          "namespace": "sc114-997a1dcf4c21:pending_42",
+          "pid": 230,
+          "run_id": "run_e80ee7e45895487bb2b64e9b53b45f6e"
+        }
+      ],
+      "exit": 0,
+      "pid": 230
+    },
+    "grace_start": {
+      "calls": [
+        {
+          "event": "get_run",
+          "namespace": "sc114-997a1dcf4c21:conflict_42",
+          "pid": 196,
+          "run_id": "run_77ecb614bdb34ecaaf781f288ad75f2e"
+        },
+        {
+          "event": "get_run",
+          "namespace": "sc114-997a1dcf4c21:claim_42",
+          "pid": 196,
+          "run_id": "run_ae3c98cdf1f443008b664b68cea06c62"
+        },
+        {
+          "event": "get_run",
+          "namespace": "sc114-997a1dcf4c21:quota_42",
+          "pid": 196,
+          "run_id": "run_cf9f4e8156bc424fbbadcfab9c7bfdab"
+        },
+        {
+          "event": "get_run",
+          "namespace": "sc114-997a1dcf4c21:switch_42",
+          "pid": 196,
+          "run_id": "run_c1de6128c7f148c1a31c934825285ae0"
+        },
+        {
+          "event": "get_run",
+          "namespace": "sc114-997a1dcf4c21:pending_42",
+          "pid": 196,
+          "run_id": "run_e80ee7e45895487bb2b64e9b53b45f6e"
+        },
+        {
+          "epoch": 1,
+          "event": "claim",
+          "intent": "start_3fdf59c41ad44713a36097409c2079f6",
+          "pid": 196
+        },
+        {
+          "event": "create_run_once",
+          "namespace": "sc114-997a1dcf4c21:unknown_42",
+          "pid": 196,
+          "run_id": "run_9dff6151a4684f9682623c87ad4e8fd3"
+        },
+        {
+          "event": "evalsha",
+          "pid": 196
+        },
+        {
+          "created": true,
+          "event": "returned",
+          "pid": 196,
+          "run_id": "run_9dff6151a4684f9682623c87ad4e8fd3"
+        }
+      ],
+      "exit": 0,
+      "pid": 196
+    },
+    "handshake_final": {
+      "calls": [
+        {
+          "event": "get_run",
+          "namespace": "sc114-997a1dcf4c21:conflict_42",
+          "pid": 108,
+          "run_id": "run_77ecb614bdb34ecaaf781f288ad75f2e"
+        },
+        {
+          "event": "get_run",
+          "namespace": "sc114-997a1dcf4c21:claim_42",
+          "pid": 108,
+          "run_id": "run_ae3c98cdf1f443008b664b68cea06c62"
+        },
+        {
+          "event": "get_run",
+          "namespace": "sc114-997a1dcf4c21:switch_42",
+          "pid": 108,
+          "run_id": "run_c1de6128c7f148c1a31c934825285ae0"
+        }
+      ],
+      "exit": 0,
+      "pid": 108
+    },
+    "handshake_start": {
+      "calls": [
+        {
+          "event": "get_run",
+          "namespace": "sc114-997a1dcf4c21:conflict_42",
+          "pid": 93,
+          "run_id": "run_77ecb614bdb34ecaaf781f288ad75f2e"
+        },
+        {
+          "event": "get_run",
+          "namespace": "sc114-997a1dcf4c21:switch_42",
+          "pid": 93,
+          "run_id": "run_c1de6128c7f148c1a31c934825285ae0"
+        },
+        {
+          "epoch": 1,
+          "event": "claim",
+          "intent": "start_4c0d54c2e4da46a6ba926b1d5ee781b0",
+          "pid": 93
+        },
+        {
+          "event": "create_run_once",
+          "namespace": "sc114-997a1dcf4c21:claim_42",
+          "pid": 93,
+          "run_id": "run_ae3c98cdf1f443008b664b68cea06c62"
+        },
+        {
+          "event": "evalsha",
+          "pid": 93
+        },
+        {
+          "created": true,
+          "event": "returned",
+          "pid": 93,
+          "run_id": "run_ae3c98cdf1f443008b664b68cea06c62"
+        }
+      ],
+      "exit": 0,
+      "pid": 93
+    },
+    "handshake_stop": {
+      "calls": [
+        {
+          "event": "get_run",
+          "namespace": "sc114-997a1dcf4c21:conflict_42",
+          "pid": 106,
+          "run_id": "run_77ecb614bdb34ecaaf781f288ad75f2e"
+        },
+        {
+          "event": "get_run",
+          "namespace": "sc114-997a1dcf4c21:claim_42",
+          "pid": 106,
+          "run_id": "run_ae3c98cdf1f443008b664b68cea06c62"
+        },
+        {
+          "event": "get_run",
+          "namespace": "sc114-997a1dcf4c21:claim_42",
+          "pid": 106,
+          "run_id": "run_ae3c98cdf1f443008b664b68cea06c62"
+        },
+        {
+          "event": "stop_run",
+          "namespace": "sc114-997a1dcf4c21:claim_42",
+          "pid": 106,
+          "run_id": "run_ae3c98cdf1f443008b664b68cea06c62"
+        },
+        {
+          "event": "evalsha",
+          "pid": 106
+        },
+        {
+          "event": "evalsha",
+          "pid": 106
+        },
+        {
+          "event": "stop_returned",
+          "pid": 106,
+          "run_id": "run_ae3c98cdf1f443008b664b68cea06c62",
+          "status": "stopping"
+        },
+        {
+          "event": "get_run",
+          "namespace": "sc114-997a1dcf4c21:switch_42",
+          "pid": 106,
+          "run_id": "run_c1de6128c7f148c1a31c934825285ae0"
+        }
+      ],
+      "exit": 0,
+      "pid": 106
+    },
+    "late": {
+      "calls": [
+        {
+          "epoch": 1,
+          "event": "claim",
+          "intent": "start_ea4541e9199449aa962f7f73176366e9",
+          "pid": 64
+        },
+        {
+          "event": "paused",
+          "pid": 64
+        },
+        {
+          "event": "create_run_once",
+          "namespace": "sc114-997a1dcf4c21:switch_42",
+          "pid": 64,
+          "run_id": "run_c1de6128c7f148c1a31c934825285ae0"
+        },
+        {
+          "event": "evalsha",
+          "pid": 64
+        },
+        {
+          "created": true,
+          "event": "returned",
+          "pid": 64,
+          "run_id": "run_c1de6128c7f148c1a31c934825285ae0"
+        },
+        {
+          "event": "get_run",
+          "namespace": "sc114-997a1dcf4c21:switch_42",
+          "pid": 64,
+          "run_id": "run_c1de6128c7f148c1a31c934825285ae0"
+        },
+        {
+          "event": "stop_run",
+          "namespace": "sc114-997a1dcf4c21:switch_42",
+          "pid": 64,
+          "run_id": "run_c1de6128c7f148c1a31c934825285ae0"
+        },
+        {
+          "event": "evalsha",
+          "pid": 64
+        },
+        {
+          "event": "script_load",
+          "pid": 64
+        },
+        {
+          "event": "evalsha",
+          "pid": 64
+        },
+        {
+          "event": "evalsha",
+          "pid": 64
+        },
+        {
+          "event": "script_load",
+          "pid": 64
+        },
+        {
+          "event": "evalsha",
+          "pid": 64
+        },
+        {
+          "event": "stop_returned",
+          "pid": 64,
+          "run_id": "run_c1de6128c7f148c1a31c934825285ae0",
+          "status": "stopping"
+        }
+      ],
+      "exit": 0,
+      "pid": 64
+    },
+    "late_empty": {
+      "calls": [
+        {
+          "event": "get_run",
+          "namespace": "sc114-997a1dcf4c21:switch_42",
+          "pid": 69,
+          "run_id": "run_c1de6128c7f148c1a31c934825285ae0"
+        }
+      ],
+      "exit": 0,
+      "pid": 69
+    },
+    "late_final": {
+      "calls": [
+        {
+          "event": "get_run",
+          "namespace": "sc114-997a1dcf4c21:switch_42",
+          "pid": 77,
+          "run_id": "run_c1de6128c7f148c1a31c934825285ae0"
+        }
+      ],
+      "exit": 0,
+      "pid": 77
+    },
+    "late_restart": {
+      "calls": [
+        {
+          "event": "get_run",
+          "namespace": "sc114-997a1dcf4c21:switch_42",
+          "pid": 71,
+          "run_id": "run_c1de6128c7f148c1a31c934825285ae0"
+        }
+      ],
+      "exit": 0,
+      "pid": 71
+    },
+    "old_claim": {
+      "calls": [
+        {
+          "epoch": 1,
+          "event": "claim",
+          "intent": "start_a722934e6c014a7aaec98f2af361de00",
+          "pid": 47
+        },
+        {
+          "event": "paused",
+          "pid": 47
+        }
+      ],
+      "exit": 0,
+      "pid": 47
+    },
+    "quota_cancel": {
+      "calls": [
+        {
+          "epoch": 1,
+          "event": "claim",
+          "intent": "start_f9df564d30014d1b8f23e12dbfe32406",
+          "pid": 55
+        },
+        {
+          "event": "paused",
+          "pid": 55
+        },
+        {
+          "event": "create_run_once",
+          "namespace": "sc114-997a1dcf4c21:active_42",
+          "pid": 55,
+          "run_id": "run_eedba7befc184c1b94bb900c929c17f0"
+        },
+        {
+          "event": "evalsha",
+          "pid": 55
+        },
+        {
+          "event": "script_load",
+          "pid": 55
+        },
+        {
+          "event": "evalsha",
+          "pid": 55
+        }
+      ],
+      "exit": 0,
+      "pid": 55
+    },
+    "quota_cancel_empty": {
+      "calls": [
+        {
+          "event": "get_run",
+          "namespace": "sc114-997a1dcf4c21:active_42",
+          "pid": 60,
+          "run_id": "run_eedba7befc184c1b94bb900c929c17f0"
+        }
+      ],
+      "exit": 0,
+      "pid": 60
+    },
+    "quota_cancel_restart": {
+      "calls": [],
+      "exit": 0,
+      "pid": 62
+    },
+    "race_final": {
+      "calls": [
+        {
+          "event": "get_run",
+          "namespace": "sc114-997a1dcf4c21:conflict_42",
+          "pid": 193,
+          "run_id": "run_77ecb614bdb34ecaaf781f288ad75f2e"
+        },
+        {
+          "event": "get_run",
+          "namespace": "sc114-997a1dcf4c21:claim_42",
+          "pid": 193,
+          "run_id": "run_ae3c98cdf1f443008b664b68cea06c62"
+        },
+        {
+          "event": "get_run",
+          "namespace": "sc114-997a1dcf4c21:quota_42",
+          "pid": 193,
+          "run_id": "run_cf9f4e8156bc424fbbadcfab9c7bfdab"
+        },
+        {
+          "event": "get_run",
+          "namespace": "sc114-997a1dcf4c21:switch_42",
+          "pid": 193,
+          "run_id": "run_c1de6128c7f148c1a31c934825285ae0"
+        },
+        {
+          "event": "get_run",
+          "namespace": "sc114-997a1dcf4c21:pending_42",
+          "pid": 193,
+          "run_id": "run_e80ee7e45895487bb2b64e9b53b45f6e"
+        }
+      ],
+      "exit": 0,
+      "pid": 193
+    },
+    "race_start": {
+      "calls": [
+        {
+          "event": "get_run",
+          "namespace": "sc114-997a1dcf4c21:conflict_42",
+          "pid": 151,
+          "run_id": "run_77ecb614bdb34ecaaf781f288ad75f2e"
+        },
+        {
+          "event": "get_run",
+          "namespace": "sc114-997a1dcf4c21:claim_42",
+          "pid": 151,
+          "run_id": "run_ae3c98cdf1f443008b664b68cea06c62"
+        },
+        {
+          "event": "get_run",
+          "namespace": "sc114-997a1dcf4c21:switch_42",
+          "pid": 151,
+          "run_id": "run_c1de6128c7f148c1a31c934825285ae0"
+        },
+        {
+          "event": "get_run",
+          "namespace": "sc114-997a1dcf4c21:pending_42",
+          "pid": 151,
+          "run_id": "run_e80ee7e45895487bb2b64e9b53b45f6e"
+        },
+        {
+          "epoch": 1,
+          "event": "claim",
+          "intent": "start_d46e485b9cab40c489fb100978a93b91",
+          "pid": 151
+        },
+        {
+          "event": "create_run_once",
+          "namespace": "sc114-997a1dcf4c21:quota_42",
+          "pid": 151,
+          "run_id": "run_cf9f4e8156bc424fbbadcfab9c7bfdab"
+        },
+        {
+          "event": "evalsha",
+          "pid": 151
+        },
+        {
+          "created": true,
+          "event": "returned",
+          "pid": 151,
+          "run_id": "run_cf9f4e8156bc424fbbadcfab9c7bfdab"
+        }
+      ],
+      "exit": 0,
+      "pid": 151
+    },
+    "race_stop": {
+      "calls": [
+        {
+          "event": "get_run",
+          "namespace": "sc114-997a1dcf4c21:conflict_42",
+          "pid": 182,
+          "run_id": "run_77ecb614bdb34ecaaf781f288ad75f2e"
+        },
+        {
+          "event": "get_run",
+          "namespace": "sc114-997a1dcf4c21:claim_42",
+          "pid": 182,
+          "run_id": "run_ae3c98cdf1f443008b664b68cea06c62"
+        },
+        {
+          "event": "get_run",
+          "namespace": "sc114-997a1dcf4c21:quota_42",
+          "pid": 182,
+          "run_id": "run_cf9f4e8156bc424fbbadcfab9c7bfdab"
+        },
+        {
+          "event": "get_run",
+          "namespace": "sc114-997a1dcf4c21:quota_42",
+          "pid": 182,
+          "run_id": "run_cf9f4e8156bc424fbbadcfab9c7bfdab"
+        },
+        {
+          "event": "stop_run",
+          "namespace": "sc114-997a1dcf4c21:quota_42",
+          "pid": 182,
+          "run_id": "run_cf9f4e8156bc424fbbadcfab9c7bfdab"
+        },
+        {
+          "event": "paused",
+          "pid": 182
+        },
+        {
+          "event": "stop_returned",
+          "pid": 182,
+          "run_id": "run_cf9f4e8156bc424fbbadcfab9c7bfdab",
+          "status": "succeeded"
+        },
+        {
+          "event": "get_run",
+          "namespace": "sc114-997a1dcf4c21:switch_42",
+          "pid": 182,
+          "run_id": "run_c1de6128c7f148c1a31c934825285ae0"
+        },
+        {
+          "event": "get_run",
+          "namespace": "sc114-997a1dcf4c21:pending_42",
+          "pid": 182,
+          "run_id": "run_e80ee7e45895487bb2b64e9b53b45f6e"
+        }
+      ],
+      "exit": 0,
+      "pid": 182
+    },
+    "recover_stop": {
+      "calls": [
+        {
+          "event": "get_run",
+          "namespace": "sc114-997a1dcf4c21:conflict_42",
+          "pid": 228,
+          "run_id": "run_77ecb614bdb34ecaaf781f288ad75f2e"
+        },
+        {
+          "event": "get_run",
+          "namespace": "sc114-997a1dcf4c21:unknown_42",
+          "pid": 228,
+          "run_id": "run_9dff6151a4684f9682623c87ad4e8fd3"
+        },
+        {
+          "event": "get_run",
+          "namespace": "sc114-997a1dcf4c21:claim_42",
+          "pid": 228,
+          "run_id": "run_ae3c98cdf1f443008b664b68cea06c62"
+        },
+        {
+          "event": "get_run",
+          "namespace": "sc114-997a1dcf4c21:quota_42",
+          "pid": 228,
+          "run_id": "run_cf9f4e8156bc424fbbadcfab9c7bfdab"
+        },
+        {
+          "event": "get_run",
+          "namespace": "sc114-997a1dcf4c21:switch_42",
+          "pid": 228,
+          "run_id": "run_c1de6128c7f148c1a31c934825285ae0"
+        },
+        {
+          "event": "get_run",
+          "namespace": "sc114-997a1dcf4c21:pending_42",
+          "pid": 228,
+          "run_id": "run_e80ee7e45895487bb2b64e9b53b45f6e"
+        }
+      ],
+      "exit": 0,
+      "pid": 228
+    },
+    "retry_claimed": {
+      "calls": [],
+      "exit": 0,
+      "pid": 53
+    },
+    "retry_final": {
+      "calls": [
+        {
+          "event": "get_run",
+          "namespace": "sc114-997a1dcf4c21:conflict_42",
+          "pid": 91,
+          "run_id": "run_77ecb614bdb34ecaaf781f288ad75f2e"
+        },
+        {
+          "event": "get_run",
+          "namespace": "sc114-997a1dcf4c21:switch_42",
+          "pid": 91,
+          "run_id": "run_c1de6128c7f148c1a31c934825285ae0"
+        }
+      ],
+      "exit": 0,
+      "pid": 91
+    },
+    "retry_lost": {
+      "calls": [
+        {
+          "event": "get_run",
+          "namespace": "sc114-997a1dcf4c21:conflict_42",
+          "pid": 84,
+          "run_id": "run_77ecb614bdb34ecaaf781f288ad75f2e"
+        },
+        {
+          "event": "get_run",
+          "namespace": "sc114-997a1dcf4c21:conflict_42",
+          "pid": 84,
+          "run_id": "run_77ecb614bdb34ecaaf781f288ad75f2e"
+        },
+        {
+          "event": "skip_stop_lookup",
+          "pid": 84
+        },
+        {
+          "event": "get_run",
+          "namespace": "sc114-997a1dcf4c21:switch_42",
+          "pid": 84,
+          "run_id": "run_c1de6128c7f148c1a31c934825285ae0"
+        }
+      ],
+      "exit": 0,
+      "pid": 84
+    },
+    "retry_pending": {
+      "calls": [],
+      "exit": 0,
+      "pid": 45
+    },
+    "retry_recover": {
+      "calls": [
+        {
+          "event": "get_run",
+          "namespace": "sc114-997a1dcf4c21:conflict_42",
+          "pid": 85,
+          "run_id": "run_77ecb614bdb34ecaaf781f288ad75f2e"
+        },
+        {
+          "event": "get_run",
+          "namespace": "sc114-997a1dcf4c21:conflict_42",
+          "pid": 85,
+          "run_id": "run_77ecb614bdb34ecaaf781f288ad75f2e"
+        },
+        {
+          "event": "stop_run",
+          "namespace": "sc114-997a1dcf4c21:conflict_42",
+          "pid": 85,
+          "run_id": "run_77ecb614bdb34ecaaf781f288ad75f2e"
+        },
+        {
+          "event": "evalsha",
+          "pid": 85
+        },
+        {
+          "event": "evalsha",
+          "pid": 85
+        },
+        {
+          "event": "stop_returned",
+          "pid": 85,
+          "run_id": "run_77ecb614bdb34ecaaf781f288ad75f2e",
+          "status": "stopping"
+        },
+        {
+          "event": "get_run",
+          "namespace": "sc114-997a1dcf4c21:switch_42",
+          "pid": 85,
+          "run_id": "run_c1de6128c7f148c1a31c934825285ae0"
+        }
+      ],
+      "exit": 0,
+      "pid": 85
+    },
+    "retry_start": {
+      "calls": [
+        {
+          "event": "get_run",
+          "namespace": "sc114-997a1dcf4c21:switch_42",
+          "pid": 79,
+          "run_id": "run_c1de6128c7f148c1a31c934825285ae0"
+        },
+        {
+          "epoch": 1,
+          "event": "claim",
+          "intent": "start_18352fab57c447c8a99cca59376bb23b",
+          "pid": 79
+        },
+        {
+          "event": "create_run_once",
+          "namespace": "sc114-997a1dcf4c21:conflict_42",
+          "pid": 79,
+          "run_id": "run_77ecb614bdb34ecaaf781f288ad75f2e"
+        },
+        {
+          "event": "evalsha",
+          "pid": 79
+        },
+        {
+          "created": true,
+          "event": "returned",
+          "pid": 79,
+          "run_id": "run_77ecb614bdb34ecaaf781f288ad75f2e"
+        }
+      ],
+      "exit": 0,
+      "pid": 79
+    },
+    "stop_crash": {
+      "calls": [
+        {
+          "event": "get_run",
+          "namespace": "sc114-997a1dcf4c21:conflict_42",
+          "pid": 227,
+          "run_id": "run_77ecb614bdb34ecaaf781f288ad75f2e"
+        },
+        {
+          "event": "get_run",
+          "namespace": "sc114-997a1dcf4c21:unknown_42",
+          "pid": 227,
+          "run_id": "run_9dff6151a4684f9682623c87ad4e8fd3"
+        },
+        {
+          "event": "get_run",
+          "namespace": "sc114-997a1dcf4c21:unknown_42",
+          "pid": 227,
+          "run_id": "run_9dff6151a4684f9682623c87ad4e8fd3"
+        },
+        {
+          "event": "stop_run",
+          "namespace": "sc114-997a1dcf4c21:unknown_42",
+          "pid": 227,
+          "run_id": "run_9dff6151a4684f9682623c87ad4e8fd3"
+        },
+        {
+          "event": "evalsha",
+          "pid": 227
+        },
+        {
+          "event": "evalsha",
+          "pid": 227
+        },
+        {
+          "event": "stop_returned",
+          "pid": 227,
+          "run_id": "run_9dff6151a4684f9682623c87ad4e8fd3",
+          "status": "stopping"
+        },
+        {
+          "event": "paused",
+          "pid": 227
+        }
+      ],
+      "exit": -9,
+      "pid": 227
+    },
+    "timeout_final": {
+      "calls": [
+        {
+          "event": "get_run",
+          "namespace": "sc114-997a1dcf4c21:conflict_42",
+          "pid": 266,
+          "run_id": "run_77ecb614bdb34ecaaf781f288ad75f2e"
+        },
+        {
+          "event": "get_run",
+          "namespace": "sc114-997a1dcf4c21:unknown_42",
+          "pid": 266,
+          "run_id": "run_9dff6151a4684f9682623c87ad4e8fd3"
+        },
+        {
+          "event": "get_run",
+          "namespace": "sc114-997a1dcf4c21:claim_42",
+          "pid": 266,
+          "run_id": "run_ae3c98cdf1f443008b664b68cea06c62"
+        },
+        {
+          "event": "get_run",
+          "namespace": "sc114-997a1dcf4c21:active_42",
+          "pid": 266,
+          "run_id": "run_33821edf1de94e168c6318071e479baf"
+        },
+        {
+          "event": "get_run",
+          "namespace": "sc114-997a1dcf4c21:quota_42",
+          "pid": 266,
+          "run_id": "run_cf9f4e8156bc424fbbadcfab9c7bfdab"
+        },
+        {
+          "event": "get_run",
+          "namespace": "sc114-997a1dcf4c21:switch_42",
+          "pid": 266,
+          "run_id": "run_c1de6128c7f148c1a31c934825285ae0"
+        },
+        {
+          "event": "get_run",
+          "namespace": "sc114-997a1dcf4c21:pending_42",
+          "pid": 266,
+          "run_id": "run_e80ee7e45895487bb2b64e9b53b45f6e"
+        }
+      ],
+      "exit": 0,
+      "pid": 266
+    },
+    "timeout_start": {
+      "calls": [
+        {
+          "event": "get_run",
+          "namespace": "sc114-997a1dcf4c21:conflict_42",
+          "pid": 233,
+          "run_id": "run_77ecb614bdb34ecaaf781f288ad75f2e"
+        },
+        {
+          "event": "get_run",
+          "namespace": "sc114-997a1dcf4c21:unknown_42",
+          "pid": 233,
+          "run_id": "run_9dff6151a4684f9682623c87ad4e8fd3"
+        },
+        {
+          "event": "get_run",
+          "namespace": "sc114-997a1dcf4c21:claim_42",
+          "pid": 233,
+          "run_id": "run_ae3c98cdf1f443008b664b68cea06c62"
+        },
+        {
+          "event": "get_run",
+          "namespace": "sc114-997a1dcf4c21:quota_42",
+          "pid": 233,
+          "run_id": "run_cf9f4e8156bc424fbbadcfab9c7bfdab"
+        },
+        {
+          "event": "get_run",
+          "namespace": "sc114-997a1dcf4c21:switch_42",
+          "pid": 233,
+          "run_id": "run_c1de6128c7f148c1a31c934825285ae0"
+        },
+        {
+          "event": "get_run",
+          "namespace": "sc114-997a1dcf4c21:pending_42",
+          "pid": 233,
+          "run_id": "run_e80ee7e45895487bb2b64e9b53b45f6e"
+        },
+        {
+          "epoch": 1,
+          "event": "claim",
+          "intent": "start_9452b69634b64ff3b5900c68e2020b31",
+          "pid": 233
+        },
+        {
+          "event": "create_run_once",
+          "namespace": "sc114-997a1dcf4c21:active_42",
+          "pid": 233,
+          "run_id": "run_33821edf1de94e168c6318071e479baf"
+        },
+        {
+          "event": "evalsha",
+          "pid": 233
+        },
+        {
+          "created": true,
+          "event": "returned",
+          "pid": 233,
+          "run_id": "run_33821edf1de94e168c6318071e479baf"
+        }
+      ],
+      "exit": 0,
+      "pid": 233
+    },
+    "timeout_stop": {
+      "calls": [
+        {
+          "event": "get_run",
+          "namespace": "sc114-997a1dcf4c21:conflict_42",
+          "pid": 264,
+          "run_id": "run_77ecb614bdb34ecaaf781f288ad75f2e"
+        },
+        {
+          "event": "get_run",
+          "namespace": "sc114-997a1dcf4c21:unknown_42",
+          "pid": 264,
+          "run_id": "run_9dff6151a4684f9682623c87ad4e8fd3"
+        },
+        {
+          "event": "get_run",
+          "namespace": "sc114-997a1dcf4c21:claim_42",
+          "pid": 264,
+          "run_id": "run_ae3c98cdf1f443008b664b68cea06c62"
+        },
+        {
+          "event": "get_run",
+          "namespace": "sc114-997a1dcf4c21:active_42",
+          "pid": 264,
+          "run_id": "run_33821edf1de94e168c6318071e479baf"
+        },
+        {
+          "event": "get_run",
+          "namespace": "sc114-997a1dcf4c21:active_42",
+          "pid": 264,
+          "run_id": "run_33821edf1de94e168c6318071e479baf"
+        },
+        {
+          "event": "stop_run",
+          "namespace": "sc114-997a1dcf4c21:active_42",
+          "pid": 264,
+          "run_id": "run_33821edf1de94e168c6318071e479baf"
+        },
+        {
+          "event": "evalsha",
+          "pid": 264
+        },
+        {
+          "event": "evalsha",
+          "pid": 264
+        },
+        {
+          "event": "stop_returned",
+          "pid": 264,
+          "run_id": "run_33821edf1de94e168c6318071e479baf",
+          "status": "stopping"
+        },
+        {
+          "event": "get_run",
+          "namespace": "sc114-997a1dcf4c21:quota_42",
+          "pid": 264,
+          "run_id": "run_cf9f4e8156bc424fbbadcfab9c7bfdab"
+        },
+        {
+          "event": "get_run",
+          "namespace": "sc114-997a1dcf4c21:switch_42",
+          "pid": 264,
+          "run_id": "run_c1de6128c7f148c1a31c934825285ae0"
+        },
+        {
+          "event": "get_run",
+          "namespace": "sc114-997a1dcf4c21:pending_42",
+          "pid": 264,
+          "run_id": "run_e80ee7e45895487bb2b64e9b53b45f6e"
+        }
+      ],
+      "exit": 0,
+      "pid": 264
+    }
+  },
+  "timeout": {
+    "barrier": {
+      "before": {
+        "duplicates": [],
+        "extra": [],
+        "mismatch": [],
+        "missing": [
+          "P05",
+          "P06",
+          "P07",
+          "P08",
+          "P09",
+          "P10"
+        ],
+        "receipts": [
+          "P01",
+          "P02",
+          "P03",
+          "P04"
+        ],
+        "rows": [
+          [
+            "P01",
+            100
+          ],
+          [
+            "P02",
+            200
+          ],
+          [
+            "P03",
+            300
+          ],
+          [
+            "P04",
+            400
+          ]
+        ]
+      },
+      "blocked_at": 1797136745.920927,
+      "delayed_at": 1797136746.345912,
+      "released_at": 1797136748.2698302
+    },
+    "events": {
+      "intent:START": {
+        "claims": {
+          "[\"job\",\"active\"]": 4,
+          "[\"mysql\",\"10f34137-f6af-11f1-92a2-3aca62ce2ece\",\"catalog\",\"products\"]": 4,
+          "[\"redis\",\"de99e8956e75f8022589fb6aa3e2af2f90cea213\",0,\"outbox\",\"catalog_list:run_33821edf1de94e168c6318071e479baf\"]": 1,
+          "[\"redis\",\"de99e8956e75f8022589fb6aa3e2af2f90cea213\",0,\"queue\",\"catalog_list:run_33821edf1de94e168c6318071e479baf\"]": 1
+        }
+      },
+      "intent:STOP": {
+        "start_phase": "CONFIRMED"
+      }
+    },
+    "initial": {
+      "claims": {
+        "[\"job\",\"active\"]": 4,
+        "[\"mysql\",\"10f34137-f6af-11f1-92a2-3aca62ce2ece\",\"catalog\",\"products\"]": 4,
+        "[\"redis\",\"de99e8956e75f8022589fb6aa3e2af2f90cea213\",0,\"outbox\",\"catalog_list:run_33821edf1de94e168c6318071e479baf\"]": 1,
+        "[\"redis\",\"de99e8956e75f8022589fb6aa3e2af2f90cea213\",0,\"queue\",\"catalog_list:run_33821edf1de94e168c6318071e479baf\"]": 1
+      },
+      "confirmation": null,
+      "control_ref": "ctrl-42",
+      "control_run_id": "run_33821edf1de94e168c6318071e479baf",
+      "crawl_run_id": "cr_9c0dd284af2e4e389bc871c035d35a5c",
+      "deployment": "active_42",
+      "desired": "RUN",
+      "digest": "b6c11a3442cee145470157595599bbc08cc8278e444a226c98039f1612ae52d7",
+      "epoch": 0,
+      "execution_id": "exec_b54f19b712354db899bedd01d3cdcd23",
+      "intent": "start_9452b69634b64ff3b5900c68e2020b31",
+      "namespace": "sc114-997a1dcf4c21:active_42",
+      "parameters": {
+        "threads": 1
+      },
+      "phase": "PENDING",
+      "release": "rel42",
+      "runtime_run_id": "run_33821edf1de94e168c6318071e479baf",
+      "trigger_id": "tr_72798d30bb594e46a99e27dc11c1bdd0"
+    },
+    "replacement": {
+      "json": {
+        "blocked_by": "cr_9c0dd284af2e4e389bc871c035d35a5c",
+        "crawl_run_id": null,
+        "decision": "SKIPPED",
+        "environment": "test",
+        "job_id": "active",
+        "project_id": "catalog",
+        "reason": "job_overlap",
+        "trigger_id": "tr_a333fdbcf2f5449d8061e0e3ac400288"
+      },
+      "status": 200
+    },
+    "stop": [
+      {
+        "json": {
+          "control_status": "queued",
+          "crawl_run_id": "cr_9c0dd284af2e4e389bc871c035d35a5c",
+          "desired_state": "STOP",
+          "exit_status": "PENDING"
+        },
+        "status": 202
+      },
+      {
+        "json": {
+          "control_status": "queued",
+          "crawl_run_id": "cr_9c0dd284af2e4e389bc871c035d35a5c",
+          "desired_state": "STOP",
+          "exit_status": "PENDING"
+        },
+        "status": 202
+      }
+    ],
+    "timeline": [
+      {
+        "actions": {
+          "START": {
+            "epoch": 1,
+            "id": "start_9452b69634b64ff3b5900c68e2020b31",
+            "observation": "queued",
+            "phase": "CONFIRMED",
+            "reason": null
+          },
+          "STOP": {
+            "epoch": 0,
+            "id": "stop_4f937657deae4c4ca4619c981684bde5",
+            "observation": null,
+            "phase": "PENDING",
+            "reason": null
+          }
+        },
+        "at": 1797136745.9258912,
+        "claims": 4,
+        "commands": {
+          "start": "acked",
+          "stop": null
+        },
+        "control": "running",
+        "control_epoch": 1,
+        "desired": "STOP",
+        "epoch": 0,
+        "exit": "PENDING",
+        "pid": 239,
+        "point": "accepted",
+        "stage": "activated",
+        "status": "queued"
+      },
+      {
+        "actions": {
+          "START": {
+            "epoch": 1,
+            "id": "start_9452b69634b64ff3b5900c68e2020b31",
+            "observation": "queued",
+            "phase": "CONFIRMED",
+            "reason": null
+          },
+          "STOP": {
+            "epoch": 1,
+            "id": "stop_4f937657deae4c4ca4619c981684bde5",
+            "observation": "stopping",
+            "phase": "CONFIRMED",
+            "reason": null
+          }
+        },
+        "at": 1797136746.3448899,
+        "claims": 4,
+        "commands": {
+          "start": "acked",
+          "stop": "claimed"
+        },
+        "control": "stopping",
+        "control_epoch": 1,
+        "desired": "STOP",
+        "epoch": 1,
+        "exit": "PENDING",
+        "pid": 239,
+        "point": "blocked_stopping",
+        "stage": "activated",
+        "status": "stopping"
+      },
+      {
+        "actions": {
+          "START": {
+            "epoch": 1,
+            "id": "start_9452b69634b64ff3b5900c68e2020b31",
+            "observation": "queued",
+            "phase": "CONFIRMED",
+            "reason": null
+          },
+          "STOP": {
+            "epoch": 1,
+            "id": "stop_4f937657deae4c4ca4619c981684bde5",
+            "observation": "stopped",
+            "phase": "CONFIRMED",
+            "reason": null
+          }
+        },
+        "at": 1797136748.8385682,
+        "claims": 4,
+        "commands": {
+          "start": "acked",
+          "stop": "acked"
+        },
+        "control": "stopped",
+        "control_epoch": 1,
+        "desired": "STOP",
+        "epoch": 1,
+        "exit": "PENDING",
+        "pid": 239,
+        "point": "after_reap",
+        "stage": "activated",
+        "status": "stopped"
+      }
+    ]
+  },
+  "workers": {
+    "completed": {
+      "backend": [
+        {
+          "at": 1797136739.811827,
+          "event": "ready",
+          "owner_epoch": 1,
+          "pid": 117
+        },
+        {
+          "at": 1797136739.812106,
+          "event": "activate",
+          "pid": 117
+        }
+      ],
+      "db": {
+        "duplicates": [],
+        "extra": [],
+        "mismatch": [],
+        "missing": [],
+        "receipts": [
+          "P01",
+          "P02",
+          "P03",
+          "P04",
+          "P05",
+          "P06",
+          "P07",
+          "P08",
+          "P09",
+          "P10"
+        ],
+        "rows": [
+          [
+            "P01",
+            100
+          ],
+          [
+            "P02",
+            200
+          ],
+          [
+            "P03",
+            300
+          ],
+          [
+            "P04",
+            400
+          ],
+          [
+            "P05",
+            500
+          ],
+          [
+            "P06",
+            600
+          ],
+          [
+            "P07",
+            700
+          ],
+          [
+            "P08",
+            800
+          ],
+          [
+            "P09",
+            900
+          ],
+          [
+            "P10",
+            1000
+          ]
+        ]
+      },
+      "exit": [
+        {
+          "at": 1797136739.9141443,
+          "birth": 1797136738.84,
+          "exit_code": 0,
+          "pid": 117,
+          "reason": "exited",
+          "returncode": 0,
+          "supervisor_pid": 113,
+          "verified": true
+        }
+      ],
+      "exit_code": 0,
+      "factory": 1,
+      "outbox": {
+        "dead": 0,
+        "leased": 0,
+        "pending": 0,
+        "succeeded": 0
+      },
+      "owner": 1,
+      "queue": {
+        "completed_tombstone_evictions": 0,
+        "dead": 0,
+        "delayed": 0,
+        "processing": 0,
+        "ready": 0,
+        "uncertain": 0
+      },
+      "requests": [
+        "P01",
+        "P02",
+        "P03",
+        "P04",
+        "P05",
+        "P06",
+        "P07",
+        "P08",
+        "P09",
+        "P10"
+      ],
+      "result": {
+        "dead": 0,
+        "delivery_status": "complete",
+        "execution_status": "succeeded",
+        "failed_events": 0,
+        "pending_events": 0,
+        "shutdown_incomplete": false,
+        "succeeded": 10,
+        "uncertain": 0
+      },
+      "seed_batches": 1,
+      "status": "succeeded",
+      "stop_events": [],
+      "supervisor": 113
+    },
+    "grace": {
+      "backend": [
+        {
+          "at": 1797136743.572258,
+          "event": "ready",
+          "owner_epoch": 1,
+          "pid": 202
+        },
+        {
+          "at": 1797136743.5725946,
+          "event": "activate",
+          "pid": 202
+        },
+        {
+          "at": 1797136743.9759848,
+          "event": "terminate",
+          "grace": 25.0,
+          "pid": 202
+        },
+        {
+          "at": 1797136744.442117,
+          "event": "returned",
+          "pid": 202,
+          "reason": "sigterm",
+          "verified": true
+        }
+      ],
+      "db": {
+        "duplicates": [],
+        "extra": [],
+        "mismatch": [],
+        "missing": [
+          "P06",
+          "P07",
+          "P08",
+          "P09",
+          "P10"
+        ],
+        "receipts": [
+          "P01",
+          "P02",
+          "P03",
+          "P04",
+          "P05"
+        ],
+        "rows": [
+          [
+            "P01",
+            100
+          ],
+          [
+            "P02",
+            200
+          ],
+          [
+            "P03",
+            300
+          ],
+          [
+            "P04",
+            400
+          ],
+          [
+            "P05",
+            500
+          ]
+        ]
+      },
+      "exit": [
+        {
+          "at": 1797136744.4421582,
+          "birth": 1797136742.6,
+          "exit_code": 0,
+          "pid": 202,
+          "reason": "exited",
+          "returncode": 0,
+          "supervisor_pid": 198,
+          "verified": true
+        }
+      ],
+      "exit_code": 0,
+      "factory": 1,
+      "outbox": {
+        "dead": 0,
+        "leased": 0,
+        "pending": 0,
+        "succeeded": 0
+      },
+      "owner": 1,
+      "queue": {
+        "completed_tombstone_evictions": 0,
+        "dead": 0,
+        "delayed": 1,
+        "processing": 0,
+        "ready": 5,
+        "uncertain": 0
+      },
+      "requests": [
+        "P01",
+        "P02",
+        "P03",
+        "P04",
+        "P05"
+      ],
+      "result": {
+        "dead": 0,
+        "delivery_status": "incomplete",
+        "execution_status": "stopped",
+        "failed_events": 0,
+        "pending_events": 0,
+        "shutdown_incomplete": false,
+        "succeeded": 4,
+        "uncertain": 0
+      },
+      "risks": [
+        "delivery.incomplete",
+        "queue_not_empty",
+        "succeeded_count_conflict"
+      ],
+      "seed_batches": 1,
+      "status": "stopped",
+      "stop_events": [
+        {
+          "at": 1797136743.9840763,
+          "event": "stop",
+          "graceful": true,
+          "pid": 202,
+          "run_id": "run_9dff6151a4684f9682623c87ad4e8fd3"
+        }
+      ],
+      "supervisor": 198
+    },
+    "handshake": {
+      "backend": [
+        {
+          "at": 1797136738.0517266,
+          "event": "ready",
+          "owner_epoch": 1,
+          "pid": 99
+        },
+        {
+          "at": 1797136738.4380474,
+          "event": "terminate",
+          "grace": 25.0,
+          "pid": 99
+        },
+        {
+          "at": 1797136738.4394445,
+          "event": "returned",
+          "pid": 99,
+          "reason": "sigterm",
+          "verified": true
+        }
+      ],
+      "db": {
+        "duplicates": [],
+        "extra": [],
+        "mismatch": [],
+        "missing": [
+          "P01",
+          "P02",
+          "P03",
+          "P04",
+          "P05",
+          "P06",
+          "P07",
+          "P08",
+          "P09",
+          "P10"
+        ],
+        "receipts": [],
+        "rows": []
+      },
+      "exit": [
+        {
+          "at": 1797136738.4394703,
+          "birth": 1797136737.09,
+          "exit_code": -15,
+          "pid": 99,
+          "reason": "exited",
+          "returncode": -15,
+          "supervisor_pid": 95,
+          "verified": true
+        }
+      ],
+      "exit_code": -15,
+      "factory": 0,
+      "outbox": {
+        "dead": 0,
+        "leased": 0,
+        "pending": 0,
+        "succeeded": 0
+      },
+      "owner": 1,
+      "queue": {
+        "completed_tombstone_evictions": 0,
+        "dead": 0,
+        "delayed": 0,
+        "processing": 0,
+        "ready": 0,
+        "uncertain": 0
+      },
+      "requests": [],
+      "result": null,
+      "seed_batches": 0,
+      "status": "stopped",
+      "stop_events": [],
+      "supervisor": 95
+    },
+    "late": {
+      "backend": [],
+      "db": {
+        "duplicates": [],
+        "extra": [],
+        "mismatch": [],
+        "missing": [
+          "P01",
+          "P02",
+          "P03",
+          "P04",
+          "P05",
+          "P06",
+          "P07",
+          "P08",
+          "P09",
+          "P10"
+        ],
+        "receipts": [],
+        "rows": []
+      },
+      "exit": [],
+      "exit_code": null,
+      "factory": 0,
+      "outbox": {
+        "dead": 0,
+        "leased": 0,
+        "pending": 0,
+        "succeeded": 0
+      },
+      "owner": 0,
+      "queue": {
+        "completed_tombstone_evictions": 0,
+        "dead": 0,
+        "delayed": 0,
+        "processing": 0,
+        "ready": 0,
+        "uncertain": 0
+      },
+      "requests": [],
+      "result": null,
+      "seed_batches": 0,
+      "status": "stopped",
+      "stop_events": [],
+      "supervisor": 73
+    },
+    "race": {
+      "backend": [
+        {
+          "at": 1797136741.5221457,
+          "event": "ready",
+          "owner_epoch": 1,
+          "pid": 157
+        },
+        {
+          "at": 1797136741.5224743,
+          "event": "activate",
+          "pid": 157
+        }
+      ],
+      "db": {
+        "duplicates": [],
+        "extra": [],
+        "mismatch": [],
+        "missing": [],
+        "receipts": [
+          "P01",
+          "P02",
+          "P03",
+          "P04",
+          "P05",
+          "P06",
+          "P07",
+          "P08",
+          "P09",
+          "P10"
+        ],
+        "rows": [
+          [
+            "P01",
+            100
+          ],
+          [
+            "P02",
+            200
+          ],
+          [
+            "P03",
+            300
+          ],
+          [
+            "P04",
+            400
+          ],
+          [
+            "P05",
+            500
+          ],
+          [
+            "P06",
+            600
+          ],
+          [
+            "P07",
+            700
+          ],
+          [
+            "P08",
+            800
+          ],
+          [
+            "P09",
+            900
+          ],
+          [
+            "P10",
+            1000
+          ]
+        ]
+      },
+      "exit": [
+        {
+          "at": 1797136742.0257916,
+          "birth": 1797136740.56,
+          "exit_code": 0,
+          "pid": 157,
+          "reason": "exited",
+          "returncode": 0,
+          "supervisor_pid": 153,
+          "verified": true
+        }
+      ],
+      "exit_code": 0,
+      "factory": 1,
+      "outbox": {
+        "dead": 0,
+        "leased": 0,
+        "pending": 0,
+        "succeeded": 0
+      },
+      "owner": 1,
+      "queue": {
+        "completed_tombstone_evictions": 0,
+        "dead": 0,
+        "delayed": 0,
+        "processing": 0,
+        "ready": 0,
+        "uncertain": 0
+      },
+      "requests": [
+        "P01",
+        "P02",
+        "P03",
+        "P04",
+        "P05",
+        "P06",
+        "P07",
+        "P08",
+        "P09",
+        "P10"
+      ],
+      "result": {
+        "dead": 0,
+        "delivery_status": "complete",
+        "execution_status": "succeeded",
+        "failed_events": 0,
+        "pending_events": 0,
+        "shutdown_incomplete": false,
+        "succeeded": 10,
+        "uncertain": 0
+      },
+      "seed_batches": 1,
+      "status": "succeeded",
+      "stop_events": [],
+      "supervisor": 153
+    },
+    "retry": {
+      "backend": [],
+      "db": {
+        "duplicates": [],
+        "extra": [],
+        "mismatch": [],
+        "missing": [
+          "P01",
+          "P02",
+          "P03",
+          "P04",
+          "P05",
+          "P06",
+          "P07",
+          "P08",
+          "P09",
+          "P10"
+        ],
+        "receipts": [],
+        "rows": []
+      },
+      "exit": [],
+      "exit_code": null,
+      "factory": 0,
+      "outbox": {
+        "dead": 0,
+        "leased": 0,
+        "pending": 0,
+        "succeeded": 0
+      },
+      "owner": 0,
+      "queue": {
+        "completed_tombstone_evictions": 0,
+        "dead": 0,
+        "delayed": 0,
+        "processing": 0,
+        "ready": 0,
+        "uncertain": 0
+      },
+      "requests": [],
+      "result": null,
+      "seed_batches": 0,
+      "status": "stopped",
+      "stop_events": [],
+      "supervisor": 87
+    },
+    "timeout": {
+      "backend": [
+        {
+          "at": 1797136745.8670304,
+          "event": "ready",
+          "owner_epoch": 1,
+          "pid": 239
+        },
+        {
+          "at": 1797136745.867361,
+          "event": "activate",
+          "pid": 239
+        },
+        {
+          "at": 1797136746.2515738,
+          "event": "terminate",
+          "grace": 2.0,
+          "pid": 239
+        },
+        {
+          "at": 1797136748.2552052,
+          "event": "returned",
+          "pid": 239,
+          "reason": "sigkill",
+          "verified": true
+        }
+      ],
+      "db": {
+        "duplicates": [],
+        "extra": [],
+        "mismatch": [],
+        "missing": [
+          "P05",
+          "P06",
+          "P07",
+          "P08",
+          "P09",
+          "P10"
+        ],
+        "receipts": [
+          "P01",
+          "P02",
+          "P03",
+          "P04"
+        ],
+        "rows": [
+          [
+            "P01",
+            100
+          ],
+          [
+            "P02",
+            200
+          ],
+          [
+            "P03",
+            300
+          ],
+          [
+            "P04",
+            400
+          ]
+        ]
+      },
+      "exit": [
+        {
+          "at": 1797136748.2552388,
+          "birth": 1797136744.89,
+          "exit_code": -9,
+          "pid": 239,
+          "reason": "exited",
+          "returncode": -9,
+          "supervisor_pid": 235,
+          "verified": true
+        }
+      ],
+      "exit_code": -9,
+      "factory": 1,
+      "outbox": {
+        "dead": 0,
+        "leased": 0,
+        "pending": 0,
+        "succeeded": 0
+      },
+      "owner": 1,
+      "queue": {
+        "completed_tombstone_evictions": 0,
+        "dead": 0,
+        "delayed": 1,
+        "processing": 0,
+        "ready": 5,
+        "uncertain": 0
+      },
+      "requests": [
+        "P01",
+        "P02",
+        "P03",
+        "P04",
+        "P05"
+      ],
+      "result": null,
+      "risks": [
+        "forced_exit",
+        "missing_run_result",
+        "queue_not_empty"
+      ],
+      "seed_batches": 1,
+      "status": "stopped",
+      "stop_events": [
+        {
+          "at": 1797136746.2535355,
+          "event": "stop",
+          "graceful": true,
+          "pid": 239,
+          "run_id": "run_33821edf1de94e168c6318071e479baf"
+        }
+      ],
+      "supervisor": 235
+    }
+  }
+}

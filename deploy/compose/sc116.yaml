@@ -1,0 +1,17 @@
+# 叠加根 compose.yaml；采集仍只访问 mysql.catalog，Console 独立迁移 platform.console。
+services:
+  probe:
+    volumes:
+      - ./.sc116/evidence/${COMPOSE_PROJECT_NAME}:/evidence
+  platform:
+    extends:
+      file: deploy/compose/sc111.yaml
+      service: mysql
+  backend:
+    extends:
+      file: deploy/compose/sc111.yaml
+      service: backend
+    environment:
+      CONSOLE_MYSQL_HOST: platform
+      CATALOG_MYSQL_HOST: mysql
+      CATALOG_MYSQL_PASSWORD: ${C1_PASSWORD}

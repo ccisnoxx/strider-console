@@ -1,0 +1,519 @@
+{
+  "audit": [],
+  "batch": "sc210-d2cfb14211df",
+  "browser": {
+    "activations": [
+      {
+        "deployment_id": "local",
+        "revision": 1,
+        "updated_jobs": 0
+      }
+    ],
+    "denials": [],
+    "details": {
+      "partial": {
+        "acceptance_status": "FAILED",
+        "actions": {
+          "stop": {
+            "disabled_reason": "already_finished",
+            "enabled": false
+          }
+        },
+        "activation_stage": "activated",
+        "binding_revision": "binding-1",
+        "business": {
+          "catalog_revision": 1,
+          "committed_count": 9,
+          "diff": {
+            "duplicates": [],
+            "extra": [],
+            "mismatch": [],
+            "missing": [
+              "P07"
+            ]
+          },
+          "receipt_diff": {
+            "extra": [],
+            "missing": []
+          }
+        },
+        "config_revision": "config-1",
+        "conflicts": [],
+        "control_run_id": "run_7935396c208445efb4e6a93f4826a66d",
+        "control_status": "failed",
+        "crawl_run_id": "cr_864627217ec546e8a06ebd7864a55e50",
+        "created_at": "2026-12-13T10:30:44.486328+00:00",
+        "delivery_status": "partial_failure",
+        "delivery_summaries": [
+          {
+            "affected_rows": 9,
+            "breakdown_ambiguous": false,
+            "commit_ids": [
+              "010b71d7434b451a93acf2c126ff86a7",
+              "61b71105b8d3445a8de7275ac465dcf1",
+              "703ea8e19db645beb09943dbef8276f4",
+              "7cfd341ea3b04faf8d9e411acfa60e05",
+              "99e35f2698cd49f7af370cbe87b6b9c8",
+              "c4a0010507174d529b5e0c7eecd08e5d",
+              "df082cbdb1f449a1af090a4b0f2712fa",
+              "e48f8f7ddd364f64b329bcce0a00fd23",
+              "fcc82d26652242ad8e637aec164cecd2"
+            ],
+            "committed_count": 9,
+            "coverage": {
+              "complete": false,
+              "covered": 9,
+              "gaps": [
+                "request_mismatch"
+              ],
+              "ratio": 1,
+              "receipts": 9
+            },
+            "duplicate_count": 0,
+            "evidence_source": "sink_commit",
+            "failed_count": 0,
+            "ignored_count": 0,
+            "inserted_count": 9,
+            "min_inserted": null,
+            "receipt_reserved_count": 9,
+            "revision": 1,
+            "scope": "run",
+            "sink_id": "default:catalog.mirror",
+            "target_table": "product_mirror",
+            "updated_count": 0,
+            "warning_count": 27
+          },
+          {
+            "affected_rows": 9,
+            "breakdown_ambiguous": false,
+            "commit_ids": [
+              "06eb96c3dc704da288f969c75bb16a99",
+              "0a29e83c7ad24948b7c14f1b021956bb",
+              "0cda3784afd8407e8edc348721f51f45",
+              "1f735b95684444b6b5df3401a199632f",
+              "29d57ab3cb2c4b4fb2354fe1253d70fb",
+              "4b657c25128a4572b6533e9cc9a5a5fa",
+              "64c9235e463d43c9ae65bb3cdcb6019e",
+              "7fed15be41b04d589eb4df590705c451",
+              "c83c029a2405410796000cbad3783f4d"
+            ],
+            "committed_count": 9,
+            "coverage": {
+              "complete": false,
+              "covered": 9,
+              "gaps": [
+                "request_mismatch"
+              ],
+              "ratio": 1,
+              "receipts": 9
+            },
+            "duplicate_count": 0,
+            "evidence_source": "sink_commit",
+            "failed_count": 0,
+            "ignored_count": 0,
+            "inserted_count": 9,
+            "min_inserted": {
+              "minimum": 10,
+              "verdict": "UNKNOWN"
+            },
+            "receipt_reserved_count": 9,
+            "revision": 1,
+            "scope": "run",
+            "sink_id": "default:catalog.products",
+            "target_table": "products",
+            "updated_count": 0,
+            "warning_count": 0
+          }
+        ],
+        "deployment_id": "local",
+        "desired_state": "RUN",
+        "dispatch_phase": "CONFIRMED",
+        "entry": "catalog_list",
+        "environment": "test",
+        "events": [
+          {
+            "action": "intent:START",
+            "observed_at": "2026-12-13T10:30:44.487527+00:00",
+            "occurred_at": "2026-12-13T10:30:44.487527+00:00",
+            "owner_epoch": null,
+            "source": "console"
+          },
+          {
+            "activation_stage": "unclaimed",
+            "launch_pending": false,
+            "observed_at": "2026-12-13T10:30:44.660676+00:00",
+            "occurred_at": "2026-12-13T10:30:44.660676+00:00",
+            "owner_epoch": 0,
+            "source": "control",
+            "status": "queued",
+            "termination_unverified": false
+          },
+          {
+            "acceptance_status": "PENDING",
+            "observed_at": "2026-12-13T10:30:44.662013+00:00",
+            "occurred_at": "2026-12-13T10:30:44.662013+00:00",
+            "owner_epoch": 0,
+            "source": "assessment"
+          },
+          {
+            "activation_stage": "activated",
+            "launch_pending": false,
+            "observed_at": "2026-12-13T10:30:54.729519+00:00",
+            "occurred_at": "2026-12-13T10:30:46.102000+00:00",
+            "owner_epoch": 1,
+            "source": "control",
+            "status": "failed",
+            "termination_unverified": false
+          },
+          {
+            "exit_code": 1,
+            "observed_at": "2026-12-13T10:30:54.729699+00:00",
+            "occurred_at": "2026-12-13T10:30:46.073900+00:00",
+            "owner_epoch": 1,
+            "run_result": {
+              "dead": 1,
+              "delivery_status": "partial_failure",
+              "execution_status": "succeeded",
+              "failed_events": 0,
+              "missing_evidence": [],
+              "pending_events": 0,
+              "shutdown_incomplete": false,
+              "succeeded": 9,
+              "uncertain": 0
+            },
+            "source": "receipt",
+            "status": "failed"
+          },
+          {
+            "backend": "local_process.poll",
+            "exit_code": 1,
+            "observed_at": "2026-12-13T10:30:54.729935+00:00",
+            "occurred_at": "2026-12-13T10:30:46.101200+00:00",
+            "owner_epoch": 1,
+            "source": "exit"
+          },
+          {
+            "acceptance_status": "FAILED",
+            "delivery_revisions": {
+              "default:catalog.mirror": 1,
+              "default:catalog.products": 1
+            },
+            "observed_at": "2026-12-13T10:30:54.733091+00:00",
+            "occurred_at": "2026-12-13T10:30:54.733091+00:00",
+            "owner_epoch": 1,
+            "source": "assessment"
+          },
+          {
+            "observed_at": "2026-12-13T10:30:54.733928+00:00",
+            "occurred_at": "2026-12-13T10:30:54.733928+00:00",
+            "owner_epoch": 1,
+            "reason": "verified_exit",
+            "released": [
+              {
+                "generation": 1,
+                "kind": "compute"
+              }
+            ],
+            "source": "release"
+          }
+        ],
+        "evidence_status": "CONFIRMED",
+        "execution_id": "exec_8dad76ca4dd14921aceeea3c395cef9a",
+        "exit_code": 1,
+        "exit_status": "VERIFIED",
+        "freshness": "terminal",
+        "held": [
+          {
+            "generation": 1,
+            "kind": "sink",
+            "reason": "dead"
+          },
+          {
+            "generation": 1,
+            "kind": "sink",
+            "reason": "dead"
+          },
+          {
+            "generation": 1,
+            "kind": "outbox",
+            "reason": "dead"
+          },
+          {
+            "generation": 1,
+            "kind": "queue",
+            "reason": "dead"
+          }
+        ],
+        "instance": {
+          "attempt": 1,
+          "role": "worker",
+          "slot": 0
+        },
+        "inventory": {
+          "outbox": {
+            "dead": 0,
+            "leased": 0,
+            "pending": 0,
+            "succeeded": 0
+          },
+          "queue": {
+            "completed_tombstone_evictions": 0,
+            "dead": 1,
+            "delayed": 0,
+            "processing": 0,
+            "ready": 0,
+            "staged": 0,
+            "uncertain": 0
+          },
+          "task_dispatch": "NOT_APPLICABLE"
+        },
+        "job_id": "job_262bd47408b94a7caeb1db408a6dfd86",
+        "job_revision": 1,
+        "manual_review": false,
+        "observation_failed_at": null,
+        "observed_at": "2026-12-13T10:30:54.730168+00:00",
+        "owner_epoch": 1,
+        "parameters": {
+          "threads": 1
+        },
+        "project_id": "catalog",
+        "queue_backend": "redis",
+        "recovery_mode": "none",
+        "release": {
+          "framework_version": "1.0.0a2+st201.1",
+          "git_ref": "f71d6bba5e77f85a36db7922f9ac361482b851d7",
+          "git_sha": "f71d6bba5e77f85a36db7922f9ac361482b851d7",
+          "id": "sc210-d2cfb14211df-local",
+          "image_digest": "sha256:bdbc381775a2bbb772a7e5266e8c6aee8fb235100be79f6bc16f30cf1d0f05e2"
+        },
+        "risks": [
+          "control.failed",
+          "dead",
+          "delivery.partial_failure",
+          "nonzero_exit",
+          "products.missing",
+          "queue.dead",
+          "sink.default:catalog.mirror.coverage",
+          "sink.default:catalog.products.coverage",
+          "sink.default:catalog.products.inserted_unknown"
+        ],
+        "run_result": {
+          "dead": 1,
+          "delivery_status": "partial_failure",
+          "execution_status": "succeeded",
+          "failed_events": 0,
+          "missing_evidence": [],
+          "pending_events": 0,
+          "shutdown_incomplete": false,
+          "succeeded": 9,
+          "uncertain": 0
+        },
+        "runtime_run_id": "run_7935396c208445efb4e6a93f4826a66d",
+        "schedule": null,
+        "settled": false,
+        "spider_kind": "Spider",
+        "stale": false,
+        "stale_reason": null,
+        "trigger": {
+          "decision": "ACCEPTED",
+          "reason": null,
+          "scheduled_at": null,
+          "source": "manual"
+        },
+        "trigger_id": "tr_ba8e2af844a7443d818d1c0a01b9e663"
+      }
+    },
+    "errors": [],
+    "scenario": "partial",
+    "screenshots": [
+      {
+        "height": 1024,
+        "name": "login",
+        "width": 1536
+      },
+      {
+        "height": 1024,
+        "name": "partial",
+        "width": 1536
+      },
+      {
+        "height": 1024,
+        "name": "partial-issues",
+        "width": 1536
+      }
+    ],
+    "title": "\u9879\u76ee | Strider Console",
+    "url": "http://127.0.0.1:32773/",
+    "version": "158.0.8127.108"
+  },
+  "containers": [
+    "dispatcher sha256:bdbc381775a2bbb772a7e5266e8c6aee8fb235100be79f6bc16f30cf1d0f05e2 292e89af808eba86782a1ea13760d4d079c70eb9f4a09777d2014d0c29b4610a",
+    "next sha256:145dac1da226b31250c06576c7e5d8ee09c27d44e859c9f0ca749dfc26540a57 59ac61c30e36b93576f71c78d236e63ff6d1b45a0da852faa8b9379120861b52",
+    "supervisor sha256:bdbc381775a2bbb772a7e5266e8c6aee8fb235100be79f6bc16f30cf1d0f05e2 2cad7ca964558b616f3a9637ad2455f1df9b63ba45c9505f681f54ffbce9fa47",
+    "web sha256:34b2ad8f0857893e4499196e2e798f0e2c22860a4d4c41e4ac785bf9581f5717 b0dd2005c1531a32e949cdd6862488fa9e80284654bf537df835df6ab13ef29f"
+  ],
+  "environment": {
+    "arch": "aarch64",
+    "console_base": "7ed4208c900cee78c5f0406787362dc2526ca7f6",
+    "mysql": "8.4.6",
+    "os": "Linux",
+    "python": "3.12.11",
+    "redis": {
+      "control": {
+        "instance": "23fe5055662a1aa53a2ffc4960d20ffce7d68c38",
+        "version": "7.4.5"
+      },
+      "queue": {
+        "instance": "02cc4d0d610a35578ddeb8d1d5d4f9fb76476885",
+        "version": "7.4.5"
+      }
+    },
+    "sample": "catalog-c1-v2",
+    "strider": "1.0.0a2+st201.1",
+    "strider_commit": "f71d6bba5e77f85a36db7922f9ac361482b851d7"
+  },
+  "status": "PASS",
+  "stop_executions": [],
+  "task": "SC-210",
+  "worker_proof": {
+    "partial": {
+      "attempts_p07": [
+        503,
+        503,
+        503
+      ],
+      "business": {
+        "commits": {
+          "default:catalog.mirror": [
+            "010b71d7434b451a93acf2c126ff86a7",
+            "61b71105b8d3445a8de7275ac465dcf1",
+            "703ea8e19db645beb09943dbef8276f4",
+            "7cfd341ea3b04faf8d9e411acfa60e05",
+            "99e35f2698cd49f7af370cbe87b6b9c8",
+            "c4a0010507174d529b5e0c7eecd08e5d",
+            "df082cbdb1f449a1af090a4b0f2712fa",
+            "e48f8f7ddd364f64b329bcce0a00fd23",
+            "fcc82d26652242ad8e637aec164cecd2"
+          ],
+          "default:catalog.products": [
+            "06eb96c3dc704da288f969c75bb16a99",
+            "0a29e83c7ad24948b7c14f1b021956bb",
+            "0cda3784afd8407e8edc348721f51f45",
+            "1f735b95684444b6b5df3401a199632f",
+            "29d57ab3cb2c4b4fb2354fe1253d70fb",
+            "4b657c25128a4572b6533e9cc9a5a5fa",
+            "64c9235e463d43c9ae65bb3cdcb6019e",
+            "7fed15be41b04d589eb4df590705c451",
+            "c83c029a2405410796000cbad3783f4d"
+          ]
+        },
+        "receipts": {
+          "default:catalog.mirror": [
+            "P01",
+            "P02",
+            "P03",
+            "P04",
+            "P05",
+            "P06",
+            "P08",
+            "P09",
+            "P10"
+          ],
+          "default:catalog.products": [
+            "P01",
+            "P02",
+            "P03",
+            "P04",
+            "P05",
+            "P06",
+            "P08",
+            "P09",
+            "P10"
+          ]
+        },
+        "tables": {
+          "product_mirror": [
+            [
+              "P01",
+              100
+            ],
+            [
+              "P02",
+              200
+            ],
+            [
+              "P03",
+              300
+            ],
+            [
+              "P04",
+              400
+            ],
+            [
+              "P05",
+              500
+            ],
+            [
+              "P06",
+              600
+            ],
+            [
+              "P08",
+              800
+            ],
+            [
+              "P09",
+              900
+            ],
+            [
+              "P10",
+              1000
+            ]
+          ],
+          "products": [
+            [
+              "P01",
+              100
+            ],
+            [
+              "P02",
+              200
+            ],
+            [
+              "P03",
+              300
+            ],
+            [
+              "P04",
+              400
+            ],
+            [
+              "P05",
+              500
+            ],
+            [
+              "P06",
+              600
+            ],
+            [
+              "P08",
+              800
+            ],
+            [
+              "P09",
+              900
+            ],
+            [
+              "P10",
+              1000
+            ]
+          ]
+        }
+      },
+      "epoch": 1,
+      "exit_code": 1,
+      "parent": 7,
+      "pid": 30
+    }
+  }
+}

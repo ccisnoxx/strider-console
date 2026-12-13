@@ -1,0 +1,873 @@
+{
+  "after_switch": {
+    "default": ["new", 2, "new", 2],
+    "old_snapshot_unchanged": true,
+    "same_key_original": true,
+    "stale_revision": 409,
+    "switched_while": "P05"
+  },
+  "audit": {
+    "columns": ["id", "action", "target", "decision", "reason", "result"],
+    "events": [
+      [14, "release.create", "sc202-f8c2a38a3cfa-old", "ALLOW", "role_permits", "registered"],
+      [15, "release.create", "sc202-f8c2a38a3cfa-old", "ALLOW", "role_permits", "existing"],
+      [16, "deployment.create", "old", "ALLOW", "role_permits", "registered"],
+      [17, "deployment.create", "old", "ALLOW", "role_permits", "existing"],
+      [18, "deployment.activate", "old", "ALLOW", "role_permits", "activated"],
+      [19, "release.create", "catalog", "DENY", "role_forbidden", "rejected"],
+      [20, "deployment.create", "sc202-f8c2a38a3cfa-old", "DENY", "role_forbidden", "rejected"],
+      [21, "deployment.activate", "old", "DENY", "role_forbidden", "rejected"],
+      [22, "release.create", "catalog", "DENY", "outside_scope", "rejected"],
+      [23, "deployment.create", "sc202-f8c2a38a3cfa-old", "DENY", "outside_scope", "rejected"],
+      [24, "deployment.activate", "old", "DENY", "outside_scope", "rejected"],
+      [25, "release.create", "catalog", "ALLOW", "invalid_request", "rejected"],
+      [26, "release.create", "catalog", "ALLOW", "build_unverified", "rejected"],
+      [27, "release.create", "catalog", "ALLOW", "registry_mismatch", "rejected"],
+      [29, "release.create", "sc202-f8c2a38a3cfa-new", "ALLOW", "role_permits", "registered"],
+      [30, "deployment.create", "sc202-f8c2a38a3cfa-new", "ALLOW", "binding_mismatch", "rejected"],
+      [31, "deployment.create", "sc202-f8c2a38a3cfa-new", "ALLOW", "image_mismatch", "rejected"],
+      [32, "deployment.create", "sc202-f8c2a38a3cfa-old", "ALLOW", "target_mismatch", "rejected"],
+      [33, "deployment.create", "new", "ALLOW", "role_permits", "registered"],
+      [34, "deployment.read", "new", "ALLOW", "role_permits", "read"],
+      [35, "deployment.read", "new", "DENY", "outside_scope", "rejected"],
+      [37, "deployment.activate", "new", "ALLOW", "deployment_not_ready", "rejected"],
+      [38, "deployment.read", "new", "ALLOW", "role_permits", "read"],
+      [40, "deployment.activate", "new", "ALLOW", "role_permits", "activated"],
+      [41, "deployment.activate", "old", "ALLOW", "default_changed", "rejected"],
+      [42, "deployment.read", "new", "ALLOW", "role_permits", "read"]
+    ]
+  },
+  "batch": "sc202-f8c2a38a3cfa",
+  "checks": {
+    "new": {
+      "capacity": 1,
+      "checks": {
+        "bindings": {
+          "catalog_mysql": {
+            "db": "catalog",
+            "instance": "d23a60fe-f6c1-11f1-9485-2616f4e84935"
+          },
+          "catalog_redis": {
+            "db": 0,
+            "instance": "9dff6c9f344ab6409307452baaadf0c3d9e743ec"
+          }
+        },
+        "delivery": ["transactional"],
+        "image_id": "sha256:157b5a42c4f3367afcc153b8e702587d20b8d646a172ec6942b433ce50c399ac",
+        "outbox": "catalog_list:{runtime_run_id}",
+        "pipeline": "catalog.products",
+        "preflight_pid": 9,
+        "python": "3.12.11",
+        "queue": "catalog_list:{runtime_run_id}",
+        "registry_digest": "e7079fedafeab6cc51eb5183389b3e908179a2e7ab1b7b77b9646cd8e01b8082",
+        "seeded": 0,
+        "strict": true,
+        "strider": "1.0.0a2+st103.1"
+      },
+      "error": null,
+      "identity": "eec6ed727f37d24f050436995b7c1036bd26c9b527a0fab56a1212cf82f6a332",
+      "observed_at": 1797144781
+    },
+    "old": {
+      "capacity": 1,
+      "checks": {
+        "bindings": {
+          "catalog_mysql": {
+            "db": "catalog",
+            "instance": "d23a60fe-f6c1-11f1-9485-2616f4e84935"
+          },
+          "catalog_redis": {
+            "db": 0,
+            "instance": "9dff6c9f344ab6409307452baaadf0c3d9e743ec"
+          }
+        },
+        "delivery": ["transactional"],
+        "image_id": "sha256:f1af6a57f58b206188b16552f97862e576b9b8d516005c26dffcff0fae18c20e",
+        "outbox": "catalog_list:{runtime_run_id}",
+        "pipeline": "catalog.products",
+        "preflight_pid": 9,
+        "python": "3.12.11",
+        "queue": "catalog_list:{runtime_run_id}",
+        "registry_digest": "e7079fedafeab6cc51eb5183389b3e908179a2e7ab1b7b77b9646cd8e01b8082",
+        "seeded": 0,
+        "strict": true,
+        "strider": "1.0.0a2+st103.1"
+      },
+      "error": null,
+      "identity": "374fd6c6fa278ff2da714ee09c0ccd9a1cfcb47678ffe6ef9595c57c92006992",
+      "observed_at": 1797144781
+    },
+    "wrongdb": {
+      "capacity": 0,
+      "checks": {},
+      "error": "binding_mismatch",
+      "identity": "4882be853ed2988f5d7cacd32b3029a979d708796d690020ebdddbd24e35cd35",
+      "observed_at": 1797144781
+    },
+    "wrongimage": {
+      "capacity": 0,
+      "checks": {},
+      "error": "image_mismatch",
+      "identity": "e8688db1afc443738b4c9bc38a6de81376200ce54e56ce4492a6f19a5f73b5df",
+      "observed_at": 1797144781
+    }
+  },
+  "ci": {
+    "sc202-f8c2a38a3cfa-bad": {
+      "framework_version": "1.0.0a2+st103.1",
+      "git_ref": "refs/heads/codex/st-103",
+      "git_sha": "dc4055164aab6f190a328f3141da62f99e497bcf",
+      "image_digest": "sha256:205c3d8e625ee51231cb621d21e9b50d3019b5c860163067ff034fa19841150b",
+      "image_id": "sha256:205c3d8e625ee51231cb621d21e9b50d3019b5c860163067ff034fa19841150b",
+      "lock_digest": "sha256:e71450c7b74be2c536ef117f93232b3af0ad4b09c339b9da4608baff0bbe8e0c",
+      "passed": false,
+      "python_version": "3.12.11",
+      "registry": {
+        "catalog_list": "catalog.workers:missing"
+      },
+      "repository": "strider-local",
+      "source_digest": "sha256:a15ce7ef4098b9b6ae109ec0a4114a290c12f5ac22fc44671f28fd2c0c7b12e8"
+    },
+    "sc202-f8c2a38a3cfa-mismatch": {
+      "framework_version": "1.0.0a2+st103.1",
+      "git_ref": "refs/heads/codex/st-103",
+      "git_sha": "dc4055164aab6f190a328f3141da62f99e497bcf",
+      "image_digest": "sha256:157b5a42c4f3367afcc153b8e702587d20b8d646a172ec6942b433ce50c399ac",
+      "image_id": "sha256:157b5a42c4f3367afcc153b8e702587d20b8d646a172ec6942b433ce50c399ac",
+      "lock_digest": "sha256:e71450c7b74be2c536ef117f93232b3af0ad4b09c339b9da4608baff0bbe8e0c",
+      "passed": true,
+      "python_version": "3.12.11",
+      "registry": {
+        "catalog_list": "catalog.workers:missing"
+      },
+      "repository": "strider-local",
+      "source_digest": "sha256:a15ce7ef4098b9b6ae109ec0a4114a290c12f5ac22fc44671f28fd2c0c7b12e8"
+    },
+    "sc202-f8c2a38a3cfa-new": {
+      "framework_version": "1.0.0a2+st103.1",
+      "git_ref": "refs/heads/codex/st-103",
+      "git_sha": "dc4055164aab6f190a328f3141da62f99e497bcf",
+      "image_digest": "sha256:157b5a42c4f3367afcc153b8e702587d20b8d646a172ec6942b433ce50c399ac",
+      "image_id": "sha256:157b5a42c4f3367afcc153b8e702587d20b8d646a172ec6942b433ce50c399ac",
+      "lock_digest": "sha256:e71450c7b74be2c536ef117f93232b3af0ad4b09c339b9da4608baff0bbe8e0c",
+      "passed": true,
+      "python_version": "3.12.11",
+      "registry": {
+        "catalog_list": "catalog.workers:build_list"
+      },
+      "repository": "strider-local",
+      "source_digest": "sha256:a15ce7ef4098b9b6ae109ec0a4114a290c12f5ac22fc44671f28fd2c0c7b12e8"
+    },
+    "sc202-f8c2a38a3cfa-old": {
+      "framework_version": "1.0.0a2+st103.1",
+      "git_ref": "refs/heads/codex/st-103",
+      "git_sha": "dc4055164aab6f190a328f3141da62f99e497bcf",
+      "image_digest": "sha256:f1af6a57f58b206188b16552f97862e576b9b8d516005c26dffcff0fae18c20e",
+      "image_id": "sha256:f1af6a57f58b206188b16552f97862e576b9b8d516005c26dffcff0fae18c20e",
+      "lock_digest": "sha256:e71450c7b74be2c536ef117f93232b3af0ad4b09c339b9da4608baff0bbe8e0c",
+      "passed": true,
+      "python_version": "3.12.11",
+      "registry": {
+        "catalog_list": "catalog.workers:build_list"
+      },
+      "repository": "strider-local",
+      "source_digest": "sha256:a15ce7ef4098b9b6ae109ec0a4114a290c12f5ac22fc44671f28fd2c0c7b12e8"
+    }
+  },
+  "current": {
+    "capacity": 1,
+    "checks": {
+      "delivery": ["transactional"],
+      "pipeline": "catalog.products",
+      "python": "3.12.11",
+      "strict": true,
+      "strider": "1.0.0a2+st103.1"
+    },
+    "default_deployment_id": "new",
+    "default_revision": 2,
+    "deployment_id": "new",
+    "environment": "test",
+    "git_ref": "refs/heads/codex/st-103",
+    "git_sha": "dc4055164aab6f190a328f3141da62f99e497bcf",
+    "image_digest": "sha256:157b5a42c4f3367afcc153b8e702587d20b8d646a172ec6942b433ce50c399ac",
+    "observed_at": 1797144798,
+    "ready": true,
+    "reason": null,
+    "release_id": "sc202-f8c2a38a3cfa-new"
+  },
+  "date": "2026-12-13",
+  "default_columns": ["deployment_id", "default_revision", "job_deployment_id", "job_revision"],
+  "deployments": {
+    "new": {
+      "binding": "binding-new",
+      "config": "config-new",
+      "control": "control43",
+      "namespace": "catalog:test:sc202-f8c2a38a3cfa-new:isolated:new",
+      "readiness": {
+        "capacity": 1,
+        "delivery": ["transactional"],
+        "identity": "eec6ed727f37d24f050436995b7c1036bd26c9b527a0fab56a1212cf82f6a332",
+        "image_id": "sha256:157b5a42c4f3367afcc153b8e702587d20b8d646a172ec6942b433ce50c399ac",
+        "observed_at": 1797144782,
+        "pipeline": "catalog.products",
+        "python": "3.12.11",
+        "ready": true,
+        "registry_digest": "e7079fedafeab6cc51eb5183389b3e908179a2e7ab1b7b77b9646cd8e01b8082",
+        "resources": {
+          "catalog_mysql": {
+            "db": "catalog",
+            "kind": "mysql",
+            "table": "products"
+          },
+          "catalog_redis": {
+            "db": 0,
+            "kind": "redis",
+            "outbox": "catalog_list:{runtime_run_id}",
+            "queue": "catalog_list:{runtime_run_id}"
+          }
+        },
+        "strict": true,
+        "strider": "1.0.0a2+st103.1"
+      }
+    },
+    "old": {
+      "binding": "binding-old",
+      "config": "config-old",
+      "control": "control",
+      "namespace": "catalog:test:sc202-f8c2a38a3cfa-old:isolated:old",
+      "readiness": {
+        "capacity": 1,
+        "delivery": ["transactional"],
+        "identity": "374fd6c6fa278ff2da714ee09c0ccd9a1cfcb47678ffe6ef9595c57c92006992",
+        "image_id": "sha256:f1af6a57f58b206188b16552f97862e576b9b8d516005c26dffcff0fae18c20e",
+        "observed_at": 1797144782,
+        "pipeline": "catalog.products",
+        "python": "3.12.11",
+        "ready": true,
+        "registry_digest": "e7079fedafeab6cc51eb5183389b3e908179a2e7ab1b7b77b9646cd8e01b8082",
+        "resources": {
+          "catalog_mysql": {
+            "db": "catalog",
+            "kind": "mysql",
+            "table": "products"
+          },
+          "catalog_redis": {
+            "db": 0,
+            "kind": "redis",
+            "outbox": "catalog_list:{runtime_run_id}",
+            "queue": "catalog_list:{runtime_run_id}"
+          }
+        },
+        "strict": true,
+        "strider": "1.0.0a2+st103.1"
+      }
+    }
+  },
+  "environment": {
+    "arch": "aarch64",
+    "console_base": "7ed4208c900cee78c5f0406787362dc2526ca7f6",
+    "console_uncommitted": true,
+    "mysql": "8.4.6",
+    "python": "3.12.11",
+    "redis": {
+      "control": {
+        "instance": "9895bbb3a3fcc2824acebcb140bfa762146e9dac",
+        "version": "7.4.5"
+      },
+      "control43": {
+        "instance": "e594f51962acdab3e46a1f50a0ff2d551a761a33",
+        "version": "7.4.5"
+      },
+      "queue": {
+        "instance": "9dff6c9f344ab6409307452baaadf0c3d9e743ec",
+        "version": "7.4.5"
+      }
+    },
+    "sample": "catalog-c1-v2",
+    "strider": "1.0.0a2+st103.1",
+    "strider_commit": "dc4055164aab6f190a328f3141da62f99e497bcf",
+    "wheel": "strider-1.0.0a2+st103.1-py3-none-any.whl"
+  },
+  "expiry": {
+    "activation": 409,
+    "after": ["old", 1, "old", 1],
+    "dispatch": {
+      "reason": "route_not_ready"
+    },
+    "not_created": true,
+    "trigger": {
+      "crawl_run_id": null,
+      "decision": "BLOCKED",
+      "environment": "test",
+      "job_id": "main",
+      "project_id": "catalog",
+      "reason": "deployment_not_ready",
+      "trigger_id": "tr_e5e7540dd1ad4fbbb3effd6207b83b98"
+    },
+    "ttl": 15
+  },
+  "http": {
+    "columns": ["actor", "method", "resource", "transport", "status", "denial_audit_id"],
+    "requests": [
+      [null, "POST", "auth/login", "HTTP", 200, null],
+      [null, "POST", "auth/login", "HTTP", 200, null],
+      [null, "POST", "auth/login", "HTTP", 200, null],
+      [null, "POST", "auth/login", "HTTP", 200, null],
+      ["ops", "POST", "projects/catalog/releases", "HTTP", 201, null],
+      ["ops", "POST", "projects/catalog/releases", "HTTP", 200, null],
+      ["ops", "POST", "deployments", "HTTP", 201, null],
+      ["ops", "POST", "deployments", "HTTP", 200, null],
+      ["ops", "POST", "deployments/old/activate", "HTTP", 200, null],
+      ["reader", "POST", "projects/catalog/releases", "HTTP", 403, 19],
+      ["reader", "POST", "deployments", "HTTP", 403, 20],
+      ["reader", "POST", "deployments/old/activate", "HTTP", 403, 21],
+      ["other", "POST", "projects/catalog/releases", "HTTP", 404, 22],
+      ["other", "POST", "deployments", "HTTP", 404, 23],
+      ["other", "POST", "deployments/old/activate", "HTTP", 404, 24],
+      ["ops", "POST", "projects/catalog/releases", "HTTP", 400, null],
+      ["ops", "POST", "projects/catalog/releases", "HTTP", 422, null],
+      ["ops", "POST", "projects/catalog/releases", "HTTP", 422, null],
+      ["ops", "POST", "deployments/wrongdb/activate", "HTTP", 404, 28],
+      ["ops", "POST", "projects/catalog/releases", "HTTP", 201, null],
+      ["ops", "POST", "deployments", "HTTP", 422, null],
+      ["ops", "POST", "deployments", "HTTP", 422, null],
+      ["ops", "POST", "deployments", "HTTP", 422, null],
+      ["ops", "POST", "deployments", "HTTP", 201, null],
+      ["reader", "GET", "deployments/new", "HTTP", 200, null],
+      ["other", "GET", "deployments/new", "HTTP", 404, 35],
+      ["ops", "POST", "jobs/main/runs", "HTTP", 202, null],
+      ["ops", "POST", "deployments/new/activate", "HTTP", 409, null],
+      ["reader", "GET", "deployments/new", "HTTP", 200, null],
+      ["ops", "POST", "jobs/main/runs", "HTTP", 200, null],
+      ["ops", "POST", "deployments/new/activate", "HTTP", 200, null],
+      ["ops", "POST", "deployments/old/activate", "HTTP", 409, null],
+      ["reader", "GET", "deployments/new", "HTTP", 200, null],
+      ["ops", "POST", "jobs/main/runs", "HTTP", 202, null],
+      ["reader", "GET", "runs/cr_c2e8ba8618d04f7181d199e6777eec43", "HTTP", 200, null],
+      ["ops", "POST", "jobs/main/runs", "HTTP", 202, null],
+      ["reader", "GET", "runs/cr_f72d547c5b7c4fbbba34cecd6541fbff", "HTTP", 200, null],
+      ["reader", "GET", "runs/cr_c2e8ba8618d04f7181d199e6777eec43", "HTTP", 200, null]
+    ]
+  },
+  "platform": "8.4.6",
+  "redaction": {
+    "invalid_marker_in_build_and_run_log": false
+  },
+  "registrations": {
+    "after_failures": ["old", 1, "old", 1],
+    "bad": "build_unverified",
+    "failed_deployments": {
+      "wrongdb": {
+        "error": "binding_mismatch"
+      },
+      "wrongimage": {
+        "error": "image_mismatch"
+      }
+    },
+    "new": {
+      "framework_version": "1.0.0a2+st103.1",
+      "git_ref": "refs/heads/codex/st-103",
+      "git_sha": "dc4055164aab6f190a328f3141da62f99e497bcf",
+      "image_digest": "sha256:157b5a42c4f3367afcc153b8e702587d20b8d646a172ec6942b433ce50c399ac",
+      "lock_digest": "sha256:e71450c7b74be2c536ef117f93232b3af0ad4b09c339b9da4608baff0bbe8e0c",
+      "release_id": "sc202-f8c2a38a3cfa-new"
+    },
+    "old": {
+      "framework_version": "1.0.0a2+st103.1",
+      "git_ref": "refs/heads/codex/st-103",
+      "git_sha": "dc4055164aab6f190a328f3141da62f99e497bcf",
+      "image_digest": "sha256:f1af6a57f58b206188b16552f97862e576b9b8d516005c26dffcff0fae18c20e",
+      "lock_digest": "sha256:e71450c7b74be2c536ef117f93232b3af0ad4b09c339b9da4608baff0bbe8e0c",
+      "release_id": "sc202-f8c2a38a3cfa-old"
+    }
+  },
+  "regression": {
+    "SC-111": {
+      "counts": {
+        "account": 0,
+        "audit_log": 0,
+        "crawl_run": 2,
+        "deployment": 2,
+        "deployment_default": 0,
+        "dispatch_outbox": 2,
+        "execution": 2,
+        "job": 1,
+        "login_session": 0,
+        "member": 0,
+        "project": 1,
+        "release": 2,
+        "resource_claim": 2,
+        "run_event": 2,
+        "trigger_record": 2
+      },
+      "health": {
+        "database": "ok",
+        "revision": "0003"
+      },
+      "migration": {
+        "after": ["account", "alembic_version", "audit_log", "crawl_run", "deployment", "deployment_default", "dispatch_outbox", "execution", "job", "login_session", "member", "project", "release", "resource_claim", "run_event", "trigger_record"],
+        "before": [],
+        "collations": ["utf8mb4_0900_bin"],
+        "head": "0003",
+        "http_before": 503,
+        "metadata_check": "matched",
+        "mysql": "8.4.6",
+        "populated_upgrade": "0001 -> 0003: unchanged"
+      },
+      "prefix": "sc111-ba4134dab889"
+    },
+    "SC-112": {
+      "health": {
+        "database": "ok",
+        "revision": "0003"
+      },
+      "migration": {
+        "head": "0003",
+        "mysql": "8.4.6"
+      },
+      "prefix": "sc112-7c709506a3a0",
+      "rollback": {
+        "after": {
+          "crawl_run": 4,
+          "dispatch_outbox": 4,
+          "execution": 4,
+          "resource_claim": 17,
+          "run_event": 4,
+          "trigger_record": 12
+        },
+        "before": {
+          "crawl_run": 4,
+          "dispatch_outbox": 4,
+          "execution": 4,
+          "resource_claim": 17,
+          "run_event": 4,
+          "trigger_record": 12
+        },
+        "mysql_error": [1644, "sc112_after_start"],
+        "response": {
+          "json": {
+            "error": "storage_error"
+          },
+          "status": 500
+        },
+        "retry": {
+          "json": {
+            "crawl_run_id": "cr_8691f0aa26314860bad322d2720cfd5a",
+            "decision": "ACCEPTED",
+            "environment": "test",
+            "job_id": "retry",
+            "project_id": "catalog",
+            "trigger_id": "tr_497df26542ad45db9657d66221670400"
+          },
+          "status": 202
+        },
+        "rows_unchanged": true
+      }
+    },
+    "SC-201": {
+      "audit": {
+        "denied": 53,
+        "http_denied": 52,
+        "immutable": true,
+        "server_stream_closed": 1,
+        "total": 106
+      },
+      "batch": "sc201-df9d713fd0c1",
+      "http_requests": 97,
+      "no_side_effects": {
+        "deployments": 10,
+        "releases": 3,
+        "unchanged": {
+          "crawl_run": 3,
+          "dispatch_outbox": 3,
+          "execution": 3,
+          "resource_claim": 12,
+          "run_event": 22,
+          "trigger_record": 4
+        }
+      },
+      "redaction": {
+        "child_argv": true,
+        "http": true,
+        "platform_tables": 15,
+        "raw_matches": 0,
+        "worker_and_probe_files": true
+      },
+      "status": "PASS",
+      "unconfigured": [
+        ["ops", "POST", "projects/catalog/releases", "HTTP", 503, null],
+        ["ops", "POST", "deployments", "HTTP", 503, null],
+        ["stage_ops", "POST", "projects/catalog/releases", "HTTP", 503, null],
+        ["stage_ops", "POST", "deployments", "HTTP", 503, null]
+      ]
+    }
+  },
+  "running": {
+    "new": "sha256:157b5a42c4f3367afcc153b8e702587d20b8d646a172ec6942b433ce50c399ac",
+    "old": "sha256:f1af6a57f58b206188b16552f97862e576b9b8d516005c26dffcff0fae18c20e",
+    "wrongdb": "sha256:157b5a42c4f3367afcc153b8e702587d20b8d646a172ec6942b433ce50c399ac",
+    "wrongimage": "sha256:f1af6a57f58b206188b16552f97862e576b9b8d516005c26dffcff0fae18c20e"
+  },
+  "runs": {
+    "new": {
+      "acceptance": "PASSED",
+      "actual_image_id": "sha256:157b5a42c4f3367afcc153b8e702587d20b8d646a172ec6942b433ce50c399ac",
+      "db": {
+        "duplicates": [],
+        "extra": [],
+        "mismatch": [],
+        "missing": [],
+        "receipts": ["P01", "P02", "P03", "P04", "P05", "P06", "P07", "P08", "P09", "P10"],
+        "rows": [
+          ["P01", 100],
+          ["P02", 200],
+          ["P03", 300],
+          ["P04", 400],
+          ["P05", 500],
+          ["P06", 600],
+          ["P07", 700],
+          ["P08", 800],
+          ["P09", 900],
+          ["P10", 1000]
+        ]
+      },
+      "execution": {
+        "at": 1797144799.5142982,
+        "event": "ready",
+        "outbox": "catalog_list:run_5756a20a49e04b29b4357e09d43da448",
+        "pid": 13,
+        "queue": "catalog_list:run_5756a20a49e04b29b4357e09d43da448",
+        "run_id": "run_5756a20a49e04b29b4357e09d43da448",
+        "strict": true,
+        "threads": 4
+      },
+      "exit_code": 0,
+      "initial": {
+        "claim_generations": {
+          "job": 2,
+          "mysql": 2,
+          "outbox": 1,
+          "queue": 1
+        },
+        "confirmation": {
+          "control_run_id": "run_5756a20a49e04b29b4357e09d43da448",
+          "owner_epoch": 0,
+          "request_digest": "08a494e4c2bd34cfa6d690b340fc8abbde4735c47f1dd3e7f91da82daa0398a6",
+          "source": "created",
+          "status": "queued"
+        },
+        "control_ref": "control43",
+        "control_run_id": "run_5756a20a49e04b29b4357e09d43da448",
+        "crawl_run_id": "cr_f72d547c5b7c4fbbba34cecd6541fbff",
+        "deployment": "new",
+        "desired": "RUN",
+        "digest": "08a494e4c2bd34cfa6d690b340fc8abbde4735c47f1dd3e7f91da82daa0398a6",
+        "epoch": 1,
+        "execution_id": "exec_fcb2781d8d5940d29754d6dcb80ab5e3",
+        "intent": "start_825697ba8e0c4472b67f92b5b1e38d90",
+        "namespace": "catalog:test:sc202-f8c2a38a3cfa-new:isolated:new",
+        "parameters": {
+          "threads": 4
+        },
+        "phase": "CONFIRMED",
+        "release": "sc202-f8c2a38a3cfa-new",
+        "runtime_run_id": "run_5756a20a49e04b29b4357e09d43da448",
+        "trigger_id": "tr_c7ec57667f574a7ba639adaa5a978285"
+      },
+      "job_revision": 2,
+      "other_route_absent": true,
+      "owner": 1,
+      "release": {
+        "framework_version": "1.0.0a2+st103.1",
+        "git_ref": "refs/heads/codex/st-103",
+        "git_sha": "dc4055164aab6f190a328f3141da62f99e497bcf",
+        "id": "sc202-f8c2a38a3cfa-new",
+        "image_digest": "sha256:157b5a42c4f3367afcc153b8e702587d20b8d646a172ec6942b433ce50c399ac"
+      },
+      "requests": 10,
+      "worker_pid": 13
+    },
+    "old": {
+      "acceptance": "PASSED",
+      "actual_image_id": "sha256:f1af6a57f58b206188b16552f97862e576b9b8d516005c26dffcff0fae18c20e",
+      "db": {
+        "duplicates": [],
+        "extra": [],
+        "mismatch": [],
+        "missing": [],
+        "receipts": ["P01", "P02", "P03", "P04", "P05", "P06", "P07", "P08", "P09", "P10"],
+        "rows": [
+          ["P01", 100],
+          ["P02", 200],
+          ["P03", 300],
+          ["P04", 400],
+          ["P05", 500],
+          ["P06", 600],
+          ["P07", 700],
+          ["P08", 800],
+          ["P09", 900],
+          ["P10", 1000]
+        ]
+      },
+      "execution": {
+        "at": 1797144798.3319154,
+        "event": "ready",
+        "outbox": "catalog_list:run_6683d9134a9e4aa695838c8d98f9185d",
+        "pid": 13,
+        "queue": "catalog_list:run_6683d9134a9e4aa695838c8d98f9185d",
+        "run_id": "run_6683d9134a9e4aa695838c8d98f9185d",
+        "strict": true,
+        "threads": 4
+      },
+      "exit_code": 0,
+      "initial": {
+        "claim_generations": {
+          "job": 1,
+          "mysql": 1,
+          "outbox": 1,
+          "queue": 1
+        },
+        "confirmation": {
+          "control_run_id": "run_6683d9134a9e4aa695838c8d98f9185d",
+          "owner_epoch": 0,
+          "request_digest": "5bcd9c0461a33b9e09047fac416b7baa6a0b1c5053a18f7c158bb3e52ec2f0fd",
+          "source": "created",
+          "status": "queued"
+        },
+        "control_ref": "control",
+        "control_run_id": "run_6683d9134a9e4aa695838c8d98f9185d",
+        "crawl_run_id": "cr_c2e8ba8618d04f7181d199e6777eec43",
+        "deployment": "old",
+        "desired": "RUN",
+        "digest": "5bcd9c0461a33b9e09047fac416b7baa6a0b1c5053a18f7c158bb3e52ec2f0fd",
+        "epoch": 2,
+        "execution_id": "exec_892e55bf656e443abd041085ae6d8a24",
+        "intent": "start_601b93b83934442fa21821250295a7f0",
+        "namespace": "catalog:test:sc202-f8c2a38a3cfa-old:isolated:old",
+        "parameters": {
+          "threads": 4
+        },
+        "phase": "CONFIRMED",
+        "release": "sc202-f8c2a38a3cfa-old",
+        "runtime_run_id": "run_6683d9134a9e4aa695838c8d98f9185d",
+        "trigger_id": "tr_173736142af04737bab1dc3a1f0df86d"
+      },
+      "job_revision": 1,
+      "other_route_absent": true,
+      "owner": 1,
+      "release": {
+        "framework_version": "1.0.0a2+st103.1",
+        "git_ref": "refs/heads/codex/st-103",
+        "git_sha": "dc4055164aab6f190a328f3141da62f99e497bcf",
+        "id": "sc202-f8c2a38a3cfa-old",
+        "image_digest": "sha256:f1af6a57f58b206188b16552f97862e576b9b8d516005c26dffcff0fae18c20e"
+      },
+      "requests": 10,
+      "worker_pid": 13
+    }
+  },
+  "sources": {
+    "git_sha": "Strider ST-103",
+    "mismatch": "metadata-only negative control, not a fourth build",
+    "repository": "strider-local",
+    "source_digest": "catalog-c1-v2 + backend/src + sc202_worker.py (workspace snapshot)"
+  },
+  "status": "PASS",
+  "steps": {
+    "finish_new": {
+      "calls": [
+        {
+          "event": "get_run",
+          "namespace": "catalog:test:sc202-f8c2a38a3cfa-new:isolated:new",
+          "pid": 52,
+          "run_id": "run_5756a20a49e04b29b4357e09d43da448"
+        },
+        {
+          "event": "evalsha",
+          "pid": 52
+        }
+      ],
+      "exit": 0,
+      "pid": 52
+    },
+    "finish_old": {
+      "calls": [
+        {
+          "event": "get_run",
+          "namespace": "catalog:test:sc202-f8c2a38a3cfa-old:isolated:old",
+          "pid": 48,
+          "run_id": "run_6683d9134a9e4aa695838c8d98f9185d"
+        },
+        {
+          "event": "evalsha",
+          "pid": 48
+        }
+      ],
+      "exit": 0,
+      "pid": 48
+    },
+    "not_ready": {
+      "calls": [
+        {
+          "epoch": 1,
+          "event": "claim",
+          "intent": "start_601b93b83934442fa21821250295a7f0",
+          "pid": 42
+        }
+      ],
+      "exit": 0,
+      "pid": 42
+    },
+    "send_new": {
+      "calls": [
+        {
+          "epoch": 1,
+          "event": "claim",
+          "intent": "start_825697ba8e0c4472b67f92b5b1e38d90",
+          "pid": 51
+        },
+        {
+          "event": "create_run_once",
+          "namespace": "catalog:test:sc202-f8c2a38a3cfa-new:isolated:new",
+          "pid": 51,
+          "run_id": "run_5756a20a49e04b29b4357e09d43da448"
+        },
+        {
+          "event": "evalsha",
+          "pid": 51
+        },
+        {
+          "event": "script_load",
+          "pid": 51
+        },
+        {
+          "event": "evalsha",
+          "pid": 51
+        },
+        {
+          "created": true,
+          "event": "returned",
+          "pid": 51,
+          "run_id": "run_5756a20a49e04b29b4357e09d43da448"
+        }
+      ],
+      "exit": 0,
+      "pid": 51
+    },
+    "send_old": {
+      "calls": [
+        {
+          "epoch": 2,
+          "event": "claim",
+          "intent": "start_601b93b83934442fa21821250295a7f0",
+          "pid": 43
+        },
+        {
+          "event": "create_run_once",
+          "namespace": "catalog:test:sc202-f8c2a38a3cfa-old:isolated:old",
+          "pid": 43,
+          "run_id": "run_6683d9134a9e4aa695838c8d98f9185d"
+        },
+        {
+          "event": "evalsha",
+          "pid": 43
+        },
+        {
+          "event": "script_load",
+          "pid": 43
+        },
+        {
+          "event": "evalsha",
+          "pid": 43
+        },
+        {
+          "created": true,
+          "event": "returned",
+          "pid": 43,
+          "run_id": "run_6683d9134a9e4aa695838c8d98f9185d"
+        }
+      ],
+      "exit": 0,
+      "pid": 43
+    }
+  },
+  "targets": {
+    "new": {
+      "binding_revision": "binding-new",
+      "bindings": {
+        "catalog_mysql": {
+          "db": "catalog",
+          "instance": "d23a60fe-f6c1-11f1-9485-2616f4e84935"
+        },
+        "catalog_redis": {
+          "db": 0,
+          "instance": "9dff6c9f344ab6409307452baaadf0c3d9e743ec"
+        }
+      },
+      "config_revision": "config-new",
+      "control_ref": "control43",
+      "environment": "test",
+      "pool": "isolated",
+      "project_id": "catalog",
+      "release_id": "sc202-f8c2a38a3cfa-new"
+    },
+    "old": {
+      "binding_revision": "binding-old",
+      "bindings": {
+        "catalog_mysql": {
+          "db": "catalog",
+          "instance": "d23a60fe-f6c1-11f1-9485-2616f4e84935"
+        },
+        "catalog_redis": {
+          "db": 0,
+          "instance": "9dff6c9f344ab6409307452baaadf0c3d9e743ec"
+        }
+      },
+      "config_revision": "config-old",
+      "control_ref": "control",
+      "environment": "test",
+      "pool": "isolated",
+      "project_id": "catalog",
+      "release_id": "sc202-f8c2a38a3cfa-old"
+    },
+    "wrongdb": {
+      "binding_revision": "binding-wrongdb",
+      "bindings": {
+        "catalog_mysql": {
+          "db": "catalog_pending",
+          "instance": "d23a60fe-f6c1-11f1-9485-2616f4e84935"
+        },
+        "catalog_redis": {
+          "db": 0,
+          "instance": "9dff6c9f344ab6409307452baaadf0c3d9e743ec"
+        }
+      },
+      "config_revision": "config-wrongdb",
+      "control_ref": "control43",
+      "environment": "test",
+      "pool": "isolated",
+      "project_id": "catalog",
+      "release_id": "sc202-f8c2a38a3cfa-new"
+    },
+    "wrongimage": {
+      "binding_revision": "binding-wrongimage",
+      "bindings": {
+        "catalog_mysql": {
+          "db": "catalog",
+          "instance": "d23a60fe-f6c1-11f1-9485-2616f4e84935"
+        },
+        "catalog_redis": {
+          "db": 0,
+          "instance": "9dff6c9f344ab6409307452baaadf0c3d9e743ec"
+        }
+      },
+      "config_revision": "config-wrongimage",
+      "control_ref": "control43",
+      "environment": "test",
+      "pool": "isolated",
+      "project_id": "catalog",
+      "release_id": "sc202-f8c2a38a3cfa-new"
+    }
+  },
+  "task": "SC-202"
+}

@@ -1,0 +1,235 @@
+:root {
+  font: 16px/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+  color: #151d30;
+  background: #f3f6fb;
+  --muted: #52617b;
+  --line: #d9e1ee;
+  --accent: #1248ef;
+  --el-color-primary: var(--accent);
+  --el-color-primary-light-3: #3266fe;
+  --el-color-primary-dark-2: #103ccb;
+  --el-border-color: #cfd9e9;
+  --el-border-radius-base: 7px;
+  --el-font-size-base: 15px;
+  --el-text-color-regular: #26344d;
+}
+* { box-sizing: border-box; }
+body, h1, h2, p, dd { margin: 0; }
+body { min-width: 320px; }
+button, select { font: inherit; color: inherit; cursor: pointer; }
+button { background: none; padding: 0; border: 0; }
+button:disabled, select:disabled { cursor: not-allowed; color: #748097; }
+button:focus-visible, select:focus-visible { outline: 3px solid #7099ff; outline-offset: 2px; }
+svg { flex: none; }
+h1, h2 { line-height: 1.28; color: #0f1523; }
+h1 { font-size: 34px; letter-spacing: -.7px; }
+h2 { font-size: 21px; }
+code, .release strong { font-family: "SFMono-Regular", Consolas, "Liberation Mono", monospace; }
+.el-button { font-weight: 550; height: 38px; padding: 0 15px; font-size: 15px; }
+.el-button > span, .el-dropdown-menu__item { gap: 6px; }
+.panel { border-radius: 12px; border: 1px solid var(--line); background: white; }
+.topbar, .brand, .account, .project-heading, .repository, .toolbar, .environment, .sidebar h2,
+.version-title, .release, .facts, .facts span, .versions header, .actions, .build code {
+  display: flex; align-items: center;
+}
+.topbar {
+  background: white; border-bottom: 1px solid var(--line); height: 70px;
+  padding: 0 clamp(22px, 3vw, 56px); justify-content: space-between;
+}
+.brand { font-size: 25px; letter-spacing: -.65px; font-weight: 800; color: #0c1120; gap: 14px; }
+.brand svg { color: var(--accent); }
+.account { gap: 12px; font-size: 16px; color: #131c30; }
+.account span { max-width: 22vw; overflow: hidden; text-overflow: ellipsis; }
+.account b {
+  display: grid; place-items: center; width: 38px; height: 38px; border-radius: 50%;
+  background: #e2eaff; color: #1539af; font-size: 18px;
+}
+.workspace {
+  display: grid; grid-template-columns: 23% minmax(0, 1fr); gap: 24px;
+  width: min(1472px, 96%); margin: 34px auto 60px; overflow-wrap: anywhere;
+}
+.sidebar { padding: 20px 8px; min-width: 0; }
+.sidebar h2 { margin: 0 12px 18px; gap: 12px; }
+.count { background: #ebeff6; color: #44506b; border-radius: 6px; font-size: 15px; padding: 2px 10px; }
+.sidebar .el-input { width: calc(100% - 12px); margin: 0 6px 15px; }
+.sidebar .el-input__icon { font-size: 18px; color: var(--muted); }
+.project-list { max-height: 65vh; overflow: auto; }
+.project-list button {
+  display: flex; align-items: center; gap: 14px; text-align: left; width: 100%;
+  padding: 11px 16px; font-weight: 600; border-radius: 6px; font-size: 17px;
+}
+.project-list button svg + svg { margin-left: auto; }
+.project-list button:hover, .versions tbody tr:hover { background: #f7f9fe; }
+.project-list button[aria-current=true] { color: var(--accent); background: #e4edff; }
+.project-heading, .versions header { justify-content: space-between; gap: 12px; }
+.project-heading { padding: 0 3px; margin-bottom: 24px; }
+.repository { margin-top: 5px; color: var(--muted); gap: 9px; font-size: 17px; }
+.toolbar { gap: 22px; color: var(--muted); flex: none; }
+.toolbar .el-button { width: 41px; height: 41px; padding: 0; }
+.environment {
+  position: relative; padding-left: 13px; border: 1px solid var(--line);
+  background: white; border-radius: 7px; font-size: 15px; color: #172036;
+}
+.environment select {
+  min-width: 95px; max-width: 16vw; height: 39px; appearance: none; background: transparent;
+  padding: 0 34px 0 14px; border: 0; font-weight: 600; text-overflow: ellipsis;
+}
+.environment svg { position: absolute; right: 12px; pointer-events: none; }
+.version {
+  position: relative; isolation: isolate; overflow: hidden; border-radius: 14px; padding: 21px 27px 23px;
+  background: linear-gradient(112deg, #102fb3, #123fdb 62%, #0e32bb);
+  color: white; margin-bottom: 20px;
+}
+.version::before {
+  content: ""; position: absolute; inset: 0 0 0 47%; z-index: -1;
+  background: radial-gradient(circle, #c9e5ff85 1px, transparent 1.5px) 0 0 / 16px 16px;
+  mask-image: radial-gradient(ellipse 60% 85% at 59% 33%, black, transparent 91%);
+}
+.version-title { gap: 11px; font-weight: 600; }
+.version-title span { margin-left: auto; }
+.release { gap: 14px; margin: 16px 0 19px; flex-wrap: wrap; }
+.release strong { font-size: clamp(24px, 2.55vw, 37px); line-height: 1.26; }
+.status { white-space: nowrap; display: inline-flex; align-items: center; gap: 9px; font-size: 15px; }
+.status::before { content: ""; width: 10px; height: 10px; background: #ea9219; border-radius: 50%; }
+.status.ready::before { background: #22b742; }
+.release .status { background: #973f06; padding: 3px 10px; border-radius: 12px; font-size: 14px; }
+.release .ready { background: #137875; }
+.release .status::before { background: #ffd374; }
+.release .ready::before { background: #94f699; }
+.facts { flex-wrap: wrap; row-gap: 12px; }
+.facts span { gap: 10px; font-weight: 600; font-size: 15px; }
+.facts code { font-weight: 500; }
+.facts svg { width: 19px; height: 19px; }
+.facts span + span { border-left: 1px solid #bcd0ff88; padding-left: 22px; margin-left: 22px; }
+.versions { padding: 17px 12px 22px; }
+.versions header { margin: 0 9px 16px; }
+table { width: 100%; border-collapse: collapse; table-layout: fixed; text-align: left; }
+th, td { padding: 13px 14px; }
+th { background: #eaf0f8; font-weight: 600; font-size: 15px; padding-block: 10px; color: #26354e; }
+th:first-child { width: 39%; border-radius: 5px 0 0 5px; }
+th:last-child { border-radius: 0 5px 5px 0; width: 24%; }
+td { border-bottom: 1px solid var(--line); }
+.build { display: flex; gap: 11px; }
+.build > svg { margin-top: 2px; color: #344159; }
+.build b { font-size: 17px; }
+.build code { gap: 6px; color: var(--muted); font-size: 14px; margin-top: 1px; }
+.tag {
+  display: inline-block; font-size: 12px; vertical-align: 1px; color: var(--accent);
+  margin-left: 9px; padding: 0 6px; border-radius: 5px; border: 1px solid #7ea2ff; background: #f1f6ff;
+}
+.actions { gap: 20px; flex-wrap: wrap; }
+.actions button { color: var(--accent); font-size: 15px; font-weight: 500; padding: 6px 0; white-space: nowrap; }
+.actions button:enabled:hover { text-decoration: underline; }
+.actions button:disabled { color: #748097; }
+.mobile { display: none; }
+.empty { padding: 44px 12px; text-align: center; color: var(--muted); }
+.empty p { margin: 10px 0; }
+.login { width: min(400px, 92%); margin: 12vh auto; padding: 32px; }
+.login h1 { font-size: 25px; margin-bottom: 26px; }
+.login .el-button { width: 100%; margin-top: 24px; }
+.login label, .el-dialog label { display: grid; gap: 7px; margin-top: 18px; font-weight: 550; }
+.el-dialog { --el-dialog-padding-primary: 24px; border-radius: 14px; max-width: 95%; }
+.el-dialog__title { font-size: 21px; font-weight: 650; color: #151d30; }
+.el-dialog__body { font-size: 15px; line-height: 1.55; overflow-wrap: anywhere; }
+.el-dialog__footer { padding-top: 24px; }
+.scope { color: var(--muted); margin-bottom: 14px; }
+.el-dialog select {
+  width: 100%; min-width: 0; border: 1px solid #cfd9e9; border-radius: 6px;
+  background: white; padding: 8px; font-weight: 400;
+}
+dl { display: grid; grid-template-columns: 72px minmax(0, 1fr); gap: 10px 14px; }
+dt { color: var(--muted); }
+dd code { font-size: 14px; }
+@media (min-width: 1350px) {
+  .topbar { height: 80px; padding-inline: 38px; }
+  .brand { font-size: 30px; gap: 18px; }
+  .brand svg { width: 35px; height: 35px; }
+  .account { font-size: 18px; gap: 16px; }
+  .account b { width: 44px; height: 44px; font-size: 21px; }
+  .workspace { margin-top: 38px; }
+  .sidebar { padding-top: 23px; }
+  .sidebar h2 { margin: 0 16px 22px; }
+  .sidebar .el-input { height: 46px; margin: 0 10px 18px; width: calc(100% - 20px); font-size: 17px; }
+  .project-list button { padding: 13px 22px; font-size: 19px; gap: 18px; }
+  h1 { font-size: 40px; }
+  h2 { font-size: 25px; }
+  .project-heading { padding-inline: 9px 3px; margin-bottom: 29px; }
+  .toolbar { gap: 28px; }
+  .toolbar, .repository { font-size: 19px; }
+  .environment, .el-button { font-size: 17px; }
+  .el-button, .toolbar .el-button { height: 45px; }
+  .toolbar .el-button { width: 48px; }
+  .environment select { height: 43px; min-width: 130px; }
+  .version { padding: 26px 32px 30px; margin-bottom: 24px; }
+  .version-title { font-size: 19px; gap: 13px; }
+  .release { margin: 20px 0 27px; gap: 20px; }
+  .release strong { font-size: 41px; }
+  .facts span { font-size: 18px; gap: 14px; }
+  .facts span + span { padding-left: 30px; margin-left: 30px; }
+  .versions { padding: 20px 12px 28px; }
+  .versions header { margin: 0 10px 18px 14px; }
+  th { padding: 12px 24px; font-size: 17px; }
+  td { padding: 16px 24px; font-size: 18px; }
+  .build { gap: 15px; }
+  .build b { font-size: 19px; }
+  .build code, .release .status { font-size: 16px; }
+  .tag { font-size: 14px; }
+  .actions { gap: 27px; }
+  .status, .actions button { font-size: 17px; }
+}
+[role=alert], .warning, .notice { border-radius: 8px; padding: 11px 13px; font-size: 15px; }
+[role=alert] { background: #fff0eb; color: #a32916; margin-top: 14px; }
+.warning { background: #eef4ff; color: #214593; }
+.notice { background: #def7ee; color: #096950; margin-bottom: 16px; }
+@media (max-width: 1080px) {
+  .workspace { gap: 16px; }
+  .toolbar, .actions { gap: 12px; }
+  th, td { padding-inline: 8px; }
+  .facts span + span { padding-left: 12px; margin-left: 12px; }
+  .version { padding: 18px; }
+}
+@media (max-width: 900px) {
+  .workspace { display: block; margin-top: 20px; }
+  .sidebar { margin-bottom: 18px; padding: 12px; }
+  .sidebar h2 { display: inline-flex; margin: 0; font-size: 18px; }
+  .sidebar .el-input { width: 45%; margin: 0; float: right; height: 32px; }
+  .project-list { display: flex; clear: both; padding-top: 12px; }
+  .project-list button { padding: 8px 12px; width: auto; flex: none; gap: 7px; font-size: 15px; }
+  .project-list button svg + svg { display: none; }
+  .project-list .empty { padding: 8px; }
+}
+@media (max-width: 660px) {
+  .brand { font-size: 19px; gap: 8px; }
+  .brand svg { width: 22px; }
+  .topbar { height: 58px; padding: 0 14px; }
+  .account { gap: 6px; }
+  .account b { width: 32px; height: 32px; font-size: 16px; }
+  .account span { display: none; }
+  .workspace { width: 93%; margin-top: 14px; }
+  .project-heading { flex-wrap: wrap; margin-bottom: 14px; }
+  .project-heading h1 { font-size: 25px; }
+  .repository { font-size: 15px; margin-top: 0; }
+  .toolbar { width: 100%; justify-content: space-between; font-size: 14px; }
+  .environment select { min-width: 88px; max-width: 35vw; }
+  .version { margin-bottom: 14px; padding: 16px; }
+  .release { gap: 9px; margin: 12px 0; }
+  .release strong { font-size: 21px; }
+  .facts { gap: 7px 14px; }
+  .facts span { font-size: 13px; gap: 6px; }
+  .facts span + span { margin: 0; padding: 0; border: 0; }
+  .facts svg { width: 15px; }
+  .versions { padding: 14px; }
+  .versions header { margin: 0 0 12px; }
+  .versions h2 { font-size: 19px; }
+  table, tbody { display: block; }
+  thead { display: none; }
+  tr { display: grid; grid-template-columns: 1fr auto; padding: 13px 0 6px; border-top: 1px solid var(--line); gap: 8px; }
+  td { border: 0; padding: 0; font-size: 15px; }
+  td:first-child, td:last-child { grid-column: 1 / -1; }
+  .mobile { display: inline; color: var(--muted); }
+  .actions { justify-content: flex-end; gap: 22px; }
+  .el-dialog { --el-dialog-padding-primary: 16px; }
+  .el-dialog label { grid-template-columns: minmax(0, 1fr); }
+  .el-dialog__footer { display: flex; flex-wrap: wrap; gap: 8px; justify-content: flex-end; }
+  .el-dialog__footer .el-button { margin: 0; padding: 0 10px; }
+}

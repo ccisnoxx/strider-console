@@ -1,0 +1,42 @@
+apiVersion: strider.console/v1
+project: catalog
+framework:
+  name: strider
+  version: "1.0.0a2+st302.1"
+spiders:
+  - name: catalog_list
+    kind: Spider
+    factory: catalog.recovery:build_delivery
+    execution: {mode: oneshot, replicas: 1}
+    queue: {scope: run}
+    recovery: {modes: [checkpoint, consume_only, deterministic_reseed]}
+    connections: [catalog_redis, catalog_mysql]
+    parameters: &parameters
+      type: object
+      additionalProperties: false
+      properties:
+        threads: {type: integer, minimum: 1, maximum: 16, default: 4}
+  - name: catalog_air
+    kind: AirSpider
+    factory: catalog.workers:build_air
+    execution: {mode: oneshot, replicas: 1}
+    queue: {scope: run}
+    recovery: {mode: none}
+    connections: [catalog_mysql]
+    parameters: *parameters
+  - name: catalog_task
+    kind: TaskSpider
+    factory: catalog.tasks:build_task
+    execution: {mode: oneshot, replicas: 1}
+    queue: {scope: run}
+    recovery: {mode: none}
+    connections: [catalog_redis, catalog_mysql]
+    parameters: *parameters
+  - name: catalog_batch
+    kind: BatchSpider
+    factory: catalog.batches:build_batch
+    execution: {mode: oneshot, replicas: 1}
+    queue: {scope: run}
+    recovery: {mode: none}
+    connections: [catalog_redis, catalog_mysql]
+    parameters: *parameters

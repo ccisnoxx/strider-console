@@ -1,0 +1,28 @@
+# 由 node-check 共用隔离环境、健康检查和带超时的双向屏障。
+barrier start-dispatch
+dc start dispatcher
+barrier stop-dispatch
+dc stop -t 10 dispatcher
+touch "$build/signals/stopped"
+barrier resume-dispatch
+dc start dispatcher
+touch "$build/signals/resumed"
+barrier suspend-b 210
+dc pause nodeb
+touch "$build/signals/suspended"
+barrier reconcile
+dc restart -t 5 dispatcher
+touch "$build/signals/restarted"
+barrier probe-b
+dc unpause nodeb
+rc=0
+wait "$runner" || rc=$?
+cat "$evidence/gate.log"
+if [ "$rc" != 0 ]; then
+    dc logs --tail 16 nodea nodeb dispatcher
+    exit "$rc"
+fi
+docker version --format '{{.Server.Version}}' > "$evidence/docker.txt"
+docker inspect --format '{{index .Config.Labels "sc401.node"}} {{.Id}} {{.Image}} {{.State.Status}} {{.State.ExitCode}} {{.State.StartedAt}} {{.State.FinishedAt}} {{.RestartCount}} {{range $k, $v := .NetworkSettings.Networks}}{{$k}} {{end}} {{range .Mounts}}{{.Destination}} {{end}}' \
+    $(docker ps -aq --filter "label=sc402.batch=$project") > "$evidence/workers.txt"
+python3 tests/integration/sc402_metrics.py "$evidence" "$project"

@@ -1,0 +1,891 @@
+{
+  "after_pause": {
+    "no_trigger_at": "2026-12-13T10:13:00Z",
+    "revision": 2,
+    "worker": {
+      "owner_epoch": 1,
+      "pid": 287,
+      "products": {
+        "P01": 100,
+        "P02": 200,
+        "P03": 300,
+        "P04": 400
+      },
+      "runtime_run_id": "run_35ba9df94b35424390ff4465e1c9d8c9",
+      "status": "running"
+    }
+  },
+  "audit": [
+    {
+      "action": "job.create",
+      "decision": "ALLOW",
+      "id": 30,
+      "reason": "role_permits",
+      "result": "created",
+      "role": "operator"
+    },
+    {
+      "action": "job.create",
+      "decision": "ALLOW",
+      "id": 32,
+      "reason": "role_permits",
+      "result": "created",
+      "role": "operator"
+    },
+    {
+      "action": "job.create",
+      "decision": "ALLOW",
+      "id": 35,
+      "reason": "invalid_parameters",
+      "result": "rejected",
+      "role": "operator"
+    },
+    {
+      "action": "job.list",
+      "decision": "DENY",
+      "id": 36,
+      "reason": "outside_scope",
+      "result": "rejected",
+      "role": null
+    },
+    {
+      "action": "job.list",
+      "decision": "DENY",
+      "id": 37,
+      "reason": "outside_scope",
+      "result": "rejected",
+      "role": null
+    },
+    {
+      "action": "access.schedules.index",
+      "decision": "DENY",
+      "id": 38,
+      "reason": "outside_scope",
+      "result": "rejected",
+      "role": null
+    },
+    {
+      "action": "run.start",
+      "decision": "ALLOW",
+      "id": 43,
+      "reason": "role_permits",
+      "result": "ACCEPTED",
+      "role": "operator"
+    },
+    {
+      "action": "run.start",
+      "decision": "ALLOW",
+      "id": 69,
+      "reason": "role_permits",
+      "result": "replayed",
+      "role": "operator"
+    },
+    {
+      "action": "schedule.preview",
+      "decision": "ALLOW",
+      "id": 73,
+      "reason": "invalid_cron",
+      "result": "rejected",
+      "role": "operator"
+    },
+    {
+      "action": "schedule.write",
+      "decision": "ALLOW",
+      "id": 77,
+      "reason": "role_permits",
+      "result": "saved",
+      "role": "operator"
+    },
+    {
+      "action": "schedule.write",
+      "decision": "ALLOW",
+      "id": 90,
+      "reason": "role_permits",
+      "result": "paused",
+      "role": "operator"
+    },
+    {
+      "action": "schedule.write",
+      "decision": "ALLOW",
+      "id": 92,
+      "reason": "schedule_changed",
+      "result": "rejected",
+      "role": "operator"
+    },
+    {
+      "action": "schedule.write",
+      "decision": "ALLOW",
+      "id": 111,
+      "reason": "role_permits",
+      "result": "paused",
+      "role": "operator"
+    },
+    {
+      "action": "schedule.write",
+      "decision": "ALLOW",
+      "id": 113,
+      "reason": "role_permits",
+      "result": "saved",
+      "role": "operator"
+    },
+    {
+      "action": "run.start",
+      "decision": "DENY",
+      "id": 125,
+      "reason": "role_forbidden",
+      "result": "rejected",
+      "role": "viewer"
+    },
+    {
+      "action": "schedule.write",
+      "decision": "DENY",
+      "id": 126,
+      "reason": "role_forbidden",
+      "result": "rejected",
+      "role": "viewer"
+    },
+    {
+      "action": "job.create",
+      "decision": "DENY",
+      "id": 127,
+      "reason": "role_forbidden",
+      "result": "rejected",
+      "role": "viewer"
+    }
+  ],
+  "batch": "sc209-1b046ab6b798",
+  "before_pause": {
+    "decisions": [
+      {
+        "crawl_run_id": "cr_a33ba4303a9f402b8380eb408202cbc1",
+        "decision": "ACCEPTED",
+        "environment": "test",
+        "job_id": "job_bb2eca25657f4459b682d9f17b9a7275",
+        "project_id": "catalog",
+        "schedule": {
+          "catch_up_minutes": 5,
+          "cron": "* * * * *",
+          "environment": "test",
+          "id": "sch_0b0024f0fe3f4417b046cee0fe8727a2",
+          "revision": 1,
+          "scheduled_at": "2026-12-13T10:08:00Z",
+          "timezone": "Asia/Shanghai"
+        },
+        "source": "schedule",
+        "trigger_id": "tr_add3ea5b3afe4cc78c39c76042c008c9"
+      },
+      {
+        "blocked_by": "cr_a33ba4303a9f402b8380eb408202cbc1",
+        "crawl_run_id": null,
+        "decision": "SKIPPED",
+        "environment": "test",
+        "job_id": "job_bb2eca25657f4459b682d9f17b9a7275",
+        "project_id": "catalog",
+        "reason": "job_overlap",
+        "schedule": {
+          "catch_up_minutes": 5,
+          "cron": "* * * * *",
+          "environment": "test",
+          "id": "sch_0b0024f0fe3f4417b046cee0fe8727a2",
+          "revision": 1,
+          "scheduled_at": "2026-12-13T10:09:00Z",
+          "timezone": "Asia/Shanghai"
+        },
+        "source": "schedule",
+        "trigger_id": "tr_f3869b6df28e48eb973723f32bd9c474"
+      },
+      {
+        "blocked_by": "cr_a33ba4303a9f402b8380eb408202cbc1",
+        "crawl_run_id": null,
+        "decision": "SKIPPED",
+        "environment": "test",
+        "job_id": "job_bb2eca25657f4459b682d9f17b9a7275",
+        "project_id": "catalog",
+        "reason": "job_overlap",
+        "schedule": {
+          "catch_up_minutes": 5,
+          "cron": "* * * * *",
+          "environment": "test",
+          "id": "sch_0b0024f0fe3f4417b046cee0fe8727a2",
+          "revision": 1,
+          "scheduled_at": "2026-12-13T10:10:00Z",
+          "timezone": "Asia/Shanghai"
+        },
+        "source": "schedule",
+        "trigger_id": "tr_b2a2daa7aa2943729157e66683d7a1d9"
+      },
+      {
+        "blocked_by": "cr_a33ba4303a9f402b8380eb408202cbc1",
+        "crawl_run_id": null,
+        "decision": "SKIPPED",
+        "environment": "test",
+        "job_id": "job_bb2eca25657f4459b682d9f17b9a7275",
+        "project_id": "catalog",
+        "reason": "job_overlap",
+        "schedule": {
+          "catch_up_minutes": 5,
+          "cron": "* * * * *",
+          "environment": "test",
+          "id": "sch_0b0024f0fe3f4417b046cee0fe8727a2",
+          "revision": 1,
+          "scheduled_at": "2026-12-13T10:11:00Z",
+          "timezone": "Asia/Shanghai"
+        },
+        "source": "schedule",
+        "trigger_id": "tr_9eed43f2eebe498690de8da03ded28bb"
+      },
+      {
+        "blocked_by": "cr_a33ba4303a9f402b8380eb408202cbc1",
+        "crawl_run_id": null,
+        "decision": "SKIPPED",
+        "environment": "test",
+        "job_id": "job_bb2eca25657f4459b682d9f17b9a7275",
+        "project_id": "catalog",
+        "reason": "job_overlap",
+        "schedule": {
+          "catch_up_minutes": 5,
+          "cron": "* * * * *",
+          "environment": "test",
+          "id": "sch_0b0024f0fe3f4417b046cee0fe8727a2",
+          "revision": 1,
+          "scheduled_at": "2026-12-13T10:12:00Z",
+          "timezone": "Asia/Shanghai"
+        },
+        "source": "schedule",
+        "trigger_id": "tr_6787a0cda66c4659a80d7878140e09d1"
+      }
+    ],
+    "worker": {
+      "owner_epoch": 1,
+      "pid": 287,
+      "products": {
+        "P01": 100,
+        "P02": 200,
+        "P03": 300,
+        "P04": 400
+      },
+      "runtime_run_id": "run_35ba9df94b35424390ff4465e1c9d8c9",
+      "status": "running"
+    }
+  },
+  "browser": {
+    "activations": [
+      {
+        "deployment_id": "local",
+        "revision": 1,
+        "updated_jobs": 0
+      }
+    ],
+    "denials": [
+      {
+        "audit": "36",
+        "expected": 404,
+        "path": "projects/private/jobs?environment=test"
+      },
+      {
+        "audit": "37",
+        "expected": 404,
+        "path": "projects/catalog/jobs?environment=prod"
+      },
+      {
+        "audit": "38",
+        "expected": 404,
+        "path": "projects/catalog/jobs?environment=uat&job_id=job_bb2eca25657f4459b682d9f17b9a7275"
+      },
+      {
+        "audit": "125",
+        "expected": 403,
+        "path": "jobs/job_bb2eca25657f4459b682d9f17b9a7275/runs"
+      },
+      {
+        "audit": "126",
+        "expected": 403,
+        "path": "jobs/job_bb2eca25657f4459b682d9f17b9a7275/schedule"
+      },
+      {
+        "audit": "127",
+        "expected": 403,
+        "path": "jobs"
+      }
+    ],
+    "errors": [],
+    "job_id": "job_bb2eca25657f4459b682d9f17b9a7275",
+    "preview": {
+      "as_of": "2026-12-13T10:07:00.151072Z",
+      "times": [
+        {
+          "local": "2026-12-13T18:08:00+08:00",
+          "utc": "2026-12-13T10:08:00Z"
+        },
+        {
+          "local": "2026-12-13T18:09:00+08:00",
+          "utc": "2026-12-13T10:09:00Z"
+        },
+        {
+          "local": "2026-12-13T18:10:00+08:00",
+          "utc": "2026-12-13T10:10:00Z"
+        },
+        {
+          "local": "2026-12-13T18:11:00+08:00",
+          "utc": "2026-12-13T10:11:00Z"
+        },
+        {
+          "local": "2026-12-13T18:12:00+08:00",
+          "utc": "2026-12-13T10:12:00Z"
+        }
+      ]
+    },
+    "replay": {
+      "after_exit": true,
+      "same_key": true,
+      "trigger_id": "tr_47cd5f86c22349c6baa7f525f77723bc"
+    },
+    "schedule": {
+      "edited": {
+        "catch_up_minutes": 5,
+        "cron": "0 9 * * 1",
+        "enabled": false,
+        "environment": "test",
+        "id": "sch_0b0024f0fe3f4417b046cee0fe8727a2",
+        "job_id": "job_bb2eca25657f4459b682d9f17b9a7275",
+        "last_trigger_id": "tr_6787a0cda66c4659a80d7878140e09d1",
+        "next_at": null,
+        "revision": 3,
+        "timezone": "Asia/Shanghai"
+      },
+      "paused": {
+        "catch_up_minutes": 5,
+        "cron": "* * * * *",
+        "enabled": false,
+        "environment": "test",
+        "id": "sch_0b0024f0fe3f4417b046cee0fe8727a2",
+        "job_id": "job_bb2eca25657f4459b682d9f17b9a7275",
+        "last_trigger_id": "tr_6787a0cda66c4659a80d7878140e09d1",
+        "next_at": null,
+        "revision": 2,
+        "timezone": "Asia/Shanghai"
+      },
+      "resumed": {
+        "catch_up_minutes": 5,
+        "cron": "0 9 * * 1",
+        "enabled": true,
+        "environment": "test",
+        "id": "sch_0b0024f0fe3f4417b046cee0fe8727a2",
+        "job_id": "job_bb2eca25657f4459b682d9f17b9a7275",
+        "last_trigger_id": "tr_6787a0cda66c4659a80d7878140e09d1",
+        "next_at": "2026-12-14T01:00:00Z",
+        "revision": 4,
+        "timezone": "Asia/Shanghai"
+      },
+      "stale": {
+        "error": "schedule_changed"
+      }
+    },
+    "screenshots": [
+      {
+        "height": 1024,
+        "name": "login",
+        "width": 1536
+      },
+      {
+        "height": 1024,
+        "name": "invalid",
+        "width": 1536
+      },
+      {
+        "height": 1024,
+        "name": "create",
+        "width": 1536
+      },
+      {
+        "height": 1024,
+        "name": "preview",
+        "width": 1536
+      },
+      {
+        "height": 1024,
+        "name": "jobs",
+        "width": 1536
+      },
+      {
+        "height": 1024,
+        "name": "paused",
+        "width": 1536
+      },
+      {
+        "height": 1024,
+        "name": "conflict",
+        "width": 1536
+      },
+      {
+        "height": 844,
+        "name": "mobile",
+        "width": 390
+      },
+      {
+        "height": 844,
+        "name": "mobile-preview",
+        "width": 390
+      },
+      {
+        "height": 800,
+        "name": "viewer",
+        "width": 1280
+      }
+    ],
+    "title": "\u9879\u76ee | Strider Console",
+    "url": "http://127.0.0.1:32771/",
+    "validation": {
+      "invalid": [
+        "0",
+        "1.5",
+        "17"
+      ],
+      "invalid_submissions": 0,
+      "minimum": 10,
+      "server": "invalid_parameters",
+      "threads": 1
+    },
+    "version": "158.0.8127.108"
+  },
+  "clock": {
+    "dispatcher": [
+      1
+    ],
+    "mysql_session": [
+      2,
+      3,
+      4,
+      5,
+      6
+    ]
+  },
+  "containers": [
+    "dispatcher sha256:bd0268b81e88de86074e6c81f86c3f1a644d5eb7f2f06578f6f1f215efba8908 113689a11650634737625590ff0f337f41661487e114a428bfbc34c02277f1cd",
+    "next sha256:41b2556a5caec9bcd70b1f5c6ac6e0a42370cabc77ac264595eefe4fe6ef1757 78155b2ffeea2c9353056142e8d97ee292de1a2eefab892e81c62fc8ce2e9411",
+    "supervisor sha256:bd0268b81e88de86074e6c81f86c3f1a644d5eb7f2f06578f6f1f215efba8908 21b2d6432813a4b249448804a1e9bb8d4daa146366162960080f4aeb49e85879",
+    "web sha256:9630e149420b10fd637e20e66112ebbf09a15d6022c27cf36a4ecaf0bd0699c2 881b75c2e623acf4313f5f5b17b39ca82d7b2f73553fb537973988382f51e5a8"
+  ],
+  "environment": {
+    "arch": "aarch64",
+    "console_base": "7ed4208c900cee78c5f0406787362dc2526ca7f6",
+    "mysql": "8.4.6",
+    "os": "Linux",
+    "python": "3.12.11",
+    "redis": {
+      "control": {
+        "instance": "497ca7f62504f9e0a507682a6c2b44c8b4f609c6",
+        "version": "7.4.5"
+      },
+      "queue": {
+        "instance": "2bca9beb8e78c8c22c05b84559ab8e5008e275c6",
+        "version": "7.4.5"
+      }
+    },
+    "sample": "catalog-c1-v2",
+    "strider": "1.0.0a2+st201.1",
+    "strider_commit": "f71d6bba5e77f85a36db7922f9ac361482b851d7"
+  },
+  "manual": {
+    "business": {
+      "commits": {
+        "default:catalog.mirror": [
+          "0a3664a1e8c847a08423b85fe5395807",
+          "317dc8d1f4d4472ebf71d27da34e65c0",
+          "4442a8286e544456a490eacb0096dcff",
+          "57727099572e4b44bbc5e9408c315ab7",
+          "5b5c242a9a9d47aab8f9d70888a844e2",
+          "62d78f9198ed4ee7b4bf3d31ca5c0668",
+          "643c5dc192ff474da9ebdce0bb5150b2",
+          "7f51bf12d0af47a7b03883c93d643cb8",
+          "969e0ae8330b4d828ec2343f5dc9418f",
+          "d1f7793089e24c52a1ee88d76f40f293"
+        ],
+        "default:catalog.products": [
+          "15702e629250460e8b1c7173b059293e",
+          "24eee312880c481cae41cfa4377249c2",
+          "2abb1d529b424cd282a11793cc1b980d",
+          "472777209bff40d79383941ea006b781",
+          "4d177834c14f494d862f636501f301c7",
+          "56ac178255c649c3b2a86131b3ff9649",
+          "5bef43d079a941529b48947de0fe8bb4",
+          "ac25dfd2a41f45059fbf72424190d360",
+          "b5cfaa048e774874bf6f9809b5aeb567",
+          "c8aafced0bfc45a1a07c2fd198558c58"
+        ]
+      },
+      "receipts": {
+        "default:catalog.mirror": [
+          "P01",
+          "P02",
+          "P03",
+          "P04",
+          "P05",
+          "P06",
+          "P07",
+          "P08",
+          "P09",
+          "P10"
+        ],
+        "default:catalog.products": [
+          "P01",
+          "P02",
+          "P03",
+          "P04",
+          "P05",
+          "P06",
+          "P07",
+          "P08",
+          "P09",
+          "P10"
+        ]
+      },
+      "tables": {
+        "product_mirror": [
+          [
+            "P01",
+            100
+          ],
+          [
+            "P02",
+            200
+          ],
+          [
+            "P03",
+            300
+          ],
+          [
+            "P04",
+            400
+          ],
+          [
+            "P05",
+            500
+          ],
+          [
+            "P06",
+            600
+          ],
+          [
+            "P07",
+            700
+          ],
+          [
+            "P08",
+            800
+          ],
+          [
+            "P09",
+            900
+          ],
+          [
+            "P10",
+            1000
+          ]
+        ],
+        "products": [
+          [
+            "P01",
+            100
+          ],
+          [
+            "P02",
+            200
+          ],
+          [
+            "P03",
+            300
+          ],
+          [
+            "P04",
+            400
+          ],
+          [
+            "P05",
+            500
+          ],
+          [
+            "P06",
+            600
+          ],
+          [
+            "P07",
+            700
+          ],
+          [
+            "P08",
+            800
+          ],
+          [
+            "P09",
+            900
+          ],
+          [
+            "P10",
+            1000
+          ]
+        ]
+      }
+    },
+    "image_id": "sha256:bd0268b81e88de86074e6c81f86c3f1a644d5eb7f2f06578f6f1f215efba8908",
+    "released": [
+      {
+        "generation": 1,
+        "kind": "compute"
+      },
+      {
+        "generation": 1,
+        "kind": "sink"
+      },
+      {
+        "generation": 1,
+        "kind": "sink"
+      },
+      {
+        "generation": 1,
+        "kind": "outbox"
+      },
+      {
+        "generation": 1,
+        "kind": "queue"
+      }
+    ],
+    "revision": 1,
+    "run": {
+      "acceptance_status": "PASSED",
+      "control_run_id": "run_2ebc3683ad854b3ebe876975c7fb51a3",
+      "crawl_run_id": "cr_b6e98545b715415b9a7dacfcee6fb370",
+      "deployment_id": "local",
+      "entry": "catalog_list",
+      "execution_id": "exec_6ca18decbf75490da83b3915ba66a01b",
+      "exit_status": "VERIFIED",
+      "job_id": "job_bb2eca25657f4459b682d9f17b9a7275",
+      "job_revision": 1,
+      "owner_epoch": 1,
+      "release": {
+        "framework_version": "1.0.0a2+st201.1",
+        "git_ref": "f71d6bba5e77f85a36db7922f9ac361482b851d7",
+        "git_sha": "f71d6bba5e77f85a36db7922f9ac361482b851d7",
+        "id": "sc209-1b046ab6b798-local",
+        "image_digest": "sha256:bd0268b81e88de86074e6c81f86c3f1a644d5eb7f2f06578f6f1f215efba8908"
+      },
+      "runtime_run_id": "run_2ebc3683ad854b3ebe876975c7fb51a3",
+      "trigger_id": "tr_47cd5f86c22349c6baa7f525f77723bc"
+    },
+    "worker": {
+      "at": 1797156407.689689,
+      "event": "ready",
+      "outbox": "catalog_list:run_2ebc3683ad854b3ebe876975c7fb51a3",
+      "outbox_type": "RedisEventOutboxStore",
+      "parent": 7,
+      "pid": 36,
+      "queue": "catalog_list:run_2ebc3683ad854b3ebe876975c7fb51a3",
+      "queue_type": "RedisLeaseQueue",
+      "run_id": "run_2ebc3683ad854b3ebe876975c7fb51a3",
+      "strict": true,
+      "threads": 1
+    }
+  },
+  "scheduled": {
+    "business": {
+      "commits": {
+        "default:catalog.mirror": [
+          "37d8f48a963749e98d51276522ce00d1",
+          "4611c9ec6d3f48f4bf9bd24eae9e0d29",
+          "5d972003edd5458886fd4c4857d5a87f",
+          "7516623cc3e6432d8d24f034b66bae08",
+          "82d3ae29be204ba898f761411fe6b762",
+          "91d34b12fce2426bbd49c9221659e060",
+          "9b896c6e713345379bdbfe7c8a6f40a3",
+          "a2c357409f8d49c8bf307f5c1e83e57b",
+          "ba4737d5a84141cc86d4db6dac0c7334",
+          "e5e090a586d24d14b0615a488767533b"
+        ],
+        "default:catalog.products": [
+          "0b49a0f0e3264f2284d5d5740d5ad058",
+          "16601d5178b64b98b676b74f32e15039",
+          "18e4b843612449c0b41683fa0cba6223",
+          "254dbfdf8c0f4ff786feb844fb9a07ea",
+          "407c66bb58634c3cb658b744b4890699",
+          "410ae24bbfa54cc8a49b2709fae79474",
+          "6c8c37d8be1a49a8aef96fe37767088a",
+          "a9567744567d4ce98190901db660773f",
+          "bd1860a8451c4f9ba7e0e0d4decaeaba",
+          "e608f9db009e4bae8defdbf0963bf174"
+        ]
+      },
+      "receipts": {
+        "default:catalog.mirror": [
+          "P01",
+          "P02",
+          "P03",
+          "P04",
+          "P05",
+          "P06",
+          "P07",
+          "P08",
+          "P09",
+          "P10"
+        ],
+        "default:catalog.products": [
+          "P01",
+          "P02",
+          "P03",
+          "P04",
+          "P05",
+          "P06",
+          "P07",
+          "P08",
+          "P09",
+          "P10"
+        ]
+      },
+      "tables": {
+        "product_mirror": [
+          [
+            "P01",
+            100
+          ],
+          [
+            "P02",
+            200
+          ],
+          [
+            "P03",
+            300
+          ],
+          [
+            "P04",
+            400
+          ],
+          [
+            "P05",
+            500
+          ],
+          [
+            "P06",
+            600
+          ],
+          [
+            "P07",
+            700
+          ],
+          [
+            "P08",
+            800
+          ],
+          [
+            "P09",
+            900
+          ],
+          [
+            "P10",
+            1000
+          ]
+        ],
+        "products": [
+          [
+            "P01",
+            100
+          ],
+          [
+            "P02",
+            200
+          ],
+          [
+            "P03",
+            300
+          ],
+          [
+            "P04",
+            400
+          ],
+          [
+            "P05",
+            500
+          ],
+          [
+            "P06",
+            600
+          ],
+          [
+            "P07",
+            700
+          ],
+          [
+            "P08",
+            800
+          ],
+          [
+            "P09",
+            900
+          ],
+          [
+            "P10",
+            1000
+          ]
+        ]
+      }
+    },
+    "image_id": "sha256:bd0268b81e88de86074e6c81f86c3f1a644d5eb7f2f06578f6f1f215efba8908",
+    "released": [
+      {
+        "generation": 2,
+        "kind": "compute"
+      },
+      {
+        "generation": 2,
+        "kind": "sink"
+      },
+      {
+        "generation": 2,
+        "kind": "sink"
+      },
+      {
+        "generation": 1,
+        "kind": "outbox"
+      },
+      {
+        "generation": 1,
+        "kind": "queue"
+      }
+    ],
+    "revision": 1,
+    "run": {
+      "acceptance_status": "PASSED",
+      "control_run_id": "run_35ba9df94b35424390ff4465e1c9d8c9",
+      "crawl_run_id": "cr_a33ba4303a9f402b8380eb408202cbc1",
+      "deployment_id": "local",
+      "entry": "catalog_list",
+      "execution_id": "exec_f228464ddd5e4cecbe82c92b20b257fc",
+      "exit_status": "VERIFIED",
+      "job_id": "job_bb2eca25657f4459b682d9f17b9a7275",
+      "job_revision": 1,
+      "owner_epoch": 1,
+      "release": {
+        "framework_version": "1.0.0a2+st201.1",
+        "git_ref": "f71d6bba5e77f85a36db7922f9ac361482b851d7",
+        "git_sha": "f71d6bba5e77f85a36db7922f9ac361482b851d7",
+        "id": "sc209-1b046ab6b798-local",
+        "image_digest": "sha256:bd0268b81e88de86074e6c81f86c3f1a644d5eb7f2f06578f6f1f215efba8908"
+      },
+      "runtime_run_id": "run_35ba9df94b35424390ff4465e1c9d8c9",
+      "trigger_id": "tr_add3ea5b3afe4cc78c39c76042c008c9"
+    },
+    "worker": {
+      "at": 1797156481.0151014,
+      "event": "ready",
+      "outbox": "catalog_list:run_35ba9df94b35424390ff4465e1c9d8c9",
+      "outbox_type": "RedisEventOutboxStore",
+      "parent": 7,
+      "pid": 287,
+      "queue": "catalog_list:run_35ba9df94b35424390ff4465e1c9d8c9",
+      "queue_type": "RedisLeaseQueue",
+      "run_id": "run_35ba9df94b35424390ff4465e1c9d8c9",
+      "strict": true,
+      "threads": 1
+    }
+  },
+  "status": "PASS",
+  "task": "SC-209"
+}

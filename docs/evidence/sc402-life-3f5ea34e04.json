@@ -1,0 +1,628 @@
+{
+  "batch": "sc402life3f5ea34e04",
+  "version": "1.0.0a2+st402.1",
+  "installed": "/usr/local/lib/python3.12/site-packages/strider/__init__.py",
+  "docker": "29.5.2",
+  "image": "sha256:128ae06968f100321c6453241fed669e7ee94fddcbfc6bacbf7575568d4d6772",
+  "python": "3.12.11",
+  "linux": "Linux",
+  "arch": "aarch64",
+  "mysql": "8.4.6",
+  "redis": [
+    "7.4.5",
+    "7.4.5"
+  ],
+  "retained": [
+    {
+      "reason": "P05 held",
+      "run_id": "run_d8dd7ac7d2c8455eb93655bbec208693",
+      "status": "running",
+      "ref": "docker:0d0617929c50a7871bacb7a0a6a360306c6196a695b4282fadb04959a16c102f",
+      "epoch": 1,
+      "pending": false,
+      "heartbeat": null,
+      "receipt": false,
+      "exit": "UNVERIFIED",
+      "active": 1,
+      "quota_rejected": true
+    },
+    {
+      "reason": "stop before ACTIVATE",
+      "run_id": "run_9878c6950904422abd390f2106ec7b69",
+      "status": "stopping",
+      "ref": "docker:f483f611cce5cc3c57fc53ba3a504d4a3ad707e70dd5f0dffa44463578438585",
+      "epoch": 1,
+      "pending": false,
+      "heartbeat": null,
+      "receipt": false,
+      "exit": "UNVERIFIED",
+      "active": 1,
+      "quota_rejected": true
+    },
+    {
+      "reason": "create timeout and repeated not-found",
+      "run_id": "run_9a6fff562b6f46c19780564e7bc059ab",
+      "status": "stopping",
+      "ref": "docker:strider-run-run-9a6fff562b6f46c19780564e7bc059ab-e1",
+      "epoch": 1,
+      "pending": true,
+      "heartbeat": null,
+      "receipt": false,
+      "exit": "UNVERIFIED",
+      "active": 1,
+      "quota_rejected": true
+    },
+    {
+      "reason": "heartbeat ingress disconnected",
+      "run_id": "run_d72f5cfc611847b1a9fd144250163fb1",
+      "status": "running",
+      "ref": "docker:aeae8344809568dd12b50a6058971d2fa87d0fcce9aeef2f5468078b38fcad69",
+      "epoch": 2,
+      "pending": false,
+      "heartbeat": 1797182052.0116,
+      "receipt": false,
+      "exit": "UNVERIFIED",
+      "active": 1,
+      "quota_rejected": true
+    },
+    {
+      "reason": "receipt while supervisor offline and lease expired",
+      "run_id": "run_d72f5cfc611847b1a9fd144250163fb1",
+      "status": "running",
+      "ref": "docker:aeae8344809568dd12b50a6058971d2fa87d0fcce9aeef2f5468078b38fcad69",
+      "epoch": 2,
+      "pending": false,
+      "heartbeat": 1797182052.5405,
+      "receipt": true,
+      "exit": "UNVERIFIED",
+      "active": 1,
+      "quota_rejected": true
+    },
+    {
+      "reason": "replacement supervisor sees live container after receipt",
+      "run_id": "run_d72f5cfc611847b1a9fd144250163fb1",
+      "status": "running",
+      "ref": "docker:aeae8344809568dd12b50a6058971d2fa87d0fcce9aeef2f5468078b38fcad69",
+      "epoch": 2,
+      "pending": false,
+      "heartbeat": 1797182052.5405,
+      "receipt": true,
+      "exit": "UNVERIFIED",
+      "active": 1,
+      "quota_rejected": true
+    },
+    {
+      "reason": "exited inspect replaced by transient not-found",
+      "run_id": "run_d72f5cfc611847b1a9fd144250163fb1",
+      "status": "running",
+      "ref": "docker:aeae8344809568dd12b50a6058971d2fa87d0fcce9aeef2f5468078b38fcad69",
+      "epoch": 2,
+      "pending": false,
+      "heartbeat": 1797182052.5405,
+      "receipt": true,
+      "exit": "UNVERIFIED",
+      "active": 1,
+      "quota_rejected": true
+    }
+  ],
+  "config": {
+    "image_redis": 0,
+    "db0_keys": 0,
+    "db7_keys": 8,
+    "image_mysql": "image_default",
+    "actual": {
+      "at": 1797182042.9974902,
+      "pid": 7,
+      "run_id": "run_d8dd7ac7d2c8455eb93655bbec208693",
+      "event": "ready",
+      "settings_db": 7,
+      "runtime_db": 7,
+      "mysql": "catalog",
+      "queue": "catalog_list:run_d8dd7ac7d2c8455eb93655bbec208693",
+      "outbox": "catalog_list:run_d8dd7ac7d2c8455eb93655bbec208693",
+      "queue_type": "RedisLeaseQueue",
+      "outbox_type": "RedisEventOutboxStore",
+      "parent": 1,
+      "strict": true,
+      "threads": 1
+    }
+  },
+  "normal": {
+    "status": "succeeded",
+    "error": null,
+    "run": "run_d8dd7ac7d2c8455eb93655bbec208693",
+    "exit": {
+      "run_id": "run_d8dd7ac7d2c8455eb93655bbec208693",
+      "owner_epoch": 1,
+      "supervisor_id": "sup_1_sc402life3f5ea34e04",
+      "host_id": "host-1",
+      "execution_ref": "docker:0d0617929c50a7871bacb7a0a6a360306c6196a695b4282fadb04959a16c102f",
+      "exit_code": 0,
+      "finished_at": "2026-12-13T17:14:03.379539053Z",
+      "observed_at": 1797182043.502769,
+      "source": "docker.inspect"
+    },
+    "receipt": {
+      "finished_at": 1797182043.3161,
+      "owner_epoch": 1,
+      "error": null,
+      "exit_code": 0,
+      "run_result": {
+        "dead": 0,
+        "delivery_status": "complete",
+        "execution_status": "succeeded",
+        "failed_events": 0,
+        "pending_events": 0,
+        "shutdown_incomplete": false,
+        "succeeded": 10,
+        "uncertain": 0
+      },
+      "status": "succeeded"
+    },
+    "activated": 1797182042.6403,
+    "heartbeat": 1797182043.2315,
+    "accepted_sequence": 2,
+    "factory": 1,
+    "seed_rounds": 1,
+    "seed": [
+      "P01",
+      "P02",
+      "P03",
+      "P04",
+      "P05",
+      "P06",
+      "P07",
+      "P08",
+      "P09",
+      "P10"
+    ],
+    "requests": [
+      "P01",
+      "P02",
+      "P03",
+      "P04",
+      "P05",
+      "P06",
+      "P07",
+      "P08",
+      "P09",
+      "P10"
+    ],
+    "values": {
+      "P01": 100,
+      "P02": 200,
+      "P03": 300,
+      "P04": 400,
+      "P05": 500,
+      "P06": 600,
+      "P07": 700,
+      "P08": 800,
+      "P09": 900,
+      "P10": 1000
+    },
+    "missing": [],
+    "extra": [],
+    "wrong": [],
+    "business_accepted": true,
+    "events": {
+      "activate_204": 1,
+      "heartbeat_204": 1,
+      "terminal_204": 1
+    }
+  },
+  "drain": {
+    "first": "run_d8dd7ac7d2c8455eb93655bbec208693",
+    "queued": "run_b8245a7af75d472a87e3ce3d4757c374",
+    "while_held": "queued",
+    "active": 1
+  },
+  "equal_count_wrong_key": {
+    "status": "succeeded",
+    "error": null,
+    "run": "run_b8245a7af75d472a87e3ce3d4757c374",
+    "exit": {
+      "run_id": "run_b8245a7af75d472a87e3ce3d4757c374",
+      "owner_epoch": 1,
+      "supervisor_id": "sup_1_sc402life3f5ea34e04",
+      "host_id": "host-1",
+      "execution_ref": "docker:f0193c3c719e6d37499cd0f299b155e2f53a1f7a69a94fbe61fdd45a54753a6b",
+      "exit_code": 0,
+      "finished_at": "2026-12-13T17:14:04.37883389Z",
+      "observed_at": 1797182044.439801,
+      "source": "docker.inspect"
+    },
+    "receipt": {
+      "finished_at": 1797182044.3137,
+      "owner_epoch": 1,
+      "error": null,
+      "exit_code": 0,
+      "run_result": {
+        "dead": 0,
+        "delivery_status": "complete",
+        "execution_status": "succeeded",
+        "failed_events": 0,
+        "pending_events": 0,
+        "shutdown_incomplete": false,
+        "succeeded": 10,
+        "uncertain": 0
+      },
+      "status": "succeeded"
+    },
+    "activated": 1797182043.8153,
+    "heartbeat": null,
+    "accepted_sequence": 1,
+    "factory": 1,
+    "seed_rounds": 1,
+    "seed": [
+      "P01",
+      "P02",
+      "P03",
+      "P04",
+      "P05",
+      "P06",
+      "P07",
+      "P08",
+      "P09",
+      "P10"
+    ],
+    "requests": [
+      "P01",
+      "P02",
+      "P03",
+      "P04",
+      "P05",
+      "P06",
+      "P07",
+      "P08",
+      "P09",
+      "P10"
+    ],
+    "values": {
+      "P01": 100,
+      "P02": 200,
+      "P03": 300,
+      "P04": 400,
+      "P05": 500,
+      "P06": 600,
+      "P07": 700,
+      "P08": 800,
+      "P09": 900,
+      "P11": 1000
+    },
+    "missing": [
+      "P10"
+    ],
+    "extra": [
+      "P11"
+    ],
+    "wrong": [],
+    "business_accepted": false,
+    "events": {
+      "activate_204": 1,
+      "terminal_204": 1
+    }
+  },
+  "zero_without_receipt": {
+    "status": "failed",
+    "error": "Docker exited without an authenticated worker receipt",
+    "run": "run_b0ab72b299654fc2b26b0e5c6955002e",
+    "exit": {
+      "run_id": "run_b0ab72b299654fc2b26b0e5c6955002e",
+      "owner_epoch": 1,
+      "supervisor_id": "sup_1_sc402life3f5ea34e04",
+      "host_id": "host-1",
+      "execution_ref": "docker:f0703a6d4b69f2a8a90ab7969bbd80ca3ef1b47a1663ef9c3054dfac01719780",
+      "exit_code": 0,
+      "finished_at": "2026-12-13T17:14:05.153950414Z",
+      "observed_at": 1797182045.276781,
+      "source": "docker.inspect"
+    },
+    "receipt": null,
+    "activated": 1797182044.6825,
+    "heartbeat": null,
+    "accepted_sequence": 0,
+    "factory": 1,
+    "seed_rounds": 1,
+    "seed": [
+      "P01",
+      "P02",
+      "P03",
+      "P04",
+      "P05",
+      "P06",
+      "P07",
+      "P08",
+      "P09",
+      "P10"
+    ],
+    "requests": [
+      "P01",
+      "P02",
+      "P03",
+      "P04",
+      "P05",
+      "P06",
+      "P07",
+      "P08",
+      "P09",
+      "P10"
+    ],
+    "values": {
+      "P01": 100,
+      "P02": 200,
+      "P03": 300,
+      "P04": 400,
+      "P05": 500,
+      "P06": 600,
+      "P07": 700,
+      "P08": 800,
+      "P09": 900,
+      "P10": 1000
+    },
+    "missing": [],
+    "extra": [],
+    "wrong": [],
+    "business_accepted": false,
+    "events": {
+      "activate_204": 1
+    }
+  },
+  "preactivation": {
+    "invalid_token": 403,
+    "foreign_ref": 403,
+    "early_heartbeat": 403
+  },
+  "before_activation": {
+    "status": "stopped",
+    "error": null,
+    "run": "run_9878c6950904422abd390f2106ec7b69",
+    "exit": {
+      "run_id": "run_9878c6950904422abd390f2106ec7b69",
+      "owner_epoch": 1,
+      "supervisor_id": "sup_1_sc402life3f5ea34e04",
+      "host_id": "host-1",
+      "execution_ref": "docker:f483f611cce5cc3c57fc53ba3a504d4a3ad707e70dd5f0dffa44463578438585",
+      "exit_code": 2,
+      "finished_at": "2026-12-13T17:14:05.569030688Z",
+      "observed_at": 1797182045.613306,
+      "source": "docker.inspect"
+    },
+    "receipt": null,
+    "activated": null,
+    "heartbeat": null,
+    "accepted_sequence": null,
+    "factory": 0,
+    "seed_rounds": 0,
+    "seed": [],
+    "requests": [],
+    "values": {},
+    "missing": [
+      "P01",
+      "P02",
+      "P03",
+      "P04",
+      "P05",
+      "P06",
+      "P07",
+      "P08",
+      "P09",
+      "P10"
+    ],
+    "extra": [],
+    "wrong": [],
+    "business_accepted": false,
+    "events": {
+      "activate_403": 3,
+      "heartbeat_403": 1
+    }
+  },
+  "late_creation": {
+    "planned": "docker:strider-run-run-9a6fff562b6f46c19780564e7bc059ab-e1",
+    "misses": 2
+  },
+  "late": {
+    "status": "failed",
+    "error": "Spawn failed: RuntimeError: docker run timed out; creation unconfirmed",
+    "run": "run_9a6fff562b6f46c19780564e7bc059ab",
+    "exit": {
+      "run_id": "run_9a6fff562b6f46c19780564e7bc059ab",
+      "owner_epoch": 1,
+      "supervisor_id": "sup_1_sc402life3f5ea34e04",
+      "host_id": "host-1",
+      "execution_ref": "docker:ce52c78447158fe7b3e58cb1570921c365f6aa744e5dffd6e07747e09f7155df",
+      "exit_code": 143,
+      "finished_at": "2026-12-13T17:14:10.594136945Z",
+      "observed_at": 1797182050.654987,
+      "source": "docker.inspect"
+    },
+    "receipt": null,
+    "activated": null,
+    "heartbeat": null,
+    "accepted_sequence": null,
+    "factory": 0,
+    "seed_rounds": 0,
+    "seed": [],
+    "requests": [],
+    "values": {},
+    "missing": [
+      "P01",
+      "P02",
+      "P03",
+      "P04",
+      "P05",
+      "P06",
+      "P07",
+      "P08",
+      "P09",
+      "P10"
+    ],
+    "extra": [],
+    "wrong": [],
+    "business_accepted": false,
+    "events": {}
+  },
+  "takeover": {
+    "old": 1,
+    "old_stage": "claimed",
+    "current": 2,
+    "old_ref": null
+  },
+  "reconnected": {
+    "status": "succeeded",
+    "error": null,
+    "run": "run_d72f5cfc611847b1a9fd144250163fb1",
+    "exit": {
+      "run_id": "run_d72f5cfc611847b1a9fd144250163fb1",
+      "owner_epoch": 2,
+      "supervisor_id": "sup_1_sc402life3f5ea34e04",
+      "host_id": "host-1",
+      "execution_ref": "docker:aeae8344809568dd12b50a6058971d2fa87d0fcce9aeef2f5468078b38fcad69",
+      "exit_code": 0,
+      "finished_at": "2026-12-13T17:14:15.737171494Z",
+      "observed_at": 1797182057.736742,
+      "source": "docker.inspect"
+    },
+    "receipt": {
+      "finished_at": 1797182052.6436,
+      "owner_epoch": 2,
+      "error": null,
+      "exit_code": 0,
+      "run_result": {
+        "dead": 0,
+        "delivery_status": "complete",
+        "execution_status": "succeeded",
+        "failed_events": 0,
+        "pending_events": 0,
+        "shutdown_incomplete": false,
+        "succeeded": 10,
+        "uncertain": 0
+      },
+      "status": "succeeded"
+    },
+    "activated": 1797182051.4548,
+    "heartbeat": 1797182052.5405,
+    "accepted_sequence": 4,
+    "factory": 1,
+    "seed_rounds": 1,
+    "seed": [
+      "P01",
+      "P02",
+      "P03",
+      "P04",
+      "P05",
+      "P06",
+      "P07",
+      "P08",
+      "P09",
+      "P10"
+    ],
+    "requests": [
+      "P01",
+      "P02",
+      "P03",
+      "P04",
+      "P05",
+      "P06",
+      "P07",
+      "P08",
+      "P09",
+      "P10"
+    ],
+    "values": {
+      "P01": 100,
+      "P02": 200,
+      "P03": 300,
+      "P04": 400,
+      "P05": 500,
+      "P06": 600,
+      "P07": 700,
+      "P08": 800,
+      "P09": 900,
+      "P10": 1000
+    },
+    "missing": [],
+    "extra": [],
+    "wrong": [],
+    "business_accepted": true,
+    "events": {
+      "activate_204": 1,
+      "heartbeat_204": 2,
+      "heartbeat_403": 4,
+      "activate_403": 1,
+      "heartbeat_503": 1,
+      "terminal_503": 1,
+      "terminal_200": 1,
+      "terminal_403": 4
+    }
+  },
+  "auth": {
+    "bad_bearer": 403,
+    "other_container": 403,
+    "stale_epoch": 403,
+    "replayed_activate": 403,
+    "replayed_heartbeat": 403,
+    "conflict": 403,
+    "wrong_epoch_receipt": 403,
+    "old_owner_receipt": 403,
+    "stale_receipt": 403,
+    "expired_receipt": 403
+  },
+  "replay": {
+    "initial_response": 503,
+    "first_write": 204,
+    "retry": 200,
+    "unchanged": true,
+    "pre_outage": 1797182052.0116,
+    "after_outage": 1797182052.5405,
+    "reconciler": "sup_2_sc402life3f5ea34e04",
+    "acks": 1
+  },
+  "active_end": 0,
+  "runs": 6,
+  "docker_inspect": [
+    [
+      "aeae8344809568dd12b50a6058971d2fa87d0fcce9aeef2f5468078b38fcad69",
+      "exited",
+      "0",
+      "2026-12-13T17:14:15.737171494Z",
+      "sha256:128ae06968f100321c6453241fed669e7ee94fddcbfc6bacbf7575568d4d6772"
+    ],
+    [
+      "ce52c78447158fe7b3e58cb1570921c365f6aa744e5dffd6e07747e09f7155df",
+      "exited",
+      "143",
+      "2026-12-13T17:14:10.594136945Z",
+      "sha256:128ae06968f100321c6453241fed669e7ee94fddcbfc6bacbf7575568d4d6772"
+    ],
+    [
+      "f483f611cce5cc3c57fc53ba3a504d4a3ad707e70dd5f0dffa44463578438585",
+      "exited",
+      "2",
+      "2026-12-13T17:14:05.569030688Z",
+      "sha256:128ae06968f100321c6453241fed669e7ee94fddcbfc6bacbf7575568d4d6772"
+    ],
+    [
+      "f0703a6d4b69f2a8a90ab7969bbd80ca3ef1b47a1663ef9c3054dfac01719780",
+      "exited",
+      "0",
+      "2026-12-13T17:14:05.153950414Z",
+      "sha256:128ae06968f100321c6453241fed669e7ee94fddcbfc6bacbf7575568d4d6772"
+    ],
+    [
+      "f0193c3c719e6d37499cd0f299b155e2f53a1f7a69a94fbe61fdd45a54753a6b",
+      "exited",
+      "0",
+      "2026-12-13T17:14:04.37883389Z",
+      "sha256:128ae06968f100321c6453241fed669e7ee94fddcbfc6bacbf7575568d4d6772"
+    ],
+    [
+      "0d0617929c50a7871bacb7a0a6a360306c6196a695b4282fadb04959a16c102f",
+      "exited",
+      "0",
+      "2026-12-13T17:14:03.379539053Z",
+      "sha256:128ae06968f100321c6453241fed669e7ee94fddcbfc6bacbf7575568d4d6772"
+    ]
+  ],
+  "task": "SC-402 / lifecycle",
+  "strider_commit": "6f96104d0bd863a8d477f34138f6746d617b8b1f"
+}

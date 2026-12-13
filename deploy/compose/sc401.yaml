@@ -1,0 +1,70 @@
+# 专用 Docker VM；仅两个 Supervisor 能访问 daemon。Worker 只加入业务网。
+x-release: &release
+  image: ${COMPOSE_PROJECT_NAME}-local:latest
+  pull_policy: never
+  init: true
+x-node: &node
+  <<: *release
+  networks: [control, business]
+  environment:
+    BATCH: ${COMPOSE_PROJECT_NAME}
+    SC401_BUILD: ${SC401_BUILD:?use scripts/sc401}
+    CONSOLE_PUBLICATIONS: /publications
+    CATALOG_MYSQL_PASSWORD: ${C1_PASSWORD}
+    LOG_LEVEL: WARNING
+  healthcheck:
+    test: ["CMD", "test", "-s", "/tmp/ready"]
+    interval: 2s
+    timeout: 3s
+    retries: 25
+
+services:
+  mysql:
+    volumes:
+      - ./deploy/compose/sc401.sql:/docker-entrypoint-initdb.d/02-next.sql:ro
+  bootstrap:
+    command: ["python", "-m", "node", "prepare"]
+    volumes:
+      - ./deploy/compose/node.py:/probe/node.py:ro
+  site:
+    <<: *release
+    networks: [business]
+    volumes:
+      - ./deploy/compose/node.py:/probe/node.py:ro
+      - ${SC401_BUILD}/signals:/signals
+    command: ["python", "-m", "node", "site"]
+  events:
+    <<: *release
+    command: ["python", "-m", "node", "events"]
+    networks: [control, business]
+    environment:
+      CONSOLE_PUBLICATIONS: /publications
+    volumes:
+      - ./deploy/compose/node.py:/probe/node.py:ro
+      - ${SC401_BUILD}/catalog:/publications:ro
+      - ${SC401_BUILD}/public:/public:ro
+      - ${SC401_BUILD}/private:/private:ro
+  nodea:
+    <<: *node
+    command: ["python", "-m", "node", "nodea"]
+    volumes:
+      - ./deploy/compose/node.py:/probe/node.py:ro
+      - ${SC401_BUILD}/catalog:/publications:ro
+      - ${SC401_BUILD}/catalog/live/local/nodes/nodea:/reports/local
+      - ${SC401_BUILD}/catalog/live/next/nodes/nodea:/reports/next
+      - ${SC401_BUILD}/signals:/signals
+      - /usr/bin/docker:/usr/bin/docker:ro
+      - /var/run/docker.sock:/var/run/docker.sock
+  nodeb:
+    <<: *node
+    command: ["python", "-m", "node", "nodeb"]
+    volumes:
+      - ./deploy/compose/node.py:/probe/node.py:ro
+      - ${SC401_BUILD}/catalog:/publications:ro
+      - ${SC401_BUILD}/catalog/live/local/nodes/nodeb:/reports/local
+      - ${SC401_BUILD}/catalog/live/next/nodes/nodeb:/reports/next
+      - ${SC401_BUILD}/signals:/signals
+      - /usr/bin/docker:/usr/bin/docker:ro
+      - /var/run/docker.sock:/var/run/docker.sock
+  verify:
+    command: ["python", "-u", "-m", "${DISPATCH_CASE:-sc401}"]

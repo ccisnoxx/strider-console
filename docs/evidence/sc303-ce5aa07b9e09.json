@@ -1,0 +1,1034 @@
+{
+  "task": "SC-303",
+  "status": "PASS",
+  "date": "2026-12-13",
+  "batch": "sc303-ce5aa07b9e09",
+  "source": ".sc303/evidence/sc303-ce5aa07b9e09/result.json",
+  "versions": {
+    "console_base": "7ed4208c900cee78c5f0406787362dc2526ca7f6",
+    "strider": "1.0.0a2+st301.1",
+    "strider_commit": "d19bcedad788f30ed55dbf1597ec820925390e16",
+    "sample": "catalog-c1-v2",
+    "os": "Linux",
+    "arch": "aarch64",
+    "python": "3.12.11",
+    "mysql": "8.4.6"
+  },
+  "redis": {
+    "control": "7.4.5",
+    "queue": "7.4.5"
+  },
+  "migration": {
+    "head": "0008",
+    "populated_upgrade": "sc111-0ea2c6c52136"
+  },
+  "release": "sc303-ce5aa07b9e09-local",
+  "browser": {
+    "activations": [
+      {
+        "deployment_id": "local",
+        "revision": 1,
+        "updated_jobs": 0
+      }
+    ],
+    "denials": [
+      {
+        "audit": "65",
+        "expected": 404,
+        "path": "runs/cr_f7c18460f44b4e19b9a03b4bd6f388f3/diagnostics/diag_5240a1f7a4a04be185896083e2508e7c"
+      },
+      {
+        "audit": "66",
+        "expected": 403,
+        "path": "runs/cr_719d2893c70b4290849bf4481b1c74d6/diagnostics/diag_5240a1f7a4a04be185896083e2508e7c"
+      },
+      {
+        "audit": "113",
+        "expected": 404,
+        "path": "runs/cr_719d2893c70b4290849bf4481b1c74d6/diagnostics/diag_c5d95cbd890a44cda0af7892c7e46eca"
+      }
+    ],
+    "errors": [],
+    "run": "cr_719d2893c70b4290849bf4481b1c74d6",
+    "screenshots": [
+      {
+        "height": 1024,
+        "name": "login",
+        "width": 1536
+      },
+      {
+        "height": 1024,
+        "name": "confirm-START",
+        "width": 1536
+      },
+      {
+        "height": 1024,
+        "name": "confirm-P07",
+        "width": 1536
+      },
+      {
+        "height": 1024,
+        "name": "confirm-P01",
+        "width": 1536
+      },
+      {
+        "height": 1024,
+        "name": "pending",
+        "width": 1536
+      },
+      {
+        "height": 844,
+        "name": "confirm-P09",
+        "width": 390
+      },
+      {
+        "height": 844,
+        "name": "marked-mobile",
+        "width": 390
+      }
+    ],
+    "terminal": {
+      "acceptance": "FAILED",
+      "exit": "VERIFIED",
+      "risks": [
+        "control.failed",
+        "delivery.partial_failure",
+        "failed_events",
+        "nonzero_exit",
+        "outbox.dead",
+        "products.missing",
+        "sink.default:catalog.mirror.coverage",
+        "sink.default:catalog.products.coverage",
+        "succeeded_count_conflict"
+      ]
+    },
+    "title": "项目 | Strider Console",
+    "version": "158.0.8127.108"
+  },
+  "identity": {
+    "control_run_id": "run_bf314779aa6745a89c2e4e9b607c236b",
+    "crawl_run_id": "cr_719d2893c70b4290849bf4481b1c74d6",
+    "execution_id": "exec_89dd185bdee14956b38c06da4041e551",
+    "job_id": "job_9e3cf1218a744332b5d115a0e4e1decf",
+    "runtime_run_id": "run_bf314779aa6745a89c2e4e9b607c236b",
+    "trigger_id": "tr_5fcb3f23c457499fbce965d96b9601a2"
+  },
+  "pid": 131,
+  "claims": [
+    {
+      "generation": 1,
+      "resource": "job"
+    },
+    {
+      "generation": 2,
+      "resource": "product_mirror"
+    },
+    {
+      "generation": 2,
+      "resource": "products"
+    },
+    {
+      "generation": 1,
+      "resource": "outbox"
+    },
+    {
+      "generation": 1,
+      "resource": "queue"
+    }
+  ],
+  "subjects_by_ticket_prefix": {
+    "e2d7412e47b7": {
+      "native_id": "cmd_start_run_bf314779aa6745a89c2e4e9b607c236b",
+      "label": "START",
+      "attempts": 1,
+      "kind": "command",
+      "owner_epoch": 0,
+      "observations": [
+        {
+          "blocked": null
+        }
+      ]
+    },
+    "64617326c7aa": {
+      "native_id": "cmd_stop_run_bf314779aa6745a89c2e4e9b607c236b",
+      "label": "STOP",
+      "attempts": 1,
+      "kind": "command",
+      "owner_epoch": 0,
+      "observations": [
+        {
+          "blocked": "command_obsolete"
+        }
+      ]
+    },
+    "b1fb0ed223fb": {
+      "native_id": "P07",
+      "label": "P07",
+      "attempts": 1,
+      "kind": "request",
+      "owner_epoch": 1,
+      "observations": [
+        {
+          "blocked": null,
+          "targets": {
+            "product_mirror": "absent",
+            "products": "absent"
+          }
+        }
+      ]
+    },
+    "d42eefa8ae0f": {
+      "native_id": "P08",
+      "label": "P08",
+      "attempts": 1,
+      "kind": "request",
+      "owner_epoch": 1,
+      "observations": [
+        {
+          "blocked": null,
+          "targets": {
+            "product_mirror": "absent",
+            "products": "absent"
+          }
+        }
+      ]
+    },
+    "65395966b448": {
+      "native_id": "evt_4783a633392944c602fa3add29abe828",
+      "label": "P01",
+      "attempts": 1,
+      "kind": "event",
+      "owner_epoch": 1,
+      "observations": [
+        {
+          "blocked": null
+        }
+      ]
+    },
+    "954471f348ef": {
+      "native_id": "evt_daeb868e36567be9c655c4add9d91021",
+      "label": "P02",
+      "attempts": 1,
+      "kind": "event",
+      "owner_epoch": 1,
+      "observations": [
+        {
+          "blocked": "event_not_replayable"
+        }
+      ]
+    },
+    "2cbced785e55": {
+      "native_id": "evt_ec906336f186d43acf40f73c06f9a842",
+      "label": "P01",
+      "attempts": 1,
+      "kind": "event",
+      "owner_epoch": 1,
+      "observations": [
+        {
+          "blocked": null
+        }
+      ]
+    },
+    "6227083315c9": {
+      "native_id": "P08",
+      "label": "P08",
+      "attempts": null,
+      "kind": "request",
+      "owner_epoch": 1,
+      "observations": [
+        {
+          "blocked": "body_expired"
+        }
+      ]
+    },
+    "3861791611ea": {
+      "native_id": "P09",
+      "label": "P09",
+      "attempts": 1,
+      "kind": "uncertain",
+      "owner_epoch": 1,
+      "observations": [
+        {
+          "blocked": "write_unverified",
+          "targets": {
+            "product_mirror": "absent",
+            "products": "absent"
+          }
+        },
+        {
+          "blocked": null,
+          "targets": {
+            "product_mirror": "matched",
+            "products": "matched"
+          }
+        },
+        {
+          "blocked": "write_unverified",
+          "targets": {
+            "product_mirror": "conflict",
+            "products": "matched"
+          }
+        }
+      ]
+    }
+  },
+  "operations": [
+    {
+      "id": "diag_97230582482b4dccb6f5371bdcd179d3",
+      "scan": "diag_5240a1f7a4a04be185896083e2508e7c",
+      "ticket": "e2d7412e47b7",
+      "state": "REJECTED",
+      "reason": "unauthenticated"
+    },
+    {
+      "id": "diag_51aec2a337c64719a7b0010c4fc5869b",
+      "scan": "diag_5240a1f7a4a04be185896083e2508e7c",
+      "ticket": "e2d7412e47b7",
+      "state": "REJECTED",
+      "reason": "role_forbidden"
+    },
+    {
+      "id": "diag_91af8efc19a14075bded516c703ff085",
+      "scan": "diag_0ebe0578fbb24b3aba85b518183de5d4",
+      "ticket": "e2d7412e47b7",
+      "state": "DONE",
+      "reason": null
+    },
+    {
+      "id": "diag_add8489d9fc04348b5d8e947fba6f338",
+      "scan": "diag_c5d95cbd890a44cda0af7892c7e46eca",
+      "ticket": "b1fb0ed223fb",
+      "state": "REJECTED",
+      "reason": "ownership_changed",
+      "proof": {
+        "product_mirror": "absent",
+        "products": "absent"
+      }
+    },
+    {
+      "id": "diag_68ead1091cab46aa9bf151600dad95f4",
+      "scan": "diag_d31a807a724f45ac8e1cbd5ce8381ce4",
+      "ticket": "b1fb0ed223fb",
+      "state": "DONE",
+      "reason": null,
+      "proof": {
+        "product_mirror": "absent",
+        "products": "absent"
+      }
+    },
+    {
+      "id": "diag_58817ce2110f4fe38777c0f82ec323c9",
+      "scan": "diag_c5d95cbd890a44cda0af7892c7e46eca",
+      "ticket": "d42eefa8ae0f",
+      "state": "REJECTED",
+      "reason": "missing_or_changed"
+    },
+    {
+      "id": "diag_4d058601185d4797a563a59ad5488626",
+      "scan": "diag_6864cff563cb4506bd3e291dfb8aee0f",
+      "ticket": "65395966b448",
+      "state": "DONE",
+      "reason": null
+    },
+    {
+      "id": "diag_c2aa3202ae6a4bc1af2f18becdeefd8d",
+      "scan": "diag_483e550a8b2f4ecf9e5785969bb6baad",
+      "ticket": "3861791611ea",
+      "state": "REJECTED",
+      "reason": "write_unverified",
+      "proof": {
+        "product_mirror": "conflict",
+        "products": "matched"
+      }
+    },
+    {
+      "id": "diag_140c067c16014529b00bfa5fb4386dc6",
+      "scan": "diag_646c817df5e3450f8a71c0443bcc5718",
+      "ticket": "3861791611ea",
+      "state": "DONE",
+      "reason": null,
+      "proof": {
+        "product_mirror": "matched",
+        "products": "matched"
+      }
+    },
+    {
+      "id": "diag_ba7c1ba3a66049a4b9a182c234201edd",
+      "scan": "diag_d0fc2d65154e412eb4b267407b0dbd34",
+      "ticket": "2cbced785e55",
+      "state": "REJECTED",
+      "reason": "run_inactive"
+    }
+  ],
+  "audits": [
+    {
+      "action": "diagnosis.read",
+      "actor": "usr_95601fc795f64d4da873899941f16a91",
+      "decision": "DENY",
+      "environment": "test",
+      "id": 65,
+      "project": "catalog",
+      "reason": "outside_object",
+      "result": "rejected",
+      "role": "operator",
+      "run": "cr_f7c18460f44b4e19b9a03b4bd6f388f3"
+    },
+    {
+      "action": "command.replay",
+      "actor": "usr_b662b8c35e034b9c97b6008ac78c7dc1",
+      "decision": "DENY",
+      "environment": "test",
+      "id": 66,
+      "project": "catalog",
+      "reason": "role_forbidden",
+      "result": "rejected",
+      "role": "viewer",
+      "ticket": "e2d7412e47b7"
+    },
+    {
+      "action": "command.replay",
+      "actor": "usr_95601fc795f64d4da873899941f16a91",
+      "decision": "DENY",
+      "environment": "test",
+      "id": 67,
+      "project": "catalog",
+      "reason": "command_obsolete",
+      "result": "rejected",
+      "role": "operator",
+      "ticket": "64617326c7aa"
+    },
+    {
+      "action": "command.replay",
+      "actor": "usr_95601fc795f64d4da873899941f16a91",
+      "decision": "ALLOW",
+      "environment": "test",
+      "id": 69,
+      "project": "catalog",
+      "reason": "role_permits",
+      "result": "queued",
+      "role": "operator",
+      "ticket": "e2d7412e47b7"
+    },
+    {
+      "action": "command.replay",
+      "actor": "usr_95601fc795f64d4da873899941f16a91",
+      "decision": "DENY",
+      "environment": "test",
+      "id": 73,
+      "project": "catalog",
+      "reason": "unauthenticated",
+      "result": "rejected",
+      "role": null,
+      "ticket": "e2d7412e47b7"
+    },
+    {
+      "action": "command.replay",
+      "actor": "usr_95601fc795f64d4da873899941f16a91",
+      "decision": "ALLOW",
+      "environment": "test",
+      "id": 75,
+      "project": "catalog",
+      "reason": "role_permits",
+      "result": "queued",
+      "role": "operator",
+      "ticket": "e2d7412e47b7"
+    },
+    {
+      "action": "command.replay",
+      "actor": "usr_95601fc795f64d4da873899941f16a91",
+      "decision": "DENY",
+      "environment": "test",
+      "id": 79,
+      "project": "catalog",
+      "reason": "role_forbidden",
+      "result": "rejected",
+      "role": "viewer",
+      "ticket": "e2d7412e47b7"
+    },
+    {
+      "action": "command.replay",
+      "actor": "usr_95601fc795f64d4da873899941f16a91",
+      "decision": "ALLOW",
+      "environment": "test",
+      "id": 89,
+      "project": "catalog",
+      "reason": "role_permits",
+      "result": "queued",
+      "role": "operator",
+      "ticket": "e2d7412e47b7"
+    },
+    {
+      "action": "command.replay",
+      "actor": "usr_95601fc795f64d4da873899941f16a91",
+      "decision": "ALLOW",
+      "environment": "test",
+      "id": 91,
+      "project": "catalog",
+      "reason": "object_checked",
+      "result": "done",
+      "role": "operator",
+      "ticket": "e2d7412e47b7"
+    },
+    {
+      "action": "command.replay",
+      "actor": "usr_95601fc795f64d4da873899941f16a91",
+      "decision": "DENY",
+      "environment": "test",
+      "id": 94,
+      "project": "catalog",
+      "reason": "already_submitted",
+      "result": "rejected",
+      "role": "operator",
+      "ticket": "e2d7412e47b7"
+    },
+    {
+      "action": "diagnosis.read",
+      "actor": "usr_95601fc795f64d4da873899941f16a91",
+      "decision": "DENY",
+      "environment": "test",
+      "id": 113,
+      "project": "catalog",
+      "reason": "outside_object",
+      "result": "rejected",
+      "role": "operator",
+      "run": "cr_719d2893c70b4290849bf4481b1c74d6"
+    },
+    {
+      "action": "event.replay",
+      "actor": "usr_95601fc795f64d4da873899941f16a91",
+      "decision": "DENY",
+      "environment": "test",
+      "id": 114,
+      "project": "catalog",
+      "reason": "event_not_replayable",
+      "result": "rejected",
+      "role": "operator",
+      "ticket": "954471f348ef"
+    },
+    {
+      "action": "request.requeue",
+      "actor": "usr_95601fc795f64d4da873899941f16a91",
+      "decision": "ALLOW",
+      "environment": "test",
+      "id": 116,
+      "project": "catalog",
+      "reason": "role_permits",
+      "result": "queued",
+      "role": "operator",
+      "ticket": "b1fb0ed223fb"
+    },
+    {
+      "action": "request.requeue",
+      "actor": "usr_95601fc795f64d4da873899941f16a91",
+      "decision": "DENY",
+      "environment": "test",
+      "id": 118,
+      "project": "catalog",
+      "reason": "ownership_changed",
+      "result": "rejected",
+      "role": "operator",
+      "ticket": "b1fb0ed223fb"
+    },
+    {
+      "action": "request.requeue",
+      "actor": "usr_95601fc795f64d4da873899941f16a91",
+      "decision": "ALLOW",
+      "environment": "test",
+      "id": 125,
+      "project": "catalog",
+      "reason": "role_permits",
+      "result": "queued",
+      "role": "operator",
+      "ticket": "b1fb0ed223fb"
+    },
+    {
+      "action": "request.requeue",
+      "actor": "usr_95601fc795f64d4da873899941f16a91",
+      "decision": "ALLOW",
+      "environment": "test",
+      "id": 128,
+      "project": "catalog",
+      "reason": "object_checked",
+      "result": "done",
+      "role": "operator",
+      "ticket": "b1fb0ed223fb"
+    },
+    {
+      "action": "request.requeue",
+      "actor": "usr_95601fc795f64d4da873899941f16a91",
+      "decision": "ALLOW",
+      "environment": "test",
+      "id": 130,
+      "project": "catalog",
+      "reason": "role_permits",
+      "result": "queued",
+      "role": "operator",
+      "ticket": "d42eefa8ae0f"
+    },
+    {
+      "action": "request.requeue",
+      "actor": "usr_95601fc795f64d4da873899941f16a91",
+      "decision": "DENY",
+      "environment": "test",
+      "id": 134,
+      "project": "catalog",
+      "reason": "missing_or_changed",
+      "result": "rejected",
+      "role": "operator",
+      "ticket": "d42eefa8ae0f"
+    },
+    {
+      "action": "request.requeue",
+      "actor": "usr_95601fc795f64d4da873899941f16a91",
+      "decision": "DENY",
+      "environment": "test",
+      "id": 142,
+      "project": "catalog",
+      "reason": "body_expired",
+      "result": "rejected",
+      "role": "operator",
+      "ticket": "6227083315c9"
+    },
+    {
+      "action": "event.replay",
+      "actor": "usr_95601fc795f64d4da873899941f16a91",
+      "decision": "ALLOW",
+      "environment": "test",
+      "id": 148,
+      "project": "catalog",
+      "reason": "role_permits",
+      "result": "queued",
+      "role": "operator",
+      "ticket": "65395966b448"
+    },
+    {
+      "action": "event.replay",
+      "actor": "usr_95601fc795f64d4da873899941f16a91",
+      "decision": "ALLOW",
+      "environment": "test",
+      "id": 151,
+      "project": "catalog",
+      "reason": "object_checked",
+      "result": "done",
+      "role": "operator",
+      "ticket": "65395966b448"
+    },
+    {
+      "action": "request.requeue",
+      "actor": "usr_95601fc795f64d4da873899941f16a91",
+      "decision": "DENY",
+      "environment": "test",
+      "id": 158,
+      "project": "catalog",
+      "reason": "action_not_allowed",
+      "result": "rejected",
+      "role": "operator",
+      "ticket": "3861791611ea"
+    },
+    {
+      "action": "write.mark_completed",
+      "actor": "usr_95601fc795f64d4da873899941f16a91",
+      "decision": "DENY",
+      "environment": "test",
+      "id": 159,
+      "project": "catalog",
+      "reason": "write_unverified",
+      "result": "rejected",
+      "role": "operator",
+      "ticket": "3861791611ea"
+    },
+    {
+      "action": "request.requeue",
+      "actor": "usr_95601fc795f64d4da873899941f16a91",
+      "decision": "DENY",
+      "environment": "test",
+      "id": 173,
+      "project": "catalog",
+      "reason": "action_not_allowed",
+      "result": "rejected",
+      "role": "operator",
+      "ticket": "3861791611ea"
+    },
+    {
+      "action": "write.mark_completed",
+      "actor": "usr_95601fc795f64d4da873899941f16a91",
+      "decision": "ALLOW",
+      "environment": "test",
+      "id": 174,
+      "project": "catalog",
+      "reason": "role_permits",
+      "result": "queued",
+      "role": "operator",
+      "ticket": "3861791611ea"
+    },
+    {
+      "action": "write.mark_completed",
+      "actor": "usr_95601fc795f64d4da873899941f16a91",
+      "decision": "DENY",
+      "environment": "test",
+      "id": 176,
+      "project": "catalog",
+      "reason": "write_unverified",
+      "result": "rejected",
+      "role": "operator",
+      "ticket": "3861791611ea"
+    },
+    {
+      "action": "write.mark_completed",
+      "actor": "usr_95601fc795f64d4da873899941f16a91",
+      "decision": "ALLOW",
+      "environment": "test",
+      "id": 187,
+      "project": "catalog",
+      "reason": "role_permits",
+      "result": "queued",
+      "role": "operator",
+      "ticket": "3861791611ea"
+    },
+    {
+      "action": "write.mark_completed",
+      "actor": "usr_95601fc795f64d4da873899941f16a91",
+      "decision": "ALLOW",
+      "environment": "test",
+      "id": 190,
+      "project": "catalog",
+      "reason": "object_checked",
+      "result": "done",
+      "role": "operator",
+      "ticket": "3861791611ea"
+    },
+    {
+      "action": "event.replay",
+      "actor": "usr_95601fc795f64d4da873899941f16a91",
+      "decision": "ALLOW",
+      "environment": "test",
+      "id": 198,
+      "project": "catalog",
+      "reason": "role_permits",
+      "result": "queued",
+      "role": "operator",
+      "ticket": "2cbced785e55"
+    },
+    {
+      "action": "event.replay",
+      "actor": "usr_95601fc795f64d4da873899941f16a91",
+      "decision": "DENY",
+      "environment": "test",
+      "id": 199,
+      "project": "catalog",
+      "reason": "run_inactive",
+      "result": "rejected",
+      "role": "operator",
+      "ticket": "2cbced785e55"
+    }
+  ],
+  "stages": {
+    "queued": {
+      "commands": {
+        "dead": 2,
+        "delayed": 0,
+        "inflight": 0,
+        "pending": 0
+      },
+      "events": {
+        "dead": 3,
+        "leased": 0,
+        "pending": 0,
+        "succeeded": 0
+      },
+      "both_tables": [],
+      "receipt_keys_per_sink": [],
+      "commits_per_sink": {
+        "default:catalog.mirror": 0,
+        "default:catalog.products": 0
+      }
+    },
+    "held": {
+      "requests": {
+        "dead": 2,
+        "delayed": 0,
+        "failure_receipts": 3,
+        "pending_acks": 0,
+        "processing": 1,
+        "ready": 2,
+        "staged": 0,
+        "uncertain": 1
+      },
+      "commands": {
+        "dead": 1,
+        "delayed": 0,
+        "inflight": 0,
+        "pending": 0
+      },
+      "events": {
+        "dead": 3,
+        "leased": 0,
+        "pending": 0,
+        "succeeded": 0
+      },
+      "both_tables": [
+        [
+          "P01",
+          100
+        ],
+        [
+          "P02",
+          200
+        ],
+        [
+          "P03",
+          300
+        ],
+        [
+          "P04",
+          400
+        ]
+      ],
+      "receipt_keys_per_sink": [
+        "P01",
+        "P02",
+        "P03",
+        "P04"
+      ],
+      "commits_per_sink": {
+        "default:catalog.mirror": 4,
+        "default:catalog.products": 4
+      }
+    },
+    "expired": {
+      "requests": {
+        "dead": 0,
+        "delayed": 0,
+        "failure_receipts": 2,
+        "pending_acks": 0,
+        "processing": 1,
+        "ready": 3,
+        "staged": 0,
+        "uncertain": 1
+      },
+      "both_tables": [
+        [
+          "P01",
+          100
+        ],
+        [
+          "P02",
+          200
+        ],
+        [
+          "P03",
+          300
+        ],
+        [
+          "P04",
+          400
+        ]
+      ],
+      "receipt_keys_per_sink": [
+        "P01",
+        "P02",
+        "P03",
+        "P04"
+      ],
+      "commits_per_sink": {
+        "default:catalog.mirror": 4,
+        "default:catalog.products": 4
+      }
+    },
+    "delivered": {
+      "requests": {
+        "dead": 0,
+        "delayed": 0,
+        "failure_receipts": 2,
+        "pending_acks": 0,
+        "processing": 1,
+        "ready": 3,
+        "staged": 0,
+        "uncertain": 1
+      },
+      "events": {
+        "dead": 2,
+        "leased": 0,
+        "pending": 0,
+        "succeeded": 1
+      },
+      "attempts": {
+        "notice": 2,
+        "old-task": 1
+      },
+      "both_tables": [
+        [
+          "P01",
+          100
+        ],
+        [
+          "P02",
+          200
+        ],
+        [
+          "P03",
+          300
+        ],
+        [
+          "P04",
+          400
+        ],
+        [
+          "P09",
+          900
+        ]
+      ],
+      "receipt_keys_per_sink": [
+        "P01",
+        "P02",
+        "P03",
+        "P04",
+        "P09"
+      ],
+      "commits_per_sink": {
+        "default:catalog.mirror": 5,
+        "default:catalog.products": 5
+      }
+    },
+    "marked": {
+      "requests": {
+        "dead": 0,
+        "delayed": 0,
+        "failure_receipts": 1,
+        "pending_acks": 0,
+        "processing": 1,
+        "ready": 3,
+        "staged": 0,
+        "uncertain": 0
+      },
+      "events": {
+        "dead": 2,
+        "leased": 0,
+        "pending": 0,
+        "succeeded": 1
+      },
+      "both_tables": [
+        [
+          "P01",
+          100
+        ],
+        [
+          "P02",
+          200
+        ],
+        [
+          "P03",
+          300
+        ],
+        [
+          "P04",
+          400
+        ],
+        [
+          "P09",
+          900
+        ]
+      ],
+      "receipt_keys_per_sink": [
+        "P01",
+        "P02",
+        "P03",
+        "P04",
+        "P09"
+      ],
+      "commits_per_sink": {
+        "default:catalog.mirror": 5,
+        "default:catalog.products": 5
+      }
+    }
+  },
+  "race": {
+    "event_id": "evt_ec906336f186d43acf40f73c06f9a842",
+    "events": {
+      "dead": 2,
+      "leased": 0,
+      "pending": 0,
+      "succeeded": 1
+    },
+    "execution": "failed",
+    "operation": "diag_ba7c1ba3a66049a4b9a182c234201edd",
+    "state": "REJECTED"
+  },
+  "business_comparison": {
+    "held_equals_expired": true,
+    "delivered_equals_marked": true,
+    "marked_new_commit_ids": {
+      "default:catalog.mirror": [],
+      "default:catalog.products": []
+    }
+  },
+  "final": {
+    "both_tables": [
+      [
+        "P01",
+        100
+      ],
+      [
+        "P02",
+        200
+      ],
+      [
+        "P03",
+        300
+      ],
+      [
+        "P04",
+        400
+      ],
+      [
+        "P05",
+        500
+      ],
+      [
+        "P06",
+        600
+      ],
+      [
+        "P07",
+        700
+      ],
+      [
+        "P09",
+        900
+      ],
+      [
+        "P10",
+        1000
+      ]
+    ],
+    "receipt_keys_per_sink": [
+      "P01",
+      "P02",
+      "P03",
+      "P04",
+      "P05",
+      "P06",
+      "P07",
+      "P09",
+      "P10"
+    ],
+    "commits_per_sink": {
+      "default:catalog.mirror": 9,
+      "default:catalog.products": 9
+    },
+    "gets": [
+      "P01",
+      "P02",
+      "P03",
+      "P04",
+      "P05",
+      "P06",
+      "P07",
+      "P10"
+    ],
+    "exit_code": 1,
+    "missing": [
+      "P08"
+    ]
+  }
+}

@@ -1,0 +1,7 @@
+# 场景之间重建空库和内部网络，保留同一候选镜像与只读源码。
+services:
+  gate:
+    volumes:
+      - ./.sc118/build/${COMPOSE_PROJECT_NAME}/integration:/probe/integration:ro
+      - ./.sc118/build/${COMPOSE_PROJECT_NAME}/backend:/probe/backend:ro
+      - ./.sc118/evidence/${COMPOSE_PROJECT_NAME}/${SC118_GROUP:-.}:/evidence

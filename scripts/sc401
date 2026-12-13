@@ -1,0 +1,4 @@
+#!/bin/sh
+set -eu
+export DOCKER_CONTEXT=colima-strider-c1
+exec "$(dirname "$0")/dispatch-check" sc401

@@ -1,0 +1,132 @@
+"""运行接口。认证、拒绝审计和缓存策略由父蓝图统一处理。"""
+
+import re
+
+from flask import Blueprint, Response, current_app, g, request
+
+from strider_console.api.access import body_object, engine, record_denial
+from strider_console.manifest import ManifestError
+from strider_console.services import access, details, history, logs, stops, triggers
+
+api = Blueprint("triggers", __name__)
+
+
+@api.post("/jobs/<job_id>/runs")
+def submit(job_id):
+    key = request.headers.get("Idempotency-Key", "")
+    if not re.fullmatch(r"[!-~]{1,128}", key) or "," in key:
+        return {"error": "invalid_idempotency_key"}, 400
+    if not request.is_json:
+        return {"error": "json_required"}, 415
+    body = body_object()
+    if body is None:
+        return {"error": "invalid_request"}, 400
+    try:
+        response = triggers.submit(engine(), g.operator, job_id, key, body)
+    except ManifestError:
+        return {"error": "invalid_request"}, 400
+    return response, 202 if response["decision"] == "ACCEPTED" else 200
+
+
+@api.get("/runs")
+def runs():
+    if any(len(request.args.getlist(key)) != 1 for key in request.args):
+        return {"error": "invalid_query"}, 400
+    try:
+        with engine().begin() as conn:
+            return history.page(conn, g.operator, request.args.to_dict())
+    except history.InvalidQuery as exc:
+        return {"error": str(exc)}, 400
+
+
+@api.get("/runs/<run_id>")
+def detail(run_id):
+    with engine().begin() as conn:
+        return details.detail(conn, g.operator, run_id)
+
+
+@api.get("/runs/<run_id>/logs")
+def read_logs(run_id):
+    return _read_instance(run_id, metrics=False)
+
+
+@api.get("/runs/<run_id>/metrics")
+def read_metrics(run_id):
+    return _read_instance(run_id, metrics=True)
+
+
+def _read_instance(run_id, *, metrics):
+    args = request.args
+    if (
+        not args.get("execution_id")
+        or args.keys() - {"execution_id", "owner_epoch", "cursor", "limit"}
+        or any(len(args.getlist(k)) != 1 for k in args)
+        or not re.fullmatch(r"[1-9][0-9]{0,2}", args.get("limit", "100"))
+        or int(args.get("limit", "100")) > 200
+    ):
+        return {"error": "invalid_request"}, 400
+    execution_id = args["execution_id"]
+    subscribe = not metrics and request.accept_mimetypes.best == "text/event-stream"
+    db, actor = engine(), g.operator
+    with db.begin() as conn:
+        row = logs.instance(conn, actor, run_id, execution_id, subscribe=subscribe, metrics=metrics)
+    if not row.owner_epoch:
+        return {"error": "execution_not_observed"}, 409
+    epoch_text = args.get("owner_epoch", str(row.owner_epoch))
+    if not re.fullmatch(r"[1-9][0-9]{0,17}", epoch_text) or int(epoch_text) > row.owner_epoch:
+        return {"error": "invalid_epoch"}, 400
+    epoch = int(epoch_text)
+    root = current_app.config["CONSOLE_LOG_ROOT"]
+    if not root:
+        return {"error": "logs_unconfigured"}, 503
+    reader = logs.Reader(logs.directory(root, row.control_run_id, epoch), row.execution_id, epoch)
+    limit = int(args.get("limit", "100"))
+    cursor = request.headers.get("Last-Event-ID", args.get("cursor"))
+    try:
+        page = reader.page(cursor, limit)
+    except logs.InvalidCursor:
+        return {"error": "invalid_cursor"}, 400
+    headers = {"Cache-Control": "private, no-store"}
+    if metrics:
+        # 与日志共用物理游标；即使整页只有日志也要向前推进。
+        page["events"] = [e for e in page["events"] if e["type"] in ("metric", "gap", "end")]
+    if not subscribe:
+        return page, 200, headers
+    if page["closed"] and not page["events"]:
+        return "", 204, headers
+    headers["X-Accel-Buffering"] = "no"
+
+    def still_authorized():
+        try:
+            with db.begin() as conn:
+                triggers.authorize_run(conn, actor, row, "logs.subscribe")
+        except access.Denied as exc:
+            record_denial(db, exc)
+            return False
+        return True
+
+    return Response(
+        reader.stream(
+            page, limit, authorized=still_authorized if isinstance(actor, access.Session) else None
+        ),
+        mimetype="text/event-stream",
+        headers=headers,
+    )
+
+
+@api.post("/runs/<run_id>/stop")
+def stop(run_id):
+    if request.args or (request.get_data() and request.get_json(silent=True) != {}):
+        return {"error": "invalid_request"}, 400
+    return stops.submit(engine(), g.operator, run_id)
+
+
+@api.get("/triggers/<trigger_id>")
+def lookup(trigger_id):
+    with engine().begin() as conn:
+        return triggers.lookup(conn, g.operator, trigger_id)
+
+
+@api.errorhandler(triggers.Conflict)
+def conflict(exc):
+    return {"error": "idempotency_conflict"}, 409

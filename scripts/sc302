@@ -1,0 +1,16 @@
+#!/bin/sh
+set -eu
+cd "$(dirname "$0")/.."
+case "${1:-verify}" in
+    up|verify|empty|lost|cycles) ;;
+    *) echo "usage: $0 [verify|up|empty|lost|cycles]" >&2; exit 2 ;;
+esac
+npm --prefix frontend run build
+# 空批、缺回执与部分失败均会保留业务占用。分开运行，不能为下一个反例强行释放。
+if [ "${1:-verify}" = verify ]; then
+    SC302_CASE=empty ./scripts/dispatch-check sc302
+    SC302_CASE=lost ./scripts/dispatch-check sc302
+    SC302_CASE=cycles ./scripts/dispatch-check sc302
+else
+    SC302_CASE=$1 exec ./scripts/dispatch-check sc302 "$1"
+fi

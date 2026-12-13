@@ -1,0 +1,88 @@
+<script setup lang="ts">
+import { computed } from 'vue'
+import { utc, type Detail } from '../api/runs'
+
+const props = defineProps<{ run: Detail }>()
+const monitor = computed(() => props.run.task_monitor)
+// 同一读数不重复归档，使用这份证据的记录时间，不拿页面刷新时间充当采样时间。
+const recordedAt = computed(() => props.run.events.filter(event =>
+  event.source === 'assessment' && event.owner_epoch === props.run.owner_epoch,
+).at(-1)?.observed_at)
+const stock = computed(() => monitor.value?.stock)
+const settled = computed(() => monitor.value?.settlement)
+const result = computed(() => props.run.run_result)
+const queue = computed(() => props.run.inventory?.queue)
+const missing: Record<string, string> = {
+  missing_schema: '缺少任务结算表或必要字段',
+  no_run_receipts: '未找到本轮结算凭据',
+  runner_missing: '缺少同代 Runner 的完整结算回执',
+  receipt_mismatch: '历史不完整或与执行回执不一致',
+  invalid_outcome: '留存凭据含异常状态',
+  binding_mismatch: '任务源与运行快照不符',
+  unavailable: '任务源暂不可读',
+}
+</script>
+
+<template>
+  <section aria-label="任务监控" class="task-monitor">
+    <div class="run-row">
+      <h3>任务监控</h3>
+      <span class="muted" v-if="run.exit_status === 'NOT_STARTED'">未启动</span>
+      <span class="muted" v-else-if="recordedAt">
+        {{ run.exit_status === 'VERIFIED' ? '退出后快照' : '观测快照' }} · {{ utc(recordedAt) }} UTC
+      </span>
+    </div>
+    <div class="task-counts">
+      <div>
+        <span>任务源库存 · 全部运行</span>
+        <strong>{{ stock?.total ?? '未知' }}<small v-if="stock"> 条任务</small></strong>
+        <template v-if="stock">
+          <span>待领取 {{ stock.todo }} · 处理中 {{ stock.doing }}</span>
+          <span>成功 {{ stock.succeeded }} · 失败 {{ stock.failed }}</span>
+        </template>
+        <span v-else-if="monitor?.stock_missing" class="stale">{{ monitor.stock_missing === 'missing_schema' ? '缺少任务源表或字段' : '未取得源库存' }}</span>
+      </div>
+      <div>
+        <span>本轮已结算 · 含失败</span>
+        <strong>{{ settled?.done ?? '未知' }}<small v-if="settled"> 条任务</small></strong>
+        <template v-if="settled">
+          <span>成功 {{ settled.succeeded }} · 失败 {{ settled.failed }}</span>
+          <span>{{ monitor?.confirmed ? '与同代执行回执一致' : '已留存凭据小计' }}</span>
+        </template>
+        <span v-else-if="run.exit_status === 'VERIFIED'" class="stale">{{ missing[monitor?.missing ?? ''] ?? '结算证据不足' }}</span>
+        <span v-else-if="run.exit_status !== 'NOT_STARTED'">等待本轮结算凭据</span>
+        <span v-if="monitor?.retained">留存 {{ monitor.retained.done }} 条（失败 {{ monitor.retained.failed }}），非总数</span>
+        <span v-if="monitor?.missing && result?.source_failed">执行回执记录失败 {{ result.source_failed }} 条</span>
+      </div>
+      <div>
+        <span>本轮请求</span>
+        <template v-if="result">
+          <strong>{{ result.succeeded ?? '未知' }}<small> 成功</small></strong>
+          <span>死信 {{ result.dead ?? '未知' }} · 待核对 {{ result.uncertain ?? '未知' }}</span>
+        </template>
+        <template v-else-if="queue && run.exit_status === 'PENDING'">
+          <strong>{{ queue.processing }}<small> 处理中</small></strong>
+          <span>就绪 {{ queue.ready }} · 延迟 {{ queue.delayed }}</span>
+        </template>
+        <strong v-else>未知</strong>
+      </div>
+    </div>
+  </section>
+</template>
+
+<style scoped>
+.task-monitor .run-row { margin-bottom: 10px; flex-wrap: wrap; gap: 4px; }
+.task-monitor h3 { margin: 0; }
+.task-counts { display: grid; grid-template-columns: repeat(3, minmax(0,1fr)); background: #f3f7ff; border-radius: 8px; padding: 17px 0; }
+.task-counts > div { display: grid; align-content: start; gap: 4px; padding: 0 20px; font-size: 15px; color: #425574; }
+.task-counts > div + div { border-left: 1px solid var(--line); }
+.task-counts strong { font-size: 23px; line-height: 1.5; color: #172036; font-variant-numeric: tabular-nums; }
+.task-counts small { font-size: 15px; font-weight: 500; }
+@media (max-width: 820px) {
+  .task-counts { grid-template-columns: 1fr; padding: 0 14px; }
+  .task-counts > div { grid-template-columns: 1fr auto; align-items: center; padding: 10px 0; }
+  .task-counts > div + div { border-left: none; border-top: 1px solid var(--line); }
+  .task-counts strong { font-size: 18px; }
+  .task-counts span:not(:first-child) { grid-column: 1 / -1; }
+}
+</style>

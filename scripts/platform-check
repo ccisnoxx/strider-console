@@ -1,0 +1,37 @@
+#!/bin/sh
+set -eu
+cd "$(dirname "$0")/.."
+case "$1" in
+    sc111) label=SC-111 ;;
+    sc112) label=SC-112 ;;
+    *) exit 2 ;;
+esac
+export PLATFORM_CASE="$1"
+project="$PLATFORM_CASE-$(python3 -c 'import secrets; print(secrets.token_hex(6))')"
+echo "Compose: $project"
+evidence=".$PLATFORM_CASE/evidence/$project"
+mkdir -p "$evidence"
+CONSOLE_BASE=$(git rev-parse HEAD)
+SC111_ROOT_PASSWORD=$(python3 -c 'import secrets; print(secrets.token_hex(24))')
+SC111_PASSWORD=$(python3 -c 'import secrets; print(secrets.token_hex(24))')
+export SC111_ROOT_PASSWORD SC111_PASSWORD CONSOLE_BASE
+dc() { docker compose --env-file /dev/null -f deploy/compose/sc111.yaml -p "$project" "$@"; }
+dc build backend
+trap 'dc down -v --rmi local --timeout 45' EXIT
+trap 'exit 130' INT TERM
+dc up --wait --wait-timeout 90 -d mysql
+dc run --rm -T backend python "$PLATFORM_CASE.py"
+dc up --wait --wait-timeout 30 -d backend
+dc exec -T backend python -c '
+import json
+from urllib.request import urlopen
+with urlopen("http://127.0.0.1:5000/healthz", timeout=5) as response:
+    health = json.load(response)
+with open("/evidence/result.json") as f:
+    result = json.load(f)
+assert health == {"database":"ok", "revision":result["migration"]["head"]}
+print(json.dumps(health))
+' > "$evidence/health.json"
+dc down -v --rmi local --timeout 45
+trap - EXIT
+echo "PASS: $label | $evidence"

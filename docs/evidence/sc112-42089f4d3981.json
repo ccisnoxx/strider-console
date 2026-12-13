@@ -1,0 +1,440 @@
+{
+  "task": "SC-112",
+  "prefix": "sc112-42089f4d3981",
+  "console_base": "7ed4208c900cee78c5f0406787362dc2526ca7f6",
+  "python": "3.12.11",
+  "flask": "3.1.3",
+  "sqlalchemy": "2.0.59",
+  "fixture": "catalog-crawler / admission only",
+  "migration": {
+    "mysql": "8.4.6",
+    "head": "0001"
+  },
+  "ac02": {
+    "mysql_sessions": [
+      9,
+      11
+    ],
+    "responses": [
+      {
+        "status": 202,
+        "json": {
+          "crawl_run_id": "cr_5708246bbb994b93aeae2ff248ced4d4",
+          "decision": "ACCEPTED",
+          "environment": "test",
+          "job_id": "defaulted",
+          "project_id": "catalog",
+          "trigger_id": "tr_a2e854319ab5406cafeda793cff71cf8"
+        }
+      },
+      {
+        "status": 202,
+        "json": {
+          "crawl_run_id": "cr_5708246bbb994b93aeae2ff248ced4d4",
+          "decision": "ACCEPTED",
+          "environment": "test",
+          "job_id": "defaulted",
+          "project_id": "catalog",
+          "trigger_id": "tr_a2e854319ab5406cafeda793cff71cf8"
+        }
+      }
+    ],
+    "current_defaults": {
+      "threads": 8
+    },
+    "replay": {
+      "status": 202,
+      "json": {
+        "crawl_run_id": "cr_5708246bbb994b93aeae2ff248ced4d4",
+        "decision": "ACCEPTED",
+        "environment": "test",
+        "job_id": "defaulted",
+        "project_id": "catalog",
+        "trigger_id": "tr_a2e854319ab5406cafeda793cff71cf8"
+      }
+    },
+    "after": {
+      "trigger_record": 1,
+      "crawl_run": 1,
+      "execution": 1,
+      "dispatch_outbox": 1,
+      "resource_claim": 4,
+      "run_event": 1
+    },
+    "frozen": {
+      "trigger_id": "tr_a2e854319ab5406cafeda793cff71cf8",
+      "job_revision": 1,
+      "parameters": {
+        "threads": 4
+      },
+      "crawl_run_id": "cr_5708246bbb994b93aeae2ff248ced4d4",
+      "execution_id": "exec_4ab2e6474d1c4d1289cd97ad9d7ec9b8",
+      "control_run_id": "run_c12001358b7e4a648573a7825302fe2d",
+      "runtime_run_id": "run_c12001358b7e4a648573a7825302fe2d",
+      "owner_epoch": null,
+      "deployment": "dep_defaulted",
+      "release": "rel_defaulted",
+      "namespace": "catalog:defaulted:test",
+      "bindings": {
+        "sink_defaulted": "business-mysql",
+        "cache_defaulted": "business-redis"
+      },
+      "start_id": "start_358ed00106b74e5b85272cbdf1cb91b7",
+      "phase": "PENDING",
+      "claims": {
+        "[\"job\",\"defaulted\"]": 1,
+        "[\"mysql\",\"business-mysql\",\"catalog\",\"defaulted\"]": 1,
+        "[\"redis\",\"business-redis\",0,\"outbox\",\"catalog_list:run_c12001358b7e4a648573a7825302fe2d\"]": 1,
+        "[\"redis\",\"business-redis\",0,\"queue\",\"catalog_list:run_c12001358b7e4a648573a7825302fe2d\"]": 1
+      }
+    }
+  },
+  "ac03_api": {
+    "accepted": {
+      "status": 202,
+      "json": {
+        "crawl_run_id": "cr_15ac66dc430d41b2ac5d35764a4f6732",
+        "decision": "ACCEPTED",
+        "environment": "test",
+        "job_id": "explicit",
+        "project_id": "catalog",
+        "trigger_id": "tr_4a96070c487f40e0a4100e6059b2cfa2"
+      }
+    },
+    "changed": {
+      "status": 409,
+      "json": {
+        "error": "idempotency_conflict"
+      }
+    },
+    "unchanged": {
+      "trigger_id": "tr_4a96070c487f40e0a4100e6059b2cfa2",
+      "job_revision": 1,
+      "parameters": {
+        "threads": 4
+      },
+      "crawl_run_id": "cr_15ac66dc430d41b2ac5d35764a4f6732",
+      "execution_id": "exec_90324cce62444911a0aeda7f3e6873aa",
+      "control_run_id": "run_3f01b0750d0b483e9132b1dfd007f6f9",
+      "runtime_run_id": "run_3f01b0750d0b483e9132b1dfd007f6f9",
+      "owner_epoch": null,
+      "deployment": "dep_explicit",
+      "release": "rel_explicit",
+      "namespace": "catalog:explicit:test",
+      "bindings": {
+        "sink_explicit": "business-mysql",
+        "cache_explicit": "business-redis"
+      },
+      "start_id": "start_7c61cac0bb8443778306aadb7db84715",
+      "phase": "PENDING",
+      "claims": {
+        "[\"job\",\"explicit\"]": 1,
+        "[\"mysql\",\"business-mysql\",\"catalog\",\"explicit\"]": 1,
+        "[\"redis\",\"business-redis\",0,\"outbox\",\"events\"]": 1,
+        "[\"redis\",\"business-redis\",0,\"queue\",\"catalog_list:run_3f01b0750d0b483e9132b1dfd007f6f9\"]": 1
+      }
+    },
+    "after": {
+      "trigger_record": 2,
+      "crawl_run": 2,
+      "execution": 2,
+      "dispatch_outbox": 2,
+      "resource_claim": 8,
+      "run_event": 2
+    }
+  },
+  "ac13_admission": {
+    "routes": {
+      "dep_left": {
+        "release": "rel_left",
+        "namespace": "catalog:left:test",
+        "bindings": {
+          "sink_left": "business-mysql",
+          "cache_left": "business-redis"
+        },
+        "resources": {
+          "sink_left": {
+            "db": "catalog",
+            "kind": "mysql",
+            "table": "left"
+          },
+          "cache_left": {
+            "db": 0,
+            "kind": "redis",
+            "queue": "shared",
+            "outbox": "catalog_list:{runtime_run_id}"
+          }
+        }
+      },
+      "dep_right": {
+        "release": "rel_right",
+        "namespace": "catalog:right:test",
+        "bindings": {
+          "sink_right": "business-mysql",
+          "cache_right": "business-redis"
+        },
+        "resources": {
+          "sink_right": {
+            "db": "catalog",
+            "kind": "mysql",
+            "table": "right"
+          },
+          "cache_right": {
+            "db": 0,
+            "kind": "redis",
+            "queue": "shared",
+            "outbox": "catalog_list:{runtime_run_id}"
+          }
+        }
+      }
+    },
+    "mysql_sessions": [
+      11,
+      9
+    ],
+    "responses": [
+      {
+        "status": 200,
+        "json": {
+          "blocked_by": "cr_23bda51079314516b3354eb2d3e2299b",
+          "crawl_run_id": null,
+          "decision": "BLOCKED",
+          "environment": "test",
+          "job_id": "left",
+          "project_id": "catalog",
+          "reason": "resource_busy",
+          "trigger_id": "tr_89b7fba8d627416d99a64615dd5cc021"
+        }
+      },
+      {
+        "status": 202,
+        "json": {
+          "crawl_run_id": "cr_23bda51079314516b3354eb2d3e2299b",
+          "decision": "ACCEPTED",
+          "environment": "test",
+          "job_id": "right",
+          "project_id": "catalog",
+          "trigger_id": "tr_0bbf51c50e48467ba31d0790d8f68a85"
+        }
+      }
+    ],
+    "winner": {
+      "trigger_id": "tr_0bbf51c50e48467ba31d0790d8f68a85",
+      "job_revision": 1,
+      "parameters": {
+        "threads": 4
+      },
+      "crawl_run_id": "cr_23bda51079314516b3354eb2d3e2299b",
+      "execution_id": "exec_247ce760f73649938726e61872d31909",
+      "control_run_id": "run_1228cb942d3c4b6bb6d84c7254328522",
+      "runtime_run_id": "run_1228cb942d3c4b6bb6d84c7254328522",
+      "owner_epoch": null,
+      "deployment": "dep_right",
+      "release": "rel_right",
+      "namespace": "catalog:right:test",
+      "bindings": {
+        "sink_right": "business-mysql",
+        "cache_right": "business-redis"
+      },
+      "start_id": "start_b47a31d96b7c4126b9243e4e5e7aa7ee",
+      "phase": "PENDING",
+      "claims": {
+        "[\"job\",\"right\"]": 1,
+        "[\"mysql\",\"business-mysql\",\"catalog\",\"right\"]": 1,
+        "[\"redis\",\"business-redis\",0,\"outbox\",\"catalog_list:run_1228cb942d3c4b6bb6d84c7254328522\"]": 1,
+        "[\"redis\",\"business-redis\",0,\"queue\",\"shared\"]": 1
+      }
+    },
+    "after_race": {
+      "trigger_record": 4,
+      "crawl_run": 3,
+      "execution": 3,
+      "dispatch_outbox": 3,
+      "resource_claim": 12,
+      "run_event": 3
+    },
+    "blocked_replay_after_switch": {
+      "status": 200,
+      "json": {
+        "blocked_by": "cr_23bda51079314516b3354eb2d3e2299b",
+        "crawl_run_id": null,
+        "decision": "BLOCKED",
+        "environment": "test",
+        "job_id": "left",
+        "project_id": "catalog",
+        "reason": "resource_busy",
+        "trigger_id": "tr_89b7fba8d627416d99a64615dd5cc021"
+      }
+    },
+    "independent": {
+      "status": 202,
+      "json": {
+        "crawl_run_id": "cr_a9efcd85ef154bf1bcc193737073f23d",
+        "decision": "ACCEPTED",
+        "environment": "test",
+        "job_id": "left",
+        "project_id": "catalog",
+        "trigger_id": "tr_816bc168be5f494cbf0f0b3d36bcc7bc"
+      }
+    },
+    "new_chain": {
+      "trigger_id": "tr_816bc168be5f494cbf0f0b3d36bcc7bc",
+      "job_revision": 2,
+      "parameters": {
+        "threads": 4
+      },
+      "crawl_run_id": "cr_a9efcd85ef154bf1bcc193737073f23d",
+      "execution_id": "exec_a90f84fac05f4034bb289f1e52eb0590",
+      "control_run_id": "run_1ad147f15fc249128b6e113664c20386",
+      "runtime_run_id": "run_1ad147f15fc249128b6e113664c20386",
+      "owner_epoch": null,
+      "deployment": "dep_split",
+      "release": "rel_split",
+      "namespace": "catalog:split:test",
+      "bindings": {
+        "sink_split": "business-mysql",
+        "cache_split": "business-redis"
+      },
+      "start_id": "start_ae0f041f3b7b46429359e072ac89be5f",
+      "phase": "PENDING",
+      "claims": {
+        "[\"job\",\"left\"]": 1,
+        "[\"mysql\",\"business-mysql\",\"catalog\",\"split\"]": 1,
+        "[\"redis\",\"business-redis\",1,\"outbox\",\"catalog_list:run_1ad147f15fc249128b6e113664c20386\"]": 1,
+        "[\"redis\",\"business-redis\",1,\"queue\",\"shared\"]": 1
+      }
+    },
+    "after_switch": {
+      "trigger_record": 5,
+      "crawl_run": 4,
+      "execution": 4,
+      "dispatch_outbox": 4,
+      "resource_claim": 16,
+      "run_event": 4
+    }
+  },
+  "boundaries": {
+    "rejected": {
+      "no_identity": 401,
+      "other_project": 404,
+      "other_environment": 404,
+      "read_as_other": 404,
+      "read_other_environment": 404,
+      "missing_key": 400,
+      "duplicate_key": 400,
+      "unknown_field": 400,
+      "identity_param": 400,
+      "duplicate_field": 400,
+      "boolean": 400,
+      "range": 400
+    },
+    "skipped": {
+      "status": 200,
+      "json": {
+        "blocked_by": "cr_5708246bbb994b93aeae2ff248ced4d4",
+        "crawl_run_id": null,
+        "decision": "SKIPPED",
+        "environment": "test",
+        "job_id": "defaulted",
+        "project_id": "catalog",
+        "reason": "job_overlap",
+        "trigger_id": "tr_eacdf2363eed42d797343dc82ca06812"
+      }
+    },
+    "cross_scope": {
+      "status": 200,
+      "json": {
+        "crawl_run_id": null,
+        "decision": "BLOCKED",
+        "environment": "stage",
+        "job_id": "external",
+        "project_id": "catalog",
+        "reason": "resource_busy",
+        "trigger_id": "tr_5a43bf479b794c449eb9825667004979"
+      }
+    },
+    "blocked": {
+      "same_events": "resource_busy",
+      "same_table": "resource_busy",
+      "offline": "deployment_not_ready",
+      "unverified": "deployment_not_ready",
+      "incomplete": "deployment_not_ready"
+    }
+  },
+  "rollback": {
+    "mysql_error": [
+      1644,
+      "sc112_after_start"
+    ],
+    "response": {
+      "status": 500,
+      "json": {
+        "error": "storage_error"
+      }
+    },
+    "before": {
+      "trigger_record": 12,
+      "crawl_run": 4,
+      "execution": 4,
+      "dispatch_outbox": 4,
+      "resource_claim": 17,
+      "run_event": 4
+    },
+    "after": {
+      "trigger_record": 12,
+      "crawl_run": 4,
+      "execution": 4,
+      "dispatch_outbox": 4,
+      "resource_claim": 17,
+      "run_event": 4
+    },
+    "rows_unchanged": true,
+    "free_generation_before": 7,
+    "retry": {
+      "status": 202,
+      "json": {
+        "crawl_run_id": "cr_c21e2de9275a4c6e88b70b9484ef7b41",
+        "decision": "ACCEPTED",
+        "environment": "test",
+        "job_id": "retry",
+        "project_id": "catalog",
+        "trigger_id": "tr_2159fc6f1a9e4cc89deb243073901309"
+      }
+    },
+    "recovered": {
+      "trigger_id": "tr_2159fc6f1a9e4cc89deb243073901309",
+      "job_revision": 1,
+      "parameters": {
+        "threads": 4
+      },
+      "crawl_run_id": "cr_c21e2de9275a4c6e88b70b9484ef7b41",
+      "execution_id": "exec_bf6a58bff47042a9a2a50a08815830ff",
+      "control_run_id": "run_c676e3d1b8114663879eba3a5177e94c",
+      "runtime_run_id": "run_c676e3d1b8114663879eba3a5177e94c",
+      "owner_epoch": null,
+      "deployment": "dep_retry",
+      "release": "rel_retry",
+      "namespace": "catalog:retry:test",
+      "bindings": {
+        "sink_retry": "business-mysql",
+        "cache_retry": "business-redis"
+      },
+      "start_id": "start_da284700d69d44869c9cd852ec66727d",
+      "phase": "PENDING",
+      "claims": {
+        "[\"job\",\"retry\"]": 8,
+        "[\"mysql\",\"business-mysql\",\"catalog\",\"retry\"]": 1,
+        "[\"redis\",\"business-redis\",0,\"outbox\",\"catalog_list:run_c676e3d1b8114663879eba3a5177e94c\"]": 1,
+        "[\"redis\",\"business-redis\",0,\"queue\",\"catalog_list:run_c676e3d1b8114663879eba3a5177e94c\"]": 1
+      }
+    },
+    "after_retry": {
+      "trigger_record": 13,
+      "crawl_run": 5,
+      "execution": 5,
+      "dispatch_outbox": 5,
+      "resource_claim": 20,
+      "run_event": 5
+    }
+  }
+}

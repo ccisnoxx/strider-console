@@ -1,0 +1,111 @@
+# scripts/sc207 以仓库根为 project-directory。按批次编址，无宿主端口、宿主网络或 Docker socket。
+x-platform: &platform
+  CONSOLE_MYSQL_HOST: platform
+  CONSOLE_MYSQL_DATABASE: console
+  CONSOLE_MYSQL_USER: console
+  CONSOLE_MYSQL_PASSWORD: ${SC111_PASSWORD:?use scripts/sc207}
+  CONSOLE_PUBLICATIONS: /publications
+x-catalog: &catalog
+  CATALOG_MYSQL_HOST: mysql
+  CATALOG_MYSQL_DATABASE: catalog
+  CATALOG_MYSQL_PASSWORD: ${C1_PASSWORD:?use scripts/sc207}
+  CATALOG_REDIS_HOST: queue
+  CONSOLE_PUBLICATIONS: /publications
+  LOG_LEVEL: WARNING
+x-release: &release
+  init: true
+  image: ${COMPOSE_PROJECT_NAME}-local:latest
+  pull_policy: never
+  stop_grace_period: 45s
+
+services:
+  platform:
+    extends: {file: deploy/compose/sc111.yaml, service: mysql}
+    networks: [platform]
+  mysql:
+    extends: {file: compose.yaml, service: mysql}
+    networks: [business]
+  control:
+    extends: {file: compose.yaml, service: control}
+    networks: [control]
+  queue:
+    extends: {file: compose.yaml, service: queue}
+    networks: [business]
+  gate:
+    profiles: [build]
+    build:
+      context: .${DISPATCH_CASE:-sc207}/build/${COMPOSE_PROJECT_NAME}
+      dockerfile: ../../../deploy/compose/sc113.Dockerfile
+  bootstrap:
+    <<: *release
+    profiles: [init]
+    command: ["python", "-m", "execution", "prepare"]
+    environment:
+      <<: [*platform, *catalog]
+    networks: [platform, business, control]
+    volumes:
+      - ./.${DISPATCH_CASE:-sc207}/build/${COMPOSE_PROJECT_NAME}/catalog:/publications
+  web:
+    init: true
+    build:
+      context: .${DISPATCH_CASE:-sc207}/build/${COMPOSE_PROJECT_NAME}/backend
+      dockerfile: ../../../../deploy/compose/console.Dockerfile
+    command: ["python", "-m", "flask", "--app", "strider_console.api", "run", "--no-reload", "--host=0.0.0.0"]
+    environment:
+      <<: *platform
+      CONSOLE_LOG_ROOT: /logs
+    networks: [platform, api]
+    volumes:
+      - ./.${DISPATCH_CASE:-sc207}/build/${COMPOSE_PROJECT_NAME}/catalog:/publications:ro
+      - ./.${DISPATCH_CASE:-sc207}/build/${COMPOSE_PROJECT_NAME}/logs:/logs:ro
+    healthcheck:
+      test: ["CMD", "python", "-c", "from urllib.request import urlopen; urlopen('http://127.0.0.1:5000/healthz',timeout=3).close()"]
+      interval: 1s
+      timeout: 5s
+      retries: 15
+  dispatcher:
+    <<: *release
+    command: ["python", "-m", "execution", "dispatch"]
+    networks: [platform, control, business]
+    environment:
+      <<: [*platform, *catalog]
+    volumes:
+      - ./.${DISPATCH_CASE:-sc207}/build/${COMPOSE_PROJECT_NAME}/catalog:/publications:ro
+  supervisor:
+    <<: *release
+    networks: [control, business]
+    environment:
+      <<: *catalog
+      CONSOLE_LOG_ROOT: /logs
+      CATALOG_OBSERVE: "1"
+      SC207_VERIFY: ${SC207_VERIFY:-}
+    volumes:
+      - ./.${DISPATCH_CASE:-sc207}/build/${COMPOSE_PROJECT_NAME}/catalog:/publications:ro
+      - ./.${DISPATCH_CASE:-sc207}/build/${COMPOSE_PROJECT_NAME}/catalog/live/local:/lane
+      - ./.${DISPATCH_CASE:-sc207}/build/${COMPOSE_PROJECT_NAME}/logs:/logs
+      - ./.${DISPATCH_CASE:-sc207}/build/${COMPOSE_PROJECT_NAME}/signals:/signals
+    healthcheck:
+      test: ["CMD", "python", "-c", "import json,time; s=json.load(open('/lane/status.json')); exit(not(s['capacity'] and time.time()-s['observed_at']<15))"]
+      interval: 2s
+      timeout: 3s
+      retries: 20
+  verify:
+    <<: *release
+    profiles: [verify]
+    networks: [api, platform, business, control]
+    command: ["python", "-m", "sc207"]
+    environment:
+      <<: [*platform, *catalog]
+      C1_CONSOLE_BASE: ${C1_CONSOLE_BASE}
+      C1_STRIDER_COMMIT: ${C1_STRIDER_COMMIT}
+      C1_PREFIX: ${COMPOSE_PROJECT_NAME}
+    volumes:
+      - ./.${DISPATCH_CASE:-sc207}/build/${COMPOSE_PROJECT_NAME}/catalog:/publications:ro
+      - ./.${DISPATCH_CASE:-sc207}/build/${COMPOSE_PROJECT_NAME}/signals:/signals
+      - ./.${DISPATCH_CASE:-sc207}/evidence/${COMPOSE_PROJECT_NAME}:/evidence
+      - ./tests/integration:/probe/integration:ro
+networks:
+  platform: {internal: true}
+  control: {internal: true}
+  business: {internal: true}
+  api: {internal: true}

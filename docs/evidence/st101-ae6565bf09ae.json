@@ -1,0 +1,225 @@
+{
+  "base_image_before_wheel_install": "sha256:d2778c4d59ca2c7c886def32a5bbe05d21c672b0aeb19ba6ed31e7767c2d745a",
+  "batch": "st101-ae6565bf09ae",
+  "candidate_commit": "d92ee646153541967357758184ae6d3a7c4eb533",
+  "candidate_binding": {
+    "committed_after_run": true,
+    "commit_diff_matches_tested_patch": true,
+    "matching_wheel_package_files": 145
+  },
+  "digest_input": "a repeated 64 times",
+  "entry": "catalog_list",
+  "environment": {
+    "arch": "aarch64",
+    "console_base": "7ed4208c900cee78c5f0406787362dc2526ca7f6",
+    "mysql": "8.4.6",
+    "os": "Linux",
+    "python": "3.12.11",
+    "redis": {
+      "control": {
+        "instance": "055bb4ebd187dbf5bc70192a2045dd4aff823de7",
+        "version": "7.4.5"
+      },
+      "queue": {
+        "instance": "5ddf4d36b84fc9746a45ee9c6b67f568a126d026",
+        "version": "7.4.5"
+      }
+    },
+    "sample": "catalog-c1-v2"
+  },
+  "framework_base": "7bd66bc3775b9b49b5985d5795030dcdb4ac876f",
+  "host_tests": {
+    "compatibility": "47 passed in 7.91s",
+    "installed_wheel": "24 passed in 0.71s",
+    "python": "3.12.13",
+    "redis": "8.10.2"
+  },
+  "lost_response": {
+    "active": 1,
+    "cause": "TimeoutError",
+    "digest_match": true,
+    "namespace": "st101-ae6565bf09ae-loss",
+    "read_back": "run_edc13dc346274d09a5e9366b508bc776",
+    "ready": [
+      "cmd_start_run_edc13dc346274d09a5e9366b508bc776"
+    ]
+  },
+  "namespace": "st101-ae6565bf09ae",
+  "orphan_active": 0,
+  "package": "/usr/local/lib/python3.12/site-packages/strider/__init__.py",
+  "parallel": {
+    "active": 1,
+    "created": [
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      true
+    ],
+    "created_at": 1797107666.9091,
+    "limit": 1,
+    "ready": [
+      "cmd_start_run_edc13dc346274d09a5e9366b508bc776"
+    ],
+    "runs": [
+      "run_edc13dc346274d09a5e9366b508bc776"
+    ],
+    "status": "queued"
+  },
+  "parameters": {
+    "threads": 4
+  },
+  "redis_py": "8.2.0",
+  "rejections": {
+    "different_digest": "RunIdentityConflictError",
+    "different_entry": "RunIdentityConflictError",
+    "different_namespace": "RunCreationUnconfirmedError",
+    "different_parameters": "RunIdentityConflictError",
+    "lost_response": "RunCreationUnconfirmedError",
+    "new_id_at_quota": "QuotaExceededError",
+    "old_missing_digest": "RunCreationUnconfirmedError",
+    "orphan_ack": "RunCreationUnconfirmedError"
+  },
+  "run_id": "run_edc13dc346274d09a5e9366b508bc776",
+  "status": "PASS",
+  "task": "ST-101",
+  "terminal_replay": {
+    "active": 0,
+    "command_status": "acked",
+    "created": false,
+    "digest_match": true,
+    "pending": 0,
+    "status": "succeeded"
+  },
+  "version": "1.0.0a2+st101.1",
+  "wheel": "strider-1.0.0a2+st101.1-py3-none-any.whl",
+  "worker": {
+    "db": {
+      "duplicates": [],
+      "extra": [],
+      "mismatch": [],
+      "missing": [],
+      "receipts": [
+        "P01",
+        "P02",
+        "P03",
+        "P04",
+        "P05",
+        "P06",
+        "P07",
+        "P08",
+        "P09",
+        "P10"
+      ],
+      "rows": [
+        [
+          "P01",
+          100
+        ],
+        [
+          "P02",
+          200
+        ],
+        [
+          "P03",
+          300
+        ],
+        [
+          "P04",
+          400
+        ],
+        [
+          "P05",
+          500
+        ],
+        [
+          "P06",
+          600
+        ],
+        [
+          "P07",
+          700
+        ],
+        [
+          "P08",
+          800
+        ],
+        [
+          "P09",
+          900
+        ],
+        [
+          "P10",
+          1000
+        ]
+      ]
+    },
+    "delivery": "complete",
+    "exit": {
+      "at": 1797107667.5235403,
+      "birth": 1797107666.9,
+      "exit_code": 0,
+      "pid": 26,
+      "reason": "exited",
+      "returncode": 0,
+      "supervisor_pid": 22,
+      "verified": true
+    },
+    "outbox": {
+      "dead": 0,
+      "leased": 0,
+      "pending": 0,
+      "succeeded": 0
+    },
+    "owner_epoch": 1,
+    "pid": 26,
+    "probe_pid": 12,
+    "queue": "catalog_list:run_edc13dc346274d09a5e9366b508bc776",
+    "queue_stats": {
+      "completed_tombstone_evictions": 0,
+      "dead": 0,
+      "delayed": 0,
+      "processing": 0,
+      "ready": 0,
+      "uncertain": 0
+    },
+    "result": {
+      "dead": 0,
+      "delivery_status": "complete",
+      "execution_status": "succeeded",
+      "failed_events": 0,
+      "pending_events": 0,
+      "shutdown_incomplete": false,
+      "succeeded": 10,
+      "uncertain": 0
+    },
+    "runtime_id": "run_edc13dc346274d09a5e9366b508bc776",
+    "seed_batches": 1,
+    "status": "succeeded",
+    "supervisor_pid": 22,
+    "worker_events": [
+      {
+        "event": "factory",
+        "pid": 26
+      },
+      {
+        "event": "ready",
+        "pid": 26
+      },
+      {
+        "event": "seed_batch",
+        "pid": 26
+      },
+      {
+        "attempted": 10,
+        "duplicate": 0,
+        "event": "end",
+        "inserted": 10,
+        "pid": 26
+      }
+    ]
+  }
+}

@@ -1,0 +1,774 @@
+{
+  "batch": "st402d334e1f73e",
+  "cases": [
+    {
+      "acks": [
+        "P01",
+        "P02",
+        "P03",
+        "P04",
+        "P05",
+        "P06",
+        "P07",
+        "P08",
+        "P09",
+        "P10"
+      ],
+      "before_peers": {
+        "acks": 0,
+        "active": 2,
+        "outbox": {
+          "dead": 0,
+          "leased": 0,
+          "pending": 0,
+          "succeeded": 0
+        },
+        "progress": {
+          "aborted": false,
+          "joined": 2,
+          "seed_count": null,
+          "settlement": null
+        },
+        "queue": {
+          "dead": 0,
+          "delayed": 0,
+          "failure_receipts": 0,
+          "pending_acks": 0,
+          "processing": 0,
+          "ready": 0,
+          "staged": 0,
+          "uncertain": 0
+        }
+      },
+      "empty_before_seal": {
+        "acks": 10,
+        "active": 3,
+        "outbox": {
+          "dead": 0,
+          "leased": 0,
+          "pending": 0,
+          "succeeded": 0
+        },
+        "progress": {
+          "aborted": false,
+          "joined": 3,
+          "seed_count": null,
+          "settlement": null
+        },
+        "queue": {
+          "dead": 0,
+          "delayed": 0,
+          "failure_receipts": 0,
+          "pending_acks": 0,
+          "processing": 0,
+          "ready": 0,
+          "staged": 0,
+          "uncertain": 0
+        }
+      },
+      "members": {
+        "consumer_10d056ea182f45cfa697d0d65c35078b": {
+          "activated": 1797181431.6545,
+          "exit": {
+            "execution_ref": "docker:73d4e688844200c8c4a13275451ea5c4326bcd7c748106dc611f34378a5b36b0",
+            "exit_code": 0,
+            "finished_at": "2026-12-13T17:03:53.649417351Z",
+            "host_id": "docker-1",
+            "observed_at": 1797181433.696107,
+            "owner_epoch": 1,
+            "run_id": "consumer_10d056ea182f45cfa697d0d65c35078b",
+            "source": "docker.inspect",
+            "supervisor_id": "sup_st402d334e1f73e"
+          },
+          "heartbeat": 1797181433.2446,
+          "receipt": {
+            "error": null,
+            "exit_code": 0,
+            "finished_at": 1797181433.5043,
+            "owner_epoch": 1,
+            "run_result": {
+              "dead": 0,
+              "delivery_status": "complete",
+              "execution_status": "succeeded",
+              "failed_events": 0,
+              "pending_events": 0,
+              "shutdown_incomplete": false,
+              "succeeded": 6,
+              "uncertain": 0
+            },
+            "status": "succeeded"
+          }
+        },
+        "consumer_fbd859c3fa034859811a2879745549a9": {
+          "activated": 1797181431.1123,
+          "exit": {
+            "execution_ref": "docker:7903e7c5151766b1be9dcbe1457eff2a6e00ad3c3a272ff4590a3af91b506d4d",
+            "exit_code": 0,
+            "finished_at": "2026-12-13T17:03:53.576688559Z",
+            "host_id": "docker-1",
+            "observed_at": 1797181433.695438,
+            "owner_epoch": 1,
+            "run_id": "consumer_fbd859c3fa034859811a2879745549a9",
+            "source": "docker.inspect",
+            "supervisor_id": "sup_st402d334e1f73e"
+          },
+          "heartbeat": 1797181433.2638,
+          "receipt": {
+            "error": null,
+            "exit_code": 0,
+            "finished_at": 1797181433.4544,
+            "owner_epoch": 1,
+            "run_result": {
+              "dead": 0,
+              "delivery_status": "complete",
+              "execution_status": "succeeded",
+              "failed_events": 0,
+              "pending_events": 0,
+              "shutdown_incomplete": false,
+              "succeeded": 4,
+              "uncertain": 0
+            },
+            "status": "succeeded"
+          }
+        },
+        "seed_83b336d613924946b658878325c18e8d": {
+          "activated": 1797181432.3873,
+          "exit": {
+            "execution_ref": "docker:174575fd3ff5dc7781d0a7c96cbb2145d2c91cbb60bd08a1483c9a73b6433ea6",
+            "exit_code": 0,
+            "finished_at": "2026-12-13T17:03:53.573303959Z",
+            "host_id": "docker-1",
+            "observed_at": 1797181433.656616,
+            "owner_epoch": 1,
+            "run_id": "seed_83b336d613924946b658878325c18e8d",
+            "source": "docker.inspect",
+            "supervisor_id": "sup_st402d334e1f73e"
+          },
+          "heartbeat": 1797181433.2146,
+          "receipt": {
+            "error": null,
+            "exit_code": 0,
+            "finished_at": 1797181433.4789,
+            "owner_epoch": 1,
+            "run_result": {
+              "dead": 0,
+              "delivery_status": "complete",
+              "execution_status": "succeeded",
+              "failed_events": 0,
+              "pending_events": 0,
+              "shutdown_incomplete": false,
+              "succeeded": 0,
+              "uncertain": 0
+            },
+            "status": "succeeded"
+          }
+        }
+      },
+      "order": [
+        "consumer_fbd859c3fa034859811a2879745549a9",
+        "consumer_10d056ea182f45cfa697d0d65c35078b",
+        "seed_83b336d613924946b658878325c18e8d"
+      ],
+      "parallel": {
+        "acks": 0,
+        "active": 3,
+        "outbox": {
+          "dead": 0,
+          "leased": 0,
+          "pending": 0,
+          "succeeded": 0
+        },
+        "progress": {
+          "aborted": false,
+          "joined": 3,
+          "seed_count": null,
+          "settlement": null
+        },
+        "queue": {
+          "dead": 0,
+          "delayed": 0,
+          "failure_receipts": 0,
+          "pending_acks": 0,
+          "processing": 2,
+          "ready": 8,
+          "staged": 0,
+          "uncertain": 0
+        }
+      },
+      "parsed": {
+        "consumer_10d056ea182f45cfa697d0d65c35078b": [
+          "P02",
+          "P03",
+          "P04",
+          "P06",
+          "P08",
+          "P10"
+        ],
+        "consumer_fbd859c3fa034859811a2879745549a9": [
+          "P01",
+          "P05",
+          "P07",
+          "P09"
+        ],
+        "seed_83b336d613924946b658878325c18e8d": []
+      },
+      "plan": {
+        "binding_id": "catalog-v1",
+        "consumer_ids": [
+          "consumer_fbd859c3fa034859811a2879745549a9",
+          "consumer_10d056ea182f45cfa697d0d65c35078b"
+        ],
+        "runtime_run_id": "run_ac9e4344848f48e9a5c5d03e49988427",
+        "seed_count": 10,
+        "seeder_id": "seed_83b336d613924946b658878325c18e8d",
+        "snapshot_id": "P01-P10"
+      },
+      "prices": {
+        "P01": 100,
+        "P02": 200,
+        "P03": 300,
+        "P04": 400,
+        "P05": 500,
+        "P06": 600,
+        "P07": 700,
+        "P08": 800,
+        "P09": 900,
+        "P10": 1000
+      },
+      "ready": [
+        {
+          "at": 1797181431.421331,
+          "control": "consumer_fbd859c3fa034859811a2879745549a9",
+          "event": "ready",
+          "mysql": "catalog",
+          "outbox": "catalog_list:run_ac9e4344848f48e9a5c5d03e49988427",
+          "outbox_type": "RedisEventOutboxStore",
+          "parent": 1,
+          "pid": 7,
+          "queue": "catalog_list:run_ac9e4344848f48e9a5c5d03e49988427",
+          "queue_type": "RedisLeaseQueue",
+          "run_id": "run_ac9e4344848f48e9a5c5d03e49988427",
+          "runtime_db": 7,
+          "settings_db": 7,
+          "strict": true,
+          "threads": 1
+        },
+        {
+          "at": 1797181431.9341173,
+          "control": "consumer_10d056ea182f45cfa697d0d65c35078b",
+          "event": "ready",
+          "mysql": "catalog",
+          "outbox": "catalog_list:run_ac9e4344848f48e9a5c5d03e49988427",
+          "outbox_type": "RedisEventOutboxStore",
+          "parent": 1,
+          "pid": 7,
+          "queue": "catalog_list:run_ac9e4344848f48e9a5c5d03e49988427",
+          "queue_type": "RedisLeaseQueue",
+          "run_id": "run_ac9e4344848f48e9a5c5d03e49988427",
+          "runtime_db": 7,
+          "settings_db": 7,
+          "strict": true,
+          "threads": 1
+        },
+        {
+          "at": 1797181432.7020423,
+          "control": "seed_83b336d613924946b658878325c18e8d",
+          "event": "ready",
+          "mysql": "catalog",
+          "outbox": "catalog_list:run_ac9e4344848f48e9a5c5d03e49988427",
+          "outbox_type": "RedisEventOutboxStore",
+          "parent": 1,
+          "pid": 7,
+          "queue": "catalog_list:run_ac9e4344848f48e9a5c5d03e49988427",
+          "queue_type": "RedisLeaseQueue",
+          "run_id": "run_ac9e4344848f48e9a5c5d03e49988427",
+          "runtime_db": 7,
+          "settings_db": 7,
+          "strict": true,
+          "threads": 1
+        }
+      ],
+      "receipts": [
+        "P01",
+        "P02",
+        "P03",
+        "P04",
+        "P05",
+        "P06",
+        "P07",
+        "P08",
+        "P09",
+        "P10"
+      ],
+      "seed_rounds": [
+        "seed_83b336d613924946b658878325c18e8d"
+      ],
+      "settle_created": [
+        false,
+        false,
+        false,
+        false,
+        false,
+        true
+      ],
+      "terminal": {
+        "acks": 10,
+        "active": 0,
+        "outbox": {
+          "dead": 0,
+          "leased": 0,
+          "pending": 0,
+          "succeeded": 0
+        },
+        "progress": {
+          "aborted": false,
+          "joined": 3,
+          "seed_count": 10,
+          "settlement": {
+            "members": {
+              "consumer_10d056ea182f45cfa697d0d65c35078b": {
+                "digest": "start-consumer_10d056ea182f45cfa697d0d65c35078b",
+                "epoch": 1,
+                "execution_ref": "docker:73d4e688844200c8c4a13275451ea5c4326bcd7c748106dc611f34378a5b36b0",
+                "succeeded": 6
+              },
+              "consumer_fbd859c3fa034859811a2879745549a9": {
+                "digest": "start-consumer_fbd859c3fa034859811a2879745549a9",
+                "epoch": 1,
+                "execution_ref": "docker:7903e7c5151766b1be9dcbe1457eff2a6e00ad3c3a272ff4590a3af91b506d4d",
+                "succeeded": 4
+              },
+              "seed_83b336d613924946b658878325c18e8d": {
+                "digest": "start-seed_83b336d613924946b658878325c18e8d",
+                "epoch": 1,
+                "execution_ref": "docker:174575fd3ff5dc7781d0a7c96cbb2145d2c91cbb60bd08a1483c9a73b6433ea6",
+                "succeeded": 0
+              }
+            },
+            "succeeded": 10
+          }
+        },
+        "queue": {
+          "dead": 0,
+          "delayed": 0,
+          "failure_receipts": 0,
+          "pending_acks": 0,
+          "processing": 0,
+          "ready": 0,
+          "staged": 0,
+          "uncertain": 0
+        }
+      }
+    },
+    {
+      "acks": [
+        "P01",
+        "P02",
+        "P03",
+        "P04",
+        "P05",
+        "P06",
+        "P07",
+        "P08",
+        "P09",
+        "P10"
+      ],
+      "before_peers": {
+        "acks": 0,
+        "active": 1,
+        "outbox": {
+          "dead": 0,
+          "leased": 0,
+          "pending": 0,
+          "succeeded": 0
+        },
+        "progress": {
+          "aborted": false,
+          "joined": 1,
+          "seed_count": null,
+          "settlement": null
+        },
+        "queue": {
+          "dead": 0,
+          "delayed": 0,
+          "failure_receipts": 0,
+          "pending_acks": 0,
+          "processing": 0,
+          "ready": 10,
+          "staged": 0,
+          "uncertain": 0
+        }
+      },
+      "empty_before_seal": {
+        "acks": 10,
+        "active": 3,
+        "outbox": {
+          "dead": 0,
+          "leased": 0,
+          "pending": 0,
+          "succeeded": 0
+        },
+        "progress": {
+          "aborted": false,
+          "joined": 3,
+          "seed_count": null,
+          "settlement": null
+        },
+        "queue": {
+          "dead": 0,
+          "delayed": 0,
+          "failure_receipts": 0,
+          "pending_acks": 0,
+          "processing": 0,
+          "ready": 0,
+          "staged": 0,
+          "uncertain": 0
+        }
+      },
+      "members": {
+        "consumer_63d1f42ca7024c51a59914167db7aa3d": {
+          "activated": 1797181435.1649,
+          "exit": {
+            "execution_ref": "docker:189688cac19a221727ff4cf48617d9320335bd9a8c1b8179ecb78ba7798b398b",
+            "exit_code": 0,
+            "finished_at": "2026-12-13T17:03:56.50681977Z",
+            "host_id": "docker-1",
+            "observed_at": 1797181436.562911,
+            "owner_epoch": 1,
+            "run_id": "consumer_63d1f42ca7024c51a59914167db7aa3d",
+            "source": "docker.inspect",
+            "supervisor_id": "sup_st402d334e1f73e"
+          },
+          "heartbeat": 1797181436.3355,
+          "receipt": {
+            "error": null,
+            "exit_code": 0,
+            "finished_at": 1797181436.3575,
+            "owner_epoch": 1,
+            "run_result": {
+              "dead": 0,
+              "delivery_status": "complete",
+              "execution_status": "succeeded",
+              "failed_events": 0,
+              "pending_events": 0,
+              "shutdown_incomplete": false,
+              "succeeded": 5,
+              "uncertain": 0
+            },
+            "status": "succeeded"
+          }
+        },
+        "consumer_f4f75e499cc64a8db41eecb6530ecbdb": {
+          "activated": 1797181434.6678,
+          "exit": {
+            "execution_ref": "docker:641d894200839def5f5f45762b33453d3bc30ff607566b2ca515df477c612855",
+            "exit_code": 0,
+            "finished_at": "2026-12-13T17:03:56.430278751Z",
+            "host_id": "docker-1",
+            "observed_at": 1797181436.562036,
+            "owner_epoch": 1,
+            "run_id": "consumer_f4f75e499cc64a8db41eecb6530ecbdb",
+            "source": "docker.inspect",
+            "supervisor_id": "sup_st402d334e1f73e"
+          },
+          "heartbeat": 1797181436.2492,
+          "receipt": {
+            "error": null,
+            "exit_code": 0,
+            "finished_at": 1797181436.3397,
+            "owner_epoch": 1,
+            "run_result": {
+              "dead": 0,
+              "delivery_status": "complete",
+              "execution_status": "succeeded",
+              "failed_events": 0,
+              "pending_events": 0,
+              "shutdown_incomplete": false,
+              "succeeded": 5,
+              "uncertain": 0
+            },
+            "status": "succeeded"
+          }
+        },
+        "seed_a311a36ed8dc4f03858ee05af343d01b": {
+          "activated": 1797181434.077,
+          "exit": {
+            "execution_ref": "docker:6f26bcc548c64e5ce940a144bb3d600d98f65a7832f59defbaadf2f7db874d20",
+            "exit_code": 0,
+            "finished_at": "2026-12-13T17:03:56.466856439Z",
+            "host_id": "docker-1",
+            "observed_at": 1797181436.571797,
+            "owner_epoch": 1,
+            "run_id": "seed_a311a36ed8dc4f03858ee05af343d01b",
+            "source": "docker.inspect",
+            "supervisor_id": "sup_st402d334e1f73e"
+          },
+          "heartbeat": 1797181436.193,
+          "receipt": {
+            "error": null,
+            "exit_code": 0,
+            "finished_at": 1797181436.3189,
+            "owner_epoch": 1,
+            "run_result": {
+              "dead": 0,
+              "delivery_status": "complete",
+              "execution_status": "succeeded",
+              "failed_events": 0,
+              "pending_events": 0,
+              "shutdown_incomplete": false,
+              "succeeded": 0,
+              "uncertain": 0
+            },
+            "status": "succeeded"
+          }
+        }
+      },
+      "order": [
+        "seed_a311a36ed8dc4f03858ee05af343d01b",
+        "consumer_f4f75e499cc64a8db41eecb6530ecbdb",
+        "consumer_63d1f42ca7024c51a59914167db7aa3d"
+      ],
+      "parallel": {
+        "acks": 0,
+        "active": 3,
+        "outbox": {
+          "dead": 0,
+          "leased": 0,
+          "pending": 0,
+          "succeeded": 0
+        },
+        "progress": {
+          "aborted": false,
+          "joined": 3,
+          "seed_count": null,
+          "settlement": null
+        },
+        "queue": {
+          "dead": 0,
+          "delayed": 0,
+          "failure_receipts": 0,
+          "pending_acks": 0,
+          "processing": 2,
+          "ready": 8,
+          "staged": 0,
+          "uncertain": 0
+        }
+      },
+      "parsed": {
+        "consumer_63d1f42ca7024c51a59914167db7aa3d": [
+          "P02",
+          "P04",
+          "P06",
+          "P08",
+          "P09"
+        ],
+        "consumer_f4f75e499cc64a8db41eecb6530ecbdb": [
+          "P01",
+          "P03",
+          "P05",
+          "P07",
+          "P10"
+        ],
+        "seed_a311a36ed8dc4f03858ee05af343d01b": []
+      },
+      "plan": {
+        "binding_id": "catalog-v1",
+        "consumer_ids": [
+          "consumer_63d1f42ca7024c51a59914167db7aa3d",
+          "consumer_f4f75e499cc64a8db41eecb6530ecbdb"
+        ],
+        "runtime_run_id": "run_6ee73fec7bcc449196105d6b60bccda2",
+        "seed_count": 10,
+        "seeder_id": "seed_a311a36ed8dc4f03858ee05af343d01b",
+        "snapshot_id": "P01-P10"
+      },
+      "prices": {
+        "P01": 100,
+        "P02": 200,
+        "P03": 300,
+        "P04": 400,
+        "P05": 500,
+        "P06": 600,
+        "P07": 700,
+        "P08": 800,
+        "P09": 900,
+        "P10": 1000
+      },
+      "ready": [
+        {
+          "at": 1797181434.3502183,
+          "control": "seed_a311a36ed8dc4f03858ee05af343d01b",
+          "event": "ready",
+          "mysql": "catalog",
+          "outbox": "catalog_list:run_6ee73fec7bcc449196105d6b60bccda2",
+          "outbox_type": "RedisEventOutboxStore",
+          "parent": 1,
+          "pid": 7,
+          "queue": "catalog_list:run_6ee73fec7bcc449196105d6b60bccda2",
+          "queue_type": "RedisLeaseQueue",
+          "run_id": "run_6ee73fec7bcc449196105d6b60bccda2",
+          "runtime_db": 7,
+          "settings_db": 7,
+          "strict": true,
+          "threads": 1
+        },
+        {
+          "at": 1797181434.9367352,
+          "control": "consumer_f4f75e499cc64a8db41eecb6530ecbdb",
+          "event": "ready",
+          "mysql": "catalog",
+          "outbox": "catalog_list:run_6ee73fec7bcc449196105d6b60bccda2",
+          "outbox_type": "RedisEventOutboxStore",
+          "parent": 1,
+          "pid": 6,
+          "queue": "catalog_list:run_6ee73fec7bcc449196105d6b60bccda2",
+          "queue_type": "RedisLeaseQueue",
+          "run_id": "run_6ee73fec7bcc449196105d6b60bccda2",
+          "runtime_db": 7,
+          "settings_db": 7,
+          "strict": true,
+          "threads": 1
+        },
+        {
+          "at": 1797181435.556627,
+          "control": "consumer_63d1f42ca7024c51a59914167db7aa3d",
+          "event": "ready",
+          "mysql": "catalog",
+          "outbox": "catalog_list:run_6ee73fec7bcc449196105d6b60bccda2",
+          "outbox_type": "RedisEventOutboxStore",
+          "parent": 1,
+          "pid": 7,
+          "queue": "catalog_list:run_6ee73fec7bcc449196105d6b60bccda2",
+          "queue_type": "RedisLeaseQueue",
+          "run_id": "run_6ee73fec7bcc449196105d6b60bccda2",
+          "runtime_db": 7,
+          "settings_db": 7,
+          "strict": true,
+          "threads": 1
+        }
+      ],
+      "receipts": [
+        "P01",
+        "P02",
+        "P03",
+        "P04",
+        "P05",
+        "P06",
+        "P07",
+        "P08",
+        "P09",
+        "P10"
+      ],
+      "seed_rounds": [
+        "seed_a311a36ed8dc4f03858ee05af343d01b"
+      ],
+      "settle_created": [
+        false,
+        false,
+        false,
+        false,
+        false,
+        true
+      ],
+      "terminal": {
+        "acks": 10,
+        "active": 0,
+        "outbox": {
+          "dead": 0,
+          "leased": 0,
+          "pending": 0,
+          "succeeded": 0
+        },
+        "progress": {
+          "aborted": false,
+          "joined": 3,
+          "seed_count": 10,
+          "settlement": {
+            "members": {
+              "consumer_63d1f42ca7024c51a59914167db7aa3d": {
+                "digest": "start-consumer_63d1f42ca7024c51a59914167db7aa3d",
+                "epoch": 1,
+                "execution_ref": "docker:189688cac19a221727ff4cf48617d9320335bd9a8c1b8179ecb78ba7798b398b",
+                "succeeded": 5
+              },
+              "consumer_f4f75e499cc64a8db41eecb6530ecbdb": {
+                "digest": "start-consumer_f4f75e499cc64a8db41eecb6530ecbdb",
+                "epoch": 1,
+                "execution_ref": "docker:641d894200839def5f5f45762b33453d3bc30ff607566b2ca515df477c612855",
+                "succeeded": 5
+              },
+              "seed_a311a36ed8dc4f03858ee05af343d01b": {
+                "digest": "start-seed_a311a36ed8dc4f03858ee05af343d01b",
+                "epoch": 1,
+                "execution_ref": "docker:6f26bcc548c64e5ce940a144bb3d600d98f65a7832f59defbaadf2f7db874d20",
+                "succeeded": 0
+              }
+            },
+            "succeeded": 10
+          }
+        },
+        "queue": {
+          "dead": 0,
+          "delayed": 0,
+          "failure_receipts": 0,
+          "pending_acks": 0,
+          "processing": 0,
+          "ready": 0,
+          "staged": 0,
+          "uncertain": 0
+        }
+      }
+    }
+  ],
+  "docker": "29.5.2",
+  "docker_inspect": [
+    [
+      "189688cac19a221727ff4cf48617d9320335bd9a8c1b8179ecb78ba7798b398b",
+      "exited",
+      "0",
+      "2026-12-13T17:03:56.50681977Z",
+      "sha256:0a02429d9ed662929b69b8353780092d1d928e2a87b28c0aee923a17b2ec4520"
+    ],
+    [
+      "641d894200839def5f5f45762b33453d3bc30ff607566b2ca515df477c612855",
+      "exited",
+      "0",
+      "2026-12-13T17:03:56.430278751Z",
+      "sha256:0a02429d9ed662929b69b8353780092d1d928e2a87b28c0aee923a17b2ec4520"
+    ],
+    [
+      "6f26bcc548c64e5ce940a144bb3d600d98f65a7832f59defbaadf2f7db874d20",
+      "exited",
+      "0",
+      "2026-12-13T17:03:56.466856439Z",
+      "sha256:0a02429d9ed662929b69b8353780092d1d928e2a87b28c0aee923a17b2ec4520"
+    ],
+    [
+      "174575fd3ff5dc7781d0a7c96cbb2145d2c91cbb60bd08a1483c9a73b6433ea6",
+      "exited",
+      "0",
+      "2026-12-13T17:03:53.573303959Z",
+      "sha256:0a02429d9ed662929b69b8353780092d1d928e2a87b28c0aee923a17b2ec4520"
+    ],
+    [
+      "73d4e688844200c8c4a13275451ea5c4326bcd7c748106dc611f34378a5b36b0",
+      "exited",
+      "0",
+      "2026-12-13T17:03:53.649417351Z",
+      "sha256:0a02429d9ed662929b69b8353780092d1d928e2a87b28c0aee923a17b2ec4520"
+    ],
+    [
+      "7903e7c5151766b1be9dcbe1457eff2a6e00ad3c3a272ff4590a3af91b506d4d",
+      "exited",
+      "0",
+      "2026-12-13T17:03:53.576688559Z",
+      "sha256:0a02429d9ed662929b69b8353780092d1d928e2a87b28c0aee923a17b2ec4520"
+    ]
+  ],
+  "image": "sha256:0a02429d9ed662929b69b8353780092d1d928e2a87b28c0aee923a17b2ec4520",
+  "mysql": "8.4.6",
+  "python": "3.12.11",
+  "redis": "7.4.5",
+  "task": "ST-402",
+  "version": "1.0.0a2+st402.1"
+}

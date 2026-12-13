@@ -1,0 +1,12 @@
+#!/bin/sh
+set -eu
+cd "$(dirname "$0")/.."
+case "${1:-verify}" in
+    up) exec ./scripts/sc208 up ;;
+    verify) ;;
+    *) echo "usage: $0 [verify|up]" >&2; exit 2 ;;
+esac
+npm --prefix frontend run build
+# 故意无效的输入，不使用任何实际凭据作为验收标记。
+export SC211_INVALID="G2_INVALID_$(python3 -c 'import secrets; print(secrets.token_hex(10))')"
+exec ./scripts/dispatch-check sc211

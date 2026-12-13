@@ -1,0 +1,216 @@
+{
+  "batch": "sc302-3c0ea8f7a644",
+  "browser": {
+    "activations": [
+      {
+        "deployment_id": "local",
+        "revision": 1,
+        "updated_jobs": 0
+      }
+    ],
+    "case": "lost",
+    "denials": [],
+    "errors": [],
+    "runs": [
+      {
+        "acceptance": "UNKNOWN",
+        "batch_monitor": {
+          "batch_epoch": 1,
+          "batch_id": "41",
+          "batch_name": "catalog_daily",
+          "closed_by": "local",
+          "confirmed": false,
+          "coordinator": "catalog_batches",
+          "missing": "runner_missing",
+          "origin": "new",
+          "settlement": null
+        },
+        "control_run_id": "run_afd13563c24141f29cc1a73d282afaca",
+        "crawl_run_id": "cr_4bea13b767da4736810665d7ccd18ecf",
+        "delivery": "unknown",
+        "execution_id": "exec_36dab2226cd6476ca70e64c480a70fbd",
+        "exit": "VERIFIED",
+        "held": [
+          {
+            "generation": 1,
+            "kind": "coordinator",
+            "reason": "batch.runner_missing"
+          },
+          {
+            "generation": 1,
+            "kind": "task_source",
+            "reason": "batch.runner_missing"
+          },
+          {
+            "generation": 1,
+            "kind": "sink",
+            "reason": "batch.runner_missing"
+          },
+          {
+            "generation": 1,
+            "kind": "sink",
+            "reason": "batch.runner_missing"
+          },
+          {
+            "generation": 1,
+            "kind": "outbox",
+            "reason": "batch.runner_missing"
+          },
+          {
+            "generation": 1,
+            "kind": "queue",
+            "reason": "batch.runner_missing"
+          }
+        ],
+        "job_id": "job_3ff6986f8f0540b6a992b588b8fa6626",
+        "owner_epoch": 1,
+        "risks": [
+          "batch.runner_missing",
+          "evidence_not_confirmed",
+          "missing_run_result"
+        ],
+        "runtime_run_id": "run_afd13563c24141f29cc1a73d282afaca",
+        "settled": false,
+        "status": "succeeded"
+      }
+    ],
+    "screenshots": [
+      {
+        "height": 1024,
+        "name": "login",
+        "width": 1536
+      },
+      {
+        "height": 1024,
+        "name": "missing-runner",
+        "width": 1536
+      }
+    ],
+    "title": "\u9879\u76ee | Strider Console",
+    "url": "http://127.0.0.1:32772/",
+    "version": "158.0.8127.108"
+  },
+  "closed": [
+    [
+      41,
+      1,
+      2,
+      2,
+      0
+    ]
+  ],
+  "containers": [
+    "dispatcher sha256:430930c271404f9f75a64fe6612632051a9b80a67f57768112eaad9b2b171739 e838ed0b1acb6110930616f6a9212da034b25e2ac7cce9a7346583cd93284c81",
+    "next sha256:b1f2d98315440c3477788898917deec0697af1726fc5808dfda543d4334785a0 2f50cacc195c5990f02babf1f43d5459e9716fdecedd3ec6e8f86f9bafd6d9e3",
+    "supervisor sha256:430930c271404f9f75a64fe6612632051a9b80a67f57768112eaad9b2b171739 b731ba49298cb0ce940c23f5add2a2a2604c754495d3a02ad63eeb9664ad89fa",
+    "web sha256:5afb13a515989fdde70d12c57f4a73f4f90b13ca161fe383a3ccfb2c1f20e7ab 584d4e9bccae141fd8b9fafb540636d706e2497b9d2567457a7a30e78abd6a6e"
+  ],
+  "environment": {
+    "arch": "aarch64",
+    "console_base": "7ed4208c900cee78c5f0406787362dc2526ca7f6",
+    "mysql": "8.4.6",
+    "os": "Linux",
+    "python": "3.12.11",
+    "redis": {
+      "control": {
+        "instance": "3ce9329c5a4dda6c64810f1e9d94aff28739770e",
+        "version": "7.4.5"
+      },
+      "queue": {
+        "instance": "f0f567fb192202fa4c39f41fff0afc113f727096",
+        "version": "7.4.5"
+      }
+    },
+    "strider": "1.0.0a2+st301.1",
+    "strider_commit": "d19bcedad788f30ed55dbf1597ec820925390e16"
+  },
+  "proof": [
+    {
+      "close": {
+        "done": 2,
+        "failed": 0,
+        "succeeded": 2,
+        "total": 2
+      },
+      "coordinator_generation": 1,
+      "cycles": {
+        "at": 1797170481.2021983,
+        "cycles": 1,
+        "event": "cycles",
+        "local_closes": 1,
+        "pid": 41,
+        "run_id": "run_afd13563c24141f29cc1a73d282afaca"
+      },
+      "exit_code": 0,
+      "products_per_target": 10,
+      "requests": [
+        [
+          "P01",
+          200
+        ],
+        [
+          "P02",
+          200
+        ],
+        [
+          "P03",
+          200
+        ],
+        [
+          "P04",
+          200
+        ],
+        [
+          "P05",
+          200
+        ],
+        [
+          "P06",
+          200
+        ],
+        [
+          "P07",
+          200
+        ],
+        [
+          "P08",
+          200
+        ],
+        [
+          "P09",
+          200
+        ],
+        [
+          "P10",
+          200
+        ]
+      ],
+      "run_result": null,
+      "seeds": [
+        "P01",
+        "P02",
+        "P03",
+        "P04",
+        "P05",
+        "P06",
+        "P07",
+        "P08",
+        "P09",
+        "P10"
+      ],
+      "trigger_id": "tr_49a23ebc844d43ed9b6fdbf1c46d3d33",
+      "worker": {
+        "at": 1797170480.9393098,
+        "event": "ready",
+        "outbox": "catalog_batch:run_afd13563c24141f29cc1a73d282afaca",
+        "parent": 7,
+        "pid": 41,
+        "queue": "catalog_batch:run_afd13563c24141f29cc1a73d282afaca",
+        "run_id": "run_afd13563c24141f29cc1a73d282afaca",
+        "runner": "TaskBatchRunner"
+      }
+    }
+  ],
+  "status": "PASS",
+  "task": "SC-302"
+}

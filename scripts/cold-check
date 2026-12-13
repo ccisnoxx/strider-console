@@ -1,0 +1,75 @@
+# 仅由 dispatch-check 在一次性内网启动。每个写者是前台、无重启策略的单次容器。
+export SC305_ID="$project"
+export SC305_PRIOR=3cca7fc8ee8dffe8defa40903158172c70d2389e
+mkdir "$build/prior"
+git -C "${STRIDER_REPO:-$HOME/.codex/worktrees/st-302/feapder}" archive "$SC305_PRIOR" strider >"$build/old.tar"
+tar -xf "$build/old.tar" -C "$build/prior"
+echo "Legacy Strider $SC305_PRIOR"
+stores="mysql platform control queue"
+stack=$project
+opened=""
+dc() {
+    docker compose --env-file /dev/null --project-directory "$PWD" -f deploy/compose/sc305.yaml -p "$stack" "$@"
+}
+gate() {
+    dc run --no-deps --rm -T -e "SC305_IMAGE=$image" -v "${project}_proof:/proof" gate python -m sc305 "$@"
+}
+finish_cold() {
+    # 仅销毁已完整复验的一次性副本。意外失败时保留冷卷和现场，但不保留运行中的进程。
+    rc=$?
+    for stack in $opened; do
+        if [ "$rc" = 0 ]; then
+            dc down -v --timeout 45
+        else
+            dc stop --timeout 45
+        fi
+    done
+    if [ "$rc" = 0 ]; then
+        docker volume rm "${project}_proof"
+        docker image rm "$project-gate:latest"
+        rm -r "$build"
+    else
+        echo "停止切换，保留批次 ${project}：$opened" >&2
+    fi
+}
+trap finish_cold EXIT
+trap 'exit 130' INT TERM
+docker image inspect strider-console-c1:7bd66bc >/dev/null
+dc build gate
+image=$(docker image inspect --format '{{.Id}}' "$project-gate:latest")
+docker volume create "${project}_proof"
+opened="$project"
+dc up --wait --wait-timeout 100 -d $stores
+gate baseline
+# 真实断连：同一个检查入口必须拒绝，不能以未知值作为 0。
+dc stop --timeout 30 queue
+gate unknown
+dc start --wait queue
+for direction in upgrade rollback; do
+    gate freeze "$direction"
+    # 停写点后无任何业务进程。只在四个存储都正常关闭后才允许读取源卷。
+    dc stop --timeout 60 $stores
+    for store in $stores; do
+        id=$(dc ps -aq "$store")
+        state=$(docker inspect -f '{{.State.Status}}:{{.State.ExitCode}}' "$id")
+        test "$state" = exited:0
+        echo "$direction $store $state $(docker inspect -f '{{.State.FinishedAt}}' "$id")" >>"$evidence/stopped.txt"
+    done
+    src=$stack
+    stack="$project-$direction"
+    opened="$stack $opened"
+    dc create $stores
+    for store in $stores; do
+        docker run --network none --rm \
+            --mount "type=volume,src=${src}_$store,dst=/original,readonly" \
+            --mount "type=volume,src=${stack}_$store,dst=/restored" \
+            python:3.12.11-slim-bookworm sh -ec \
+            'test -n "$(ls -A /original)" && test -z "$(ls -A /restored)" || exit 1; cp -a /original/. /restored/'
+        echo "$direction $store $src $stack" >>"$evidence/restores.txt"
+    done
+    dc up --wait --wait-timeout 100 -d $stores
+    gate restore "$direction"
+    gate "$direction"
+done
+test -s "$evidence/result.json"
+echo "PASS: SC-305 | $evidence"

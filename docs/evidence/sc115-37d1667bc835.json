@@ -1,0 +1,4271 @@
+{
+  "ac10": {
+    "detail": {
+      "acceptance_status": "PASSED",
+      "actions": {
+        "stop": {
+          "disabled_reason": "already_finished",
+          "enabled": false
+        }
+      },
+      "activation_stage": "activated",
+      "business": {
+        "catalog_revision": 1,
+        "committed_count": 10,
+        "diff": {
+          "duplicates": [],
+          "extra": [],
+          "mismatch": [],
+          "missing": []
+        },
+        "receipt_diff": {
+          "extra": [],
+          "missing": []
+        }
+      },
+      "conflicts": [],
+      "control_run_id": "run_f044efb3068e49f2a2ae958a58147692",
+      "control_status": "succeeded",
+      "crawl_run_id": "cr_19c6b7147da440dc92631ab414f89525",
+      "delivery_status": "complete",
+      "deployment_id": "active_42",
+      "desired_state": "RUN",
+      "dispatch_phase": "CONFIRMED",
+      "events": [
+        {
+          "action": "intent:START",
+          "observed_at": "2026-12-13T05:31:15.426689+00:00",
+          "occurred_at": "2026-12-13T05:31:15.426689+00:00",
+          "owner_epoch": null,
+          "source": "console"
+        },
+        {
+          "activation_stage": "unclaimed",
+          "launch_pending": false,
+          "observed_at": "2026-12-13T05:31:15.787040+00:00",
+          "occurred_at": "2026-12-13T05:31:15.787040+00:00",
+          "owner_epoch": 0,
+          "source": "control",
+          "status": "queued",
+          "termination_unverified": false
+        },
+        {
+          "acceptance_status": "PENDING",
+          "observed_at": "2026-12-13T05:31:15.790071+00:00",
+          "occurred_at": "2026-12-13T05:31:15.790071+00:00",
+          "owner_epoch": 0,
+          "source": "assessment"
+        },
+        {
+          "activation_stage": "activated",
+          "launch_pending": false,
+          "observed_at": "2026-12-13T05:31:16.840175+00:00",
+          "occurred_at": "2026-12-13T05:31:16.840175+00:00",
+          "owner_epoch": 1,
+          "source": "control",
+          "status": "running",
+          "termination_unverified": false
+        },
+        {
+          "exit_code": 0,
+          "observed_at": "2026-12-13T05:31:16.841580+00:00",
+          "occurred_at": "2026-12-13T05:31:16.491900+00:00",
+          "owner_epoch": 1,
+          "run_result": {
+            "dead": 0,
+            "delivery_status": "complete",
+            "execution_status": "succeeded",
+            "failed_events": 0,
+            "missing_evidence": [],
+            "pending_events": 0,
+            "shutdown_incomplete": false,
+            "succeeded": 10,
+            "uncertain": 0
+          },
+          "source": "receipt",
+          "status": "succeeded"
+        },
+        {
+          "acceptance_status": "PENDING",
+          "observed_at": "2026-12-13T05:31:16.845284+00:00",
+          "occurred_at": "2026-12-13T05:31:16.845284+00:00",
+          "owner_epoch": 1,
+          "source": "assessment"
+        },
+        {
+          "activation_stage": "activated",
+          "launch_pending": false,
+          "observed_at": "2026-12-13T05:31:18.182866+00:00",
+          "occurred_at": "2026-12-13T05:31:16.491900+00:00",
+          "owner_epoch": 1,
+          "source": "control",
+          "status": "succeeded",
+          "termination_unverified": false
+        },
+        {
+          "backend": "local_process.poll",
+          "exit_code": 0,
+          "observed_at": "2026-12-13T05:31:18.183405+00:00",
+          "occurred_at": "2026-12-13T05:31:17.305171+00:00",
+          "owner_epoch": 1,
+          "source": "exit"
+        },
+        {
+          "acceptance_status": "UNKNOWN",
+          "observed_at": "2026-12-13T05:31:18.186580+00:00",
+          "occurred_at": "2026-12-13T05:31:18.186580+00:00",
+          "owner_epoch": 1,
+          "source": "assessment"
+        },
+        {
+          "observed_at": "2026-12-13T05:31:18.189256+00:00",
+          "occurred_at": "2026-12-13T05:31:18.189256+00:00",
+          "owner_epoch": 1,
+          "reason": "verified_exit",
+          "released": [
+            {
+              "generation": 1,
+              "kind": "compute"
+            }
+          ],
+          "source": "release"
+        },
+        {
+          "acceptance_status": "UNKNOWN",
+          "observed_at": "2026-12-13T05:31:18.661081+00:00",
+          "occurred_at": "2026-12-13T05:31:18.661081+00:00",
+          "owner_epoch": 1,
+          "source": "assessment"
+        },
+        {
+          "acceptance_status": "UNKNOWN",
+          "observed_at": "2026-12-13T05:31:19.156552+00:00",
+          "occurred_at": "2026-12-13T05:31:19.156552+00:00",
+          "owner_epoch": 1,
+          "source": "assessment"
+        },
+        {
+          "acceptance_status": "PASSED",
+          "observed_at": "2026-12-13T05:31:19.959753+00:00",
+          "occurred_at": "2026-12-13T05:31:19.959753+00:00",
+          "owner_epoch": 1,
+          "source": "assessment"
+        },
+        {
+          "observed_at": "2026-12-13T05:31:19.964661+00:00",
+          "occurred_at": "2026-12-13T05:31:19.964661+00:00",
+          "owner_epoch": 1,
+          "reason": "settled",
+          "released": [
+            {
+              "generation": 1,
+              "kind": "sink"
+            },
+            {
+              "generation": 1,
+              "kind": "outbox"
+            },
+            {
+              "generation": 1,
+              "kind": "queue"
+            }
+          ],
+          "source": "release"
+        }
+      ],
+      "evidence_status": "CONFIRMED",
+      "execution_id": "exec_090b9b65511e4121a607d69729e54923",
+      "exit_code": 0,
+      "exit_status": "VERIFIED",
+      "held": [],
+      "inventory": {
+        "outbox": {
+          "dead": 0,
+          "leased": 0,
+          "pending": 0,
+          "succeeded": 1
+        },
+        "queue": {
+          "completed_tombstone_evictions": 0,
+          "dead": 0,
+          "delayed": 0,
+          "processing": 0,
+          "ready": 0,
+          "staged": 0,
+          "uncertain": 0
+        },
+        "task_dispatch": "NOT_APPLICABLE"
+      },
+      "job_id": "active",
+      "job_revision": 1,
+      "manual_review": false,
+      "observed_at": "2026-12-13T05:31:19.957403+00:00",
+      "owner_epoch": 1,
+      "release": {
+        "framework_version": "1.0.0a2+st102.1",
+        "git_sha": "7ed4208c900cee78c5f0406787362dc2526ca7f6",
+        "id": "rel42",
+        "image_digest": "sha256:6fa61a0d220c1870c8f4f11cafadf4d9745e1f76083d4dbf7485e8482a979e19"
+      },
+      "risks": [],
+      "run_result": {
+        "dead": 0,
+        "delivery_status": "complete",
+        "execution_status": "succeeded",
+        "failed_events": 0,
+        "missing_evidence": [],
+        "pending_events": 0,
+        "shutdown_incomplete": false,
+        "succeeded": 10,
+        "uncertain": 0
+      },
+      "runtime_run_id": "run_f044efb3068e49f2a2ae958a58147692",
+      "settled": true,
+      "trigger_id": "tr_f6250ebb82d446bf8518c2d8aeadf30f"
+    },
+    "events": [
+      {
+        "key": "intent:START",
+        "observed_at": "2026-12-13T05:31:15.426689",
+        "occurred_at": "2026-12-13T05:31:15.426689",
+        "owner_epoch": null,
+        "payload": {
+          "claims": {
+            "[\"job\",\"active\"]": 1,
+            "[\"mysql\",\"63a87fbc-f6b6-11f1-9865-8e9e6262fcea\",\"catalog\",\"products\"]": 1,
+            "[\"redis\",\"3bf89510180b51b01a74f9454ba757ff46f2024c\",0,\"outbox\",\"catalog_list:run_f044efb3068e49f2a2ae958a58147692\"]": 1,
+            "[\"redis\",\"3bf89510180b51b01a74f9454ba757ff46f2024c\",0,\"queue\",\"catalog_list:run_f044efb3068e49f2a2ae958a58147692\"]": 1
+          }
+        },
+        "source": "console"
+      },
+      {
+        "key": "0:control:00000000",
+        "observed_at": "2026-12-13T05:31:15.787040",
+        "occurred_at": "2026-12-13T05:31:15.787040",
+        "owner_epoch": 0,
+        "payload": {
+          "activation_stage": "unclaimed",
+          "exit_code": null,
+          "identity": {},
+          "launch_pending": false,
+          "status": "queued",
+          "termination_unverified": false
+        },
+        "source": "control"
+      },
+      {
+        "key": "0:assessment:00000000",
+        "observed_at": "2026-12-13T05:31:15.790071",
+        "occurred_at": "2026-12-13T05:31:15.790071",
+        "owner_epoch": 0,
+        "payload": {
+          "acceptance_status": "PENDING",
+          "business": null,
+          "conflicts": [],
+          "delivery_status": "unknown",
+          "inventory": null,
+          "risks": [
+            "catalog_unobserved",
+            "control_not_finished",
+            "evidence_not_confirmed",
+            "exit_unverified",
+            "missing_exit_code",
+            "missing_run_result",
+            "settlement_unobserved"
+          ],
+          "run_result": null,
+          "settled": false
+        },
+        "source": "assessment"
+      },
+      {
+        "key": "1:control:00000000",
+        "observed_at": "2026-12-13T05:31:16.840175",
+        "occurred_at": "2026-12-13T05:31:16.840175",
+        "owner_epoch": 1,
+        "payload": {
+          "activation_stage": "activated",
+          "exit_code": null,
+          "identity": {
+            "execution_ref": "pid:40",
+            "host_id": "6d9edd625c7e",
+            "pid": 40,
+            "process_birth_time": 1797139876.07,
+            "supervisor_id": "sup_6d9edd625c7e_37_e8e3efb9768545db94ca676b8dae4a66"
+          },
+          "launch_pending": false,
+          "status": "running",
+          "termination_unverified": false
+        },
+        "source": "control"
+      },
+      {
+        "key": "1:receipt:00000000",
+        "observed_at": "2026-12-13T05:31:16.841580",
+        "occurred_at": "2026-12-13T05:31:16.491900",
+        "owner_epoch": 1,
+        "payload": {
+          "exit_code": 0,
+          "owner_epoch": 1,
+          "run_id": "run_f044efb3068e49f2a2ae958a58147692",
+          "run_result": {
+            "dead": 0,
+            "delivery_status": "complete",
+            "execution_status": "succeeded",
+            "failed_events": 0,
+            "missing_evidence": [],
+            "pending_events": 0,
+            "shutdown_incomplete": false,
+            "succeeded": 10,
+            "uncertain": 0
+          },
+          "status": "succeeded"
+        },
+        "source": "receipt"
+      },
+      {
+        "key": "1:assessment:00000000",
+        "observed_at": "2026-12-13T05:31:16.845284",
+        "occurred_at": "2026-12-13T05:31:16.845284",
+        "owner_epoch": 1,
+        "payload": {
+          "acceptance_status": "PENDING",
+          "business": null,
+          "conflicts": [],
+          "delivery_status": "complete",
+          "inventory": null,
+          "risks": [
+            "catalog_unobserved",
+            "control_not_finished",
+            "evidence_not_confirmed",
+            "exit_unverified",
+            "missing_exit_code",
+            "settlement_unobserved"
+          ],
+          "run_result": {
+            "dead": 0,
+            "delivery_status": "complete",
+            "execution_status": "succeeded",
+            "failed_events": 0,
+            "missing_evidence": [],
+            "pending_events": 0,
+            "shutdown_incomplete": false,
+            "succeeded": 10,
+            "uncertain": 0
+          },
+          "settled": false
+        },
+        "source": "assessment"
+      },
+      {
+        "key": "1:control:00000001",
+        "observed_at": "2026-12-13T05:31:18.182866",
+        "occurred_at": "2026-12-13T05:31:16.491900",
+        "owner_epoch": 1,
+        "payload": {
+          "activation_stage": "activated",
+          "exit_code": 0,
+          "identity": {
+            "execution_ref": "pid:40",
+            "host_id": "6d9edd625c7e",
+            "pid": 40,
+            "process_birth_time": 1797139876.07,
+            "supervisor_id": "sup_6d9edd625c7e_37_e8e3efb9768545db94ca676b8dae4a66"
+          },
+          "launch_pending": false,
+          "status": "succeeded",
+          "termination_unverified": false
+        },
+        "source": "control"
+      },
+      {
+        "key": "1:exit:00000000",
+        "observed_at": "2026-12-13T05:31:18.183405",
+        "occurred_at": "2026-12-13T05:31:17.305171",
+        "owner_epoch": 1,
+        "payload": {
+          "execution_ref": "pid:40",
+          "exit_code": 0,
+          "host_id": "6d9edd625c7e",
+          "owner_epoch": 1,
+          "pid": 40,
+          "process_birth_time": 1797139876.07,
+          "run_id": "run_f044efb3068e49f2a2ae958a58147692",
+          "source": "local_process.poll",
+          "supervisor_id": "sup_6d9edd625c7e_37_e8e3efb9768545db94ca676b8dae4a66"
+        },
+        "source": "exit"
+      },
+      {
+        "key": "1:assessment:00000001",
+        "observed_at": "2026-12-13T05:31:18.186580",
+        "occurred_at": "2026-12-13T05:31:18.186580",
+        "owner_epoch": 1,
+        "payload": {
+          "acceptance_status": "UNKNOWN",
+          "business": {
+            "catalog_revision": 1,
+            "committed_count": 10,
+            "diff": {
+              "duplicates": [],
+              "extra": [],
+              "mismatch": [],
+              "missing": []
+            },
+            "receipt_diff": {
+              "extra": [],
+              "missing": []
+            }
+          },
+          "conflicts": [],
+          "delivery_status": "complete",
+          "inventory": {
+            "outbox": {
+              "dead": 0,
+              "leased": 0,
+              "pending": 1,
+              "succeeded": 0
+            },
+            "queue": {
+              "completed_tombstone_evictions": 0,
+              "dead": 0,
+              "delayed": 0,
+              "processing": 0,
+              "ready": 0,
+              "staged": 0,
+              "uncertain": 0
+            },
+            "task_dispatch": "NOT_APPLICABLE"
+          },
+          "risks": [
+            "outbox.pending"
+          ],
+          "run_result": {
+            "dead": 0,
+            "delivery_status": "complete",
+            "execution_status": "succeeded",
+            "failed_events": 0,
+            "missing_evidence": [],
+            "pending_events": 0,
+            "shutdown_incomplete": false,
+            "succeeded": 10,
+            "uncertain": 0
+          },
+          "settled": false
+        },
+        "source": "assessment"
+      },
+      {
+        "key": "1:release:00000000",
+        "observed_at": "2026-12-13T05:31:18.189256",
+        "occurred_at": "2026-12-13T05:31:18.189256",
+        "owner_epoch": 1,
+        "payload": {
+          "kind": "compute",
+          "reason": "verified_exit",
+          "released": {
+            "[\"job\",\"active\"]": 1
+          }
+        },
+        "source": "release"
+      },
+      {
+        "key": "1:assessment:00000002",
+        "observed_at": "2026-12-13T05:31:18.661081",
+        "occurred_at": "2026-12-13T05:31:18.661081",
+        "owner_epoch": 1,
+        "payload": {
+          "acceptance_status": "UNKNOWN",
+          "business": {
+            "catalog_revision": 1,
+            "committed_count": 10,
+            "diff": {
+              "duplicates": [],
+              "extra": [],
+              "mismatch": [],
+              "missing": []
+            },
+            "receipt_diff": {
+              "extra": [],
+              "missing": []
+            }
+          },
+          "conflicts": [],
+          "delivery_status": "complete",
+          "inventory": {
+            "outbox": {
+              "dead": 0,
+              "leased": 0,
+              "pending": 0,
+              "succeeded": 1
+            },
+            "queue": {
+              "completed_tombstone_evictions": 0,
+              "dead": 0,
+              "delayed": 0,
+              "processing": 0,
+              "ready": 0,
+              "staged": 0,
+              "uncertain": 1
+            },
+            "task_dispatch": "NOT_APPLICABLE"
+          },
+          "risks": [
+            "queue.uncertain"
+          ],
+          "run_result": {
+            "dead": 0,
+            "delivery_status": "complete",
+            "execution_status": "succeeded",
+            "failed_events": 0,
+            "missing_evidence": [],
+            "pending_events": 0,
+            "shutdown_incomplete": false,
+            "succeeded": 10,
+            "uncertain": 0
+          },
+          "settled": false
+        },
+        "source": "assessment"
+      },
+      {
+        "key": "1:assessment:00000003",
+        "observed_at": "2026-12-13T05:31:19.156552",
+        "occurred_at": "2026-12-13T05:31:19.156552",
+        "owner_epoch": 1,
+        "payload": {
+          "acceptance_status": "UNKNOWN",
+          "business": {
+            "catalog_revision": 1,
+            "committed_count": 10,
+            "diff": {
+              "duplicates": [],
+              "extra": [],
+              "mismatch": [],
+              "missing": []
+            },
+            "receipt_diff": {
+              "extra": [],
+              "missing": []
+            }
+          },
+          "conflicts": [],
+          "delivery_status": "complete",
+          "inventory": null,
+          "risks": [
+            "queue_binding_mismatch"
+          ],
+          "run_result": {
+            "dead": 0,
+            "delivery_status": "complete",
+            "execution_status": "succeeded",
+            "failed_events": 0,
+            "missing_evidence": [],
+            "pending_events": 0,
+            "shutdown_incomplete": false,
+            "succeeded": 10,
+            "uncertain": 0
+          },
+          "settled": false
+        },
+        "source": "assessment"
+      },
+      {
+        "key": "1:assessment:00000004",
+        "observed_at": "2026-12-13T05:31:19.959753",
+        "occurred_at": "2026-12-13T05:31:19.959753",
+        "owner_epoch": 1,
+        "payload": {
+          "acceptance_status": "PASSED",
+          "business": {
+            "catalog_revision": 1,
+            "committed_count": 10,
+            "diff": {
+              "duplicates": [],
+              "extra": [],
+              "mismatch": [],
+              "missing": []
+            },
+            "receipt_diff": {
+              "extra": [],
+              "missing": []
+            }
+          },
+          "conflicts": [],
+          "delivery_status": "complete",
+          "inventory": {
+            "outbox": {
+              "dead": 0,
+              "leased": 0,
+              "pending": 0,
+              "succeeded": 1
+            },
+            "queue": {
+              "completed_tombstone_evictions": 0,
+              "dead": 0,
+              "delayed": 0,
+              "processing": 0,
+              "ready": 0,
+              "staged": 0,
+              "uncertain": 0
+            },
+            "task_dispatch": "NOT_APPLICABLE"
+          },
+          "risks": [],
+          "run_result": {
+            "dead": 0,
+            "delivery_status": "complete",
+            "execution_status": "succeeded",
+            "failed_events": 0,
+            "missing_evidence": [],
+            "pending_events": 0,
+            "shutdown_incomplete": false,
+            "succeeded": 10,
+            "uncertain": 0
+          },
+          "settled": true
+        },
+        "source": "assessment"
+      },
+      {
+        "key": "1:release:00000001",
+        "observed_at": "2026-12-13T05:31:19.964661",
+        "occurred_at": "2026-12-13T05:31:19.964661",
+        "owner_epoch": 1,
+        "payload": {
+          "kind": "business",
+          "reason": "settled",
+          "released": {
+            "[\"mysql\",\"63a87fbc-f6b6-11f1-9865-8e9e6262fcea\",\"catalog\",\"products\"]": 1,
+            "[\"redis\",\"3bf89510180b51b01a74f9454ba757ff46f2024c\",0,\"outbox\",\"catalog_list:run_f044efb3068e49f2a2ae958a58147692\"]": 1,
+            "[\"redis\",\"3bf89510180b51b01a74f9454ba757ff46f2024c\",0,\"queue\",\"catalog_list:run_f044efb3068e49f2a2ae958a58147692\"]": 1
+          }
+        },
+        "source": "release"
+      }
+    ],
+    "initial": {
+      "claims": {
+        "[\"job\",\"active\"]": 1,
+        "[\"mysql\",\"63a87fbc-f6b6-11f1-9865-8e9e6262fcea\",\"catalog\",\"products\"]": 1,
+        "[\"redis\",\"3bf89510180b51b01a74f9454ba757ff46f2024c\",0,\"outbox\",\"catalog_list:run_f044efb3068e49f2a2ae958a58147692\"]": 1,
+        "[\"redis\",\"3bf89510180b51b01a74f9454ba757ff46f2024c\",0,\"queue\",\"catalog_list:run_f044efb3068e49f2a2ae958a58147692\"]": 1
+      },
+      "confirmation": null,
+      "control_ref": "ctrl-42",
+      "control_run_id": "run_f044efb3068e49f2a2ae958a58147692",
+      "crawl_run_id": "cr_19c6b7147da440dc92631ab414f89525",
+      "deployment": "active_42",
+      "desired": "RUN",
+      "digest": "f7241e818286293ab5c29ffdfe74601be91654ac045c0a453092f7d6c5a5797b",
+      "epoch": 0,
+      "execution_id": "exec_090b9b65511e4121a607d69729e54923",
+      "intent": "start_e54652cb3e544413aa0563bcfa6c57d6",
+      "namespace": "sc115-37d1667bc835:active_42",
+      "parameters": {
+        "threads": 1
+      },
+      "phase": "PENDING",
+      "release": "rel42",
+      "runtime_run_id": "run_f044efb3068e49f2a2ae958a58147692",
+      "trigger_id": "tr_f6250ebb82d446bf8518c2d8aeadf30f"
+    },
+    "timeline": []
+  },
+  "ac11": {
+    "conflicting_receipts": [
+      {
+        "key": "1:receipt:00000000",
+        "observed_at": "2026-12-13T05:31:23.248827",
+        "occurred_at": "2026-12-13T05:31:22.262900",
+        "owner_epoch": 1,
+        "payload": {
+          "exit_code": 0,
+          "owner_epoch": 1,
+          "run_id": "run_e3c5d2eab18540bebc6fc041312a4539",
+          "run_result": {
+            "dead": 0,
+            "delivery_status": "complete",
+            "execution_status": "succeeded",
+            "failed_events": 0,
+            "missing_evidence": [],
+            "pending_events": 0,
+            "shutdown_incomplete": false,
+            "succeeded": 10,
+            "uncertain": 0
+          },
+          "status": "succeeded"
+        },
+        "source": "receipt"
+      },
+      {
+        "key": "1:conflict:00000000",
+        "observed_at": "2026-12-13T05:31:23.249520",
+        "occurred_at": "2026-12-13T05:31:23.249520",
+        "owner_epoch": 1,
+        "payload": {
+          "reason": "receipt_conflict"
+        },
+        "source": "conflict"
+      },
+      {
+        "key": "1:receipt:00000001",
+        "observed_at": "2026-12-13T05:31:24.501425",
+        "occurred_at": "2026-12-13T05:31:24.186500",
+        "owner_epoch": 1,
+        "payload": {
+          "exit_code": 0,
+          "owner_epoch": 1,
+          "run_id": "run_e3c5d2eab18540bebc6fc041312a4539",
+          "run_result": {
+            "dead": 0,
+            "delivery_status": "uncertain",
+            "execution_status": "succeeded",
+            "failed_events": 0,
+            "missing_evidence": [],
+            "pending_events": 0,
+            "shutdown_incomplete": false,
+            "succeeded": 10,
+            "uncertain": 1
+          },
+          "status": "succeeded"
+        },
+        "source": "receipt"
+      },
+      {
+        "key": "1:conflict:00000001",
+        "observed_at": "2026-12-13T05:31:24.502421",
+        "occurred_at": "2026-12-13T05:31:24.502421",
+        "owner_epoch": 1,
+        "payload": {
+          "reason": "different_receipts"
+        },
+        "source": "conflict"
+      }
+    ],
+    "detail": {
+      "acceptance_status": "FAILED",
+      "actions": {
+        "stop": {
+          "disabled_reason": "already_finished",
+          "enabled": false
+        }
+      },
+      "activation_stage": "activated",
+      "business": {
+        "catalog_revision": 1,
+        "committed_count": 10,
+        "diff": {
+          "duplicates": [],
+          "extra": [],
+          "mismatch": [],
+          "missing": []
+        },
+        "receipt_diff": {
+          "extra": [],
+          "missing": []
+        }
+      },
+      "conflicts": [
+        "receipt_conflict"
+      ],
+      "control_run_id": "run_e3c5d2eab18540bebc6fc041312a4539",
+      "control_status": "failed",
+      "crawl_run_id": "cr_79222e2d63f74db7bd023037b63578c5",
+      "delivery_status": "complete",
+      "deployment_id": "active_42",
+      "desired_state": "RUN",
+      "dispatch_phase": "CONFIRMED",
+      "events": [
+        {
+          "action": "intent:START",
+          "observed_at": "2026-12-13T05:31:20.463027+00:00",
+          "occurred_at": "2026-12-13T05:31:20.463027+00:00",
+          "owner_epoch": null,
+          "source": "console"
+        },
+        {
+          "activation_stage": "unclaimed",
+          "launch_pending": false,
+          "observed_at": "2026-12-13T05:31:20.798682+00:00",
+          "occurred_at": "2026-12-13T05:31:20.798682+00:00",
+          "owner_epoch": 0,
+          "source": "control",
+          "status": "queued",
+          "termination_unverified": false
+        },
+        {
+          "acceptance_status": "PENDING",
+          "observed_at": "2026-12-13T05:31:20.801340+00:00",
+          "occurred_at": "2026-12-13T05:31:20.801340+00:00",
+          "owner_epoch": 0,
+          "source": "assessment"
+        },
+        {
+          "activation_stage": "activated",
+          "launch_pending": false,
+          "observed_at": "2026-12-13T05:31:21.771068+00:00",
+          "occurred_at": "2026-12-13T05:31:21.442200+00:00",
+          "owner_epoch": 1,
+          "source": "control",
+          "status": "failed",
+          "termination_unverified": true
+        },
+        {
+          "acceptance_status": "FAILED",
+          "observed_at": "2026-12-13T05:31:21.774124+00:00",
+          "occurred_at": "2026-12-13T05:31:21.774124+00:00",
+          "owner_epoch": 1,
+          "source": "assessment"
+        },
+        {
+          "exit_code": 0,
+          "observed_at": "2026-12-13T05:31:23.248827+00:00",
+          "occurred_at": "2026-12-13T05:31:22.262900+00:00",
+          "owner_epoch": 1,
+          "run_result": {
+            "dead": 0,
+            "delivery_status": "complete",
+            "execution_status": "succeeded",
+            "failed_events": 0,
+            "missing_evidence": [],
+            "pending_events": 0,
+            "shutdown_incomplete": false,
+            "succeeded": 10,
+            "uncertain": 0
+          },
+          "source": "receipt",
+          "status": "succeeded"
+        },
+        {
+          "observed_at": "2026-12-13T05:31:23.249520+00:00",
+          "occurred_at": "2026-12-13T05:31:23.249520+00:00",
+          "owner_epoch": 1,
+          "reason": "receipt_conflict",
+          "source": "conflict"
+        },
+        {
+          "acceptance_status": "FAILED",
+          "observed_at": "2026-12-13T05:31:23.251038+00:00",
+          "occurred_at": "2026-12-13T05:31:23.251038+00:00",
+          "owner_epoch": 1,
+          "source": "assessment"
+        },
+        {
+          "activation_stage": "activated",
+          "launch_pending": false,
+          "observed_at": "2026-12-13T05:31:24.090077+00:00",
+          "occurred_at": "2026-12-13T05:31:21.442200+00:00",
+          "owner_epoch": 1,
+          "source": "control",
+          "status": "failed",
+          "termination_unverified": false
+        },
+        {
+          "backend": "local_process.poll",
+          "exit_code": 0,
+          "observed_at": "2026-12-13T05:31:24.090570+00:00",
+          "occurred_at": "2026-12-13T05:31:23.670323+00:00",
+          "owner_epoch": 1,
+          "source": "exit"
+        },
+        {
+          "acceptance_status": "FAILED",
+          "observed_at": "2026-12-13T05:31:24.093517+00:00",
+          "occurred_at": "2026-12-13T05:31:24.093517+00:00",
+          "owner_epoch": 1,
+          "source": "assessment"
+        },
+        {
+          "observed_at": "2026-12-13T05:31:24.095735+00:00",
+          "occurred_at": "2026-12-13T05:31:24.095735+00:00",
+          "owner_epoch": 1,
+          "reason": "verified_exit",
+          "released": [
+            {
+              "generation": 2,
+              "kind": "compute"
+            }
+          ],
+          "source": "release"
+        }
+      ],
+      "evidence_status": "CONFLICT",
+      "execution_id": "exec_56d0fdaab3d943118830b78d88eb2a81",
+      "exit_code": 0,
+      "exit_status": "VERIFIED",
+      "held": [
+        {
+          "generation": 2,
+          "kind": "sink",
+          "reason": "evidence_conflict"
+        },
+        {
+          "generation": 1,
+          "kind": "outbox",
+          "reason": "evidence_conflict"
+        },
+        {
+          "generation": 1,
+          "kind": "queue",
+          "reason": "evidence_conflict"
+        }
+      ],
+      "inventory": {
+        "outbox": {
+          "dead": 0,
+          "leased": 0,
+          "pending": 0,
+          "succeeded": 0
+        },
+        "queue": {
+          "completed_tombstone_evictions": 0,
+          "dead": 0,
+          "delayed": 0,
+          "processing": 0,
+          "ready": 0,
+          "staged": 0,
+          "uncertain": 0
+        },
+        "task_dispatch": "NOT_APPLICABLE"
+      },
+      "job_id": "active",
+      "job_revision": 1,
+      "manual_review": false,
+      "observed_at": "2026-12-13T05:31:24.091502+00:00",
+      "owner_epoch": 1,
+      "release": {
+        "framework_version": "1.0.0a2+st102.1",
+        "git_sha": "7ed4208c900cee78c5f0406787362dc2526ca7f6",
+        "id": "rel42",
+        "image_digest": "sha256:6fa61a0d220c1870c8f4f11cafadf4d9745e1f76083d4dbf7485e8482a979e19"
+      },
+      "risks": [
+        "control.failed",
+        "evidence_not_confirmed",
+        "receipt_conflict"
+      ],
+      "run_result": {
+        "dead": 0,
+        "delivery_status": "complete",
+        "execution_status": "succeeded",
+        "failed_events": 0,
+        "missing_evidence": [],
+        "pending_events": 0,
+        "shutdown_incomplete": false,
+        "succeeded": 10,
+        "uncertain": 0
+      },
+      "runtime_run_id": "run_e3c5d2eab18540bebc6fc041312a4539",
+      "settled": false,
+      "trigger_id": "tr_0c8d68dc5b3d4df1b7f26829af32730a"
+    },
+    "events": [
+      {
+        "key": "intent:START",
+        "observed_at": "2026-12-13T05:31:20.463027",
+        "occurred_at": "2026-12-13T05:31:20.463027",
+        "owner_epoch": null,
+        "payload": {
+          "claims": {
+            "[\"job\",\"active\"]": 2,
+            "[\"mysql\",\"63a87fbc-f6b6-11f1-9865-8e9e6262fcea\",\"catalog\",\"products\"]": 2,
+            "[\"redis\",\"3bf89510180b51b01a74f9454ba757ff46f2024c\",0,\"outbox\",\"catalog_list:run_e3c5d2eab18540bebc6fc041312a4539\"]": 1,
+            "[\"redis\",\"3bf89510180b51b01a74f9454ba757ff46f2024c\",0,\"queue\",\"catalog_list:run_e3c5d2eab18540bebc6fc041312a4539\"]": 1
+          }
+        },
+        "source": "console"
+      },
+      {
+        "key": "0:control:00000000",
+        "observed_at": "2026-12-13T05:31:20.798682",
+        "occurred_at": "2026-12-13T05:31:20.798682",
+        "owner_epoch": 0,
+        "payload": {
+          "activation_stage": "unclaimed",
+          "exit_code": null,
+          "identity": {},
+          "launch_pending": false,
+          "status": "queued",
+          "termination_unverified": false
+        },
+        "source": "control"
+      },
+      {
+        "key": "0:assessment:00000000",
+        "observed_at": "2026-12-13T05:31:20.801340",
+        "occurred_at": "2026-12-13T05:31:20.801340",
+        "owner_epoch": 0,
+        "payload": {
+          "acceptance_status": "PENDING",
+          "business": null,
+          "conflicts": [],
+          "delivery_status": "unknown",
+          "inventory": null,
+          "risks": [
+            "catalog_unobserved",
+            "control_not_finished",
+            "evidence_not_confirmed",
+            "exit_unverified",
+            "missing_exit_code",
+            "missing_run_result",
+            "settlement_unobserved"
+          ],
+          "run_result": null,
+          "settled": false
+        },
+        "source": "assessment"
+      },
+      {
+        "key": "1:control:00000000",
+        "observed_at": "2026-12-13T05:31:21.771068",
+        "occurred_at": "2026-12-13T05:31:21.442200",
+        "owner_epoch": 1,
+        "payload": {
+          "activation_stage": "activated",
+          "exit_code": null,
+          "identity": {
+            "execution_ref": "pid:103",
+            "host_id": "6d9edd625c7e",
+            "pid": 103,
+            "process_birth_time": 1797139881.04,
+            "supervisor_id": "sup_6d9edd625c7e_100_0fd664c15edc4ef7a9eed9d09ff90566"
+          },
+          "launch_pending": false,
+          "status": "failed",
+          "termination_unverified": true
+        },
+        "source": "control"
+      },
+      {
+        "key": "1:assessment:00000000",
+        "observed_at": "2026-12-13T05:31:21.774124",
+        "occurred_at": "2026-12-13T05:31:21.774124",
+        "owner_epoch": 1,
+        "payload": {
+          "acceptance_status": "FAILED",
+          "business": null,
+          "conflicts": [],
+          "delivery_status": "unknown",
+          "inventory": null,
+          "risks": [
+            "catalog_unobserved",
+            "control.failed",
+            "evidence_not_confirmed",
+            "exit_unverified",
+            "missing_exit_code",
+            "missing_run_result",
+            "settlement_unobserved"
+          ],
+          "run_result": null,
+          "settled": false
+        },
+        "source": "assessment"
+      },
+      {
+        "key": "1:receipt:00000000",
+        "observed_at": "2026-12-13T05:31:23.248827",
+        "occurred_at": "2026-12-13T05:31:22.262900",
+        "owner_epoch": 1,
+        "payload": {
+          "exit_code": 0,
+          "owner_epoch": 1,
+          "run_id": "run_e3c5d2eab18540bebc6fc041312a4539",
+          "run_result": {
+            "dead": 0,
+            "delivery_status": "complete",
+            "execution_status": "succeeded",
+            "failed_events": 0,
+            "missing_evidence": [],
+            "pending_events": 0,
+            "shutdown_incomplete": false,
+            "succeeded": 10,
+            "uncertain": 0
+          },
+          "status": "succeeded"
+        },
+        "source": "receipt"
+      },
+      {
+        "key": "1:conflict:00000000",
+        "observed_at": "2026-12-13T05:31:23.249520",
+        "occurred_at": "2026-12-13T05:31:23.249520",
+        "owner_epoch": 1,
+        "payload": {
+          "reason": "receipt_conflict"
+        },
+        "source": "conflict"
+      },
+      {
+        "key": "1:assessment:00000001",
+        "observed_at": "2026-12-13T05:31:23.251038",
+        "occurred_at": "2026-12-13T05:31:23.251038",
+        "owner_epoch": 1,
+        "payload": {
+          "acceptance_status": "FAILED",
+          "business": null,
+          "conflicts": [
+            "receipt_conflict"
+          ],
+          "delivery_status": "complete",
+          "inventory": null,
+          "risks": [
+            "catalog_unobserved",
+            "control.failed",
+            "evidence_not_confirmed",
+            "exit_unverified",
+            "missing_exit_code",
+            "receipt_conflict",
+            "settlement_unobserved"
+          ],
+          "run_result": {
+            "dead": 0,
+            "delivery_status": "complete",
+            "execution_status": "succeeded",
+            "failed_events": 0,
+            "missing_evidence": [],
+            "pending_events": 0,
+            "shutdown_incomplete": false,
+            "succeeded": 10,
+            "uncertain": 0
+          },
+          "settled": false
+        },
+        "source": "assessment"
+      },
+      {
+        "key": "1:control:00000001",
+        "observed_at": "2026-12-13T05:31:24.090077",
+        "occurred_at": "2026-12-13T05:31:21.442200",
+        "owner_epoch": 1,
+        "payload": {
+          "activation_stage": "activated",
+          "exit_code": null,
+          "identity": {
+            "execution_ref": "pid:103",
+            "host_id": "6d9edd625c7e",
+            "pid": 103,
+            "process_birth_time": 1797139881.04,
+            "supervisor_id": "sup_6d9edd625c7e_100_0fd664c15edc4ef7a9eed9d09ff90566"
+          },
+          "launch_pending": false,
+          "status": "failed",
+          "termination_unverified": false
+        },
+        "source": "control"
+      },
+      {
+        "key": "1:exit:00000000",
+        "observed_at": "2026-12-13T05:31:24.090570",
+        "occurred_at": "2026-12-13T05:31:23.670323",
+        "owner_epoch": 1,
+        "payload": {
+          "execution_ref": "pid:103",
+          "exit_code": 0,
+          "host_id": "6d9edd625c7e",
+          "owner_epoch": 1,
+          "pid": 103,
+          "process_birth_time": 1797139881.04,
+          "run_id": "run_e3c5d2eab18540bebc6fc041312a4539",
+          "source": "local_process.poll",
+          "supervisor_id": "sup_6d9edd625c7e_100_0fd664c15edc4ef7a9eed9d09ff90566"
+        },
+        "source": "exit"
+      },
+      {
+        "key": "1:assessment:00000002",
+        "observed_at": "2026-12-13T05:31:24.093517",
+        "occurred_at": "2026-12-13T05:31:24.093517",
+        "owner_epoch": 1,
+        "payload": {
+          "acceptance_status": "FAILED",
+          "business": {
+            "catalog_revision": 1,
+            "committed_count": 10,
+            "diff": {
+              "duplicates": [],
+              "extra": [],
+              "mismatch": [],
+              "missing": []
+            },
+            "receipt_diff": {
+              "extra": [],
+              "missing": []
+            }
+          },
+          "conflicts": [
+            "receipt_conflict"
+          ],
+          "delivery_status": "complete",
+          "inventory": {
+            "outbox": {
+              "dead": 0,
+              "leased": 0,
+              "pending": 0,
+              "succeeded": 0
+            },
+            "queue": {
+              "completed_tombstone_evictions": 0,
+              "dead": 0,
+              "delayed": 0,
+              "processing": 0,
+              "ready": 0,
+              "staged": 0,
+              "uncertain": 0
+            },
+            "task_dispatch": "NOT_APPLICABLE"
+          },
+          "risks": [
+            "control.failed",
+            "evidence_not_confirmed",
+            "receipt_conflict"
+          ],
+          "run_result": {
+            "dead": 0,
+            "delivery_status": "complete",
+            "execution_status": "succeeded",
+            "failed_events": 0,
+            "missing_evidence": [],
+            "pending_events": 0,
+            "shutdown_incomplete": false,
+            "succeeded": 10,
+            "uncertain": 0
+          },
+          "settled": false
+        },
+        "source": "assessment"
+      },
+      {
+        "key": "1:release:00000000",
+        "observed_at": "2026-12-13T05:31:24.095735",
+        "occurred_at": "2026-12-13T05:31:24.095735",
+        "owner_epoch": 1,
+        "payload": {
+          "kind": "compute",
+          "reason": "verified_exit",
+          "released": {
+            "[\"job\",\"active\"]": 2
+          }
+        },
+        "source": "release"
+      }
+    ],
+    "initial": {
+      "claims": {
+        "[\"job\",\"active\"]": 2,
+        "[\"mysql\",\"63a87fbc-f6b6-11f1-9865-8e9e6262fcea\",\"catalog\",\"products\"]": 2,
+        "[\"redis\",\"3bf89510180b51b01a74f9454ba757ff46f2024c\",0,\"outbox\",\"catalog_list:run_e3c5d2eab18540bebc6fc041312a4539\"]": 1,
+        "[\"redis\",\"3bf89510180b51b01a74f9454ba757ff46f2024c\",0,\"queue\",\"catalog_list:run_e3c5d2eab18540bebc6fc041312a4539\"]": 1
+      },
+      "confirmation": null,
+      "control_ref": "ctrl-42",
+      "control_run_id": "run_e3c5d2eab18540bebc6fc041312a4539",
+      "crawl_run_id": "cr_79222e2d63f74db7bd023037b63578c5",
+      "deployment": "active_42",
+      "desired": "RUN",
+      "digest": "f9b9c7563eaf31fc91ab40fbe21a6332d6771dc3b847b86895450b58567335ab",
+      "epoch": 0,
+      "execution_id": "exec_56d0fdaab3d943118830b78d88eb2a81",
+      "intent": "start_a21c2aaace8d4aeda462e43a17e2b37c",
+      "namespace": "sc115-37d1667bc835:active_42",
+      "parameters": {
+        "threads": 1
+      },
+      "phase": "PENDING",
+      "release": "rel42",
+      "runtime_run_id": "run_e3c5d2eab18540bebc6fc041312a4539",
+      "trigger_id": "tr_0c8d68dc5b3d4df1b7f26829af32730a"
+    },
+    "timeline": []
+  },
+  "ac12": {
+    "events": [
+      {
+        "key": "intent:START",
+        "observed_at": "2026-12-13T05:31:24.612375",
+        "occurred_at": "2026-12-13T05:31:24.612375",
+        "owner_epoch": null,
+        "payload": {
+          "claims": {
+            "[\"job\",\"unknown\"]": 1,
+            "[\"mysql\",\"63a87fbc-f6b6-11f1-9865-8e9e6262fcea\",\"catalog_unknown\",\"products\"]": 1,
+            "[\"redis\",\"3bf89510180b51b01a74f9454ba757ff46f2024c\",0,\"outbox\",\"catalog_list:run_cc3899d071c947b99d0df04fd058b1cd\"]": 1,
+            "[\"redis\",\"3bf89510180b51b01a74f9454ba757ff46f2024c\",0,\"queue\",\"catalog_list:run_cc3899d071c947b99d0df04fd058b1cd\"]": 1
+          }
+        },
+        "source": "console"
+      },
+      {
+        "key": "0:control:00000000",
+        "observed_at": "2026-12-13T05:31:24.778504",
+        "occurred_at": "2026-12-13T05:31:24.778504",
+        "owner_epoch": 0,
+        "payload": {
+          "activation_stage": "unclaimed",
+          "exit_code": null,
+          "identity": {},
+          "launch_pending": false,
+          "status": "queued",
+          "termination_unverified": false
+        },
+        "source": "control"
+      },
+      {
+        "key": "0:assessment:00000000",
+        "observed_at": "2026-12-13T05:31:24.780040",
+        "occurred_at": "2026-12-13T05:31:24.780040",
+        "owner_epoch": 0,
+        "payload": {
+          "acceptance_status": "PENDING",
+          "business": null,
+          "conflicts": [],
+          "delivery_status": "unknown",
+          "inventory": null,
+          "risks": [
+            "catalog_unobserved",
+            "control_not_finished",
+            "evidence_not_confirmed",
+            "exit_unverified",
+            "missing_exit_code",
+            "missing_run_result",
+            "settlement_unobserved"
+          ],
+          "run_result": null,
+          "settled": false
+        },
+        "source": "assessment"
+      },
+      {
+        "key": "2:control:00000000",
+        "observed_at": "2026-12-13T05:31:25.970776",
+        "occurred_at": "2026-12-13T05:31:25.970776",
+        "owner_epoch": 2,
+        "payload": {
+          "activation_stage": "claimed",
+          "exit_code": null,
+          "identity": {
+            "host_id": "other-host",
+            "supervisor_id": "sup-next"
+          },
+          "launch_pending": false,
+          "status": "running",
+          "termination_unverified": false
+        },
+        "source": "control"
+      },
+      {
+        "key": "2:assessment:00000000",
+        "observed_at": "2026-12-13T05:31:25.978236",
+        "occurred_at": "2026-12-13T05:31:25.978236",
+        "owner_epoch": 2,
+        "payload": {
+          "acceptance_status": "PENDING",
+          "business": null,
+          "conflicts": [],
+          "delivery_status": "unknown",
+          "inventory": null,
+          "risks": [
+            "catalog_unobserved",
+            "control_not_finished",
+            "evidence_not_confirmed",
+            "exit_unverified",
+            "missing_exit_code",
+            "missing_run_result",
+            "settlement_unobserved"
+          ],
+          "run_result": null,
+          "settled": false
+        },
+        "source": "assessment"
+      },
+      {
+        "key": "1:stale:00000000",
+        "observed_at": "2026-12-13T05:31:26.108036",
+        "occurred_at": "2026-12-13T05:31:26.108036",
+        "owner_epoch": 1,
+        "payload": {
+          "exit_proof": null,
+          "receipt": {
+            "exit_code": 0,
+            "owner_epoch": 1,
+            "run_id": "run_cc3899d071c947b99d0df04fd058b1cd",
+            "run_result": {
+              "dead": 0,
+              "delivery_status": "complete",
+              "execution_status": "succeeded",
+              "failed_events": 0,
+              "missing_evidence": [],
+              "pending_events": 0,
+              "shutdown_incomplete": false,
+              "succeeded": 10,
+              "uncertain": 0
+            },
+            "status": "succeeded"
+          },
+          "status": "running"
+        },
+        "source": "stale"
+      }
+    ],
+    "initial": {
+      "claims": {
+        "[\"job\",\"unknown\"]": 1,
+        "[\"mysql\",\"63a87fbc-f6b6-11f1-9865-8e9e6262fcea\",\"catalog_unknown\",\"products\"]": 1,
+        "[\"redis\",\"3bf89510180b51b01a74f9454ba757ff46f2024c\",0,\"outbox\",\"catalog_list:run_cc3899d071c947b99d0df04fd058b1cd\"]": 1,
+        "[\"redis\",\"3bf89510180b51b01a74f9454ba757ff46f2024c\",0,\"queue\",\"catalog_list:run_cc3899d071c947b99d0df04fd058b1cd\"]": 1
+      },
+      "confirmation": null,
+      "control_ref": "ctrl-42",
+      "control_run_id": "run_cc3899d071c947b99d0df04fd058b1cd",
+      "crawl_run_id": "cr_5d9c1ffb483a48878cf30f60bc64175e",
+      "deployment": "unknown_42",
+      "desired": "RUN",
+      "digest": "17ee6dded8b30438e02be65a6fca50e4b35753eaa165cf3e26bdf70cd7cfebb0",
+      "epoch": 0,
+      "execution_id": "exec_6c86b1ee3f944d06bc7a164176edb19a",
+      "intent": "start_d73e0392b59940da8cc0cbdef018b4de",
+      "namespace": "sc115-37d1667bc835:unknown_42",
+      "parameters": {
+        "threads": 1
+      },
+      "phase": "PENDING",
+      "release": "rel42",
+      "runtime_run_id": "run_cc3899d071c947b99d0df04fd058b1cd",
+      "trigger_id": "tr_c1d4614e8a92410da37bca7add9002ab"
+    },
+    "old_receipt_accepted": false,
+    "timeline": []
+  },
+  "access": {
+    "None": 401,
+    "other": 404,
+    "project": 404,
+    "stage": 404
+  },
+  "batch": "sc115-37d1667bc835",
+  "denials": {
+    "busy_after_exit": {
+      "blocked_by": "cr_19c6b7147da440dc92631ab414f89525",
+      "crawl_run_id": null,
+      "decision": "BLOCKED",
+      "environment": "test",
+      "job_id": "active",
+      "project_id": "catalog",
+      "reason": "resource_busy",
+      "trigger_id": "tr_dbd002bff7274487b426827594be32b5"
+    },
+    "busy_after_receipt": {
+      "blocked_by": "cr_19c6b7147da440dc92631ab414f89525",
+      "crawl_run_id": null,
+      "decision": "SKIPPED",
+      "environment": "test",
+      "job_id": "active",
+      "project_id": "catalog",
+      "reason": "job_overlap",
+      "trigger_id": "tr_aeb76cbcce2149eaa8e83aa0d7adf267"
+    },
+    "conflict_held": {
+      "blocked_by": "cr_79222e2d63f74db7bd023037b63578c5",
+      "crawl_run_id": null,
+      "decision": "BLOCKED",
+      "environment": "test",
+      "job_id": "active",
+      "project_id": "catalog",
+      "reason": "resource_busy",
+      "trigger_id": "tr_135fc2a8b5b840e68fc2bc64f2750547"
+    },
+    "lost_active": {
+      "blocked_by": "cr_79222e2d63f74db7bd023037b63578c5",
+      "crawl_run_id": null,
+      "decision": "SKIPPED",
+      "environment": "test",
+      "job_id": "active",
+      "project_id": "catalog",
+      "reason": "job_overlap",
+      "trigger_id": "tr_9e079b45cb8a4a1fb55a2a7c398430bb"
+    },
+    "write_not_settled": {
+      "blocked_by": "cr_19c6b7147da440dc92631ab414f89525",
+      "crawl_run_id": null,
+      "decision": "BLOCKED",
+      "environment": "test",
+      "job_id": "active",
+      "project_id": "catalog",
+      "reason": "resource_busy",
+      "trigger_id": "tr_99e5ec5a84444d6e9c91c9954626c38f"
+    }
+  },
+  "deployments": {
+    "active_42": {
+      "bindings": {
+        "catalog_mysql": {
+          "db": "catalog",
+          "instance": "63a87fbc-f6b6-11f1-9865-8e9e6262fcea"
+        },
+        "catalog_redis": {
+          "db": 0,
+          "instance": "3bf89510180b51b01a74f9454ba757ff46f2024c"
+        }
+      },
+      "control": "control",
+      "framework": "1.0.0a2+st102.1",
+      "namespace": "sc115-37d1667bc835:active_42",
+      "preflight_pid": 9,
+      "release": "rel42",
+      "threads": 4
+    },
+    "claim_42": {
+      "bindings": {
+        "catalog_mysql": {
+          "db": "catalog_claim",
+          "instance": "63a87fbc-f6b6-11f1-9865-8e9e6262fcea"
+        },
+        "catalog_redis": {
+          "db": 0,
+          "instance": "3bf89510180b51b01a74f9454ba757ff46f2024c"
+        }
+      },
+      "control": "control",
+      "framework": "1.0.0a2+st102.1",
+      "namespace": "sc115-37d1667bc835:claim_42",
+      "preflight_pid": 18,
+      "release": "rel42",
+      "threads": 4
+    },
+    "conflict_42": {
+      "bindings": {
+        "catalog_mysql": {
+          "db": "catalog_conflict",
+          "instance": "63a87fbc-f6b6-11f1-9865-8e9e6262fcea"
+        },
+        "catalog_redis": {
+          "db": 0,
+          "instance": "3bf89510180b51b01a74f9454ba757ff46f2024c"
+        }
+      },
+      "control": "control",
+      "framework": "1.0.0a2+st102.1",
+      "namespace": "sc115-37d1667bc835:conflict_42",
+      "preflight_pid": 27,
+      "release": "rel42",
+      "threads": 4
+    },
+    "pending_42": {
+      "bindings": {
+        "catalog_mysql": {
+          "db": "catalog_pending",
+          "instance": "63a87fbc-f6b6-11f1-9865-8e9e6262fcea"
+        },
+        "catalog_redis": {
+          "db": 0,
+          "instance": "3bf89510180b51b01a74f9454ba757ff46f2024c"
+        }
+      },
+      "control": "control",
+      "framework": "1.0.0a2+st102.1",
+      "namespace": "sc115-37d1667bc835:pending_42",
+      "preflight_pid": 21,
+      "release": "rel42",
+      "threads": 4
+    },
+    "quota_42": {
+      "bindings": {
+        "catalog_mysql": {
+          "db": "catalog_quota",
+          "instance": "63a87fbc-f6b6-11f1-9865-8e9e6262fcea"
+        },
+        "catalog_redis": {
+          "db": 0,
+          "instance": "3bf89510180b51b01a74f9454ba757ff46f2024c"
+        }
+      },
+      "control": "control",
+      "framework": "1.0.0a2+st102.1",
+      "namespace": "sc115-37d1667bc835:quota_42",
+      "preflight_pid": 24,
+      "release": "rel42",
+      "threads": 4
+    },
+    "switch_42": {
+      "bindings": {
+        "catalog_mysql": {
+          "db": "catalog_switch",
+          "instance": "63a87fbc-f6b6-11f1-9865-8e9e6262fcea"
+        },
+        "catalog_redis": {
+          "db": 0,
+          "instance": "3bf89510180b51b01a74f9454ba757ff46f2024c"
+        }
+      },
+      "control": "control",
+      "framework": "1.0.0a2+st102.1",
+      "namespace": "sc115-37d1667bc835:switch_42",
+      "preflight_pid": 15,
+      "release": "rel42",
+      "threads": 4
+    },
+    "switch_43": {
+      "bindings": {
+        "catalog_mysql": {
+          "db": "catalog_switch",
+          "instance": "63a87fbc-f6b6-11f1-9865-8e9e6262fcea"
+        },
+        "catalog_redis": {
+          "db": 0,
+          "instance": "3bf89510180b51b01a74f9454ba757ff46f2024c"
+        }
+      },
+      "control": "control43",
+      "framework": "1.0.0a2+st102.1",
+      "namespace": "sc115-37d1667bc835:switch_43",
+      "preflight_pid": 30,
+      "release": "rel43",
+      "threads": 8
+    },
+    "unknown_42": {
+      "bindings": {
+        "catalog_mysql": {
+          "db": "catalog_unknown",
+          "instance": "63a87fbc-f6b6-11f1-9865-8e9e6262fcea"
+        },
+        "catalog_redis": {
+          "db": 0,
+          "instance": "3bf89510180b51b01a74f9454ba757ff46f2024c"
+        }
+      },
+      "control": "control",
+      "framework": "1.0.0a2+st102.1",
+      "namespace": "sc115-37d1667bc835:unknown_42",
+      "preflight_pid": 12,
+      "release": "rel42",
+      "threads": 4
+    }
+  },
+  "environment": {
+    "console_base": "7ed4208c900cee78c5f0406787362dc2526ca7f6",
+    "mysql": "8.4.6",
+    "python": "3.12.11",
+    "redis": {
+      "control": {
+        "instance": "473af4c87bb68336b35884f95ed80f5da6152f12",
+        "version": "7.4.5"
+      },
+      "control43": {
+        "instance": "00e89a241be803810262dff54463046c805d1270",
+        "version": "7.4.5"
+      },
+      "queue": {
+        "instance": "3bf89510180b51b01a74f9454ba757ff46f2024c",
+        "version": "7.4.5"
+      }
+    },
+    "sample": "catalog-c1-v2",
+    "strider": "1.0.0a2+st102.1",
+    "strider_commit": "e6ca0d8a6103494343df6909f3361c4e25f5555d"
+  },
+  "identity": {
+    "events": [
+      {
+        "key": "intent:START",
+        "observed_at": "2026-12-13T05:31:26.660753",
+        "occurred_at": "2026-12-13T05:31:26.660753",
+        "owner_epoch": null,
+        "payload": {
+          "claims": {
+            "[\"job\",\"claim\"]": 1,
+            "[\"mysql\",\"63a87fbc-f6b6-11f1-9865-8e9e6262fcea\",\"catalog_claim\",\"products\"]": 1,
+            "[\"redis\",\"3bf89510180b51b01a74f9454ba757ff46f2024c\",0,\"outbox\",\"catalog_list:run_19abc1a155b44eb1a5a39c145d646ed0\"]": 1,
+            "[\"redis\",\"3bf89510180b51b01a74f9454ba757ff46f2024c\",0,\"queue\",\"catalog_list:run_19abc1a155b44eb1a5a39c145d646ed0\"]": 1
+          }
+        },
+        "source": "console"
+      },
+      {
+        "key": "0:control:00000000",
+        "observed_at": "2026-12-13T05:31:26.997756",
+        "occurred_at": "2026-12-13T05:31:26.997756",
+        "owner_epoch": 0,
+        "payload": {
+          "activation_stage": "unclaimed",
+          "exit_code": null,
+          "identity": {},
+          "launch_pending": false,
+          "status": "queued",
+          "termination_unverified": false
+        },
+        "source": "control"
+      },
+      {
+        "key": "0:assessment:00000000",
+        "observed_at": "2026-12-13T05:31:26.999290",
+        "occurred_at": "2026-12-13T05:31:26.999290",
+        "owner_epoch": 0,
+        "payload": {
+          "acceptance_status": "PENDING",
+          "business": null,
+          "conflicts": [],
+          "delivery_status": "unknown",
+          "inventory": null,
+          "risks": [
+            "catalog_unobserved",
+            "control_not_finished",
+            "evidence_not_confirmed",
+            "exit_unverified",
+            "missing_exit_code",
+            "missing_run_result",
+            "settlement_unobserved"
+          ],
+          "run_result": null,
+          "settled": false
+        },
+        "source": "assessment"
+      },
+      {
+        "key": "1:control:00000000",
+        "observed_at": "2026-12-13T05:31:27.873672",
+        "occurred_at": "2026-12-13T05:31:27.873672",
+        "owner_epoch": 1,
+        "payload": {
+          "activation_stage": "activated",
+          "exit_code": null,
+          "identity": {
+            "execution_ref": "pid:254",
+            "host_id": "6d9edd625c7e",
+            "pid": 254,
+            "process_birth_time": 1797139887.38,
+            "supervisor_id": "sup_6d9edd625c7e_251_552ee6b94bae4373a6d1a44c1c09cae4"
+          },
+          "launch_pending": false,
+          "status": "running",
+          "termination_unverified": false
+        },
+        "source": "control"
+      },
+      {
+        "key": "1:receipt:00000000",
+        "observed_at": "2026-12-13T05:31:27.874413",
+        "occurred_at": "2026-12-13T05:31:27.527300",
+        "owner_epoch": 1,
+        "payload": {
+          "exit_code": 0,
+          "owner_epoch": 1,
+          "run_id": "run_19abc1a155b44eb1a5a39c145d646ed0",
+          "run_result": {
+            "dead": 0,
+            "delivery_status": "complete",
+            "execution_status": "succeeded",
+            "failed_events": 0,
+            "missing_evidence": [],
+            "pending_events": 0,
+            "shutdown_incomplete": false,
+            "succeeded": 10,
+            "uncertain": 0
+          },
+          "status": "succeeded"
+        },
+        "source": "receipt"
+      },
+      {
+        "key": "1:assessment:00000000",
+        "observed_at": "2026-12-13T05:31:27.876001",
+        "occurred_at": "2026-12-13T05:31:27.876001",
+        "owner_epoch": 1,
+        "payload": {
+          "acceptance_status": "PENDING",
+          "business": null,
+          "conflicts": [],
+          "delivery_status": "complete",
+          "inventory": null,
+          "risks": [
+            "catalog_unobserved",
+            "control_not_finished",
+            "evidence_not_confirmed",
+            "exit_unverified",
+            "missing_exit_code",
+            "settlement_unobserved"
+          ],
+          "run_result": {
+            "dead": 0,
+            "delivery_status": "complete",
+            "execution_status": "succeeded",
+            "failed_events": 0,
+            "missing_evidence": [],
+            "pending_events": 0,
+            "shutdown_incomplete": false,
+            "succeeded": 10,
+            "uncertain": 0
+          },
+          "settled": false
+        },
+        "source": "assessment"
+      },
+      {
+        "key": "1:control:00000001",
+        "observed_at": "2026-12-13T05:31:28.823210",
+        "occurred_at": "2026-12-13T05:31:27.996900",
+        "owner_epoch": 1,
+        "payload": {
+          "activation_stage": "activated",
+          "exit_code": 0,
+          "identity": {
+            "execution_ref": "pid:254",
+            "host_id": "6d9edd625c7e",
+            "pid": 254,
+            "process_birth_time": 1797139886.38,
+            "supervisor_id": "sup_6d9edd625c7e_251_552ee6b94bae4373a6d1a44c1c09cae4"
+          },
+          "launch_pending": false,
+          "status": "succeeded",
+          "termination_unverified": false
+        },
+        "source": "control"
+      },
+      {
+        "key": "1:exit:00000000",
+        "observed_at": "2026-12-13T05:31:28.823685",
+        "occurred_at": "2026-12-13T05:31:27.996500",
+        "owner_epoch": 1,
+        "payload": {
+          "execution_ref": "pid:254",
+          "exit_code": 0,
+          "host_id": "6d9edd625c7e",
+          "owner_epoch": 1,
+          "pid": 254,
+          "process_birth_time": 1797139886.38,
+          "run_id": "run_19abc1a155b44eb1a5a39c145d646ed0",
+          "source": "local_process.poll",
+          "supervisor_id": "sup_6d9edd625c7e_251_552ee6b94bae4373a6d1a44c1c09cae4"
+        },
+        "source": "exit"
+      },
+      {
+        "key": "1:conflict:00000000",
+        "observed_at": "2026-12-13T05:31:28.824325",
+        "occurred_at": "2026-12-13T05:31:28.824325",
+        "owner_epoch": 1,
+        "payload": {
+          "reason": "process_identity_changed"
+        },
+        "source": "conflict"
+      },
+      {
+        "key": "1:assessment:00000001",
+        "observed_at": "2026-12-13T05:31:28.825890",
+        "occurred_at": "2026-12-13T05:31:28.825890",
+        "owner_epoch": 1,
+        "payload": {
+          "acceptance_status": "UNKNOWN",
+          "business": null,
+          "conflicts": [
+            "process_identity_changed"
+          ],
+          "delivery_status": "complete",
+          "inventory": null,
+          "risks": [
+            "catalog_unobserved",
+            "evidence_not_confirmed",
+            "exit_unverified",
+            "missing_exit_code",
+            "process_identity_changed",
+            "queue_unconfigured"
+          ],
+          "run_result": {
+            "dead": 0,
+            "delivery_status": "complete",
+            "execution_status": "succeeded",
+            "failed_events": 0,
+            "missing_evidence": [],
+            "pending_events": 0,
+            "shutdown_incomplete": false,
+            "succeeded": 10,
+            "uncertain": 0
+          },
+          "settled": false
+        },
+        "source": "assessment"
+      },
+      {
+        "key": "1:manual:00000000",
+        "observed_at": "2026-12-13T05:31:29.251212",
+        "occurred_at": "2026-12-13T05:31:29.251212",
+        "owner_epoch": 1,
+        "payload": {
+          "reason": "retention_elapsed",
+          "terminal_retention_seconds": 1
+        },
+        "source": "manual"
+      }
+    ],
+    "initial": {
+      "claims": {
+        "[\"job\",\"claim\"]": 1,
+        "[\"mysql\",\"63a87fbc-f6b6-11f1-9865-8e9e6262fcea\",\"catalog_claim\",\"products\"]": 1,
+        "[\"redis\",\"3bf89510180b51b01a74f9454ba757ff46f2024c\",0,\"outbox\",\"catalog_list:run_19abc1a155b44eb1a5a39c145d646ed0\"]": 1,
+        "[\"redis\",\"3bf89510180b51b01a74f9454ba757ff46f2024c\",0,\"queue\",\"catalog_list:run_19abc1a155b44eb1a5a39c145d646ed0\"]": 1
+      },
+      "confirmation": null,
+      "control_ref": "ctrl-42",
+      "control_run_id": "run_19abc1a155b44eb1a5a39c145d646ed0",
+      "crawl_run_id": "cr_efd7d099369844979de295a84d035779",
+      "deployment": "claim_42",
+      "desired": "RUN",
+      "digest": "8b873f548b0f0adad26a30f26b37f9cc0878e82fc57d038a2c40def0ffcd325b",
+      "epoch": 0,
+      "execution_id": "exec_496e36f36e2f40f6ae998b7c81243b3c",
+      "intent": "start_f3742528a9ae469fba7b616b794ca3a8",
+      "namespace": "sc115-37d1667bc835:claim_42",
+      "parameters": {
+        "threads": 1
+      },
+      "phase": "PENDING",
+      "release": "rel42",
+      "runtime_run_id": "run_19abc1a155b44eb1a5a39c145d646ed0",
+      "trigger_id": "tr_28be51026c0f4d169d41d582d77443f1"
+    },
+    "timeline": []
+  },
+  "image": "sha256:6fa61a0d220c1870c8f4f11cafadf4d9745e1f76083d4dbf7485e8482a979e19",
+  "observations": {
+    "after_delayed_empty": {
+      "acceptance_status": "UNKNOWN",
+      "conflicts": [],
+      "control_status": "succeeded",
+      "crawl_run_id": "cr_19c6b7147da440dc92631ab414f89525",
+      "delivery_status": "complete",
+      "evidence_status": "CONFIRMED",
+      "exit_code": 0,
+      "exit_status": "VERIFIED",
+      "held": [
+        {
+          "generation": 1,
+          "kind": "sink",
+          "reason": "outbox.pending"
+        },
+        {
+          "generation": 1,
+          "kind": "outbox",
+          "reason": "outbox.pending"
+        },
+        {
+          "generation": 1,
+          "kind": "queue",
+          "reason": "outbox.pending"
+        }
+      ],
+      "inventory": {
+        "outbox": {
+          "dead": 0,
+          "leased": 0,
+          "pending": 1,
+          "succeeded": 0
+        },
+        "queue": {
+          "completed_tombstone_evictions": 0,
+          "dead": 0,
+          "delayed": 0,
+          "processing": 0,
+          "ready": 0,
+          "staged": 0,
+          "uncertain": 0
+        },
+        "task_dispatch": "NOT_APPLICABLE"
+      },
+      "manual_review": false,
+      "observed_at": "2026-12-13T05:31:18.184498+00:00",
+      "owner_epoch": 1,
+      "receipt_count": 1,
+      "risks": [
+        "outbox.pending"
+      ],
+      "settled": false
+    },
+    "after_delayed_unverified": {
+      "acceptance_status": "PASSED",
+      "conflicts": [],
+      "control_status": "succeeded",
+      "crawl_run_id": "cr_19c6b7147da440dc92631ab414f89525",
+      "delivery_status": "complete",
+      "evidence_status": "CONFIRMED",
+      "exit_code": 0,
+      "exit_status": "VERIFIED",
+      "held": [],
+      "inventory": {
+        "outbox": {
+          "dead": 0,
+          "leased": 0,
+          "pending": 0,
+          "succeeded": 1
+        },
+        "queue": {
+          "completed_tombstone_evictions": 0,
+          "dead": 0,
+          "delayed": 0,
+          "processing": 0,
+          "ready": 0,
+          "staged": 0,
+          "uncertain": 0
+        },
+        "task_dispatch": "NOT_APPLICABLE"
+      },
+      "manual_review": false,
+      "observed_at": "2026-12-13T05:31:19.957403+00:00",
+      "owner_epoch": 1,
+      "receipt_count": 1,
+      "risks": [],
+      "settled": true
+    },
+    "after_old_exit": {
+      "acceptance_status": "PENDING",
+      "conflicts": [],
+      "control_status": "running",
+      "crawl_run_id": "cr_5d9c1ffb483a48878cf30f60bc64175e",
+      "delivery_status": "unknown",
+      "evidence_status": "PENDING",
+      "exit_code": null,
+      "exit_status": "PENDING",
+      "held": [
+        {
+          "generation": 1,
+          "kind": "compute",
+          "reason": "in_flight"
+        },
+        {
+          "generation": 1,
+          "kind": "sink",
+          "reason": "in_flight"
+        },
+        {
+          "generation": 1,
+          "kind": "outbox",
+          "reason": "in_flight"
+        },
+        {
+          "generation": 1,
+          "kind": "queue",
+          "reason": "in_flight"
+        }
+      ],
+      "inventory": null,
+      "manual_review": false,
+      "observed_at": "2026-12-13T05:31:26.587157+00:00",
+      "owner_epoch": 2,
+      "receipt_count": 0,
+      "risks": [
+        "catalog_unobserved",
+        "control_not_finished",
+        "evidence_not_confirmed",
+        "exit_unverified",
+        "missing_exit_code",
+        "missing_run_result",
+        "settlement_unobserved"
+      ],
+      "settled": false
+    },
+    "after_parallel_settle": {
+      "acceptance_status": "PASSED",
+      "conflicts": [],
+      "control_status": "succeeded",
+      "crawl_run_id": "cr_19c6b7147da440dc92631ab414f89525",
+      "delivery_status": "complete",
+      "evidence_status": "CONFIRMED",
+      "exit_code": 0,
+      "exit_status": "VERIFIED",
+      "held": [],
+      "inventory": {
+        "outbox": {
+          "dead": 0,
+          "leased": 0,
+          "pending": 0,
+          "succeeded": 1
+        },
+        "queue": {
+          "completed_tombstone_evictions": 0,
+          "dead": 0,
+          "delayed": 0,
+          "processing": 0,
+          "ready": 0,
+          "staged": 0,
+          "uncertain": 0
+        },
+        "task_dispatch": "NOT_APPLICABLE"
+      },
+      "manual_review": false,
+      "observed_at": "2026-12-13T05:31:19.957403+00:00",
+      "owner_epoch": 1,
+      "receipt_count": 1,
+      "risks": [],
+      "settled": true
+    },
+    "alive_after_receipt": {
+      "acceptance_status": "PENDING",
+      "conflicts": [],
+      "control_status": "running",
+      "crawl_run_id": "cr_19c6b7147da440dc92631ab414f89525",
+      "delivery_status": "complete",
+      "evidence_status": "PENDING",
+      "exit_code": null,
+      "exit_status": "UNVERIFIED",
+      "held": [
+        {
+          "generation": 1,
+          "kind": "compute",
+          "reason": "exit_unverified"
+        },
+        {
+          "generation": 1,
+          "kind": "sink",
+          "reason": "exit_unverified"
+        },
+        {
+          "generation": 1,
+          "kind": "outbox",
+          "reason": "exit_unverified"
+        },
+        {
+          "generation": 1,
+          "kind": "queue",
+          "reason": "exit_unverified"
+        }
+      ],
+      "inventory": null,
+      "manual_review": false,
+      "observed_at": "2026-12-13T05:31:16.842546+00:00",
+      "owner_epoch": 1,
+      "receipt_count": 1,
+      "risks": [
+        "catalog_unobserved",
+        "control_not_finished",
+        "evidence_not_confirmed",
+        "exit_unverified",
+        "missing_exit_code",
+        "settlement_unobserved"
+      ],
+      "settled": false
+    },
+    "api_restart": {
+      "acceptance_status": "PASSED",
+      "conflicts": [],
+      "control_status": "succeeded",
+      "crawl_run_id": "cr_19c6b7147da440dc92631ab414f89525",
+      "delivery_status": "complete",
+      "evidence_status": "CONFIRMED",
+      "exit_code": 0,
+      "exit_status": "VERIFIED",
+      "held": [],
+      "inventory": {
+        "outbox": {
+          "dead": 0,
+          "leased": 0,
+          "pending": 0,
+          "succeeded": 1
+        },
+        "queue": {
+          "completed_tombstone_evictions": 0,
+          "dead": 0,
+          "delayed": 0,
+          "processing": 0,
+          "ready": 0,
+          "staged": 0,
+          "uncertain": 0
+        },
+        "task_dispatch": "NOT_APPLICABLE"
+      },
+      "manual_review": false,
+      "observed_at": "2026-12-13T05:31:19.957403+00:00",
+      "owner_epoch": 1,
+      "receipt_count": 1,
+      "risks": [],
+      "settled": true
+    },
+    "cancelled_before_send": {
+      "acceptance_status": "NOT_APPLICABLE",
+      "conflicts": [],
+      "control_status": null,
+      "crawl_run_id": "cr_a1f41d6639e4478d99e4a9c7d76b5fae",
+      "delivery_status": "unknown",
+      "evidence_status": "CONFIRMED",
+      "exit_code": null,
+      "exit_status": "NOT_STARTED",
+      "held": [],
+      "inventory": null,
+      "manual_review": false,
+      "observed_at": "2026-12-13T05:31:30.705267+00:00",
+      "owner_epoch": null,
+      "receipt_count": 0,
+      "risks": [],
+      "settled": false
+    },
+    "different_receipt": {
+      "acceptance_status": "FAILED",
+      "conflicts": [
+        "receipt_conflict",
+        "different_receipts"
+      ],
+      "control_status": "failed",
+      "crawl_run_id": "cr_79222e2d63f74db7bd023037b63578c5",
+      "delivery_status": "complete",
+      "evidence_status": "CONFLICT",
+      "exit_code": 0,
+      "exit_status": "VERIFIED",
+      "held": [
+        {
+          "generation": 2,
+          "kind": "sink",
+          "reason": "evidence_conflict"
+        },
+        {
+          "generation": 1,
+          "kind": "outbox",
+          "reason": "evidence_conflict"
+        },
+        {
+          "generation": 1,
+          "kind": "queue",
+          "reason": "evidence_conflict"
+        }
+      ],
+      "inventory": {
+        "outbox": {
+          "dead": 0,
+          "leased": 0,
+          "pending": 0,
+          "succeeded": 0
+        },
+        "queue": {
+          "completed_tombstone_evictions": 0,
+          "dead": 0,
+          "delayed": 0,
+          "processing": 0,
+          "ready": 0,
+          "staged": 0,
+          "uncertain": 0
+        },
+        "task_dispatch": "NOT_APPLICABLE"
+      },
+      "manual_review": false,
+      "observed_at": "2026-12-13T05:31:24.503306+00:00",
+      "owner_epoch": 1,
+      "receipt_count": 2,
+      "risks": [
+        "control.failed",
+        "different_receipts",
+        "evidence_not_confirmed",
+        "receipt_conflict"
+      ],
+      "settled": false
+    },
+    "duplicate": {
+      "acceptance_status": "FAILED",
+      "conflicts": [
+        "receipt_conflict"
+      ],
+      "control_status": "failed",
+      "crawl_run_id": "cr_79222e2d63f74db7bd023037b63578c5",
+      "delivery_status": "complete",
+      "evidence_status": "CONFLICT",
+      "exit_code": null,
+      "exit_status": "UNVERIFIED",
+      "held": [
+        {
+          "generation": 2,
+          "kind": "compute",
+          "reason": "evidence_conflict"
+        },
+        {
+          "generation": 2,
+          "kind": "sink",
+          "reason": "evidence_conflict"
+        },
+        {
+          "generation": 1,
+          "kind": "outbox",
+          "reason": "evidence_conflict"
+        },
+        {
+          "generation": 1,
+          "kind": "queue",
+          "reason": "evidence_conflict"
+        }
+      ],
+      "inventory": null,
+      "manual_review": false,
+      "observed_at": "2026-12-13T05:31:23.563698+00:00",
+      "owner_epoch": 1,
+      "receipt_count": 1,
+      "risks": [
+        "catalog_unobserved",
+        "control.failed",
+        "evidence_not_confirmed",
+        "exit_unverified",
+        "missing_exit_code",
+        "receipt_conflict",
+        "settlement_unobserved"
+      ],
+      "settled": false
+    },
+    "epoch1_late": {
+      "acceptance_status": "PENDING",
+      "conflicts": [],
+      "control_status": "running",
+      "crawl_run_id": "cr_5d9c1ffb483a48878cf30f60bc64175e",
+      "delivery_status": "unknown",
+      "evidence_status": "PENDING",
+      "exit_code": null,
+      "exit_status": "PENDING",
+      "held": [
+        {
+          "generation": 1,
+          "kind": "compute",
+          "reason": "in_flight"
+        },
+        {
+          "generation": 1,
+          "kind": "sink",
+          "reason": "in_flight"
+        },
+        {
+          "generation": 1,
+          "kind": "outbox",
+          "reason": "in_flight"
+        },
+        {
+          "generation": 1,
+          "kind": "queue",
+          "reason": "in_flight"
+        }
+      ],
+      "inventory": null,
+      "manual_review": false,
+      "observed_at": "2026-12-13T05:31:25.971363+00:00",
+      "owner_epoch": 2,
+      "receipt_count": 0,
+      "risks": [
+        "catalog_unobserved",
+        "control_not_finished",
+        "evidence_not_confirmed",
+        "exit_unverified",
+        "missing_exit_code",
+        "missing_run_result",
+        "settlement_unobserved"
+      ],
+      "settled": false
+    },
+    "epoch2": {
+      "acceptance_status": "PENDING",
+      "conflicts": [],
+      "control_status": "running",
+      "crawl_run_id": "cr_5d9c1ffb483a48878cf30f60bc64175e",
+      "delivery_status": "unknown",
+      "evidence_status": "PENDING",
+      "exit_code": null,
+      "exit_status": "PENDING",
+      "held": [
+        {
+          "generation": 1,
+          "kind": "compute",
+          "reason": "in_flight"
+        },
+        {
+          "generation": 1,
+          "kind": "sink",
+          "reason": "in_flight"
+        },
+        {
+          "generation": 1,
+          "kind": "outbox",
+          "reason": "in_flight"
+        },
+        {
+          "generation": 1,
+          "kind": "queue",
+          "reason": "in_flight"
+        }
+      ],
+      "inventory": null,
+      "manual_review": false,
+      "observed_at": "2026-12-13T05:31:25.971363+00:00",
+      "owner_epoch": 2,
+      "receipt_count": 0,
+      "risks": [
+        "catalog_unobserved",
+        "control_not_finished",
+        "evidence_not_confirmed",
+        "exit_unverified",
+        "missing_exit_code",
+        "missing_run_result",
+        "settlement_unobserved"
+      ],
+      "settled": false
+    },
+    "late": {
+      "acceptance_status": "FAILED",
+      "conflicts": [
+        "receipt_conflict"
+      ],
+      "control_status": "failed",
+      "crawl_run_id": "cr_79222e2d63f74db7bd023037b63578c5",
+      "delivery_status": "complete",
+      "evidence_status": "CONFLICT",
+      "exit_code": null,
+      "exit_status": "UNVERIFIED",
+      "held": [
+        {
+          "generation": 2,
+          "kind": "compute",
+          "reason": "evidence_conflict"
+        },
+        {
+          "generation": 2,
+          "kind": "sink",
+          "reason": "evidence_conflict"
+        },
+        {
+          "generation": 1,
+          "kind": "outbox",
+          "reason": "evidence_conflict"
+        },
+        {
+          "generation": 1,
+          "kind": "queue",
+          "reason": "evidence_conflict"
+        }
+      ],
+      "inventory": null,
+      "manual_review": false,
+      "observed_at": "2026-12-13T05:31:23.249908+00:00",
+      "owner_epoch": 1,
+      "receipt_count": 1,
+      "risks": [
+        "catalog_unobserved",
+        "control.failed",
+        "evidence_not_confirmed",
+        "exit_unverified",
+        "missing_exit_code",
+        "receipt_conflict",
+        "settlement_unobserved"
+      ],
+      "settled": false
+    },
+    "lost": {
+      "acceptance_status": "FAILED",
+      "conflicts": [],
+      "control_status": "failed",
+      "crawl_run_id": "cr_79222e2d63f74db7bd023037b63578c5",
+      "delivery_status": "unknown",
+      "evidence_status": "INCOMPLETE",
+      "exit_code": null,
+      "exit_status": "UNVERIFIED",
+      "held": [
+        {
+          "generation": 2,
+          "kind": "compute",
+          "reason": "exit_unverified"
+        },
+        {
+          "generation": 2,
+          "kind": "sink",
+          "reason": "exit_unverified"
+        },
+        {
+          "generation": 1,
+          "kind": "outbox",
+          "reason": "exit_unverified"
+        },
+        {
+          "generation": 1,
+          "kind": "queue",
+          "reason": "exit_unverified"
+        }
+      ],
+      "inventory": null,
+      "manual_review": false,
+      "observed_at": "2026-12-13T05:31:21.771964+00:00",
+      "owner_epoch": 1,
+      "receipt_count": 0,
+      "risks": [
+        "catalog_unobserved",
+        "control.failed",
+        "evidence_not_confirmed",
+        "exit_unverified",
+        "missing_exit_code",
+        "missing_run_result",
+        "settlement_unobserved"
+      ],
+      "settled": false
+    },
+    "manual": {
+      "acceptance_status": "UNKNOWN",
+      "conflicts": [
+        "process_identity_changed"
+      ],
+      "control_status": "succeeded",
+      "crawl_run_id": "cr_efd7d099369844979de295a84d035779",
+      "delivery_status": "complete",
+      "evidence_status": "CONFLICT",
+      "exit_code": null,
+      "exit_status": "UNVERIFIED",
+      "held": [
+        {
+          "generation": 1,
+          "kind": "compute",
+          "reason": "evidence_conflict"
+        },
+        {
+          "generation": 1,
+          "kind": "sink",
+          "reason": "evidence_conflict"
+        },
+        {
+          "generation": 1,
+          "kind": "outbox",
+          "reason": "evidence_conflict"
+        },
+        {
+          "generation": 1,
+          "kind": "queue",
+          "reason": "evidence_conflict"
+        }
+      ],
+      "inventory": null,
+      "manual_review": true,
+      "observed_at": "2026-12-13T05:31:28.824711+00:00",
+      "owner_epoch": 1,
+      "receipt_count": 1,
+      "risks": [
+        "catalog_unobserved",
+        "evidence_not_confirmed",
+        "exit_unverified",
+        "missing_exit_code",
+        "process_identity_changed",
+        "queue_unconfigured"
+      ],
+      "settled": false
+    },
+    "process_changed": {
+      "acceptance_status": "UNKNOWN",
+      "conflicts": [
+        "process_identity_changed"
+      ],
+      "control_status": "succeeded",
+      "crawl_run_id": "cr_efd7d099369844979de295a84d035779",
+      "delivery_status": "complete",
+      "evidence_status": "CONFLICT",
+      "exit_code": null,
+      "exit_status": "UNVERIFIED",
+      "held": [
+        {
+          "generation": 1,
+          "kind": "compute",
+          "reason": "evidence_conflict"
+        },
+        {
+          "generation": 1,
+          "kind": "sink",
+          "reason": "evidence_conflict"
+        },
+        {
+          "generation": 1,
+          "kind": "outbox",
+          "reason": "evidence_conflict"
+        },
+        {
+          "generation": 1,
+          "kind": "queue",
+          "reason": "evidence_conflict"
+        }
+      ],
+      "inventory": null,
+      "manual_review": false,
+      "observed_at": "2026-12-13T05:31:28.824711+00:00",
+      "owner_epoch": 1,
+      "receipt_count": 1,
+      "risks": [
+        "catalog_unobserved",
+        "evidence_not_confirmed",
+        "exit_unverified",
+        "missing_exit_code",
+        "process_identity_changed",
+        "queue_unconfigured"
+      ],
+      "settled": false
+    },
+    "resumed": {
+      "acceptance_status": "FAILED",
+      "conflicts": [],
+      "control_status": "failed",
+      "crawl_run_id": "cr_79222e2d63f74db7bd023037b63578c5",
+      "delivery_status": "unknown",
+      "evidence_status": "INCOMPLETE",
+      "exit_code": null,
+      "exit_status": "UNVERIFIED",
+      "held": [
+        {
+          "generation": 2,
+          "kind": "compute",
+          "reason": "exit_unverified"
+        },
+        {
+          "generation": 2,
+          "kind": "sink",
+          "reason": "exit_unverified"
+        },
+        {
+          "generation": 1,
+          "kind": "outbox",
+          "reason": "exit_unverified"
+        },
+        {
+          "generation": 1,
+          "kind": "queue",
+          "reason": "exit_unverified"
+        }
+      ],
+      "inventory": null,
+      "manual_review": false,
+      "observed_at": "2026-12-13T05:31:22.232575+00:00",
+      "owner_epoch": 1,
+      "receipt_count": 0,
+      "risks": [
+        "catalog_unobserved",
+        "control.failed",
+        "evidence_not_confirmed",
+        "exit_unverified",
+        "missing_exit_code",
+        "missing_run_result",
+        "settlement_unobserved"
+      ],
+      "settled": false
+    },
+    "settled": {
+      "acceptance_status": "PASSED",
+      "conflicts": [],
+      "control_status": "succeeded",
+      "crawl_run_id": "cr_19c6b7147da440dc92631ab414f89525",
+      "delivery_status": "complete",
+      "evidence_status": "CONFIRMED",
+      "exit_code": 0,
+      "exit_status": "VERIFIED",
+      "held": [],
+      "inventory": {
+        "outbox": {
+          "dead": 0,
+          "leased": 0,
+          "pending": 0,
+          "succeeded": 1
+        },
+        "queue": {
+          "completed_tombstone_evictions": 0,
+          "dead": 0,
+          "delayed": 0,
+          "processing": 0,
+          "ready": 0,
+          "staged": 0,
+          "uncertain": 0
+        },
+        "task_dispatch": "NOT_APPLICABLE"
+      },
+      "manual_review": false,
+      "observed_at": "2026-12-13T05:31:19.957403+00:00",
+      "owner_epoch": 1,
+      "receipt_count": 1,
+      "risks": [],
+      "settled": true
+    },
+    "still_held": {
+      "acceptance_status": "UNKNOWN",
+      "conflicts": [
+        "process_identity_changed"
+      ],
+      "control_status": "succeeded",
+      "crawl_run_id": "cr_efd7d099369844979de295a84d035779",
+      "delivery_status": "complete",
+      "evidence_status": "CONFLICT",
+      "exit_code": null,
+      "exit_status": "UNVERIFIED",
+      "held": [
+        {
+          "generation": 1,
+          "kind": "compute",
+          "reason": "evidence_conflict"
+        },
+        {
+          "generation": 1,
+          "kind": "sink",
+          "reason": "evidence_conflict"
+        },
+        {
+          "generation": 1,
+          "kind": "outbox",
+          "reason": "evidence_conflict"
+        },
+        {
+          "generation": 1,
+          "kind": "queue",
+          "reason": "evidence_conflict"
+        }
+      ],
+      "inventory": null,
+      "manual_review": true,
+      "observed_at": "2026-12-13T05:31:28.824711+00:00",
+      "owner_epoch": 1,
+      "receipt_count": 1,
+      "risks": [
+        "catalog_unobserved",
+        "evidence_not_confirmed",
+        "exit_unverified",
+        "missing_exit_code",
+        "process_identity_changed",
+        "queue_unconfigured"
+      ],
+      "settled": false
+    },
+    "stopped_unclaimed": {
+      "acceptance_status": "NOT_APPLICABLE",
+      "conflicts": [],
+      "control_status": "stopped",
+      "crawl_run_id": "cr_543a77c2a79b4804abeb59f0b4683585",
+      "delivery_status": "unknown",
+      "evidence_status": "CONFIRMED",
+      "exit_code": null,
+      "exit_status": "NOT_STARTED",
+      "held": [],
+      "inventory": null,
+      "manual_review": false,
+      "observed_at": "2026-12-13T05:31:30.561291+00:00",
+      "owner_epoch": 0,
+      "receipt_count": 0,
+      "risks": [],
+      "settled": false
+    },
+    "stopping_unclaimed": {
+      "acceptance_status": "PENDING",
+      "conflicts": [],
+      "control_status": "stopping",
+      "crawl_run_id": "cr_543a77c2a79b4804abeb59f0b4683585",
+      "delivery_status": "unknown",
+      "evidence_status": "PENDING",
+      "exit_code": null,
+      "exit_status": "PENDING",
+      "held": [
+        {
+          "generation": 1,
+          "kind": "compute",
+          "reason": "in_flight"
+        },
+        {
+          "generation": 1,
+          "kind": "sink",
+          "reason": "in_flight"
+        },
+        {
+          "generation": 1,
+          "kind": "outbox",
+          "reason": "in_flight"
+        },
+        {
+          "generation": 1,
+          "kind": "queue",
+          "reason": "in_flight"
+        }
+      ],
+      "inventory": null,
+      "manual_review": false,
+      "observed_at": "2026-12-13T05:31:29.647061+00:00",
+      "owner_epoch": 0,
+      "receipt_count": 0,
+      "risks": [
+        "catalog_unobserved",
+        "control_not_finished",
+        "evidence_not_confirmed",
+        "exit_unverified",
+        "missing_exit_code",
+        "missing_run_result",
+        "settlement_unobserved"
+      ],
+      "settled": false
+    },
+    "uncertain_write": {
+      "acceptance_status": "UNKNOWN",
+      "conflicts": [],
+      "control_status": "succeeded",
+      "crawl_run_id": "cr_19c6b7147da440dc92631ab414f89525",
+      "delivery_status": "complete",
+      "evidence_status": "CONFIRMED",
+      "exit_code": 0,
+      "exit_status": "VERIFIED",
+      "held": [
+        {
+          "generation": 1,
+          "kind": "sink",
+          "reason": "queue.uncertain"
+        },
+        {
+          "generation": 1,
+          "kind": "outbox",
+          "reason": "queue.uncertain"
+        },
+        {
+          "generation": 1,
+          "kind": "queue",
+          "reason": "queue.uncertain"
+        }
+      ],
+      "inventory": {
+        "outbox": {
+          "dead": 0,
+          "leased": 0,
+          "pending": 0,
+          "succeeded": 1
+        },
+        "queue": {
+          "completed_tombstone_evictions": 0,
+          "dead": 0,
+          "delayed": 0,
+          "processing": 0,
+          "ready": 0,
+          "staged": 0,
+          "uncertain": 1
+        },
+        "task_dispatch": "NOT_APPLICABLE"
+      },
+      "manual_review": false,
+      "observed_at": "2026-12-13T05:31:18.658513+00:00",
+      "owner_epoch": 1,
+      "receipt_count": 1,
+      "risks": [
+        "queue.uncertain"
+      ],
+      "settled": false
+    },
+    "unclaimed": {
+      "acceptance_status": "PENDING",
+      "conflicts": [],
+      "control_status": "queued",
+      "crawl_run_id": "cr_543a77c2a79b4804abeb59f0b4683585",
+      "delivery_status": "unknown",
+      "evidence_status": "PENDING",
+      "exit_code": null,
+      "exit_status": "PENDING",
+      "held": [
+        {
+          "generation": 1,
+          "kind": "compute",
+          "reason": "in_flight"
+        },
+        {
+          "generation": 1,
+          "kind": "sink",
+          "reason": "in_flight"
+        },
+        {
+          "generation": 1,
+          "kind": "outbox",
+          "reason": "in_flight"
+        },
+        {
+          "generation": 1,
+          "kind": "queue",
+          "reason": "in_flight"
+        }
+      ],
+      "inventory": null,
+      "manual_review": false,
+      "observed_at": "2026-12-13T05:31:29.262226+00:00",
+      "owner_epoch": 0,
+      "receipt_count": 0,
+      "risks": [
+        "catalog_unobserved",
+        "control_not_finished",
+        "evidence_not_confirmed",
+        "exit_unverified",
+        "missing_exit_code",
+        "missing_run_result",
+        "settlement_unobserved"
+      ],
+      "settled": false
+    },
+    "unknown_inventory": {
+      "acceptance_status": "UNKNOWN",
+      "conflicts": [],
+      "control_status": "succeeded",
+      "crawl_run_id": "cr_19c6b7147da440dc92631ab414f89525",
+      "delivery_status": "complete",
+      "evidence_status": "CONFIRMED",
+      "exit_code": 0,
+      "exit_status": "VERIFIED",
+      "held": [
+        {
+          "generation": 1,
+          "kind": "sink",
+          "reason": "queue_binding_mismatch"
+        },
+        {
+          "generation": 1,
+          "kind": "outbox",
+          "reason": "queue_binding_mismatch"
+        },
+        {
+          "generation": 1,
+          "kind": "queue",
+          "reason": "queue_binding_mismatch"
+        }
+      ],
+      "inventory": null,
+      "manual_review": false,
+      "observed_at": "2026-12-13T05:31:19.154128+00:00",
+      "owner_epoch": 1,
+      "receipt_count": 1,
+      "risks": [
+        "queue_binding_mismatch"
+      ],
+      "settled": false
+    },
+    "verified_conflict": {
+      "acceptance_status": "FAILED",
+      "conflicts": [
+        "receipt_conflict"
+      ],
+      "control_status": "failed",
+      "crawl_run_id": "cr_79222e2d63f74db7bd023037b63578c5",
+      "delivery_status": "complete",
+      "evidence_status": "CONFLICT",
+      "exit_code": 0,
+      "exit_status": "VERIFIED",
+      "held": [
+        {
+          "generation": 2,
+          "kind": "sink",
+          "reason": "evidence_conflict"
+        },
+        {
+          "generation": 1,
+          "kind": "outbox",
+          "reason": "evidence_conflict"
+        },
+        {
+          "generation": 1,
+          "kind": "queue",
+          "reason": "evidence_conflict"
+        }
+      ],
+      "inventory": {
+        "outbox": {
+          "dead": 0,
+          "leased": 0,
+          "pending": 0,
+          "succeeded": 0
+        },
+        "queue": {
+          "completed_tombstone_evictions": 0,
+          "dead": 0,
+          "delayed": 0,
+          "processing": 0,
+          "ready": 0,
+          "staged": 0,
+          "uncertain": 0
+        },
+        "task_dispatch": "NOT_APPLICABLE"
+      },
+      "manual_review": false,
+      "observed_at": "2026-12-13T05:31:24.091502+00:00",
+      "owner_epoch": 1,
+      "receipt_count": 1,
+      "risks": [
+        "control.failed",
+        "evidence_not_confirmed",
+        "receipt_conflict"
+      ],
+      "settled": false
+    },
+    "verified_pending": {
+      "acceptance_status": "UNKNOWN",
+      "conflicts": [],
+      "control_status": "succeeded",
+      "crawl_run_id": "cr_19c6b7147da440dc92631ab414f89525",
+      "delivery_status": "complete",
+      "evidence_status": "CONFIRMED",
+      "exit_code": 0,
+      "exit_status": "VERIFIED",
+      "held": [
+        {
+          "generation": 1,
+          "kind": "sink",
+          "reason": "outbox.pending"
+        },
+        {
+          "generation": 1,
+          "kind": "outbox",
+          "reason": "outbox.pending"
+        },
+        {
+          "generation": 1,
+          "kind": "queue",
+          "reason": "outbox.pending"
+        }
+      ],
+      "inventory": {
+        "outbox": {
+          "dead": 0,
+          "leased": 0,
+          "pending": 1,
+          "succeeded": 0
+        },
+        "queue": {
+          "completed_tombstone_evictions": 0,
+          "dead": 0,
+          "delayed": 0,
+          "processing": 0,
+          "ready": 0,
+          "staged": 0,
+          "uncertain": 0
+        },
+        "task_dispatch": "NOT_APPLICABLE"
+      },
+      "manual_review": false,
+      "observed_at": "2026-12-13T05:31:18.184498+00:00",
+      "owner_epoch": 1,
+      "receipt_count": 1,
+      "risks": [
+        "outbox.pending"
+      ],
+      "settled": false
+    }
+  },
+  "platform": "8.4.6",
+  "replacement": {
+    "initial": {
+      "claims": {
+        "[\"job\",\"pending\"]": 2,
+        "[\"mysql\",\"63a87fbc-f6b6-11f1-9865-8e9e6262fcea\",\"catalog_pending\",\"products\"]": 2,
+        "[\"redis\",\"3bf89510180b51b01a74f9454ba757ff46f2024c\",0,\"outbox\",\"catalog_list:run_d63cc35d341c4419ab3e6eb96d0f8d4a\"]": 1,
+        "[\"redis\",\"3bf89510180b51b01a74f9454ba757ff46f2024c\",0,\"queue\",\"catalog_list:run_d63cc35d341c4419ab3e6eb96d0f8d4a\"]": 1
+      },
+      "confirmation": null,
+      "control_ref": "ctrl-42",
+      "control_run_id": "run_d63cc35d341c4419ab3e6eb96d0f8d4a",
+      "crawl_run_id": "cr_a1f41d6639e4478d99e4a9c7d76b5fae",
+      "deployment": "pending_42",
+      "desired": "RUN",
+      "digest": "12ed10a7de48f868d478c56ad01c5470b7c9b3467622c631e408594493a515f2",
+      "epoch": 0,
+      "execution_id": "exec_e132c017593f43d590ee7594056705d6",
+      "intent": "start_ce135a8dcc9e4c3fbe44f9ed56320ec3",
+      "namespace": "sc115-37d1667bc835:pending_42",
+      "parameters": {
+        "threads": 1
+      },
+      "phase": "PENDING",
+      "release": "rel42",
+      "runtime_run_id": "run_d63cc35d341c4419ab3e6eb96d0f8d4a",
+      "trigger_id": "tr_bbc91dee35114c4880c4fe89f79852b5"
+    },
+    "timeline": []
+  },
+  "stale_release": {
+    "after": {
+      "[\"job\",\"active\"]": [
+        "cr_79222e2d63f74db7bd023037b63578c5",
+        2
+      ],
+      "[\"mysql\",\"63a87fbc-f6b6-11f1-9865-8e9e6262fcea\",\"catalog\",\"products\"]": [
+        "cr_79222e2d63f74db7bd023037b63578c5",
+        2
+      ]
+    },
+    "before": {
+      "[\"job\",\"active\"]": [
+        "cr_79222e2d63f74db7bd023037b63578c5",
+        2
+      ],
+      "[\"mysql\",\"63a87fbc-f6b6-11f1-9865-8e9e6262fcea\",\"catalog\",\"products\"]": [
+        "cr_79222e2d63f74db7bd023037b63578c5",
+        2
+      ]
+    },
+    "results": {
+      "old_release": {},
+      "wrong_generation": {},
+      "wrong_holder": {}
+    }
+  },
+  "status": "PASS",
+  "steps": {
+    "after_receipt": {
+      "calls": [
+        {
+          "event": "get_run",
+          "namespace": "sc115-37d1667bc835:active_42",
+          "pid": 71,
+          "run_id": "run_f044efb3068e49f2a2ae958a58147692"
+        }
+      ],
+      "exit": 0,
+      "pid": 71
+    },
+    "after_unclaimed": {
+      "calls": [
+        {
+          "event": "get_run",
+          "namespace": "sc115-37d1667bc835:pending_42",
+          "pid": 298,
+          "run_id": "run_2e59d9a9d0cd4cfdbfabbe1f8f1f6fdf"
+        },
+        {
+          "event": "get_run",
+          "namespace": "sc115-37d1667bc835:active_42",
+          "pid": 298,
+          "run_id": "run_e3c5d2eab18540bebc6fc041312a4539"
+        },
+        {
+          "event": "evalsha",
+          "pid": 298
+        },
+        {
+          "event": "get_run",
+          "namespace": "sc115-37d1667bc835:unknown_42",
+          "pid": 298,
+          "run_id": "run_cc3899d071c947b99d0df04fd058b1cd"
+        }
+      ],
+      "exit": 0,
+      "pid": 298
+    },
+    "before_reap": {
+      "calls": [
+        {
+          "event": "get_run",
+          "namespace": "sc115-37d1667bc835:active_42",
+          "pid": 74,
+          "run_id": "run_f044efb3068e49f2a2ae958a58147692"
+        },
+        {
+          "epoch": 1,
+          "event": "observed",
+          "pid": 74,
+          "status": "succeeded"
+        },
+        {
+          "event": "paused",
+          "pid": 74
+        }
+      ],
+      "exit": 0,
+      "pid": 74
+    },
+    "continuous": {
+      "calls": [
+        {
+          "event": "get_run",
+          "namespace": "sc115-37d1667bc835:active_42",
+          "pid": 127,
+          "run_id": "run_e3c5d2eab18540bebc6fc041312a4539"
+        },
+        {
+          "event": "get_run",
+          "namespace": "sc115-37d1667bc835:active_42",
+          "pid": 127,
+          "run_id": "run_e3c5d2eab18540bebc6fc041312a4539"
+        }
+      ],
+      "exit": -15,
+      "pid": 127
+    },
+    "contradiction": {
+      "calls": [
+        {
+          "event": "get_run",
+          "namespace": "sc115-37d1667bc835:active_42",
+          "pid": 203,
+          "run_id": "run_e3c5d2eab18540bebc6fc041312a4539"
+        },
+        {
+          "event": "evalsha",
+          "pid": 203
+        }
+      ],
+      "exit": 0,
+      "pid": 203
+    },
+    "delayed_epoch1": {
+      "calls": [
+        {
+          "event": "get_run",
+          "namespace": "sc115-37d1667bc835:active_42",
+          "pid": 242,
+          "run_id": "run_e3c5d2eab18540bebc6fc041312a4539"
+        },
+        {
+          "event": "evalsha",
+          "pid": 242
+        },
+        {
+          "event": "get_run",
+          "namespace": "sc115-37d1667bc835:unknown_42",
+          "pid": 242,
+          "run_id": "run_cc3899d071c947b99d0df04fd058b1cd"
+        },
+        {
+          "epoch": 1,
+          "event": "observed",
+          "pid": 242,
+          "status": "running"
+        },
+        {
+          "event": "paused",
+          "pid": 242
+        }
+      ],
+      "exit": 0,
+      "pid": 242
+    },
+    "identity_reaped": {
+      "calls": [
+        {
+          "event": "get_run",
+          "namespace": "sc115-37d1667bc835:active_42",
+          "pid": 286,
+          "run_id": "run_e3c5d2eab18540bebc6fc041312a4539"
+        },
+        {
+          "event": "evalsha",
+          "pid": 286
+        },
+        {
+          "event": "get_run",
+          "namespace": "sc115-37d1667bc835:unknown_42",
+          "pid": 286,
+          "run_id": "run_cc3899d071c947b99d0df04fd058b1cd"
+        },
+        {
+          "event": "get_run",
+          "namespace": "sc115-37d1667bc835:claim_42",
+          "pid": 286,
+          "run_id": "run_19abc1a155b44eb1a5a39c145d646ed0"
+        }
+      ],
+      "exit": 0,
+      "pid": 286
+    },
+    "lost": {
+      "calls": [
+        {
+          "event": "get_run",
+          "namespace": "sc115-37d1667bc835:active_42",
+          "pid": 124,
+          "run_id": "run_e3c5d2eab18540bebc6fc041312a4539"
+        }
+      ],
+      "exit": 0,
+      "pid": 124
+    },
+    "lost_reaped": {
+      "calls": [
+        {
+          "event": "get_run",
+          "namespace": "sc115-37d1667bc835:active_42",
+          "pid": 200,
+          "run_id": "run_e3c5d2eab18540bebc6fc041312a4539"
+        },
+        {
+          "event": "evalsha",
+          "pid": 200
+        }
+      ],
+      "exit": 0,
+      "pid": 200
+    },
+    "manual_restart": {
+      "calls": [
+        {
+          "event": "get_run",
+          "namespace": "sc115-37d1667bc835:active_42",
+          "pid": 305,
+          "run_id": "run_e3c5d2eab18540bebc6fc041312a4539"
+        },
+        {
+          "event": "evalsha",
+          "pid": 305
+        },
+        {
+          "event": "get_run",
+          "namespace": "sc115-37d1667bc835:unknown_42",
+          "pid": 305,
+          "run_id": "run_cc3899d071c947b99d0df04fd058b1cd"
+        }
+      ],
+      "exit": 0,
+      "pid": 305
+    },
+    "old_reaped": {
+      "calls": [
+        {
+          "event": "get_run",
+          "namespace": "sc115-37d1667bc835:active_42",
+          "pid": 246,
+          "run_id": "run_e3c5d2eab18540bebc6fc041312a4539"
+        },
+        {
+          "event": "evalsha",
+          "pid": 246
+        },
+        {
+          "event": "get_run",
+          "namespace": "sc115-37d1667bc835:unknown_42",
+          "pid": 246,
+          "run_id": "run_cc3899d071c947b99d0df04fd058b1cd"
+        }
+      ],
+      "exit": 0,
+      "pid": 246
+    },
+    "outbox_pending": {
+      "calls": [
+        {
+          "event": "get_run",
+          "namespace": "sc115-37d1667bc835:active_42",
+          "pid": 76,
+          "run_id": "run_f044efb3068e49f2a2ae958a58147692"
+        },
+        {
+          "event": "evalsha",
+          "pid": 76
+        }
+      ],
+      "exit": 0,
+      "pid": 76
+    },
+    "parallel_settle": {
+      "calls": [
+        {
+          "event": "get_run",
+          "namespace": "sc115-37d1667bc835:active_42",
+          "pid": 85,
+          "run_id": "run_f044efb3068e49f2a2ae958a58147692"
+        },
+        {
+          "event": "evalsha",
+          "pid": 85
+        },
+        {
+          "event": "paused",
+          "pid": 85
+        }
+      ],
+      "exit": 0,
+      "pid": 85
+    },
+    "past_retention": {
+      "calls": [
+        {
+          "event": "get_run",
+          "namespace": "sc115-37d1667bc835:active_42",
+          "pid": 303,
+          "run_id": "run_e3c5d2eab18540bebc6fc041312a4539"
+        },
+        {
+          "event": "evalsha",
+          "pid": 303
+        },
+        {
+          "event": "get_run",
+          "namespace": "sc115-37d1667bc835:unknown_42",
+          "pid": 303,
+          "run_id": "run_cc3899d071c947b99d0df04fd058b1cd"
+        }
+      ],
+      "exit": 0,
+      "pid": 303
+    },
+    "read_other_birth": {
+      "calls": [
+        {
+          "event": "get_run",
+          "namespace": "sc115-37d1667bc835:active_42",
+          "pid": 285,
+          "run_id": "run_e3c5d2eab18540bebc6fc041312a4539"
+        },
+        {
+          "event": "evalsha",
+          "pid": 285
+        },
+        {
+          "event": "get_run",
+          "namespace": "sc115-37d1667bc835:unknown_42",
+          "pid": 285,
+          "run_id": "run_cc3899d071c947b99d0df04fd058b1cd"
+        },
+        {
+          "event": "get_run",
+          "namespace": "sc115-37d1667bc835:claim_42",
+          "pid": 285,
+          "run_id": "run_19abc1a155b44eb1a5a39c145d646ed0"
+        }
+      ],
+      "exit": 0,
+      "pid": 285
+    },
+    "redeliver": {
+      "calls": [
+        {
+          "event": "get_run",
+          "namespace": "sc115-37d1667bc835:active_42",
+          "pid": 198,
+          "run_id": "run_e3c5d2eab18540bebc6fc041312a4539"
+        }
+      ],
+      "exit": 0,
+      "pid": 198
+    },
+    "request_queued_stop": {
+      "calls": [
+        {
+          "event": "get_run",
+          "namespace": "sc115-37d1667bc835:pending_42",
+          "pid": 292,
+          "run_id": "run_2e59d9a9d0cd4cfdbfabbe1f8f1f6fdf"
+        },
+        {
+          "event": "get_run",
+          "namespace": "sc115-37d1667bc835:pending_42",
+          "pid": 292,
+          "run_id": "run_2e59d9a9d0cd4cfdbfabbe1f8f1f6fdf"
+        },
+        {
+          "event": "stop_run",
+          "namespace": "sc115-37d1667bc835:pending_42",
+          "pid": 292,
+          "run_id": "run_2e59d9a9d0cd4cfdbfabbe1f8f1f6fdf"
+        },
+        {
+          "event": "evalsha",
+          "pid": 292
+        },
+        {
+          "event": "evalsha",
+          "pid": 292
+        },
+        {
+          "event": "script_load",
+          "pid": 292
+        },
+        {
+          "event": "evalsha",
+          "pid": 292
+        },
+        {
+          "event": "stop_returned",
+          "pid": 292,
+          "run_id": "run_2e59d9a9d0cd4cfdbfabbe1f8f1f6fdf",
+          "status": "stopping"
+        },
+        {
+          "event": "get_run",
+          "namespace": "sc115-37d1667bc835:active_42",
+          "pid": 292,
+          "run_id": "run_e3c5d2eab18540bebc6fc041312a4539"
+        },
+        {
+          "event": "evalsha",
+          "pid": 292
+        },
+        {
+          "event": "get_run",
+          "namespace": "sc115-37d1667bc835:unknown_42",
+          "pid": 292,
+          "run_id": "run_cc3899d071c947b99d0df04fd058b1cd"
+        }
+      ],
+      "exit": 0,
+      "pid": 292
+    },
+    "send": {
+      "calls": [
+        {
+          "epoch": 1,
+          "event": "claim",
+          "intent": "start_e54652cb3e544413aa0563bcfa6c57d6",
+          "pid": 35
+        },
+        {
+          "event": "create_run_once",
+          "namespace": "sc115-37d1667bc835:active_42",
+          "pid": 35,
+          "run_id": "run_f044efb3068e49f2a2ae958a58147692"
+        },
+        {
+          "event": "evalsha",
+          "pid": 35
+        },
+        {
+          "event": "script_load",
+          "pid": 35
+        },
+        {
+          "event": "evalsha",
+          "pid": 35
+        },
+        {
+          "created": true,
+          "event": "returned",
+          "pid": 35,
+          "run_id": "run_f044efb3068e49f2a2ae958a58147692"
+        }
+      ],
+      "exit": 0,
+      "pid": 35
+    },
+    "send_identity": {
+      "calls": [
+        {
+          "event": "get_run",
+          "namespace": "sc115-37d1667bc835:active_42",
+          "pid": 249,
+          "run_id": "run_e3c5d2eab18540bebc6fc041312a4539"
+        },
+        {
+          "event": "evalsha",
+          "pid": 249
+        },
+        {
+          "event": "get_run",
+          "namespace": "sc115-37d1667bc835:unknown_42",
+          "pid": 249,
+          "run_id": "run_cc3899d071c947b99d0df04fd058b1cd"
+        },
+        {
+          "epoch": 1,
+          "event": "claim",
+          "intent": "start_f3742528a9ae469fba7b616b794ca3a8",
+          "pid": 249
+        },
+        {
+          "event": "create_run_once",
+          "namespace": "sc115-37d1667bc835:claim_42",
+          "pid": 249,
+          "run_id": "run_19abc1a155b44eb1a5a39c145d646ed0"
+        },
+        {
+          "event": "evalsha",
+          "pid": 249
+        },
+        {
+          "created": true,
+          "event": "returned",
+          "pid": 249,
+          "run_id": "run_19abc1a155b44eb1a5a39c145d646ed0"
+        }
+      ],
+      "exit": 0,
+      "pid": 249
+    },
+    "send_lost": {
+      "calls": [
+        {
+          "epoch": 1,
+          "event": "claim",
+          "intent": "start_a21c2aaace8d4aeda462e43a17e2b37c",
+          "pid": 98
+        },
+        {
+          "event": "create_run_once",
+          "namespace": "sc115-37d1667bc835:active_42",
+          "pid": 98,
+          "run_id": "run_e3c5d2eab18540bebc6fc041312a4539"
+        },
+        {
+          "event": "evalsha",
+          "pid": 98
+        },
+        {
+          "created": true,
+          "event": "returned",
+          "pid": 98,
+          "run_id": "run_e3c5d2eab18540bebc6fc041312a4539"
+        }
+      ],
+      "exit": 0,
+      "pid": 98
+    },
+    "send_takeover": {
+      "calls": [
+        {
+          "event": "get_run",
+          "namespace": "sc115-37d1667bc835:active_42",
+          "pid": 206,
+          "run_id": "run_e3c5d2eab18540bebc6fc041312a4539"
+        },
+        {
+          "event": "evalsha",
+          "pid": 206
+        },
+        {
+          "epoch": 1,
+          "event": "claim",
+          "intent": "start_d73e0392b59940da8cc0cbdef018b4de",
+          "pid": 206
+        },
+        {
+          "event": "create_run_once",
+          "namespace": "sc115-37d1667bc835:unknown_42",
+          "pid": 206,
+          "run_id": "run_cc3899d071c947b99d0df04fd058b1cd"
+        },
+        {
+          "event": "evalsha",
+          "pid": 206
+        },
+        {
+          "created": true,
+          "event": "returned",
+          "pid": 206,
+          "run_id": "run_cc3899d071c947b99d0df04fd058b1cd"
+        }
+      ],
+      "exit": 0,
+      "pid": 206
+    },
+    "send_unclaimed": {
+      "calls": [
+        {
+          "event": "get_run",
+          "namespace": "sc115-37d1667bc835:active_42",
+          "pid": 289,
+          "run_id": "run_e3c5d2eab18540bebc6fc041312a4539"
+        },
+        {
+          "event": "evalsha",
+          "pid": 289
+        },
+        {
+          "event": "get_run",
+          "namespace": "sc115-37d1667bc835:unknown_42",
+          "pid": 289,
+          "run_id": "run_cc3899d071c947b99d0df04fd058b1cd"
+        },
+        {
+          "event": "get_run",
+          "namespace": "sc115-37d1667bc835:claim_42",
+          "pid": 289,
+          "run_id": "run_19abc1a155b44eb1a5a39c145d646ed0"
+        },
+        {
+          "epoch": 1,
+          "event": "claim",
+          "intent": "start_3700e817f16b47308e412292f9674644",
+          "pid": 289
+        },
+        {
+          "event": "create_run_once",
+          "namespace": "sc115-37d1667bc835:pending_42",
+          "pid": 289,
+          "run_id": "run_2e59d9a9d0cd4cfdbfabbe1f8f1f6fdf"
+        },
+        {
+          "event": "evalsha",
+          "pid": 289
+        },
+        {
+          "created": true,
+          "event": "returned",
+          "pid": 289,
+          "run_id": "run_2e59d9a9d0cd4cfdbfabbe1f8f1f6fdf"
+        }
+      ],
+      "exit": 0,
+      "pid": 289
+    },
+    "settled": {
+      "calls": [
+        {
+          "event": "get_run",
+          "namespace": "sc115-37d1667bc835:active_42",
+          "pid": 86,
+          "run_id": "run_f044efb3068e49f2a2ae958a58147692"
+        },
+        {
+          "event": "evalsha",
+          "pid": 86
+        }
+      ],
+      "exit": 0,
+      "pid": 86
+    },
+    "slow_inventory": {
+      "calls": [
+        {
+          "event": "get_run",
+          "namespace": "sc115-37d1667bc835:active_42",
+          "pid": 75,
+          "run_id": "run_f044efb3068e49f2a2ae958a58147692"
+        },
+        {
+          "event": "evalsha",
+          "pid": 75
+        },
+        {
+          "event": "paused",
+          "pid": 75
+        }
+      ],
+      "exit": 0,
+      "pid": 75
+    },
+    "takeover": {
+      "calls": [
+        {
+          "event": "get_run",
+          "namespace": "sc115-37d1667bc835:active_42",
+          "pid": 243,
+          "run_id": "run_e3c5d2eab18540bebc6fc041312a4539"
+        },
+        {
+          "event": "evalsha",
+          "pid": 243
+        },
+        {
+          "event": "get_run",
+          "namespace": "sc115-37d1667bc835:unknown_42",
+          "pid": 243,
+          "run_id": "run_cc3899d071c947b99d0df04fd058b1cd"
+        }
+      ],
+      "exit": 0,
+      "pid": 243
+    },
+    "write_pending": {
+      "calls": [
+        {
+          "event": "get_run",
+          "namespace": "sc115-37d1667bc835:active_42",
+          "pid": 80,
+          "run_id": "run_f044efb3068e49f2a2ae958a58147692"
+        },
+        {
+          "event": "evalsha",
+          "pid": 80
+        }
+      ],
+      "exit": 0,
+      "pid": 80
+    },
+    "wrong_business_route": {
+      "calls": [
+        {
+          "event": "get_run",
+          "namespace": "sc115-37d1667bc835:active_42",
+          "pid": 83,
+          "run_id": "run_f044efb3068e49f2a2ae958a58147692"
+        }
+      ],
+      "exit": 0,
+      "pid": 83
+    }
+  },
+  "unclaimed": {
+    "events": [
+      {
+        "key": "intent:START",
+        "observed_at": "2026-12-13T05:31:28.929286",
+        "occurred_at": "2026-12-13T05:31:28.929286",
+        "owner_epoch": null,
+        "payload": {
+          "claims": {
+            "[\"job\",\"pending\"]": 1,
+            "[\"mysql\",\"63a87fbc-f6b6-11f1-9865-8e9e6262fcea\",\"catalog_pending\",\"products\"]": 1,
+            "[\"redis\",\"3bf89510180b51b01a74f9454ba757ff46f2024c\",0,\"outbox\",\"catalog_list:run_2e59d9a9d0cd4cfdbfabbe1f8f1f6fdf\"]": 1,
+            "[\"redis\",\"3bf89510180b51b01a74f9454ba757ff46f2024c\",0,\"queue\",\"catalog_list:run_2e59d9a9d0cd4cfdbfabbe1f8f1f6fdf\"]": 1
+          }
+        },
+        "source": "console"
+      },
+      {
+        "key": "0:control:00000000",
+        "observed_at": "2026-12-13T05:31:29.261807",
+        "occurred_at": "2026-12-13T05:31:29.261807",
+        "owner_epoch": 0,
+        "payload": {
+          "activation_stage": "unclaimed",
+          "exit_code": null,
+          "identity": {},
+          "launch_pending": false,
+          "status": "queued",
+          "termination_unverified": false
+        },
+        "source": "control"
+      },
+      {
+        "key": "0:assessment:00000000",
+        "observed_at": "2026-12-13T05:31:29.263485",
+        "occurred_at": "2026-12-13T05:31:29.263485",
+        "owner_epoch": 0,
+        "payload": {
+          "acceptance_status": "PENDING",
+          "business": null,
+          "conflicts": [],
+          "delivery_status": "unknown",
+          "inventory": null,
+          "risks": [
+            "catalog_unobserved",
+            "control_not_finished",
+            "evidence_not_confirmed",
+            "exit_unverified",
+            "missing_exit_code",
+            "missing_run_result",
+            "settlement_unobserved"
+          ],
+          "run_result": null,
+          "settled": false
+        },
+        "source": "assessment"
+      },
+      {
+        "key": "intent:STOP",
+        "observed_at": "2026-12-13T05:31:29.350798",
+        "occurred_at": "2026-12-13T05:31:29.350798",
+        "owner_epoch": null,
+        "payload": {
+          "start_phase": "CONFIRMED"
+        },
+        "source": "console"
+      },
+      {
+        "key": "0:control:00000001",
+        "observed_at": "2026-12-13T05:31:29.646587",
+        "occurred_at": "2026-12-13T05:31:29.646587",
+        "owner_epoch": 0,
+        "payload": {
+          "activation_stage": "unclaimed",
+          "exit_code": null,
+          "identity": {},
+          "launch_pending": false,
+          "status": "stopping",
+          "termination_unverified": false
+        },
+        "source": "control"
+      },
+      {
+        "key": "0:control:00000002",
+        "observed_at": "2026-12-13T05:31:30.560560",
+        "occurred_at": "2026-12-13T05:31:29.966926",
+        "owner_epoch": 0,
+        "payload": {
+          "activation_stage": "unclaimed",
+          "exit_code": null,
+          "identity": {},
+          "launch_pending": false,
+          "status": "stopped",
+          "termination_unverified": false
+        },
+        "source": "control"
+      },
+      {
+        "key": "0:assessment:00000001",
+        "observed_at": "2026-12-13T05:31:30.562399",
+        "occurred_at": "2026-12-13T05:31:30.562399",
+        "owner_epoch": 0,
+        "payload": {
+          "acceptance_status": "NOT_APPLICABLE",
+          "risks": []
+        },
+        "source": "assessment"
+      },
+      {
+        "key": "0:release:00000000",
+        "observed_at": "2026-12-13T05:31:30.565116",
+        "occurred_at": "2026-12-13T05:31:30.565116",
+        "owner_epoch": 0,
+        "payload": {
+          "kind": "all",
+          "reason": "stopped_before_claim",
+          "released": {
+            "[\"job\",\"pending\"]": 1,
+            "[\"mysql\",\"63a87fbc-f6b6-11f1-9865-8e9e6262fcea\",\"catalog_pending\",\"products\"]": 1,
+            "[\"redis\",\"3bf89510180b51b01a74f9454ba757ff46f2024c\",0,\"outbox\",\"catalog_list:run_2e59d9a9d0cd4cfdbfabbe1f8f1f6fdf\"]": 1,
+            "[\"redis\",\"3bf89510180b51b01a74f9454ba757ff46f2024c\",0,\"queue\",\"catalog_list:run_2e59d9a9d0cd4cfdbfabbe1f8f1f6fdf\"]": 1
+          }
+        },
+        "source": "release"
+      }
+    ],
+    "initial": {
+      "claims": {
+        "[\"job\",\"pending\"]": 1,
+        "[\"mysql\",\"63a87fbc-f6b6-11f1-9865-8e9e6262fcea\",\"catalog_pending\",\"products\"]": 1,
+        "[\"redis\",\"3bf89510180b51b01a74f9454ba757ff46f2024c\",0,\"outbox\",\"catalog_list:run_2e59d9a9d0cd4cfdbfabbe1f8f1f6fdf\"]": 1,
+        "[\"redis\",\"3bf89510180b51b01a74f9454ba757ff46f2024c\",0,\"queue\",\"catalog_list:run_2e59d9a9d0cd4cfdbfabbe1f8f1f6fdf\"]": 1
+      },
+      "confirmation": null,
+      "control_ref": "ctrl-42",
+      "control_run_id": "run_2e59d9a9d0cd4cfdbfabbe1f8f1f6fdf",
+      "crawl_run_id": "cr_543a77c2a79b4804abeb59f0b4683585",
+      "deployment": "pending_42",
+      "desired": "RUN",
+      "digest": "9648769160ad16b6d84d45f27cdb001a6acc43bab732f16b07dd17b0f96c214a",
+      "epoch": 0,
+      "execution_id": "exec_b3923c47bc7f423b8291bc572516a9d8",
+      "intent": "start_3700e817f16b47308e412292f9674644",
+      "namespace": "sc115-37d1667bc835:pending_42",
+      "parameters": {
+        "threads": 1
+      },
+      "phase": "PENDING",
+      "release": "rel42",
+      "runtime_run_id": "run_2e59d9a9d0cd4cfdbfabbe1f8f1f6fdf",
+      "trigger_id": "tr_62497957269e48fd89338ba4d388e248"
+    },
+    "timeline": []
+  },
+  "workers": {
+    "ac10": {
+      "backend": {
+        "at": 1797139877.3046143,
+        "birth": 1797139876.07,
+        "exit_code": 0,
+        "pid": 40,
+        "reason": "exited",
+        "returncode": 0,
+        "supervisor_pid": 37,
+        "verified": true
+      },
+      "db": {
+        "duplicates": [],
+        "extra": [],
+        "mismatch": [],
+        "missing": [],
+        "receipts": [
+          "P01",
+          "P02",
+          "P03",
+          "P04",
+          "P05",
+          "P06",
+          "P07",
+          "P08",
+          "P09",
+          "P10"
+        ],
+        "rows": [
+          [
+            "P01",
+            100
+          ],
+          [
+            "P02",
+            200
+          ],
+          [
+            "P03",
+            300
+          ],
+          [
+            "P04",
+            400
+          ],
+          [
+            "P05",
+            500
+          ],
+          [
+            "P06",
+            600
+          ],
+          [
+            "P07",
+            700
+          ],
+          [
+            "P08",
+            800
+          ],
+          [
+            "P09",
+            900
+          ],
+          [
+            "P10",
+            1000
+          ]
+        ]
+      },
+      "epoch": 1,
+      "factory": 1,
+      "queue": {
+        "completed_tombstone_evictions": 0,
+        "dead": 0,
+        "delayed": 0,
+        "processing": 0,
+        "ready": 0,
+        "uncertain": 0
+      },
+      "run_id": "run_f044efb3068e49f2a2ae958a58147692",
+      "seed_batches": 1,
+      "status": "succeeded",
+      "verified": true
+    },
+    "ac11": {
+      "backend": {
+        "at": 1797139883.6699297,
+        "birth": 1797139881.04,
+        "exit_code": 0,
+        "pid": 103,
+        "reason": "exited",
+        "returncode": 0,
+        "supervisor_pid": 100,
+        "verified": true
+      },
+      "db": {
+        "duplicates": [],
+        "extra": [],
+        "mismatch": [],
+        "missing": [],
+        "receipts": [
+          "P01",
+          "P02",
+          "P03",
+          "P04",
+          "P05",
+          "P06",
+          "P07",
+          "P08",
+          "P09",
+          "P10"
+        ],
+        "rows": [
+          [
+            "P01",
+            100
+          ],
+          [
+            "P02",
+            200
+          ],
+          [
+            "P03",
+            300
+          ],
+          [
+            "P04",
+            400
+          ],
+          [
+            "P05",
+            500
+          ],
+          [
+            "P06",
+            600
+          ],
+          [
+            "P07",
+            700
+          ],
+          [
+            "P08",
+            800
+          ],
+          [
+            "P09",
+            900
+          ],
+          [
+            "P10",
+            1000
+          ]
+        ]
+      },
+      "epoch": 1,
+      "factory": 1,
+      "queue": {
+        "completed_tombstone_evictions": 0,
+        "dead": 0,
+        "delayed": 0,
+        "processing": 0,
+        "ready": 0,
+        "uncertain": 0
+      },
+      "run_id": "run_e3c5d2eab18540bebc6fc041312a4539",
+      "seed_batches": 1,
+      "status": "failed",
+      "verified": true
+    },
+    "ac12": {
+      "backend": {
+        "at": 1797139886.2034667,
+        "birth": 1797139884.16,
+        "exit_code": 0,
+        "pid": 211,
+        "reason": "exited",
+        "returncode": 0,
+        "supervisor_pid": 208,
+        "verified": true
+      },
+      "db": {
+        "duplicates": [],
+        "extra": [],
+        "mismatch": [],
+        "missing": [],
+        "receipts": [
+          "P01",
+          "P02",
+          "P03",
+          "P04",
+          "P05",
+          "P06",
+          "P07",
+          "P08",
+          "P09",
+          "P10"
+        ],
+        "rows": [
+          [
+            "P01",
+            100
+          ],
+          [
+            "P02",
+            200
+          ],
+          [
+            "P03",
+            300
+          ],
+          [
+            "P04",
+            400
+          ],
+          [
+            "P05",
+            500
+          ],
+          [
+            "P06",
+            600
+          ],
+          [
+            "P07",
+            700
+          ],
+          [
+            "P08",
+            800
+          ],
+          [
+            "P09",
+            900
+          ],
+          [
+            "P10",
+            1000
+          ]
+        ]
+      },
+      "epoch": 2,
+      "factory": 1,
+      "queue": {
+        "completed_tombstone_evictions": 0,
+        "dead": 0,
+        "delayed": 0,
+        "processing": 0,
+        "ready": 0,
+        "uncertain": 0
+      },
+      "run_id": "run_cc3899d071c947b99d0df04fd058b1cd",
+      "seed_batches": 1,
+      "status": "running",
+      "verified": false
+    },
+    "identity": {
+      "backend": {
+        "at": 1797139887.9961092,
+        "birth": 1797139886.38,
+        "exit_code": 0,
+        "pid": 254,
+        "reason": "exited",
+        "returncode": 0,
+        "supervisor_pid": 251,
+        "verified": true
+      },
+      "db": {
+        "duplicates": [],
+        "extra": [],
+        "mismatch": [],
+        "missing": [],
+        "receipts": [
+          "P01",
+          "P02",
+          "P03",
+          "P04",
+          "P05",
+          "P06",
+          "P07",
+          "P08",
+          "P09",
+          "P10"
+        ],
+        "rows": [
+          [
+            "P01",
+            100
+          ],
+          [
+            "P02",
+            200
+          ],
+          [
+            "P03",
+            300
+          ],
+          [
+            "P04",
+            400
+          ],
+          [
+            "P05",
+            500
+          ],
+          [
+            "P06",
+            600
+          ],
+          [
+            "P07",
+            700
+          ],
+          [
+            "P08",
+            800
+          ],
+          [
+            "P09",
+            900
+          ],
+          [
+            "P10",
+            1000
+          ]
+        ]
+      },
+      "epoch": 1,
+      "factory": 1,
+      "queue": {
+        "completed_tombstone_evictions": 0,
+        "dead": 0,
+        "delayed": 0,
+        "processing": 0,
+        "ready": 0,
+        "uncertain": 0
+      },
+      "run_id": "run_19abc1a155b44eb1a5a39c145d646ed0",
+      "seed_batches": 1,
+      "status": "succeeded",
+      "verified": true
+    },
+    "unclaimed": {
+      "epoch": 0,
+      "factory": 0,
+      "spawn": 0,
+      "supervisor": 295
+    }
+  }
+}

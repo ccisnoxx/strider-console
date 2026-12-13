@@ -1,0 +1,9 @@
+#!/bin/sh
+set -eu
+cd "$(dirname "$0")/.."
+case "${1:-verify}" in
+    up|verify) ;;
+    *) echo "usage: $0 [verify|up]" >&2; exit 2 ;;
+esac
+npm --prefix frontend run build
+exec ./scripts/dispatch-check sc303 "${1:-verify}"
