@@ -151,7 +151,8 @@ def canary(stage):
     assert version() == ("1.0.0a2" if prior else expected("1.0.0a2+st302.1"))
     db = database()
     if stage == "baseline":
-        setup("SC-305")
+        # /prior 覆盖了导入路径，安装元数据仍指向升级目标的 wheel。
+        setup("SC-305", source_framework=(version(), os.environ["SC305_PRIOR"]))
         with connect() as cn, cn.cursor() as cur:
             cur.execute(
                 "CREATE TABLE catalog_batch_tasks (id INT PRIMARY KEY, state INT NOT NULL DEFAULT 0) ENGINE=InnoDB"

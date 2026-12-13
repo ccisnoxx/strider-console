@@ -1,4 +1,4 @@
 #!/bin/sh
 set -eu
-export DOCKER_CONTEXT=colima-strider-c1
+. "$(dirname "$0")/regression-context"
 exec "$(dirname "$0")/dispatch-check" sc401

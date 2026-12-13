@@ -15,16 +15,17 @@ class MeasuredWorker(CatalogWorker):
     """在隔离 Worker 内采集自身 cgroup v2，不向 Worker 开放 Docker 引擎。"""
 
     def run_blocking(self, *, seed=True):
-        # 仅负对照：三位真实成员在加入后等待，投种者在开始遍历前失败。
-        gate = Path("/signals/fail-seeder")
+        # 在开始采集和投种前同步成员。短批次不能让先到者在末位首次心跳前取完任务。
+        failure = Path("/signals/fail-seeder")
+        gate = failure if failure.exists() else Path("/signals/hold-start")
         if gate.exists():
             Path("/signals", "joined-" + os.environ["CATALOG_CONTROL_ID"]).touch()
             deadline = time.monotonic() + 30
             while gate.exists():
                 if time.monotonic() > deadline:
-                    raise TimeoutError("协作失败演练未放行")
+                    raise TimeoutError(f"启动屏障未放行：{gate.name}")
                 time.sleep(0.05)
-            if seed:
+            if seed and gate == failure:
                 raise RuntimeError("隔离演练：投种者在封口前失败")
         stopped = Event()
         root = Path("/sys/fs/cgroup")

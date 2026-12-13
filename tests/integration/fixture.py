@@ -67,10 +67,13 @@ def read_db(run_id):
     return diff
 
 
-def setup(stage):
+def setup(stage, *, source_framework=None):
     from catalog.workers import database
     from strider.pipelines.receipt import MysqlReceiptStore
 
+    runtime_version, commit = source_framework or (
+        version("strider"), os.environ["C1_STRIDER_COMMIT"]
+    )
     servers = {}
     for host in ("queue", "control"):
         with Redis(host=host, decode_responses=True) as client:
@@ -79,7 +82,7 @@ def setup(stage):
     assert servers["queue"]["instance"] != servers["control"]["instance"]
     db = database()
     try:
-        if version("strider") == "1.0.0a2+st402.1":
+        if runtime_version == "1.0.0a2+st402.1":
             MysqlReceiptStore(db, commit_table="strider_sink_commits").ensure_schema()
         else:
             MysqlReceiptStore(db).ensure_schema()
@@ -108,8 +111,8 @@ def setup(stage):
             "prefix": PREFIX,
             "sample": "catalog-c1-v2",
             "console_base": os.environ["C1_CONSOLE_BASE"],
-            "strider_commit": os.environ["C1_STRIDER_COMMIT"],
-            "strider": version("strider"),
+            "strider_commit": commit,
+            "strider": runtime_version,
             "python": platform.python_version(),
             "os": platform.system(),
             "arch": platform.machine(),

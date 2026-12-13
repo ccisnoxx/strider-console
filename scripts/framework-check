@@ -1,0 +1,45 @@
+# 框架专项独立于 Console 业务验收；不依赖 .st402/artifacts/gate 或历史镜像。
+candidate=st402
+export C1_STRIDER_COMMIT=6f96104d0bd863a8d477f34138f6746d617b8b1f
+C1_CONSOLE_BASE=$(git rev-parse HEAD)
+export C1_CONSOLE_BASE
+wheel=strider-1.0.0a2+st402.1-py3-none-any.whl
+dc() {
+    docker compose --env-file /dev/null --project-directory "$PWD" -f deploy/compose/framework.yaml -p "$project" "$@"
+}
+cleanup() {
+    for id in $(docker ps -aq --filter "label=framework.batch=$project"); do
+        docker rm -f "$id"
+    done
+    dc down -v --rmi local --timeout 15
+    rm -rf "$build"
+}
+if [ "$1" = framework ]; then set -- lifecycle cooperation; fi
+for suite do
+    project="$suite-$(python3 -c 'import secrets; print(secrets.token_hex(6))')"
+    echo "Compose: $project"
+    build="$PWD/.st402/build/$project"
+    export FW_BUILD="$build" FW_EVIDENCE="$PWD/.st402/evidence/$project"
+    mkdir -p .st402/build .st402/evidence
+    mkdir "$build" "$build/signals" "$build/cert" "$build/private" "$FW_EVIDENCE"
+    C1_ROOT_PASSWORD=$(python3 -c 'import secrets; print(secrets.token_hex(24))')
+    C1_PASSWORD=$(python3 -c 'import secrets; print(secrets.token_hex(24))')
+    export C1_PASSWORD C1_ROOT_PASSWORD
+    trap cleanup EXIT
+    trap 'exit 130' INT TERM
+    cp "${STRIDER_WHEEL:-.st402/artifacts/$wheel}" "$build/"
+    . ./scripts/check-wheel
+    cp backend/requirements.txt "$build/"
+    cp -R examples/catalog-crawler "$build/"
+    cp tests/integration/framework_worker.py "$build/catalog-crawler/catalog/"
+    dc build gate
+    FW_IMAGE=$(docker image inspect "$project-gate:latest" --format '{{.Id}}')
+    export FW_IMAGE
+    openssl req -x509 -nodes -newkey rsa:2048 -days 1 -subj /CN=events -addext subjectAltName=DNS:events \
+        -keyout "$build/private/tls.key" -out "$build/cert/tls.crt" 2>/dev/null
+    dc up --wait --wait-timeout 90 -d control queue mysql events
+    dc run --no-deps --rm -T gate
+    cleanup
+    trap - EXIT
+    echo "PASS: $suite | $FW_EVIDENCE"
+done

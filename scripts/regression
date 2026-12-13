@@ -2,9 +2,15 @@
 # 只在专用隔离环境复跑；分阶段脚本单独调用时仍使用各自的历史版本。
 set -eu
 cd "$(dirname "$0")/.."
-export DOCKER_CONTEXT=colima-strider-c1
+. ./scripts/regression-context
 export SC_CANDIDATE=6f96104
 export STRIDER_REPO="${STRIDER_REPO:-$HOME/.codex/worktrees/st-402/feapder}"
+if [ "$#" = 1 ]; then
+    case "$1" in
+        prepare) . ./scripts/regression-prepare; exit 0 ;;
+        framework|lifecycle|cooperation) . ./scripts/framework-check; exit 0 ;;
+    esac
+fi
 if [ "$#" = 0 ]; then
     # SC-118 内部调用 SC-113、114、115 和 117，五组使用同一镜像。
     set -- c1 sc111 sc112 sc116 sc118 \

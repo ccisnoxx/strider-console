@@ -243,6 +243,8 @@ def canary(stage):
     runs = scope(STAGES[: STAGES.index(stage) + 1])
     save(stage + "-drained", clear(runs))
     inputs = read("inputs")
+    assert inputs["strider"] == STRIDER_VERSION
+    assert inputs["strider_commit"] == os.environ["SC305_PRIOR"]
     assert json.loads(json.dumps(read_db(HISTORY))) == inputs["history"]
     for s, rid in runs.items():
         assert json.loads(json.dumps(read_db(rid))) == read(s)["actual"]

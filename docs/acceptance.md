@@ -4,6 +4,8 @@
 
 ## 跨阶段复测
 
+从[全新隔离副本](clean-regression.md)开始时，先记录两仓提交、初始镜像和卷，再重建制品。使用新入口依次执行 `./scripts/regression prepare`、`./scripts/regression` 和 `./scripts/regression framework`。最后两项分别核对 27 批 Console 和两项独立 Docker 验收，不合并计数。初始失败、原提交重建输入后的结果、新验收工具的复测结果分别留证。
+
 复现[首次跨仓回归](regression.md)时，使用 [`./scripts/regression`](../scripts/regression)，而非直接串联下方历史入口。所有使用框架的验收须核对提交 `6f96104` 与安装版本 `1.0.0a2+st402.1`；平台专测和冷切换的旧端须单列。按入口退出码、各批次原始证据和业务断言判断。保留初始失败与修复后批次，不能将未提交补丁的通过结果记给原提交。
 
 ## 样本约定

@@ -2,7 +2,7 @@
 
 面向 Strider 的爬虫运行与数据交付管理平台。值班人员可以从一次计划触发追到执行版本、运行现场、实际写入和可安全执行的下一步操作。
 
-**[P1～P4 首次跨仓回归](docs/regression.md)**：Console `f443bc4` 原版与 Strider `6f96104` 在本地部署、任务入口上不兼容。应用本次 Console 修复后，[27 个 Console 批次和 2 个框架专项](docs/evidence/regression-f443bc4-6f96104.json)均通过。下方保留各阶段首次验收的版本与结果。
+**[P1～P4 空环境复现](docs/clean-regression.md)**：Console `7443be9` × Strider `6f96104` 在重建依赖后通过 26/27 批，SC-305 旧端初始化失败。修正版本识别、协作启动时序并补齐准备流程和两项 Docker 专项后，[27 批及两项专项均有通过证据](docs/evidence/clean-7443be9-6f96104.json)。修复未计入原提交。首次兼容性修复见[上次回归](docs/regression.md)。
 
 **P4 / G4 已关闭（Docker）。** [SC-402 集群验收](docs/sc402.md)使用 [ST-402 固定候选](docs/st402.md) `6f96104`。三轮对照中，单实例与一投种者、两消费者写出的商品键和价格完全一致。节点失联、派发器重启后没有重复启动，原节点补齐退出证明后全组只结算一次。详见[实测吞吐与资源消耗](docs/sc402.md#性能取舍)。
 
@@ -26,13 +26,14 @@
 
 **C1 / G1a 已通过。** 真实商品目录 Spider 经独立 Supervisor 运行，10 个预期键及价格全部与 MySQL 对上。实测还复现了 P07 失败、P05 慢写停止、Worker 缺回执和创建响应丢失。即使退出码为 0 且写满 10 条，缺少 Worker 回执时探针仍将交付标为未知。
 
-[隔离执行环境](docs/sc207.md#运行与接入)可从空库启动 Web、后台和独立 Supervisor。Spider 使用 Redis 队列，AirSpider 使用内存队列；两者都写入真实 MySQL。执行 `./scripts/sc211 up` 后，按[项目页说明](docs/sc208.md#启动和使用)开户、选择制品并切换默认版本，再在[作业页](docs/sc209.md#创建预览与启动)配置计划或手动启动。点击运行编号，进入[运行页](docs/sc210.md)查看交付证据、实例日志或请求停止。仅启动内部执行环境用 `./scripts/sc207 up`。完整验收在专用 Linux 容器 Docker 上下文中运行：
+[隔离执行环境](docs/sc207.md#运行与接入)可从空库启动 Web、后台和独立 Supervisor。Spider 使用 Redis 队列，AirSpider 使用内存队列；两者都写入真实 MySQL。执行 `./scripts/sc211 up` 后，按[项目页说明](docs/sc208.md#启动和使用)开户、选择制品并切换默认版本，再在[作业页](docs/sc209.md#创建预览与启动)配置计划或手动启动。点击运行编号，进入[运行页](docs/sc210.md)查看交付证据、实例日志或请求停止。仅启动内部执行环境用 `./scripts/sc207 up`。完整复测先按[空环境准备说明](docs/clean-regression.md#用新入口从零运行)指定独立框架克隆与专用 Colima 上下文：
 
 ```sh
-npm --prefix frontend ci  # 首次使用管理端时安装锁定依赖
-./scripts/regression  # 专用隔离环境：用 6f96104 串行复跑 P1～P4；也可指定 sc118 sc211 等入口
+./scripts/regression prepare   # 仅新副本：构建 wheel、依赖镜像并安装前端锁定依赖
+./scripts/regression           # 用 6f96104 串行复跑 P1～P4；也可指定 sc118 sc211 等入口
+./scripts/regression framework # Docker 生命周期、两种协作启动顺序
 
-# 分阶段复现（各自原版本）
+# 分阶段复现（各自原版本；未运行 prepare 时，管理端需先 npm --prefix frontend ci）
 ./scripts/sc402   # G4：Docker 三轮单实例与协作对照、节点失联、全局结算与资源采样
 ./scripts/sc401   # G4：专用 Docker 环境，两节点登记、配额、停收和原路由排空
 ./scripts/sc305   # G3：隔离副本冷切换、异卷恢复和保留数据回退

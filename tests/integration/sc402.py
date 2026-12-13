@@ -37,6 +37,7 @@ REPORT = {
     "source_digest": META["source_digest"],
     "redis": BUSINESS.info()["redis_version"],
     "site_delay_ms": 200,
+    "start_heartbeats": {},
     "runs": {},
 }
 
@@ -82,6 +83,26 @@ def records(snap):
         RedisRunStore(CONTROL, base + ":node:" + member["node"]["id"]).get(member["control_run_id"])
         for member in members(snap)
     ]
+
+
+def start_ready(key):
+    # 对照两侧均等待同一条件。先设屏障再受理，避免轮询时短任务已退出。
+    gate = SIGNALS / "hold-start"
+    gate.touch()
+    snap = start(key)
+
+    def ready():
+        rows = records(snap)
+        if all(
+            r and r.worker_activated_at and r.worker_heartbeat_at
+            and (SIGNALS / ("joined-" + r.run_id)).exists()
+            for r in rows
+        ):
+            return {r.run_id: r.worker_heartbeat_at for r in rows}
+
+    REPORT["start_heartbeats"][key] = wait_for(ready, timeout=25)
+    gate.unlink()
+    return snap
 
 
 def coordinator(snap):
@@ -286,7 +307,7 @@ def alerts(run):
 
 def lost():
     (SIGNALS / "hold-parser").touch()
-    snap = start("lost")
+    snap = start_ready("lost")
     run = snap["crawl_run_id"]
     wait_for(
         lambda: (
@@ -294,7 +315,6 @@ def lost():
             and (SIGNALS / "paused").read_text() == snap["runtime_run_id"]
         )
     )
-    wait_for(lambda: all(r and r.worker_heartbeat_at for r in records(snap)))
     barrier("suspend-b", "suspended")
     wait_for(lambda: nodes()["nodeb"]["state"] == "STALE")
     assert action("nodeb", "drain")["state"] == "DRAINING"
@@ -404,7 +424,7 @@ def verify():
         REPORT["mysql"] = cur.fetchone()[0]
     assert action("nodea", "register")["capacity"] == 2
     barrier("start-dispatch")
-    finish("single", start("single"))
+    finish("single", start_ready("single"))
     api("deployments/next/activate", {"expected_revision": 1})
     assert submit("partial-capacity")["reason"] == "node_quota"
     assert nodes()["nodea"]["used"] == 0
@@ -420,11 +440,11 @@ def verify():
     REPORT["cancelled"] = dict(
         **ids(cancelled), controls=[m["control_run_id"] for m in members(cancelled)]
     )
-    finish("cluster", start("cluster"))
+    finish("cluster", start_ready("cluster"))
     for revision, label in enumerate(("single2", "cluster2", "single3", "cluster3"), start=2):
         target = "local" if label.startswith("single") else "next"
         api(f"deployments/{target}/activate", {"expected_revision": revision})
-        finish(label, start(label))
+        finish(label, start_ready(label))
     REPORT["diff"] = {}
     for suffix in ("", "2", "3"):
         left, right = (REPORT["runs"][label + suffix]["tables"] for label in ("single", "cluster"))
