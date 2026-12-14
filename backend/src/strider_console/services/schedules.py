@@ -9,6 +9,11 @@ from strider_console.models import deployment, deployment_default, job, project,
 from strider_console.scheduler.cron import Calendar, InvalidSchedule, utc_text
 from strider_console.services import access
 from strider_console.services.resources import NotReady
+from strider_console.services.settlement import (
+    UnsupportedSettlement,
+    entry_sink_targets,
+    resolve_settlement,
+)
 from strider_console.services.triggers import verified_entry
 
 
@@ -57,18 +62,24 @@ def create_job(conn, actor, body):
     if mode not in ("none", *entry.recovery_modes):
         grant.record(conn, "rejected", reason="unsupported_recovery")
         return {"error": "unsupported_recovery"}, 400
-    rules = {"catalog_revision": 1}
+    rules = {}
+    targets = entry_sink_targets(target.readiness, entry.name) or {}
     if "min_inserted" in body:
         limits = body["min_inserted"]
         if (
             not isinstance(limits, dict)
             or not limits
-            or not limits.keys() <= target.readiness.get("sink_targets", {}).keys()
+            or not limits.keys() <= targets.keys()
             or any(type(v) is not int or not 0 <= v <= 2**63 - 1 for v in limits.values())
         ):
             grant.record(conn, "rejected", reason="invalid_delivery_rule")
             return {"error": "invalid_delivery_rule"}, 400
         rules["min_inserted"] = limits
+    try:
+        resolve_settlement(entry, target.bindings, target.readiness, rules)
+    except UnsupportedSettlement as exc:
+        grant.record(conn, "rejected", reason=exc.reason)
+        return {"error": exc.reason}, 422
     conn.execute(
         job.insert().values(
             id=job_id,

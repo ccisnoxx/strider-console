@@ -1,0 +1,610 @@
+"""可信派发器侧的人工补证与受控结案执行器。
+
+严格遵循平台边界：
+1. 重新核验操作人会话与 operator 角色，撤权或登出后立即拒绝。
+2. 外部重查控制端退出状态与业务存储/队列库存时不持有平台数据库行锁。
+3. 在原控制身份、Owner 代次与资源预占代次约束下条件释放并追加 manual_close 结案事件。
+4. 绝不通过人工结案伪造 acceptance_status=PASSED；旧代证明绝不能释放新代资源。
+"""
+
+import sqlalchemy as sa
+from redis import RedisError
+
+from strider_console.adapters.strider.dispatch import Conflict, Unavailable, Unconfirmed
+from strider_console.adapters.strider.evidence import settlement as read_settlement
+from strider_console.models import crawl_run, execution, resource_claim, run_event, run_operation
+from strider_console.services import access, resources
+from strider_console.services.evidence import (
+    Archive,
+    NOW,
+    _assess_and_release,
+    apply_observation,
+    has_open_manual_review,
+    is_manual_closed,
+)
+from strider_console.services.snapshots import effective, member_snapshot, request_digest
+from strider_console.services.stops import TERMINAL, lock_attempt, lock_members, still_active
+
+op = run_operation.c
+
+
+class _Rejected(Exception):
+    def __init__(self, reason: str, details: dict | None = None):
+        self.reason = reason
+        self.details = details or {}
+        super().__init__(reason)
+
+
+def _reject_op(conn, row, grant, run, reason: str, details: dict | None = None):
+    payload = {**(row.response or {}), **({"outcome": "rejected"} if details is None else details)}
+    access.audit(
+        conn,
+        grant.action,
+        row.account_id,
+        project_id=run.project_id,
+        environment=run.environment,
+        role=grant.role,
+        object_id=run.id,
+        reason=reason,
+        decision="DENY",
+        result="rejected",
+    )
+    conn.execute(
+        run_operation.update()
+        .where(op.id == row.id)
+        .values(state="REJECTED", reason=reason, session_ref=None, response=payload)
+    )
+
+
+def _latest_assessment(conn, execution_id: str, owner_epoch: int | None, is_group: bool) -> dict:
+    ev = run_event.c
+    query = sa.select(ev.payload).where(ev.execution_id == execution_id, ev.source == "assessment")
+    if not is_group and owner_epoch is not None:
+        query = query.where(ev.owner_epoch == owner_epoch)
+    row = conn.scalar(query.order_by(ev.observed_at.desc(), ev.event_key.desc()).limit(1))
+    return row if isinstance(row, dict) else {}
+
+
+def _held_claims(conn, run_id: str) -> dict[str, int]:
+    c = resource_claim.c
+    return {
+        key: gen
+        for key, gen in conn.execute(
+            sa.select(c.resource_key, c.generation)
+            .where(c.crawl_run_id == run_id)
+            .order_by(c.resource_key)
+            .with_for_update()
+        ).all()
+    }
+
+
+def _check_expected_generations(
+    conn, run_id: str, orig: dict[str, int], expected: dict[str, int], *, require_all_held: bool
+) -> dict[str, int]:
+    all_locked = resources.locked_claims(conn, sorted(set(orig) | set(expected)))
+    currently_held = {
+        key: gen for key, (owner, gen) in all_locked.items() if owner == run_id
+    }
+    if not expected:
+        raise _Rejected("claim_generation_mismatch")
+    for key, gen in expected.items():
+        if key not in orig or orig[key] != gen:
+            raise _Rejected("claim_generation_mismatch")
+        if all_locked.get(key) != (run_id, gen):
+            raise _Rejected("claim_generation_mismatch")
+    if require_all_held and set(expected) != set(currently_held):
+        raise _Rejected("claim_generation_mismatch")
+    return {key: orig[key] for key in sorted(expected)}
+
+
+def _observe_external(control, snapshot, start_digest, members_info=None):
+    """在平台数据库事务外重新查询可信控制端与业务存储/队列现场。"""
+    if members_info is None:
+        try:
+            service = control.bind(snapshot, sending=False)
+            result = control.observe(service, snapshot, start_digest, sending=False)
+        except Unavailable as exc:
+            raise _Rejected("route_unavailable") from exc
+        except Unconfirmed as exc:
+            raise _Rejected(str(exc) or "control_unavailable") from exc
+        except Conflict as exc:
+            raise _Rejected("identity_conflict") from exc
+        except RedisError as exc:
+            raise _Rejected("control_unavailable") from exc
+        facts = control.inspect_settlement(snapshot, result)
+        return {"single": (result, facts)}
+
+    member_results = {}
+    records = []
+    try:
+        for member, m_digest in members_info:
+            attempt = member_snapshot(snapshot, member)
+            service = control.bind(attempt, sending=False)
+            try:
+                rec = service.get_run(member["control_run_id"])
+                res = control._checked(rec, attempt, m_digest, "lookup")
+            finally:
+                service.store.redis_client.close()
+            member_results[member["execution_id"]] = res
+            records.append(rec)
+    except Unavailable as exc:
+        raise _Rejected("route_unavailable") from exc
+    except Unconfirmed as exc:
+        raise _Rejected(str(exc) or "control_unavailable") from exc
+    except Conflict as exc:
+        raise _Rejected("identity_conflict") from exc
+    except (RedisError, KeyError, TypeError, ValueError) as exc:
+        raise _Rejected("control_unavailable") from exc
+
+    group_decision = None
+    try:
+        with control.business_client(snapshot) as client:
+            decision = control.group(snapshot, client).settle(records)
+            if decision is not None:
+                group_decision = decision.succeeded
+    except (Conflict, ValueError, RedisError):
+        group_decision = None
+
+    route = control.routes.get(snapshot["deployment"]["id"])
+    facts = read_settlement(route, snapshot) if isinstance(route, dict) else None
+    return {
+        "group": {
+            "members": member_results,
+            "decision": group_decision,
+            "facts": facts,
+        }
+    }
+
+
+def _in_flight_work(facts: dict | None) -> bool:
+    inv = (facts or {}).get("inventory")
+    if not isinstance(inv, dict):
+        return False
+    queue = inv.get("queue") or {}
+    outbox = inv.get("outbox") or {}
+    return bool(
+        queue.get("processing")
+        or queue.get("pending_acks")
+        or outbox.get("leased")
+    )
+
+
+def _evidence_summary(worker, acceptance: str, assessment: dict, facts: dict | None) -> dict:
+    return {
+        "control_status": worker.control_status,
+        "exit_status": worker.exit_status,
+        "exit_code": worker.exit_code,
+        "evidence_status": worker.evidence_status,
+        "acceptance_status": acceptance,
+        "owner_epoch": worker.owner_epoch,
+        "settled": bool(assessment.get("settled", False)),
+        "delivery_status": assessment.get("delivery_status", "unknown"),
+        "risks": assessment.get("risks", []),
+        "conflicts": assessment.get("conflicts", []),
+        "inventory": (facts or {}).get("inventory"),
+    }
+
+
+def _validate_target_identity(conn, run, execution_id: str, req: dict):
+    is_group = "members" in run.snapshot
+    if is_group:
+        workers = lock_members(conn, run.id)
+        by_id = {w.id: w for w in workers}
+        leader = by_id.get(run.snapshot["execution_id"])
+        if leader is None or execution_id not in by_id or set(by_id) != {
+            m["execution_id"] for m in run.snapshot["members"]
+        }:
+            raise _Rejected("stale_execution")
+        starts = {}
+        members_info = []
+        for member in run.snapshot["members"]:
+            w = by_id[member["execution_id"]]
+            _, st = lock_attempt(conn, w.id)
+            attempt = member_snapshot(run.snapshot, member)
+            if (
+                w.superseded
+                or w.crawl_run_id != run.id
+                or w.control_run_id != attempt["control_run_id"]
+                or w.namespace != attempt["deployment"]["namespace"]
+                or w.control_ref != attempt["deployment"]["control_ref"]
+                or request_digest(attempt) != st.request_digest
+            ):
+                raise _Rejected("identity_conflict")
+            starts[w.id] = st
+            members_info.append((member, st.request_digest))
+        worker = leader
+        start = starts[leader.id]
+        snapshot = run.snapshot
+    else:
+        worker, start = lock_attempt(conn, execution_id)
+        if worker.superseded or worker.crawl_run_id != run.id:
+            raise _Rejected("stale_execution")
+        snapshot = effective(run.snapshot, worker.id, worker.control_run_id, worker.recovery)
+        dep = snapshot["deployment"]
+        if (
+            worker.control_run_id != snapshot["control_run_id"]
+            or worker.id != snapshot["execution_id"]
+            or worker.namespace != dep["namespace"]
+            or worker.control_ref != dep["control_ref"]
+            or request_digest(snapshot) != start.request_digest
+        ):
+            raise _Rejected("identity_conflict")
+        workers = [worker]
+        members_info = None
+
+    if req.get("expected_owner_epoch") is not None and worker.owner_epoch != req["expected_owner_epoch"]:
+        raise _Rejected("owner_epoch_mismatch")
+
+    orig = resources.original_claims(conn, worker.id)
+    held = _held_claims(conn, run.id)
+    open_review = has_open_manual_review(conn, worker.id, worker.owner_epoch)
+
+    if req["mode"] == "reverify":
+        if not held and not open_review:
+            raise _Rejected(
+                "already_closed"
+                if is_manual_closed(conn, worker.id, worker.owner_epoch)
+                else "no_held_claims"
+            )
+        if req.get("expected_generations"):
+            _check_expected_generations(
+                conn, run.id, orig, req["expected_generations"], require_all_held=False
+            )
+    else:
+        if not held:
+            raise _Rejected(
+                "already_closed"
+                if is_manual_closed(conn, worker.id, worker.owner_epoch)
+                else "no_held_claims"
+            )
+        _check_expected_generations(
+            conn, run.id, orig, req["expected_generations"], require_all_held=True
+        )
+
+    return {
+        "is_group": is_group,
+        "leader": worker,
+        "workers": workers,
+        "start": start,
+        "snapshot": snapshot,
+        "orig": orig,
+        "members_info": members_info,
+    }
+
+
+def process_manual_review(engine: sa.Engine, control) -> bool:
+    """处理一条待执行的 manual_review 运维工单。返回 True 表示已消费一条工单。"""
+    with engine.execution_options(isolation_level="READ COMMITTED").begin() as conn:
+        candidate = conn.execute(
+            sa.select(run_operation)
+            .where(op.state == "PENDING", op.kind == "manual_review")
+            .order_by(op.created_at, op.id)
+            .limit(1)
+        ).first()
+        if candidate is None:
+            return False
+        run = conn.execute(sa.select(crawl_run).where(crawl_run.c.id == candidate.crawl_run_id)).one()
+        denied = None
+        try:
+            actor = access.Session(candidate.account_id, candidate.session_ref)
+            grant = access.authorize(
+                conn, actor, "run.manual_review", run.project_id, run.environment, run.id
+            )
+        except access.Denied as exc:
+            denied = exc
+
+        if denied:
+            row = conn.execute(
+                sa.select(run_operation)
+                .where(op.id == candidate.id, op.state == "PENDING")
+                .with_for_update(skip_locked=True)
+            ).first()
+            if not row:
+                return False
+            access.audit(
+                conn, decision="DENY", reason=denied.reason, result="rejected", **denied.event
+            )
+            conn.execute(
+                run_operation.update()
+                .where(op.id == row.id)
+                .values(state="REJECTED", reason=denied.reason, session_ref=None)
+            )
+            return True
+
+        req = (candidate.response or {}).get("request")
+        if not isinstance(req, dict) or req.get("mode") not in ("reverify", "release_verified_exit"):
+            row = conn.execute(
+                sa.select(run_operation)
+                .where(op.id == candidate.id, op.state == "PENDING")
+                .with_for_update(skip_locked=True)
+            ).first()
+            if row:
+                _reject_op(conn, row, grant, run, "invalid_request")
+            return bool(row)
+
+        try:
+            ctx = _validate_target_identity(conn, run, candidate.execution_id, req)
+        except _Rejected as exc:
+            row = conn.execute(
+                sa.select(run_operation)
+                .where(op.id == candidate.id, op.state == "PENDING")
+                .with_for_update(skip_locked=True)
+            ).first()
+            if row:
+                _reject_op(conn, row, grant, run, exc.reason, exc.details)
+            return bool(row)
+
+        snapshot = ctx["snapshot"]
+        start_digest = ctx["start"].request_digest
+        members_info = ctx["members_info"]
+        initial_claim_epoch = ctx["start"].claim_epoch
+
+    # 外部只读核验（不持有平台数据库锁）
+    external_error = None
+    observed = None
+    try:
+        observed = _observe_external(control, snapshot, start_digest, members_info)
+    except _Rejected as exc:
+        external_error = exc
+
+    # 第二阶段：重新鉴权、重新加锁、核验代次、应用新鲜证据并条件结案
+    with engine.execution_options(isolation_level="READ COMMITTED").begin() as conn:
+        run = conn.execute(sa.select(crawl_run).where(crawl_run.c.id == candidate.crawl_run_id)).one()
+        try:
+            actor = access.Session(candidate.account_id, candidate.session_ref)
+            grant = access.authorize(
+                conn, actor, "run.manual_review", run.project_id, run.environment, run.id
+            )
+        except access.Denied as exc:
+            row = conn.execute(
+                sa.select(run_operation)
+                .where(op.id == candidate.id, op.state == "PENDING")
+                .with_for_update(skip_locked=True)
+            ).first()
+            if row:
+                access.audit(
+                    conn, decision="DENY", reason=exc.reason, result="rejected", **exc.event
+                )
+                conn.execute(
+                    run_operation.update()
+                    .where(op.id == row.id)
+                    .values(state="REJECTED", reason=exc.reason, session_ref=None)
+                )
+            return bool(row)
+
+        row = conn.execute(
+            sa.select(run_operation)
+            .where(op.id == candidate.id, op.state == "PENDING")
+            .with_for_update(skip_locked=True)
+        ).first()
+        if not row:
+            return False
+
+        req = (row.response or {}).get("request") or {}
+        if external_error is not None:
+            _reject_op(conn, row, grant, run, external_error.reason)
+            return True
+
+        try:
+            ctx = _validate_target_identity(conn, run, row.execution_id, req)
+            if ctx["start"].claim_epoch != initial_claim_epoch:
+                raise _Rejected("stale_execution")
+
+            leader = ctx["leader"]
+            orig = ctx["orig"]
+            times = {"observed_at": NOW, "observation_failed_at": None}
+
+            if not ctx["is_group"]:
+                result, facts = observed["single"]
+                if result["owner_epoch"] < (leader.owner_epoch or 0):
+                    # 旧代控制证明绝不能推进状态或释放占用，仅归档 stale 并拒绝。
+                    apply_observation(conn, leader, ctx["snapshot"], result, None, times)
+                    raise _Rejected("stale_owner_epoch")
+                if (
+                    req["mode"] == "release_verified_exit"
+                    and result["owner_epoch"] != req["expected_owner_epoch"]
+                ):
+                    raise _Rejected("owner_epoch_mismatch")
+                apply_observation(conn, leader, ctx["snapshot"], result, facts, times)
+                updated_leader = conn.execute(
+                    sa.select(execution).where(execution.c.id == leader.id)
+                ).one()
+                updated_workers = [updated_leader]
+            else:
+                group_obs = observed["group"]
+                facts = group_obs["facts"]
+                leader_res = group_obs["members"][leader.id]
+                if leader_res["owner_epoch"] < (leader.owner_epoch or 0):
+                    raise _Rejected("stale_owner_epoch")
+                if (
+                    req["mode"] == "release_verified_exit"
+                    and leader_res["owner_epoch"] != req["expected_owner_epoch"]
+                ):
+                    raise _Rejected("owner_epoch_mismatch")
+                for w in ctx["workers"]:
+                    m_meta = next(
+                        m for m in ctx["snapshot"]["members"] if m["execution_id"] == w.id
+                    )
+                    m_snap = member_snapshot(ctx["snapshot"], m_meta)
+                    m_res = group_obs["members"][w.id]
+                    if m_res["owner_epoch"] < (w.owner_epoch or 0):
+                        apply_observation(conn, w, m_snap, m_res, None, times)
+                        raise _Rejected("stale_owner_epoch")
+                    apply_observation(conn, w, m_snap, m_res, None, times)
+                updated_workers = lock_members(conn, run.id)
+                updated_leader = next(w for w in updated_workers if w.id == leader.id)
+                if (
+                    group_obs["decision"] is not None
+                    and all(
+                        w.exit_status == "VERIFIED"
+                        and w.control_status == "succeeded"
+                        and w.evidence_status == "CONFIRMED"
+                        for w in updated_workers
+                    )
+                    and resources.owns_claims(conn, updated_leader, ctx["snapshot"])
+                ):
+                    archive = Archive(conn, updated_leader, updated_leader.owner_epoch)
+                    archive.add(
+                        "cooperation",
+                        {"outcome": "settled", "succeeded": group_obs["decision"]},
+                    )
+                    _assess_and_release(
+                        archive,
+                        updated_leader,
+                        ctx["snapshot"],
+                        leader_res["observation"].get("receipt"),
+                        facts,
+                        [],
+                        False,
+                        group_succeeded=group_obs["decision"],
+                    )
+
+            updated_acceptance = conn.scalar(
+                sa.select(crawl_run.c.acceptance_status).where(crawl_run.c.id == run.id)
+            )
+            assessment = _latest_assessment(
+                conn, updated_leader.id, updated_leader.owner_epoch, ctx["is_group"]
+            )
+            remaining_held = _held_claims(conn, run.id)
+            summary = _evidence_summary(updated_leader, updated_acceptance, assessment, facts)
+
+            # 情况 1：通过实时重查，标准证据状态机已自然完成结算（或确认未启动）并释放全部占用。
+            if not remaining_held and (
+                summary["settled"] or updated_leader.exit_status == "NOT_STARTED"
+            ):
+                outcome = "not_started" if updated_leader.exit_status == "NOT_STARTED" else "settled"
+                archive = Archive(conn, updated_leader, updated_leader.owner_epoch)
+                archive.add(
+                    "manual_close",
+                    {
+                        "action": req["mode"],
+                        "outcome": outcome,
+                        "operator_id": row.account_id,
+                        "operation_id": row.id,
+                        "reason": req["reason"],
+                        **({"evidence_ref": req["evidence_ref"]} if req.get("evidence_ref") else {}),
+                        "evidence_summary": summary,
+                    },
+                )
+                result_doc = {
+                    "request": req,
+                    "outcome": outcome,
+                    "operator_id": row.account_id,
+                    "owner_epoch": updated_leader.owner_epoch,
+                    "evidence_summary": summary,
+                    "released": {},
+                    "remaining_held": [],
+                }
+                grant.record(conn, "closed", reason=f"reverify_{outcome}")
+                conn.execute(
+                    run_operation.update()
+                    .where(op.id == row.id)
+                    .values(state="ACCEPTED", reason=outcome, session_ref=None, response=result_doc)
+                )
+                return True
+
+            # 情况 2：reverify 模式下仍有未解决缺口/冲突/未核实退出 -> 保守拒绝释放，返回最新诊断摘要。
+            if req["mode"] == "reverify":
+                if summary["conflicts"]:
+                    reject_reason = "evidence_conflict"
+                elif updated_leader.control_status not in TERMINAL:
+                    reject_reason = "still_active"
+                elif updated_leader.exit_status != "VERIFIED":
+                    reject_reason = "exit_unverified"
+                else:
+                    reject_reason = "evidence_incomplete"
+                raise _Rejected(
+                    reject_reason,
+                    {
+                        "outcome": "incomplete",
+                        "operator_id": row.account_id,
+                        "owner_epoch": updated_leader.owner_epoch,
+                        "evidence_summary": summary,
+                        "remaining_held": [
+                            {"resource_key": k, "generation": g}
+                            for k, g in sorted(remaining_held.items())
+                        ],
+                    },
+                )
+
+            # 情况 3：release_verified_exit 模式 —— 严格复核物理退出、在途租约与原代次后再释放。
+            if updated_leader.owner_epoch != req["expected_owner_epoch"]:
+                raise _Rejected("owner_epoch_mismatch", {"evidence_summary": summary})
+            if any(still_active(w) for w in updated_workers):
+                raise _Rejected("still_active", {"evidence_summary": summary})
+            if ctx["is_group"]:
+                if any(w.exit_status not in ("VERIFIED", "NOT_STARTED") for w in updated_workers):
+                    raise _Rejected("exit_unverified", {"evidence_summary": summary})
+            elif updated_leader.exit_status != "VERIFIED":
+                raise _Rejected("exit_unverified", {"evidence_summary": summary})
+            if _in_flight_work(facts):
+                raise _Rejected("in_flight_work_remaining", {"evidence_summary": summary})
+
+            matched = {
+                key: orig[key]
+                for key in sorted(remaining_held)
+                if key in req["expected_generations"]
+                and key in orig
+                and orig[key] == req["expected_generations"][key] == remaining_held[key]
+            }
+            if set(matched) != set(remaining_held):
+                raise _Rejected("claim_generation_mismatch", {"evidence_summary": summary})
+            # 若原请求中包含刚在本事务被 apply_observation 释放的槽位，核实其确未换代或被新运行占用。
+            already_released = set(req["expected_generations"]) - set(remaining_held)
+            if already_released:
+                post_locked = resources.locked_claims(conn, sorted(already_released))
+                if any(
+                    post_locked.get(key) != (None, req["expected_generations"][key])
+                    for key in already_released
+                ):
+                    raise _Rejected("claim_generation_mismatch", {"evidence_summary": summary})
+            released = resources.release_claims(conn, run.id, matched)
+            if set(released) != set(matched):
+                raise _Rejected("claim_generation_mismatch", {"evidence_summary": summary})
+
+            archive = Archive(conn, updated_leader, updated_leader.owner_epoch)
+            archive.add(
+                "release",
+                {
+                    "kind": "manual",
+                    "reason": "manual_verified_release",
+                    "released": released,
+                },
+            )
+            archive.add(
+                "manual_close",
+                {
+                    "action": "release_verified_exit",
+                    "outcome": "released_unsettled",
+                    "operator_id": row.account_id,
+                    "operation_id": row.id,
+                    "reason": req["reason"],
+                    "evidence_ref": req["evidence_ref"],
+                    "evidence_summary": summary,
+                    "released": released,
+                },
+            )
+            result_doc = {
+                "request": req,
+                "outcome": "released_unsettled",
+                "operator_id": row.account_id,
+                "owner_epoch": updated_leader.owner_epoch,
+                "evidence_summary": summary,
+                "released": released,
+                "remaining_held": [],
+            }
+            grant.record(conn, "closed", reason="manual_verified_release")
+            conn.execute(
+                run_operation.update()
+                .where(op.id == row.id)
+                .values(
+                    state="ACCEPTED",
+                    reason="manual_verified_release",
+                    session_ref=None,
+                    response=result_doc,
+                )
+            )
+            return True
+        except _Rejected as exc:
+            _reject_op(conn, row, grant, run, exc.reason, exc.details)
+            return True

@@ -8,18 +8,19 @@ from strider.core.task_runtime import MysqlTaskSource
 from strider.diagnostics import dispatch_inventory, run_settlement, task_inventory
 
 from strider_console.adapters.strider.commits import ReadConnection
-from strider_console.manifest import TASK_TABLE
+from strider_console.manifest import valid_identifier
 from strider_console.services.resources import mysql_key
 
 
 def read_tasks(conn, snapshot, server, database):
+    task_table = snapshot["deployment"].get("task_table")
     if (
-        snapshot["deployment"].get("task_table") != TASK_TABLE
-        or mysql_key(server, database, TASK_TABLE) not in snapshot["resource_keys"]
+        not valid_identifier(task_table)
+        or mysql_key(server, database, task_table) not in snapshot["resource_keys"]
     ):
         return {"missing": "binding_mismatch"}
     db = ReadConnection(conn)
-    source = MysqlTaskSource(TASK_TABLE, ["id"], mysqldb=db)
+    source = MysqlTaskSource(task_table, ["id"], mysqldb=db)
     run_id = snapshot["runtime_run_id"]
     try:
         return {

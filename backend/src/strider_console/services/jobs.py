@@ -16,6 +16,11 @@ from strider_console.models import (
 from strider_console.scheduler.cron import utc_text
 from strider_console.services import access
 from strider_console.services.resources import NotReady
+from strider_console.services.settlement import (
+    UnsupportedSettlement,
+    entry_sink_targets,
+    resolve_settlement,
+)
 from strider_console.services.triggers import verified_entries
 
 
@@ -41,21 +46,31 @@ def _creation(conn, project_id, environment):
         entries = verified_entries(conn, target)
     except NotReady:
         return {"reason": "entry_not_ready"}
-    if not entries:
-        return {"reason": "entry_not_ready"}
-    return {
-        "deployment_id": target.id,
-        "default_revision": current.revision,
-        "sink_ids": sorted(target.readiness.get("sink_targets", {})),
-        "entries": [
+    settleable = []
+    sink_ids = set()
+    for entry in entries.values():
+        try:
+            resolve_settlement(entry, target.bindings, target.readiness)
+        except UnsupportedSettlement:
+            continue
+        targets = entry_sink_targets(target.readiness, entry.name) or {}
+        sink_ids.update(targets)
+        settleable.append(
             {
                 "name": entry.name,
                 "kind": entry.kind,
                 "recovery_modes": entry.recovery_modes,
+                "sink_ids": sorted(targets),
                 "parameters": {key: asdict(rule) for key, rule in entry.properties.items()},
             }
-            for entry in entries.values()
-        ],
+        )
+    if not settleable:
+        return {"reason": "entry_not_ready"}
+    return {
+        "deployment_id": target.id,
+        "default_revision": current.revision,
+        "sink_ids": sorted(sink_ids),
+        "entries": settleable,
     }
 
 

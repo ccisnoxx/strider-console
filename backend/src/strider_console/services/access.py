@@ -52,15 +52,6 @@ class Session:
     token_hash: str = field(repr=False)
 
 
-@dataclass(frozen=True)
-class Operator:
-    """G1 的服务端限定身份。只可在指定范围内操作本人的手动触发。"""
-
-    caller: str
-    project_id: str
-    environment: str
-
-
 class NotFound(Exception):
     pass
 
@@ -92,7 +83,7 @@ def audit(conn, action, account_id=None, *, decision="ALLOW", reason, result, **
 
 @dataclass(frozen=True)
 class Grant:
-    actor: Session | Operator
+    actor: Session
     action: str
     project_id: str
     environment: str
@@ -100,19 +91,18 @@ class Grant:
     role: str
 
     def record(self, conn, result, *, reason="role_permits", **fields):
-        if isinstance(self.actor, Session):
-            audit(
-                conn,
-                self.action,
-                self.actor.caller,
-                project_id=self.project_id,
-                environment=self.environment,
-                object_id=self.object_id,
-                role=self.role,
-                reason=reason,
-                result=result,
-                **fields,
-            )
+        audit(
+            conn,
+            self.action,
+            self.actor.caller,
+            project_id=self.project_id,
+            environment=self.environment,
+            object_id=self.object_id,
+            role=self.role,
+            reason=reason,
+            result=result,
+            **fields,
+        )
 
 
 def create_account(conn, username, password, admin_scopes=()):
@@ -201,9 +191,12 @@ def permits(role, environment, action):
         return role in ROLES
     if action in CONTROL or action in {"job.create", "schedule.write"}:
         return role == "operator" or (role == "developer" and environment == "test")
-    if action in ("run.recover", "run.rerun") or action in COMPENSATE.values() or action in PUBLISH or action in {
-        "artifact.list", "node.list", "node.register", "node.drain", "node.resume"
-    }:
+    if (
+        action in ("run.recover", "run.rerun", "run.manual_review")
+        or action in COMPENSATE.values()
+        or action in PUBLISH
+        or action in {"artifact.list", "node.list", "node.register", "node.drain", "node.resume"}
+    ):
         return role == "operator"
     return action in MEMBERSHIP and role == "admin"
 
@@ -224,16 +217,7 @@ def visible_projects(conn, actor):
     return [{"project_id": key, "environments": envs} for key, envs in groups.items()]
 
 
-def authorize(conn, actor, action, project_id, environment, object_id, *, caller=None, pool=None) -> Grant:
-    if isinstance(actor, Operator):
-        if (
-            action not in READ | CONTROL
-            or (actor.project_id, actor.environment) != (project_id, environment)
-            or (caller is not None and actor.caller != caller)
-        ):
-            raise NotFound
-        return Grant(actor, action, project_id, environment, object_id, "operator")
-
+def authorize(conn, actor: Session, action, project_id, environment, object_id, *, pool=None) -> Grant:
     event = {
         "account_id": actor.caller,
         "action": action,

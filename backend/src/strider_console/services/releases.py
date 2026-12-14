@@ -13,6 +13,7 @@ from strider_console.models import (
 )
 from strider_console.services import access, publications
 from strider_console.services.publications import ID, Rejected
+from strider_console.services.settlement import UnsupportedSettlement, resolve_settlement
 
 
 def _version(row):
@@ -26,10 +27,10 @@ def _register(conn, table, values):
     if previous:
         existing = _version(previous)
         if table is deployment:
-            # 已登记修订不覆盖当时的就绪证据；本次心跳只证明它现在仍可用。
-            for key in ("observed_at", "capacity"):
+            # 已登记修订不覆盖当时的就绪证据；心跳时刻、容量与 Redis 进程 run_id 随重启变化。
+            for key in ("observed_at", "capacity", "redis_process_ids"):
                 existing["readiness"].pop(key, None)
-                values["readiness"].pop(key)
+                values["readiness"].pop(key, None)
         if existing != values:
             raise Rejected("immutable_revision", 409)
         return 200
@@ -65,7 +66,19 @@ def _check_route(conn, target, version):
         if peer.release_id == version.id:
             continue
         protocol_change = versions[peer.release_id] != version.framework_version
-        shared_source = "task_table" in peer.readiness and "task_table" in target.readiness
+        peer_has_source = bool(
+            peer.readiness.get("task_tables")
+            or peer.readiness.get("batches")
+            or peer.readiness.get("task_table")
+            or peer.readiness.get("batch")
+        )
+        target_has_source = bool(
+            target.readiness.get("task_tables")
+            or target.readiness.get("batches")
+            or target.readiness.get("task_table")
+            or target.readiness.get("batch")
+        )
+        shared_source = peer_has_source and target_has_source
         if not protocol_change and not shared_source:
             continue
         for alias, instance in peer.bindings.items():
@@ -89,16 +102,27 @@ def _check_route(conn, target, version):
         raise Rejected("cold_cutover_required", 409)
     if not protocols and not sources:
         return
-    # 旧快照仍可恢复或重跑。不能因为清单也提供批次入口，就把普通目录作业当成共享任务源。
+    source_entries = {
+        name
+        for peer in peers
+        if peer.id in sources
+        for name, kind in (peer.readiness.get("entries") or {}).items()
+        if kind in ("TaskSpider", "BatchSpider")
+    }
+    if not protocols and not source_entries:
+        return
+    # 旧快照仍可恢复或重跑。仅将共享任务/批次源的入口纳入切换限制。
     snapshot = crawl_run.c.snapshot
     for dep, entry in (
         (job.c.deployment_id, job.c.entry),
         (snapshot["deployment"]["id"].as_string(), snapshot["entry"].as_string()),
     ):
-        conflict = sa.or_(
-            dep.in_(protocols),
-            sa.and_(dep.in_(sources), entry.in_(("catalog_task", "catalog_batch"))),
-        )
+        clauses = []
+        if protocols:
+            clauses.append(dep.in_(protocols))
+        if sources and source_entries:
+            clauses.append(sa.and_(dep.in_(sources), entry.in_(source_entries)))
+        conflict = sa.or_(*clauses)
         if conn.scalar(sa.select(sa.exists().where(conflict))):
             raise Rejected("cold_cutover_required", 409)
 
@@ -126,15 +150,15 @@ def _activate(conn, target, version, expected_revision):
         ).all()
         manifest = parse_manifest(version.manifest, framework_version=version.framework_version)
         for current in jobs:
-            required = current.acceptance_rules.get("min_inserted", {})
-            if not required.keys() <= target.readiness.get("sink_targets", {}).keys():
-                raise Rejected("incompatible_job", 409)
             try:
                 entry = manifest.spiders[current.entry]
                 entry.resolve(current.parameters)
                 if current.recovery_mode not in ("none", *entry.recovery_modes):
                     raise Rejected("incompatible_job", 409)
-            except (KeyError, ManifestError) as exc:
+                resolve_settlement(
+                    entry, target.bindings, target.readiness, current.acceptance_rules
+                )
+            except (KeyError, ManifestError, UnsupportedSettlement) as exc:
                 raise Rejected("incompatible_job", 409) from exc
     proof = target.readiness.get("identity")
     if not proof or not publications.live(target.id, proof):
@@ -291,14 +315,19 @@ def describe(conn, actor, deployment_id):
         "checks": {
             k: target.readiness[k]
             for k in (
+                "backend",
                 "python",
                 "strider",
                 "pipeline",
                 "delivery",
                 "strict",
                 "sink_targets",
-                "recovery_modes",
+                "entry_sink_targets",
+                "recovery",
                 "entries",
+                "task_tables",
+                "batches",
+                "cooperation",
             )
             if k in target.readiness
         },

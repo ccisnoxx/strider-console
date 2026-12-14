@@ -1,18 +1,13 @@
-"""商品目录验收与提交证据核算：按不可变运行快照读目标库，不推进执行状态或释放资源。"""
+"""运行交付与提交证据核算：按不可变运行快照只读核对框架证据，不推进执行状态或释放资源。"""
 
-from collections import Counter
+import json
 from dataclasses import dataclass, field
 
 import sqlalchemy as sa
 
-from strider_console.manifest import BATCH, BATCH_ENTRIES
-from strider_console.models import execution
 from strider_console.services.commits import summarize
-from strider_console.services.resources import NotReady, mysql_key
-from strider_console.services.snapshots import effective, read_snapshot
+from strider_console.services.settlement import valid_acceptance_rules
 
-# 已冻结的规则版本不能随站点商品或当前作业更新。新规则须另增版本。
-CATALOG_V1 = {f"P{i:02d}": i * 100 for i in range(1, 11)}
 DELIVERY = {"complete", "partial_failure", "failed", "uncertain", "incomplete", "unknown"}
 
 
@@ -36,21 +31,24 @@ class _Risks:
         return "PASSED"
 
 
-def _read_catalog(catalog, snapshot, risks, inputs, *, tasks_only):
-    """一次一致性读；未知的库、查不到表和已确认的空集是不同的结果。"""
-    params = {"run_id": snapshot["runtime_run_id"]}
-    rows = receipts = None
+def _matches_mysql_binding(snapshot, server, database):
+    from strider_console.services.resources import matches_mysql_binding
+
+    return matches_mysql_binding(snapshot.get("resource_keys"), server, database)
+
+
+def _read_storage(storage, snapshot, risks, inputs, *, tasks_only):
+    """一次一致性只读；未知的库、查不到表和已确认的空集是不同的结果。"""
+    rules = snapshot.get("acceptance_rules")
+    if not valid_acceptance_rules(rules, snapshot["deployment"].get("sink_targets") or {}):
+        risks.gaps.add("unsupported_rule")
+        return
     try:
-        with catalog.connect() as conn:
+        with storage.connect() as conn:
             database, server = conn.exec_driver_sql("SELECT DATABASE(), @@server_uuid").one()
-            # 同一商品目录可部署到不同业务库。以冻结的实例、库和表三者为准。
-            try:
-                target = mysql_key(server, database, "products")
-            except NotReady:
-                target = None
-            if not target or target not in snapshot["resource_keys"]:
-                risks.gaps.add("catalog_binding_mismatch")
-                return None, None
+            if not _matches_mysql_binding(snapshot, server, database):
+                risks.gaps.add("storage_binding_mismatch")
+                return
             if snapshot.get("spider_kind") == "TaskSpider":
                 from strider_console.adapters.strider.tasks import read_tasks
 
@@ -60,91 +58,26 @@ def _read_catalog(catalog, snapshot, risks, inputs, *, tasks_only):
 
                 inputs["tasks"] = read_batch(conn, snapshot, server, database)
             if tasks_only:
-                return None, None
-            rows = conn.execute(
-                sa.text(
-                    "SELECT product_key, price_cents FROM products "
-                    "WHERE runtime_run_id=:run_id ORDER BY product_key"
-                ),
-                params,
-            ).all()
-            # Strider 按路由限定显式 pipeline_id，收据键带 default: 前缀。
-            receipts = conn.scalars(
-                sa.text(
-                    "SELECT request_id FROM strider_sink_receipts "
-                    "WHERE run_id=:run_id AND pipeline_name=:pipeline ORDER BY request_id"
-                ),
-                {**params, "pipeline": "default:catalog.products"},
-            ).all()
+                return
             if "sink_targets" in snapshot["deployment"]:
                 from strider_console.adapters.strider.commits import read_inputs
 
                 inputs.update(read_inputs(conn, snapshot, server, database))
     except sa.exc.SQLAlchemyError:
-        risks.gaps.add("catalog_unavailable" if rows is None else "receipts_unavailable")
-    return rows, receipts
+        risks.gaps.add("storage_unavailable")
+        return
 
-
-def _business(catalog, snapshot, risks, inputs, *, tasks_only):
-    rules = snapshot["acceptance_rules"]
-    if (
-        snapshot["project_id"] != "catalog"
-        or snapshot["entry"] not in BATCH_ENTRIES
-        or not isinstance(rules, dict)
-        or type(rules.get("catalog_revision")) is not int
-        or rules["catalog_revision"] != 1
-        or rules.keys() - {"catalog_revision", "min_inserted"}
-        or not isinstance(rules.get("min_inserted", {}), dict)
-        or not rules.get("min_inserted", {}).keys()
-        <= snapshot["deployment"].get("sink_targets", {}).keys()
-    ):
-        risks.gaps.add("unsupported_rule")
-        return None
-    rows, receipts = _read_catalog(catalog, snapshot, risks, inputs, tasks_only=tasks_only)
-    if rows is None:
-        return None
     if snapshot.get("spider_kind") == "BatchSpider":
-        origin = inputs["tasks"].get("origin")
-        if origin == "not_due":
-            # 未开批不适用目录规则；必须实查目标端，不能隐藏已发生的写入。
-            if rows or receipts != [] or any(
-                sink not in inputs or inputs[sink].get("receipts") != {} or inputs[sink].get("commits") != []
+        origin = (inputs.get("tasks") or {}).get("origin")
+        if origin == "not_due" and "sink_targets" in snapshot["deployment"]:
+            # 未开批时核实各目标端均无提交或收据，避免掩盖实际写入。
+            if any(
+                sink not in inputs
+                or inputs[sink].get("receipts") != {}
+                or inputs[sink].get("commits") != []
                 for sink in snapshot["deployment"]["sink_targets"]
             ):
                 risks.gaps.add("batch.output_conflict")
-            return None
-        if not origin and not rows:
-            # 不知道是否开批，不能把没有业务行判为违反已开批的目录规则。
-            return None
-    counts = Counter(k for k, _ in rows)
-    diff = {
-        "missing": sorted(CATALOG_V1.keys() - counts.keys()),
-        "extra": sorted(counts.keys() - CATALOG_V1.keys()),
-        "duplicates": sorted(k for k, count in counts.items() if count > 1),
-        "mismatch": [
-            {"key": k, "expected_cents": CATALOG_V1[k], "actual_cents": value}
-            for k, value in rows
-            if k in CATALOG_V1 and value != CATALOG_V1[k]
-        ],
-    }
-    risks.failures.update(f"products.{key}" for key, values in diff.items() if values)
-    receipt_diff = None
-    if receipts is not None:
-        recorded = Counter(receipts)
-        receipt_diff = {
-            "missing": sorted((counts - recorded).elements()),
-            "extra": sorted((recorded - counts).elements()),
-        }
-        if recorded != counts:
-            risks.gaps.add("receipt_keys_mismatch")
-    return {
-        "catalog_revision": 1,
-        "committed_count": len(rows),
-        "rows": [list(row) for row in rows],
-        "receipt_keys": receipts,
-        "receipt_diff": receipt_diff,
-        "diff": diff,
-    }
 
 
 def _runtime(worker, receipt, risks):
@@ -258,35 +191,12 @@ def aborted_group(members):
     }
 
 
-def assess_catalog(
-    platform: sa.Connection, crawl_run_id: str, *, catalog: sa.Engine, terminal_receipt: dict | None
-) -> dict:
-    """只读服务接口。执行观察来自平台库，回执由可信观察者传入，业务连接必须匹配冻结部署。"""
-    snapshot = read_snapshot(platform, crawl_run_id)
-    if "cooperation" in snapshot:
-        raise ValueError("协作运行不能用单个成员回执验收")
-    worker = platform.execute(
-        sa.select(execution).where(
-            execution.c.crawl_run_id == crawl_run_id,
-            ~execution.c.superseded,
-        )
-    ).one()
-    snapshot = effective(snapshot, worker.id, worker.control_run_id, worker.recovery)
-    check = None if worker.exit_status == "NOT_STARTED" else catalog_observation(catalog, snapshot)
-    summaries = delivery_summaries(platform, snapshot, check, persist=False)
-    assessment, _ = assess_observation(
-        worker, snapshot, terminal_receipt, check, summaries=summaries
-    )
-    return assessment
-
-
-def catalog_observation(catalog, snapshot, *, tasks_only=False):
-    """在平台写事务外读取业务库；只将核对结果带入归档事务。"""
+def storage_observation(storage, snapshot, *, tasks_only=False):
+    """在平台写事务外读取业务存储证据；只将核对结果带入归档事务。"""
     risks = _Risks()
     inputs = {}
-    business = _business(catalog, snapshot, risks, inputs, tasks_only=tasks_only)
+    _read_storage(storage, snapshot, risks, inputs, tasks_only=tasks_only)
     return {
-        "business": business,
         "tasks": inputs.pop("tasks", None),
         "inputs": inputs,
         "failures": sorted(risks.failures),
@@ -298,14 +208,12 @@ def delivery_summaries(conn, snapshot, check, *, persist):
     if (
         snapshot.get("spider_kind") == "BatchSpider"
         and ((check or {}).get("tasks") or {}).get("origin") == "not_due"
-        and "batch.output_conflict" not in check["gaps"]
+        and "batch.output_conflict" not in (check or {}).get("gaps", ())
     ):
         return []
     if "sink_targets" not in snapshot["deployment"]:
         return []
-    return summarize(
-        conn, snapshot, (check or {}).get("inputs", {}), set(CATALOG_V1), persist=persist
-    )
+    return summarize(conn, snapshot, (check or {}).get("inputs", {}), persist=persist)
 
 
 def _dispatch_gaps(facts, risks):
@@ -314,6 +222,24 @@ def _dispatch_gaps(facts, risks):
         risks.gaps.add("task.dispatch_missing")
     elif any(counts.values()):
         risks.gaps.add("task.dispatch_pending")
+
+
+def _source_count_gap(counts: dict, result: dict, *, missing_code: str) -> str | None:
+    """对齐 Strider RunResult.to_dict() 契约：双零计数可能被省略，非零或单边缺失绝不放行。"""
+    source_fields = ("source_succeeded", "source_failed")
+    if counts["succeeded"] == 0 and counts["failed"] == 0:
+        if result.get("succeeded") != 0:
+            return "receipt_mismatch"
+        if not any(key in result for key in source_fields):
+            return None
+    if any(result.get(k) is None for k in source_fields):
+        return missing_code
+    if (result["source_succeeded"], result["source_failed"]) != (
+        counts["succeeded"],
+        counts["failed"],
+    ):
+        return "receipt_mismatch"
+    return None
 
 
 def _monitor(facts, result, worker, risks):
@@ -334,13 +260,10 @@ def _monitor(facts, result, worker, risks):
                 or not result
                 or result["missing_evidence"] is None
                 or "source_settlement" in result["missing_evidence"]
-                or any(result.get(k) is None for k in ("source_succeeded", "source_failed"))
             ):
                 reason = "runner_missing"
-            elif (counts["succeeded"], counts["failed"]) != (
-                result["source_succeeded"], result["source_failed"]
-            ):
-                reason = "receipt_mismatch"
+            else:
+                reason = _source_count_gap(counts, result, missing_code="runner_missing")
         if reason:
             risks.gaps.add("task." + reason)
     return {
@@ -373,20 +296,10 @@ def _batch_gap(facts, result, worker):
         return "closer_missing"
     if counts["done"] != counts["total"]:
         return "invalid_outcome"
-    # d19bced 的 RunResult 在两个源计数都为零时省略这两个字段。
-    if counts["total"] == 0:
-        if result["succeeded"] != 0:
-            return "receipt_mismatch"
-        if not any(key in result for key in source_fields):
-            return None
-    if (result.get("source_succeeded"), result.get("source_failed")) != (
-        counts["succeeded"], counts["failed"]
-    ):
-        return "receipt_mismatch"
-    return None
+    return _source_count_gap(counts, result, missing_code="receipt_mismatch")
 
 
-def _batch_monitor(facts, result, worker, risks):
+def _batch_monitor(snapshot, facts, result, worker, risks):
     """只展示一份同批同代结算；RunResult 是交叉核对，不是第二份产量。"""
     verified = worker.exit_status == "VERIFIED"
     facts = facts or ({"missing": "unavailable"} if verified else {})
@@ -398,9 +311,10 @@ def _batch_monitor(facts, result, worker, risks):
         reason = _batch_gap(facts, result, worker)
         if reason:
             risks.gaps.add("batch." + reason)
+    batch = snapshot["deployment"].get("batch") or {}
     return {
-        "coordinator": BATCH["table"],
-        "batch_name": BATCH["name"],
+        "coordinator": batch.get("table"),
+        "batch_name": batch.get("name"),
         "origin": origin,
         "batch_id": facts.get("batch_id"),
         "batch_epoch": facts.get("batch_epoch"),
@@ -411,21 +325,49 @@ def _batch_monitor(facts, result, worker, risks):
     }
 
 
-def _explained_count(snapshot, succeeded, business):
-    committed = business["committed_count"]
-    if not snapshot.get("recovery"):
-        return succeeded == committed
-    # RunResult 只统计本次；确定性重投还可能再次消费有事务收据的旧键。
-    prior = set(snapshot["recovery"]["prior_keys"])
-    new = committed - len(prior)
-    return new <= succeeded <= new + len(snapshot["recovery"]["repeatable_keys"])
+def _check_queue_continuity(inventory, result, check, risks, *, group_succeeded=None):
+    """Redis 进程重启或切换后，核验已确认请求在持久队列中仍有完整痕迹，防止旧备份伪装成已排空。"""
+    if not isinstance(inventory, dict):
+        return
+    ident = inventory.get("identity")
+    if not isinstance(ident, dict) or not ident.get("restarted"):
+        return
+    queue = inventory.get("queue")
+    if not isinstance(queue, dict):
+        return
+    expected = 0
+    if isinstance(result, dict) and type(result.get("succeeded")) is int and result["succeeded"] > 0:
+        expected = result["succeeded"]
+    for data in ((check or {}).get("inputs") or {}).values():
+        receipts = data.get("receipts") if isinstance(data, dict) else None
+        if isinstance(receipts, dict) and receipts:
+            expected = max(expected, len({req_id for req_id, _ in receipts}))
+    if expected <= 0:
+        return
+    if group_succeeded is not None:
+        if "cooperative_acks" in queue and queue["cooperative_acks"] < expected:
+            risks.gaps.add("queue_evidence_lost")
+        return
+    if "completed" in queue:
+        observed = queue["completed"] + queue.get("tombstone_evictions", 0)
+        if observed < expected:
+            risks.gaps.add("queue_evidence_lost")
 
 
-def assess_observation(worker, snapshot, terminal_receipt, check, gaps=(), *, summaries,
-                       group_succeeded=None):
+def assess_observation(
+    worker,
+    snapshot,
+    terminal_receipt,
+    check,
+    gaps=(),
+    *,
+    summaries,
+    group_succeeded=None,
+    inventory=None,
+):
     """同一套冻结规则用于实时检查和已核实实例的结算。"""
     risks = _Risks(gaps=set(gaps))
-    business = result = None
+    result = None
     if worker.exit_status != "NOT_STARTED":
         if worker.exit_status != "VERIFIED":
             risks.gaps.add("exit_unverified")
@@ -444,9 +386,8 @@ def assess_observation(worker, snapshot, terminal_receipt, check, gaps=(), *, su
             # 仅组验收使用框架结算的唯一 ACK 总数，成员原始回执保持不变。
             result["succeeded"] = group_succeeded
         if check is None:
-            risks.gaps.add("catalog_unobserved")
+            risks.gaps.add("storage_unobserved")
         else:
-            business = check["business"]
             risks.failures.update(check["failures"])
             risks.gaps.update(check["gaps"])
         for target in summaries:
@@ -458,27 +399,25 @@ def assess_observation(worker, snapshot, terminal_receipt, check, gaps=(), *, su
                 risks.gaps.add(f"sink.{sink}.inserted_unknown")
             if gate and gate["verdict"] == "FAILED":
                 risks.failures.add(f"sink.{sink}.min_inserted")
-        # 此样本每个成功请求只对应一件商品；计数一致仍须通过逐键检查。
-        if (
-            result
-            and business
-            and result["succeeded"] is not None
-            and not _explained_count(snapshot, result["succeeded"], business)
-        ):
-            risks.gaps.add("succeeded_count_conflict")
+        if snapshot.get("spider_kind", "Spider") != "AirSpider":
+            _check_queue_continuity(
+                inventory, result, check, risks, group_succeeded=group_succeeded
+            )
 
     task = {}
     if snapshot.get("spider_kind") == "TaskSpider" and worker.exit_status != "NOT_STARTED":
         task["task_monitor"] = _monitor((check or {}).get("tasks"), result, worker, risks)
 
     if snapshot.get("spider_kind") == "BatchSpider" and worker.exit_status != "NOT_STARTED":
-        task["batch_monitor"] = _batch_monitor((check or {}).get("tasks"), result, worker, risks)
+        task["batch_monitor"] = _batch_monitor(
+            snapshot, (check or {}).get("tasks"), result, worker, risks
+        )
 
     verdict = risks.verdict(worker)
     if verdict == "PASSED" and task.get("batch_monitor", {}).get("origin") == "not_due":
         verdict = "NOT_APPLICABLE"
 
-    # 业务键值不合格、执行失败不等于仍有写入在途。缺证据、死信、未排空则保留占用。
+    # 执行失败不等于仍有写入在途。缺证据、死信、未排空则保留占用。
     unsettled = risks.gaps | risks.failures.intersection(
         {
             "dead",
@@ -504,7 +443,6 @@ def assess_observation(worker, snapshot, terminal_receipt, check, gaps=(), *, su
         "evidence_status": worker.evidence_status,
         "run_result": result,
         "delivery_status": result["delivery_status"] if result else "unknown",
-        "business": business,
         **({"delivery_summaries": summaries} if summaries else {}),
         "risks": sorted(risks.failures | risks.gaps),
         "acceptance_status": verdict,

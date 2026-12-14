@@ -37,8 +37,6 @@ def body_object():
 def authenticate():
     if request.endpoint == "access.login":
         return
-    if request.blueprint == "access.triggers" and isinstance(g.get("operator"), access.Operator):
-        return
     with engine().connect() as conn:
         g.operator = access.authenticate(
             conn, request.headers.get("Authorization", ""), request.endpoint
@@ -54,7 +52,7 @@ def private(response):
 @api.errorhandler(access.NotFound)
 def not_found(exc):
     actor = g.get("operator")
-    if isinstance(actor, access.Session):
+    if actor is not None:
         return denied(access.Denied(404, action=request.endpoint, account_id=actor.caller))
     return {"error": "not_found"}, 404
 

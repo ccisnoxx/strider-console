@@ -236,8 +236,6 @@ def page(conn, actor, args):
     }
 
     query = projection().where(r.project_id == project_id, r.environment == env)
-    if isinstance(actor, access.Operator):
-        query = query.where(t.source == "manual", t.caller == actor.caller)
     if start:
         query = query.where(r.created_at >= start)
     if stop:

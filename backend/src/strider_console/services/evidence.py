@@ -21,21 +21,84 @@ NOW = sa.text("UTC_TIMESTAMP(6)")
 STAGES = ("unclaimed", "claimed", "spawned", "activated")
 
 
+class _LazySourceEvents(dict):
+    """按事件 source 懒加载同代历史，避免每次对账全量扫描全部历史 payload。"""
+
+    def __init__(self, conn, execution_id, epoch):
+        super().__init__()
+        self._conn = conn
+        self._execution_id = execution_id
+        self._epoch = epoch
+
+    def __getitem__(self, source):
+        if not super().__contains__(source):
+            rows = self._conn.scalars(
+                sa.select(run_event.c.payload)
+                .where(
+                    run_event.c.execution_id == self._execution_id,
+                    run_event.c.owner_epoch == self._epoch,
+                    run_event.c.source == source,
+                )
+                .order_by(run_event.c.event_key)
+            ).all()
+            super().__setitem__(source, list(rows))
+        return super().__getitem__(source)
+
+
 class Archive:
-    """每次应用先读锁内的同代历史。序号只用于唯一键，事实相等不取决于重送时间。"""
+    """每次应用按 source 按需读锁内历史；assessment 仅查末条与计数，不扫描整段历史。"""
 
     def __init__(self, conn, worker, epoch):
         self.conn, self.worker, self.epoch = conn, worker, epoch
-        self.events = defaultdict(list)
-        rows = conn.execute(
-            sa.select(run_event.c.source, run_event.c.payload)
-            .where(run_event.c.execution_id == worker.id, run_event.c.owner_epoch == epoch)
-            .order_by(run_event.c.event_key)
+        self.events = _LazySourceEvents(conn, worker.id, epoch)
+        self._assessment_count = None
+        self._assessment_last = None
+
+    def _next_event_key(self, source: str, seq: int) -> str:
+        return (
+            (f"{self.worker.id}:" if self.worker.role == "consumer" else "")
+            + (f"{self.worker.attempt}:" if self.worker.attempt > 1 else "")
+            + f"{self.epoch}:{source}:{seq:08d}"
         )
-        for source, payload in rows:
-            self.events[source].append(payload)
 
     def add(self, source, payload, at=None):
+        if source == "assessment" and not dict.__contains__(self.events, "assessment"):
+            if self._assessment_count is None:
+                ev = run_event.c
+                same = sa.and_(
+                    ev.execution_id == self.worker.id,
+                    ev.owner_epoch == self.epoch,
+                    ev.source == "assessment",
+                )
+                self._assessment_count = int(
+                    self.conn.scalar(sa.select(sa.func.count()).select_from(run_event).where(same))
+                    or 0
+                )
+                self._assessment_last = self.conn.scalar(
+                    sa.select(ev.payload).where(same).order_by(ev.event_key.desc()).limit(1)
+                )
+            if self._assessment_count > 0 and self._assessment_last == payload:
+                return
+            seq = self._assessment_count
+            occurred = NOW
+            if type(at) in (int, float) and 0 < at < 253402300799:
+                occurred = datetime.fromtimestamp(at, UTC).replace(tzinfo=None)
+            self.conn.execute(
+                run_event.insert().values(
+                    id=f"ev_{uuid4().hex}",
+                    crawl_run_id=self.worker.crawl_run_id,
+                    execution_id=self.worker.id,
+                    source=source,
+                    owner_epoch=self.epoch,
+                    event_key=self._next_event_key(source, seq),
+                    occurred_at=occurred,
+                    payload=payload,
+                )
+            )
+            self._assessment_count += 1
+            self._assessment_last = payload
+            return
+
         events = self.events[source]
         # 结算读数可以从未知恢复到之前的值，须保留这一变化。
         if payload in (events[-1:] if source == "assessment" else events):
@@ -50,17 +113,60 @@ class Archive:
                 execution_id=self.worker.id,
                 source=source,
                 owner_epoch=self.epoch,
-                event_key=(f"{self.worker.id}:" if self.worker.role == "consumer" else "")
-                + (f"{self.worker.attempt}:" if self.worker.attempt > 1 else "")
-                + f"{self.epoch}:{source}:{len(events):08d}",
+                event_key=self._next_event_key(source, len(events)),
                 occurred_at=occurred,
                 payload=payload,
             )
         )
         events.append(payload)
+        if source == "assessment":
+            self._assessment_count = len(events)
+            self._assessment_last = payload
 
     def conflict(self, reason):
         self.add("conflict", {"reason": reason})
+
+
+def open_manual_review_clause(execution_id_col, owner_epoch_col):
+    """存在同代 manual 事件且尚未追加同代 manual_close 结案事件。"""
+    ev = run_event.c
+    opened = sa.exists(
+        sa.select(1).where(
+            ev.execution_id == execution_id_col,
+            ev.owner_epoch == owner_epoch_col,
+            ev.source == "manual",
+        )
+    )
+    closed = sa.exists(
+        sa.select(1).where(
+            ev.execution_id == execution_id_col,
+            ev.owner_epoch == owner_epoch_col,
+            ev.source == "manual_close",
+        )
+    )
+    return sa.and_(opened, ~closed)
+
+
+def is_manual_closed(conn, execution_id, owner_epoch) -> bool:
+    event = run_event.c
+    return bool(
+        conn.scalar(
+            sa.select(event.id).where(
+                event.execution_id == execution_id,
+                event.owner_epoch == owner_epoch,
+                event.source == "manual_close",
+            ).limit(1)
+        )
+    )
+
+
+def has_open_manual_review(conn, execution_id, owner_epoch) -> bool:
+    event = run_event.c
+    same = sa.and_(event.execution_id == execution_id, event.owner_epoch == owner_epoch)
+    opened = bool(conn.scalar(sa.select(event.id).where(same, event.source == "manual").limit(1)))
+    if not opened:
+        return False
+    return not is_manual_closed(conn, execution_id, owner_epoch)
 
 
 def needs_review(conn, worker, retention):
@@ -68,6 +174,8 @@ def needs_review(conn, worker, retention):
     epoch = worker.owner_epoch
     event = run_event.c
     same = sa.and_(event.execution_id == worker.id, event.owner_epoch == epoch)
+    if is_manual_closed(conn, worker.id, epoch):
+        return False
     if conn.scalar(sa.select(event.id).where(same, event.source == "manual")):
         return True
     if retention is None:
@@ -190,7 +298,7 @@ def _claims(log, snapshot, verified, settled, reason):
 
 
 def _never_claimed(log, status, stage, obs):
-    # ST-102 的原子 unowned stop 已封住后续 START。只凭缺少 PID 或缺少回执不够。
+    # 原子 unowned stop 已封住后续 START。只凭缺少 PID 或缺少回执不够。
     return (
         status == "stopped"
         and log.epoch == 0
@@ -365,6 +473,17 @@ def apply_observation(conn, worker, snapshot, result, settlement, times):
 def _assess_and_release(log, projection, snapshot, receipt, settlement, conflicts, launching,
                         *, group_succeeded=None):
     facts = settlement or {"inventory": None, "check": None, "gaps": ["settlement_unobserved"]}
+    inventory = facts["inventory"]
+    if isinstance(inventory, dict) and isinstance(inventory.get("identity"), dict):
+        ident = inventory["identity"]
+        current_proc = ident.get("process_run_id")
+        if current_proc and not ident.get("restarted"):
+            prior_procs = {
+                ((ev.get("inventory") or {}).get("identity") or {}).get("process_run_id")
+                for ev in log.events["assessment"]
+            } - {None}
+            if any(proc != current_proc for proc in prior_procs):
+                inventory = {**inventory, "identity": {**ident, "restarted": True}}
     compute = projection.control_status in TERMINAL and projection.exit_status == "VERIFIED"
     summaries = (
         delivery_summaries(log.conn, snapshot, facts["check"], persist=True) if compute else []
@@ -375,7 +494,9 @@ def _assess_and_release(log, projection, snapshot, receipt, settlement, conflict
         receipt,
         facts["check"],
         conflicts + facts["gaps"],
-        summaries=summaries, group_succeeded=group_succeeded,
+        summaries=summaries,
+        group_succeeded=group_succeeded,
+        inventory=inventory,
     )
     settled = compute and projection.evidence_status == "CONFIRMED" and not unsettled
     if conflicts:
@@ -389,7 +510,6 @@ def _assess_and_release(log, projection, snapshot, receipt, settlement, conflict
     else:
         reason = unsettled[0] if unsettled else "settled"
 
-    business = assessment["business"]
     log.add(
         "assessment",
         {
@@ -398,7 +518,7 @@ def _assess_and_release(log, projection, snapshot, receipt, settlement, conflict
             "acceptance_status": assessment["acceptance_status"],
             "risks": assessment["risks"],
             "conflicts": conflicts,
-            "inventory": facts["inventory"],
+            "inventory": inventory,
             **({"task_monitor": assessment["task_monitor"]} if "task_monitor" in assessment else {}),
             **({"batch_monitor": assessment["batch_monitor"]} if "batch_monitor" in assessment else {}),
             **(
@@ -406,14 +526,6 @@ def _assess_and_release(log, projection, snapshot, receipt, settlement, conflict
                 if summaries
                 else {}
             ),
-            "business": None
-            if business is None
-            else {
-                "committed_count": business["committed_count"],
-                "catalog_revision": business["catalog_revision"],
-                "diff": business["diff"],
-                "receipt_diff": business["receipt_diff"],
-            },
             "settled": settled,
         },
     )

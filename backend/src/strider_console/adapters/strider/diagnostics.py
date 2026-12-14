@@ -1,9 +1,10 @@
-"""固定 ST-301 的单对象核对。原文仅在适配器内用于身份校验，不复制到平台。"""
+"""单对象核对与补偿适配器。原文仅在适配器内用于身份校验，不复制到平台。"""
 
 import fcntl
 import json
 import os
 import re
+from collections import Counter
 from contextlib import ExitStack
 from dataclasses import dataclass
 from pathlib import Path
@@ -20,12 +21,16 @@ from strider.queue import RedisLeaseQueue
 
 from strider_console.adapters.strider.commits import read_inputs
 from strider_console.adapters.strider.dispatch import Conflict
-from strider_console.manifest import CATALOG_TARGETS
+from strider_console.adapters.strider.redis_identity import (
+    RedisIdentityError,
+    matches_redis_binding,
+    read_redis_identity,
+)
+from strider_console.manifest import valid_targets
 from strider_console.services.commits import valid_commit
-from strider_console.services.delivery import CATALOG_V1
-from strider_console.services.publications import Rejected, heartbeat
-from strider_console.services.resources import redis_key
 from strider_console.services.snapshots import request_digest
+
+SAFE_NATIVE_ID = re.compile(r"[A-Za-z0-9_.:-]{1,128}")
 
 
 @dataclass
@@ -37,16 +42,15 @@ class Candidate:
 def _candidate(context, key, label, attempts, body, blocked, **info):
     # 处置票绑定原文版本、失败时刻、归属和资源代次。同 ID 再次失败不能套用旧授权。
     ticket = request_digest({"context": context, "key": key, "body": body, "attempts": attempts})
-    # 仅归档样本的规范标识，不能透传第三方任意提供的事件 ID。
-    native = (
-        key
-        if key in CATALOG_V1
-        or re.fullmatch(r"evt_[0-9a-f]{32}|cmd_(?:start|stop)_run_[0-9a-f]{32}", key)
-        else None
-    )
+    native = key if isinstance(key, str) and SAFE_NATIVE_ID.fullmatch(key) else None
     return Candidate(
         dict(
-            ticket=ticket, label=label, native_id=native, attempts=attempts, blocked=blocked, **info
+            ticket=ticket,
+            label=label,
+            native_id=native,
+            attempts=attempts,
+            blocked=blocked,
+            **info,
         ),
         key,
     )
@@ -91,22 +95,22 @@ def _events(box, context, snapshot):
         event = row.event
         if event.run_id != snapshot["runtime_run_id"]:
             continue
-        # 仅允许样本中注册的、使用原事件 ID 的商品通知，不开放任务结算/派发事件。
-        key = event.request_id
+        # 仅允许回放带幂等键的业务通知事件，不开放任务结算或派发内部事件。
         legal = (
-            snapshot["entry"] == "catalog_list"
-            and key in CATALOG_V1
+            snapshot.get("spider_kind", "Spider") == "Spider"
             and event.event_type == "notification"
-            and event.handler_name == "notify:catalog"
-            and event.payload == {"channel": "catalog", "key": key}
-            and event.idempotency_key
-            and re.fullmatch(r"evt_[0-9a-f]{32}", event.event_id)
+            and bool(event.handler_name)
+            and bool(event.idempotency_key)
+            and isinstance(event.event_id, str)
+            and bool(SAFE_NATIVE_ID.fullmatch(event.event_id))
             and row.status.value == "dead"
         )
+        raw_label = event.request_id or event.event_id
+        label = raw_label if isinstance(raw_label, str) and SAFE_NATIVE_ID.fullmatch(raw_label) else "—"
         yield _candidate(
             context,
             event.event_id,
-            key if key in CATALOG_V1 else "—",
+            label,
             row.attempts,
             [row.updated_at, event.to_dict()],
             None if legal else "event_not_replayable",
@@ -114,7 +118,8 @@ def _events(box, context, snapshot):
 
 
 def _targets(config, snapshot, keys):
-    if snapshot["deployment"].get("sink_targets") != CATALOG_TARGETS:
+    sink_targets = snapshot["deployment"].get("sink_targets")
+    if not valid_targets(sink_targets):
         raise Conflict
     engine = sa.create_engine(
         sa.URL.create("mysql+pymysql", **config),
@@ -133,30 +138,19 @@ def _targets(config, snapshot, keys):
             for sink, data in read_inputs(conn, snapshot, server, database).items():
                 if data.get("error"):
                     raise Conflict
-                table = CATALOG_TARGETS[sink]
-                # table 只能来自固定目录。主表和镜像值、收据及提交共用一个只读事务。
-                rows = conn.execute(
-                    sa.text(
-                        f"SELECT product_key, price_cents FROM {table} WHERE runtime_run_id=:run"
-                    ),
-                    {"run": run},
-                ).all()
+                table = sink_targets[sink]
                 for key in keys:
-                    prices = [price for k, price in rows if k == key]
-                    receipts = {f: n for (k, f), n in data["receipts"].items() if k == key}
+                    receipts = Counter(
+                        {f: n for (k, f), n in data["receipts"].items() if k == key}
+                    )
                     commits = [c for c in data["commits"] if c["request_id"] == key]
-                    if not prices and not receipts and not commits:
+                    if not receipts and not commits:
                         status = "absent"
-                    elif (
-                        prices == [CATALOG_V1[key]]
-                        and len(commits) == 1
-                        and valid_commit(commits[0], run, sink, table)
-                        and commits[0]["committed_count"]
-                        == commits[0]["receipt_reserved_count"]
-                        == 1
-                        and receipts == {commits[0]["fencing_token"]: 1}
-                    ):
-                        status = "matched"
+                    elif commits and all(valid_commit(c, run, sink, table) for c in commits):
+                        reserved = Counter()
+                        for commit in commits:
+                            reserved[commit["fencing_token"]] += commit["receipt_reserved_count"]
+                        status = "matched" if reserved == receipts else "conflict"
                     else:
                         status = "conflict"
                     result[key][table] = status
@@ -165,7 +159,7 @@ def _targets(config, snapshot, keys):
         engine.dispose()
 
 
-def plain_request(body, run, key, port):
+def plain_request(body, run, key):
     try:
         request = json.loads(body)
         if not isinstance(request, dict):
@@ -174,11 +168,8 @@ def plain_request(body, run, key, port):
         return (
             request["run_id"] == run
             and request["request_id"] == key
-            and request["method"] == "GET"
-            and not request.get("meta")
-            and not request.get("body")
-            and not request.get("json")
-            and request["url"] == f"http://127.0.0.1:{port}/{run}/{key}"
+            and isinstance(request.get("url"), str)
+            and bool(request["url"])
         )
     except (KeyError, TypeError, ValueError):
         return False
@@ -187,47 +178,38 @@ def plain_request(body, run, key, port):
 def _requests(queue, context, snapshot, config):
     uncertain = context["kind"] == "uncertain"
     rows = queue.get_uncertainties(101) if uncertain else queue.get_dead_letters(101)
-    keys = {row.request_id for row in rows if row.request_id in CATALOG_V1}
-    port = None
-    if keys and not uncertain:
-        dep = snapshot["deployment"]
-        try:
-            port = heartbeat(dep["id"], dep["identity"])["checks"].get("catalog_port")
-        except Rejected as exc:
-            raise Conflict from exc
-    targets = _targets(config, snapshot, keys) if keys else {}
+    sink_targets = snapshot["deployment"].get("sink_targets") or {}
+    keys = {row.request_id for row in rows if isinstance(row.request_id, str) and row.request_id}
+    targets = _targets(config, snapshot, keys) if keys and sink_targets and config else {}
     run = snapshot["runtime_run_id"]
-    if not uncertain and snapshot["entry"] == "catalog_list":
-        # 正文可能已过期，但 ST-301 的最小失败凭据仍须用于结算，不能据它重建请求。
-        for key in sorted(CATALOG_V1.keys() - keys):
-            receipt = queue.get_delivery_receipt(key)
-            if receipt and receipt.state.value == "dead":
-                yield _candidate(context, key, key, None, receipt.failed_at, "body_expired")
+    spider_kind = snapshot.get("spider_kind", "Spider")
     for row in rows:
         key = row.request_id
         proof = targets.get(key, {})
         blocked = None
-        if snapshot["entry"] != "catalog_list" or key not in CATALOG_V1:
+        if spider_kind != "Spider" or not isinstance(key, str) or not key:
             blocked = "task_or_unknown"
         elif uncertain:
             if (
                 row.run_id != run
-                or CATALOG_TARGETS.get(row.pipeline_id) != row.table
+                or sink_targets.get(row.pipeline_id) != row.table
                 or not row.chunk_digest
                 or not row.progress_key
                 or row.in_flight_timeout
+                or not proof
                 or set(proof.values()) != {"matched"}
             ):
                 blocked = "write_unverified"
-        elif not row.payload or not plain_request(row.payload, run, key, port):
+        elif not row.payload or not plain_request(row.payload, run, key):
             blocked = "payload_invalid"
-        elif set(proof.values()) != {"absent"}:
+        elif sink_targets and set(proof.values()) != {"absent"}:
             blocked = "write_detected"
         stamp = row.to_dict() if uncertain else row.failed_at
+        label = key if isinstance(key, str) and SAFE_NATIVE_ID.fullmatch(key) else "—"
         yield _candidate(
             context,
             key,
-            key if key in CATALOG_V1 else "—",
+            label,
             row.attempts,
             [stamp, row.payload],
             blocked,
@@ -238,9 +220,12 @@ def _requests(queue, context, snapshot, config):
 def _can_publish(stack, service, snapshot, worker, record, queue, *, sending):
     if worker.desired_state != "RUN" or record.status.value != "running" or not record.pid:
         return False
-    # 仅此本地部署的 catalog_list 注册了共用门闩。后台只读挂载同一目录。
+    # 本地部署实例通过排空锁文件协同，后台只读挂载同一目录。
+    publications_root = os.environ.get("CONSOLE_PUBLICATIONS")
+    if not publications_root:
+        return False
     gate = (
-        Path(os.environ["CONSOLE_PUBLICATIONS"])
+        Path(publications_root)
         / "live"
         / snapshot["deployment"]["id"]
         / f"{snapshot['runtime_run_id']}.{record.pid}.drain"
@@ -317,7 +302,7 @@ def inspect_object(control, snapshot, worker, kind, generations, held, ticket):
             candidates = list(_commands(backend, context, record, worker))
             truncated = command_inventory(backend)["dead"] > 100
         else:
-            config = control.routes[snapshot["deployment"]["id"]]["catalog"]
+            config = control.routes[snapshot["deployment"]["id"]]["business"]
             endpoint = config["redis"]
             client = stack.enter_context(
                 Redis(
@@ -329,13 +314,14 @@ def inspect_object(control, snapshot, worker, kind, generations, held, ticket):
                 )
             )
             namespace = snapshot["entry"] + ":" + snapshot["runtime_run_id"]
-            key = redis_key(
-                client.info("server")["run_id"],
-                endpoint.get("db", 0),
-                "outbox" if kind == "event" else "queue",
-                namespace,
-            )
-            if key not in generations:
+            try:
+                ident = read_redis_identity(client)
+            except RedisIdentityError as exc:
+                raise Conflict from exc
+            space = "outbox" if kind == "event" else "queue"
+            if not matches_redis_binding(
+                generations, ident, endpoint.get("db", 0), namespace, kinds=(space,)
+            ):
                 raise Conflict
             queue = RedisLeaseQueue(namespace, redis_client=client)
             if kind == "event":
@@ -344,7 +330,7 @@ def inspect_object(control, snapshot, worker, kind, generations, held, ticket):
                 truncated = event_inventory(backend)["dead"] > 100
             else:
                 backend = queue
-                candidates = list(_requests(backend, context, snapshot, config["mysql"]))
+                candidates = list(_requests(backend, context, snapshot, config.get("mysql")))
                 truncated = len(candidates) > 100
 
         publishing = kind in ("request", "event") and any(not c.item["blocked"] for c in candidates)

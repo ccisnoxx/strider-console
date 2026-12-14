@@ -42,7 +42,70 @@ def runs():
 @api.get("/runs/<run_id>")
 def detail(run_id):
     with engine().begin() as conn:
-        return details.detail(conn, g.operator, run_id)
+        return details.detail(
+            conn,
+            g.operator,
+            run_id,
+            log_root=current_app.config.get("CONSOLE_LOG_ROOT"),
+            node_proxies=logs.parse_node_proxies(
+                current_app.config.get("CONSOLE_NODE_LOG_PROXIES")
+            ),
+        )
+
+
+@api.get("/runs/<run_id>/events")
+def run_events(run_id):
+    args = request.args
+    direction = args.get("direction", "asc")
+    if (
+        args.keys() - {"cursor", "limit", "source", "direction"}
+        or any(len(args.getlist(k)) != 1 for k in args)
+        or direction not in ("asc", "desc")
+        or ("source" in args and not args["source"])
+        or ("cursor" in args and not args["cursor"])
+        or not re.fullmatch(r"[1-9][0-9]{0,2}", args.get("limit", "50"))
+        or int(args.get("limit", "50")) > 200
+    ):
+        return {"error": "invalid_request"}, 400
+    try:
+        with engine().begin() as conn:
+            return details.events_page(
+                conn,
+                g.operator,
+                run_id,
+                cursor=args.get("cursor"),
+                limit=int(args.get("limit", "50")),
+                source=args.get("source"),
+                direction=direction,
+            )
+    except details.InvalidEventCursor:
+        return {"error": "invalid_cursor"}, 400
+
+
+@api.get("/runs/<run_id>/commits")
+def run_commits(run_id):
+    args = request.args
+    if (
+        args.keys() - {"sink_id", "cursor", "limit"}
+        or any(len(args.getlist(k)) != 1 for k in args)
+        or ("sink_id" in args and not args["sink_id"])
+        or ("cursor" in args and not args["cursor"])
+        or not re.fullmatch(r"[1-9][0-9]{0,2}", args.get("limit", "50"))
+        or int(args.get("limit", "50")) > 200
+    ):
+        return {"error": "invalid_request"}, 400
+    try:
+        with engine().begin() as conn:
+            return details.commits_page(
+                conn,
+                g.operator,
+                run_id,
+                sink_id=args.get("sink_id"),
+                cursor=args.get("cursor"),
+                limit=int(args.get("limit", "50")),
+            )
+    except ValueError:
+        return {"error": "invalid_cursor"}, 400
 
 
 @api.get("/runs/<run_id>/logs")
@@ -76,10 +139,42 @@ def _read_instance(run_id, *, metrics):
     if not re.fullmatch(r"[1-9][0-9]{0,17}", epoch_text) or int(epoch_text) > row.owner_epoch:
         return {"error": "invalid_epoch"}, 400
     epoch = int(epoch_text)
-    root = current_app.config["CONSOLE_LOG_ROOT"]
-    if not root:
-        return {"error": "logs_unconfigured"}, 503
-    reader = logs.Reader(logs.directory(root, row.control_run_id, epoch), row.execution_id, epoch)
+    root = current_app.config.get("CONSOLE_LOG_ROOT")
+    proxies = logs.parse_node_proxies(current_app.config.get("CONSOLE_NODE_LOG_PROXIES"))
+    snapshot = row.snapshot
+    dep = snapshot.get("deployment") or {}
+    backend = dep.get("backend", "docker" if dep.get("node") else "local")
+    roster = {m["execution_id"]: m for m in snapshot.get("members", [])}
+    node = roster[row.execution_id]["node"] if row.execution_id in roster else dep.get("node")
+    node_id = (node or {}).get("id")
+
+    reader = None
+    if backend == "docker":
+        if root:
+            candidate = logs.resolve_directory(root, row.control_run_id, epoch, node_id=node_id)
+            if candidate.is_dir():
+                reader = logs.Reader(candidate, row.execution_id, epoch)
+        if reader is None and node_id and node_id in proxies:
+            reader = logs.ProxyReader(proxies[node_id], row.control_run_id, row.execution_id, epoch)
+        if reader is None:
+            if not root and not (node_id and node_id in proxies):
+                return {"error": "remote_logs_unconfigured"}, 503
+            # 已配置中央日志目录但该远程节点未落盘时，返回明确缺口而非笼统目录不可读。
+            return {
+                "execution_id": row.execution_id,
+                "owner_epoch": epoch,
+                "events": [],
+                "next_cursor": request.headers.get("Last-Event-ID", args.get("cursor")),
+                "closed": False,
+                "gap": "remote_logs_unavailable",
+            }, 200, {"Cache-Control": "private, no-store"}
+    else:
+        if not root:
+            return {"error": "logs_unconfigured"}, 503
+        reader = logs.Reader(
+            logs.directory(root, row.control_run_id, epoch), row.execution_id, epoch
+        )
+
     limit = int(args.get("limit", "100"))
     cursor = request.headers.get("Last-Event-ID", args.get("cursor"))
     try:
@@ -106,9 +201,7 @@ def _read_instance(run_id, *, metrics):
         return True
 
     return Response(
-        reader.stream(
-            page, limit, authorized=still_authorized if isinstance(actor, access.Session) else None
-        ),
+        reader.stream(page, limit, authorized=still_authorized),
         mimetype="text/event-stream",
         headers=headers,
     )

@@ -135,7 +135,7 @@ def manage(conn, actor, deployment_id, operation, node_id=None):
         grant.record(conn, "rejected", reason=reason, pool=target.pool)
         return {"error": reason}, 409
 
-    if not uses_nodes(target.readiness.get("strider"), target.readiness):
+    if not uses_nodes(target.readiness):
         return reject("not_remote_deployment")
     if operation != "list":
         where = sa.and_(_scope(target), c.node_id == node_id)

@@ -1,0 +1,280 @@
+"""通用结算适配器注册表与准入契约。执行前必须验证结算能力，并将适配器摘要冻结进运行快照。"""
+
+from dataclasses import dataclass
+
+from strider_console.manifest import (
+    SAFE_ID_RE,
+    VERSION_RE,
+    valid_batch_config,
+    valid_identifier,
+    valid_targets,
+)
+from strider_console.services.snapshots import request_digest
+
+
+class UnsupportedSettlement(Exception):
+    """入口、部署或验收规则没有匹配的已登记结算适配器。"""
+
+    def __init__(self, reason: str = "unsupported_settlement"):
+        self.reason = reason
+        super().__init__(reason)
+
+
+@dataclass(frozen=True)
+class SettlementAdapter:
+    adapter_id: str
+    version: str
+    spider_kinds: tuple[str, ...]
+    requires_redis: bool
+    requires_task_table: bool = False
+    requires_batch_config: bool = False
+    supported_rules: frozenset[str] = frozenset({"min_inserted"})
+
+
+BUILTIN_ADAPTERS: tuple[SettlementAdapter, ...] = (
+    SettlementAdapter(
+        adapter_id="strider.spider.transactional",
+        version="1",
+        spider_kinds=("Spider",),
+        requires_redis=True,
+    ),
+    SettlementAdapter(
+        adapter_id="strider.air_spider.transactional",
+        version="1",
+        spider_kinds=("AirSpider",),
+        requires_redis=False,
+    ),
+    SettlementAdapter(
+        adapter_id="strider.task_spider.transactional",
+        version="1",
+        spider_kinds=("TaskSpider",),
+        requires_redis=True,
+        requires_task_table=True,
+    ),
+    SettlementAdapter(
+        adapter_id="strider.batch_spider.transactional",
+        version="1",
+        spider_kinds=("BatchSpider",),
+        requires_redis=True,
+        requires_batch_config=True,
+    ),
+)
+
+_REGISTRY: dict[tuple[str, str], SettlementAdapter] = {
+    (adapter.adapter_id, adapter.version): adapter for adapter in BUILTIN_ADAPTERS
+}
+_DEFAULT_BY_KIND: dict[str, tuple[str, str]] = {
+    kind: (adapter.adapter_id, adapter.version)
+    for adapter in BUILTIN_ADAPTERS
+    for kind in adapter.spider_kinds
+}
+
+
+def register_adapter(adapter: SettlementAdapter) -> None:
+    if not SAFE_ID_RE.fullmatch(adapter.adapter_id) or not VERSION_RE.fullmatch(adapter.version):
+        raise ValueError("结算适配器标识或版本无效")
+    _REGISTRY[(adapter.adapter_id, adapter.version)] = adapter
+
+
+def unregister_adapter(adapter_id: str, version: str | None = None) -> None:
+    if version is not None:
+        _REGISTRY.pop((adapter_id, version), None)
+        return
+    for key in [k for k in _REGISTRY if k[0] == adapter_id]:
+        _REGISTRY.pop(key, None)
+
+
+def get_adapter(adapter_id: str, version: str | None = None) -> SettlementAdapter | None:
+    if not isinstance(adapter_id, str):
+        return None
+    if version is not None:
+        return _REGISTRY.get((adapter_id, version))
+    matches = [adapter for (aid, _), adapter in _REGISTRY.items() if aid == adapter_id]
+    if not matches:
+        return None
+    matches.sort(key=lambda item: item.version)
+    return matches[-1]
+
+
+def default_adapter_for(kind: str) -> SettlementAdapter | None:
+    key = _DEFAULT_BY_KIND.get(kind)
+    return _REGISTRY.get(key) if key else None
+
+
+def entry_sink_targets(readiness: dict | None, entry_name: str) -> dict[str, str] | None:
+    if not isinstance(readiness, dict):
+        return None
+    per_entry = readiness.get("entry_sink_targets")
+    if isinstance(per_entry, dict) and entry_name in per_entry:
+        targets = per_entry[entry_name]
+    else:
+        targets = readiness.get("sink_targets")
+    return targets if valid_targets(targets) else None
+
+
+def entry_delivery(readiness: dict | None, entry_name: str) -> list[str] | None:
+    if not isinstance(readiness, dict):
+        return None
+    per_entry = readiness.get("entry_deliveries")
+    if isinstance(per_entry, dict) and entry_name in per_entry:
+        delivery = per_entry[entry_name]
+    else:
+        delivery = readiness.get("delivery")
+    return delivery if isinstance(delivery, list) else None
+
+
+def valid_acceptance_rules(
+    rules,
+    sink_targets: dict[str, str],
+    *,
+    supported_rules: frozenset[str] = frozenset({"min_inserted"}),
+) -> bool:
+    if not isinstance(rules, dict) or rules.keys() - supported_rules:
+        return False
+    if "min_inserted" in rules:
+        limits = rules["min_inserted"]
+        if (
+            not isinstance(limits, dict)
+            or not limits.keys() <= sink_targets.keys()
+            or any(type(v) is not int or not 0 <= v <= 2**63 - 1 for v in limits.values())
+        ):
+            return False
+    return True
+
+
+def settlement_config_digest(
+    *,
+    spider_kind: str,
+    sink_targets: dict[str, str],
+    task_table: str | None = None,
+    batch: dict | None = None,
+    acceptance_rules: dict | None = None,
+) -> str:
+    payload = {
+        "spider_kind": spider_kind,
+        "sink_targets": sink_targets,
+    }
+    if task_table is not None:
+        payload["task_table"] = task_table
+    if batch is not None:
+        payload["batch"] = batch
+    if acceptance_rules is not None:
+        payload["acceptance_rules"] = acceptance_rules
+    return request_digest(payload)
+
+
+def resolve_settlement(
+    entry,
+    bindings: dict | None,
+    readiness: dict | None,
+    acceptance_rules: dict | None = None,
+) -> dict:
+    """在发布、建作业、激活和受理前验证入口具备已登记且完整的结算能力。"""
+    if entry.settlement_adapter:
+        adapter = get_adapter(entry.settlement_adapter, entry.settlement_version)
+    else:
+        adapter = default_adapter_for(entry.kind)
+    if adapter is None or entry.kind not in adapter.spider_kinds:
+        raise UnsupportedSettlement("unsupported_settlement")
+
+    if not isinstance(readiness, dict) or readiness.get("ready") is not True or readiness.get("strict") is not True:
+        raise UnsupportedSettlement("unsupported_settlement")
+
+    sink_targets = entry_sink_targets(readiness, entry.name)
+    if not sink_targets:
+        raise UnsupportedSettlement("unsupported_settlement")
+
+    delivery = entry_delivery(readiness, entry.name)
+    if delivery != ["transactional"] * len(sink_targets):
+        raise UnsupportedSettlement("unsupported_settlement")
+
+    resources = readiness.get("resources")
+    if not isinstance(bindings, dict) or not isinstance(resources, dict):
+        raise UnsupportedSettlement("unsupported_settlement")
+    if resources.keys() != bindings.keys() or not entry.connections or not set(entry.connections) <= bindings.keys():
+        raise UnsupportedSettlement("unsupported_settlement")
+    kinds = {
+        resources[alias].get("kind")
+        for alias in entry.connections
+        if isinstance(resources.get(alias), dict)
+    }
+    expected_kinds = {"redis", "mysql"} if adapter.requires_redis else {"mysql"}
+    if kinds != expected_kinds:
+        raise UnsupportedSettlement("unsupported_settlement")
+
+    task_table = None
+    if adapter.requires_task_table:
+        task_table = (readiness.get("task_tables") or {}).get(entry.name) or readiness.get("task_table")
+        if not valid_identifier(task_table):
+            raise UnsupportedSettlement("unsupported_settlement")
+
+    batch = None
+    if adapter.requires_batch_config:
+        batch = (readiness.get("batches") or {}).get(entry.name) or readiness.get("batch")
+        if not valid_batch_config(batch, require_runs_table=True):
+            raise UnsupportedSettlement("unsupported_settlement")
+
+    if acceptance_rules is not None and not valid_acceptance_rules(
+        acceptance_rules, sink_targets, supported_rules=adapter.supported_rules
+    ):
+        raise UnsupportedSettlement("unsupported_settlement")
+
+    return {
+        "adapter_id": adapter.adapter_id,
+        "version": adapter.version,
+        "config_digest": settlement_config_digest(
+            spider_kind=entry.kind,
+            sink_targets=sink_targets,
+            task_table=task_table,
+            batch=batch,
+            acceptance_rules=acceptance_rules,
+        ),
+    }
+
+
+def verify_snapshot_settlement(snapshot: dict) -> SettlementAdapter | None:
+    """运行结算阶段按冻结快照复核结算适配器与配置摘要；缺证据或不匹配一律拒绝结算。"""
+    if not isinstance(snapshot, dict):
+        return None
+    dep = snapshot.get("deployment")
+    if not isinstance(dep, dict):
+        return None
+    kind = snapshot.get("spider_kind", "Spider")
+    sink_targets = dep.get("sink_targets")
+    if not valid_targets(sink_targets):
+        return None
+
+    desc = snapshot.get("settlement")
+    if desc is not None:
+        if (
+            not isinstance(desc, dict)
+            or desc.keys() != {"adapter_id", "version", "config_digest"}
+            or not isinstance(desc["adapter_id"], str)
+            or not isinstance(desc["version"], str)
+            or not isinstance(desc["config_digest"], str)
+        ):
+            return None
+        adapter = get_adapter(desc["adapter_id"], desc["version"])
+        if adapter is None or kind not in adapter.spider_kinds:
+            return None
+        expected = settlement_config_digest(
+            spider_kind=kind,
+            sink_targets=sink_targets,
+            task_table=dep.get("task_table") if adapter.requires_task_table else None,
+            batch=dep.get("batch") if adapter.requires_batch_config else None,
+            acceptance_rules=snapshot.get("acceptance_rules"),
+        )
+        if desc["config_digest"] != expected:
+            return None
+    else:
+        adapter = default_adapter_for(kind)
+        if adapter is None:
+            return None
+
+    if adapter.requires_task_table and not valid_identifier(dep.get("task_table")):
+        return None
+    if adapter.requires_batch_config and not valid_batch_config(
+        dep.get("batch"), require_runs_table=True
+    ):
+        return None
+    return adapter

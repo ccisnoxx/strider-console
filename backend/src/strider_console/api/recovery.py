@@ -48,12 +48,26 @@ def _view(row):
 @api.get("/runs/<run_id>/operations/<operation_id>")
 def read(run_id, operation_id):
     with engine().begin() as conn:
-        grant = _scope(conn, run_id, "run.read")
+        run = conn.execute(sa.select(crawl_run).where(crawl_run.c.id == run_id)).one_or_none()
+        if not run:
+            raise access.NotFound
+        grant = authorize_run(conn, g.operator, run, "run.read")
         row = conn.execute(
             sa.select(run_operation).where(op.crawl_run_id == run_id, op.id == operation_id)
         ).one_or_none()
         if row is None:
             raise access.NotFound
+        if row.kind in ("recover", "rerun") and "recovery" not in local_operations(run.snapshot):
+            raise access.Denied(
+                409,
+                reason="unsupported_release",
+                action="run.read",
+                object_id=run_id,
+                account_id=g.operator.caller,
+                project_id=run.project_id,
+                environment=run.environment,
+                role=grant.role,
+            )
         grant.record(conn, "read")
         return _view(row)
 

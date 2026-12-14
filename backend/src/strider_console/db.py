@@ -1,4 +1,4 @@
-"""平台专用连接；迁移、Flask 与测试使用同一配置，不读取业务连接。"""
+"""平台专用连接；迁移、Web 与后台进程使用同一配置，不读取业务连接。"""
 
 import os
 
@@ -18,5 +18,9 @@ def platform_engine() -> Engine:
     return create_engine(
         url,
         connect_args={"init_command": "SET SESSION time_zone = '+00:00'"},
+        pool_size=10,
+        max_overflow=10,
+        pool_pre_ping=True,
+        pool_recycle=1800,
         hide_parameters=True,
     )

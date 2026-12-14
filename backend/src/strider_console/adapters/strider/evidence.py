@@ -1,16 +1,20 @@
-"""ST-102 可信视图及 G1 商品目录的只读结算。连接配置不进入观察结果。"""
-
-from dataclasses import asdict
+"""控制层可信视图与运行结算的只读观察。连接配置不进入观察结果。"""
 
 import sqlalchemy as sa
 from redis import Redis, RedisError
 from strider import RedisEventOutboxStore
 from strider.control import AdminRunView
+from strider.diagnostics import event_inventory, queue_inventory
 from strider.queue import QueueConnectionError, RedisLeaseQueue
 
-from strider_console.manifest import BATCH_ENTRIES, RECOVERY_VERSION, REMOTE_VERSIONS
-from strider_console.services.delivery import CATALOG_V1, DELIVERY, catalog_observation
-from strider_console.services.resources import redis_key
+from strider_console.adapters.strider.redis_identity import (
+    RedisIdentityInvalid,
+    RedisIdentityMissing,
+    matches_redis_binding,
+    read_redis_identity,
+)
+from strider_console.services.delivery import DELIVERY, storage_observation
+from strider_console.services.settlement import verify_snapshot_settlement
 
 IDENTITY = ("host_id", "supervisor_id", "pid", "process_birth_time", "execution_ref")
 TERMINAL = ("succeeded", "failed", "stopped")
@@ -67,7 +71,7 @@ def execution_observation(record):
             # 创建前落库的是计划名，只有实际容器 ID 才能用于对照退出证明。
             observation["planned_ref"] = observation["identity"].pop("execution_ref", None)
         elif (
-            # 固定 ST-401 cancel_unsent 的原子终态：已登记计划、撤销引用并撤回租约。
+            # cancel_unsent 原子终态：已登记计划、撤销引用并撤回租约。
             # Docker 查空和创建超时保留计划引用和未核实标记，不能走此路径。
             record.status.value == "stopped"
             and view["activation_stage"] == "spawned"
@@ -75,18 +79,28 @@ def execution_observation(record):
             and view["supervisor_id"]
             and view["finished_at"] is not None
             and not view["termination_unverified"]
-            and all(view[k] is None for k in (
-                "owner_lease_expires_at", "execution_ref", "pid", "process_birth_time",
-                "process_started_at", "worker_activated_at", "worker_heartbeat_at",
-                "terminal_receipt", "exit_code", "exit_proof",
-            ))
+            and all(
+                view[k] is None
+                for k in (
+                    "owner_lease_expires_at",
+                    "execution_ref",
+                    "pid",
+                    "process_birth_time",
+                    "process_started_at",
+                    "worker_activated_at",
+                    "worker_heartbeat_at",
+                    "terminal_receipt",
+                    "exit_code",
+                    "exit_proof",
+                )
+            )
         ):
             observation["creation_cancelled"] = True
     if getattr(record, "run_context", None):
         observation["seeds"] = {"cursor": record.seed_cursor, "complete": record.seed_complete}
     raw = view["terminal_receipt"]
     if raw:
-        # ST-102 的 Redis 原生回执按 Run 存放，无内嵌 ID；文件回执若有 ID 必须一致。
+        # Redis 原生回执按 Run 存放，无内嵌 ID；文件回执若有 ID 必须一致。
         epoch = raw.get("owner_epoch")
         if (
             raw.get("run_id", record.run_id) != record.run_id
@@ -109,57 +123,54 @@ def execution_observation(record):
 def _queue_keys(client, queue, snapshot):
     # 只读物理索引。get_request_state 可能顺带清理过期死信，不适合准入检查。
     from strider_console.adapters.strider.diagnostics import plain_request
-    from strider_console.services.publications import Rejected, heartbeat
 
-    keys = list(CATALOG_V1)
     pipe = client.pipeline(transaction=False)
-    pipe.zmscore(queue.key_ready, keys)
-    pipe.zmscore(queue.key_delayed, keys)
-    pipe.zmscore(queue.key_completed, keys)
-    pipe.hmget(queue.key_payload, keys)
-    ready, delayed, completed, payloads = pipe.execute()
-    pending = {k for k, r, d in zip(keys, ready, delayed) if r is not None or d is not None}
+    pipe.zrange(queue.key_ready, 0, -1)
+    pipe.zrange(queue.key_delayed, 0, -1)
+    pipe.zrange(queue.key_completed, 0, -1)
+    ready, delayed, completed = pipe.execute()
+    pending = sorted(set(ready) | set(delayed))
     if pending:
-        dep = snapshot["deployment"]
-        try:
-            port = heartbeat(dep["id"], dep["identity"])["checks"]["catalog_port"]
-        except Rejected as exc:
-            raise ValueError("部署不可用") from exc
-        for key, body in zip(keys, payloads):
-            if key in pending and not plain_request(body, snapshot["runtime_run_id"], key, port):
-                raise ValueError("待消费请求与冻结输入不符")
-    return sorted(pending), [k for k, s in zip(keys, completed) if s is not None]
+        payloads = client.hmget(queue.key_payload, pending)
+        for key, body in zip(pending, payloads):
+            if not body or not plain_request(body, snapshot["runtime_run_id"], key):
+                raise ValueError("待消费请求与冻结运行身份不符")
+    return pending, sorted(set(completed))
 
 
 def _inventory(endpoint, snapshot, *, admission=False):
     if not endpoint:
         return None, ["queue_unconfigured"]
     namespace = snapshot["entry"] + ":" + snapshot["runtime_run_id"]
+    db = endpoint.get("db", 0)
     try:
         with Redis(
             **endpoint, decode_responses=True, socket_connect_timeout=2, socket_timeout=2
         ) as client:
-            server = client.info("server")["run_id"]
-            if not all(
-                redis_key(server, endpoint.get("db", 0), kind, namespace)
-                in snapshot["resource_keys"]
-                for kind in ("queue", "outbox")
-            ):
+            ident = read_redis_identity(client)
+            if not matches_redis_binding(snapshot["resource_keys"], ident, db, namespace):
                 return None, ["queue_binding_mismatch"]
             queue = RedisLeaseQueue(namespace, redis_client=client)
             box = RedisEventOutboxStore(namespace, redis_client=client)
-            recovery = snapshot["release"]["framework_version"] in (RECOVERY_VERSION, *REMOTE_VERSIONS)
-            if recovery or snapshot.get("spider_kind") in ("TaskSpider", "BatchSpider"):
-                from strider.diagnostics import event_inventory, queue_inventory
-
-                stats = queue_inventory(queue)
-                outbox = event_inventory(box)
-                if admission:
-                    stats["pending_keys"], stats["completed_keys"] = _queue_keys(client, queue, snapshot)
-            else:
-                stats = asdict(queue.stats())
-                stats["staged"] = client.hlen(queue.key_staged)
-                outbox = box.stats()
+            stats = queue_inventory(queue)
+            outbox = event_inventory(box)
+            pipe = client.pipeline(transaction=False)
+            pipe.zcard(queue.key_completed)
+            pipe.get(queue.key_tombstone_evictions)
+            cooperative = "cooperation" in snapshot
+            if cooperative:
+                pipe.scard(queue.key_cooperative_acks)
+            extra = pipe.execute()
+            stats["completed"] = int(extra[0] or 0)
+            stats["tombstone_evictions"] = int(extra[1] or 0)
+            if cooperative:
+                stats["cooperative_acks"] = int(extra[2] or 0)
+            if admission:
+                stats["pending_keys"], stats["completed_keys"] = _queue_keys(client, queue, snapshot)
+    except RedisIdentityMissing:
+        return None, ["queue_identity_missing"]
+    except RedisIdentityInvalid:
+        return None, ["queue_binding_mismatch"]
     except (QueueConnectionError, RedisError, ValueError, KeyError):
         return None, ["queue_unavailable"]
     pending = [
@@ -169,16 +180,29 @@ def _inventory(endpoint, snapshot, *, admission=False):
     ]
     pending.extend(f"queue.{key}" for key in ("pending_acks", "failure_receipts") if stats.get(key))
     pending.extend(f"outbox.{k}" for k in ("pending", "leased", "dead") if outbox[k])
-    return {"queue": stats, "outbox": outbox, "task_dispatch": "NOT_APPLICABLE"}, pending
+    frozen_proc = (snapshot.get("deployment", {}).get("redis_identity") or {}).get("process_run_id")
+    identity = {
+        "dataset_id": ident.dataset_id,
+        "generation": ident.generation,
+        "process_run_id": ident.process_run_id,
+        "restarted": bool(frozen_proc and ident.process_run_id != frozen_proc),
+    }
+    return {
+        "queue": stats,
+        "outbox": outbox,
+        "task_dispatch": "NOT_APPLICABLE",
+        "identity": identity,
+    }, pending
 
 
 def settlement(route, snapshot, *, tasks_only=False, admission=False):
-    """仅对预检通过的单实例样本观察结算；无业务连接仍可单独核实退出。"""
-    config = route.get("catalog") or {}
-    kind = snapshot.get("spider_kind", "Spider")
-    if snapshot["project_id"] != "catalog" or BATCH_ENTRIES.get(snapshot["entry"]) != kind:
+    """按冻结部署只读观察队列、事件与业务存储结算；无业务连接仍可单独核实退出。"""
+    config = route.get("business") or {}
+    adapter = verify_snapshot_settlement(snapshot)
+    if adapter is None:
         return {"inventory": None, "check": None, "gaps": ["unsupported_settlement"]}
-    if kind == "AirSpider":
+    kind = snapshot.get("spider_kind", "Spider")
+    if not adapter.requires_redis:
         # 退出后内存队列已不存在。只采信同代回执中的末次统计，不借用 Redis 或补零。
         inventory, gaps = None, []
     else:
@@ -195,9 +219,11 @@ def settlement(route, snapshot, *, tasks_only=False, admission=False):
             },
         )
         try:
-            check = catalog_observation(engine, snapshot, tasks_only=tasks_only)
+            check = storage_observation(engine, snapshot, tasks_only=tasks_only)
             if kind in ("TaskSpider", "BatchSpider") and inventory is not None:
-                inventory["task_dispatch"] = (check.get("tasks") or {}).get("dispatch", {}).get("counts")
+                inventory["task_dispatch"] = (
+                    (check.get("tasks") or {}).get("dispatch", {}).get("counts")
+                )
         finally:
             engine.dispose()
     return {"inventory": inventory, "check": check, "gaps": gaps}

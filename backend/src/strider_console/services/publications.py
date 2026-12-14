@@ -7,23 +7,16 @@ import time
 from pathlib import Path
 
 from strider_console.manifest import (
-    BATCH,
-    BATCH_ENTRIES,
-    CATALOG_ENTRIES,
-    CATALOG_TARGETS,
-    COMMIT_VERSIONS,
-    COOPERATION_VERSION,
-    OUTPUT_VERSIONS,
-    RECOVERY_VERSIONS,
-    REMOTE_VERSIONS,
-    TASK_ENTRIES,
-    TASK_TABLE,
-    TASK_VERSIONS,
+    SAFE_ID_RE,
+    VERSION_RE,
     ManifestError,
     parse_manifest,
     uses_nodes,
+    valid_batch_config,
+    valid_identifier,
     valid_targets,
 )
+from strider_console.services.settlement import UnsupportedSettlement, resolve_settlement
 from strider_console.services.snapshots import request_digest
 
 ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}")
@@ -57,6 +50,22 @@ def _fields(item, names):
         raise Rejected("invalid_catalog")
 
 
+def _valid_binding_meta(meta):
+    if not isinstance(meta, dict):
+        return False
+    required = {"binding_id", "snapshot_id"}
+    if not required <= meta.keys() or meta.keys() - required - {"seed_count"}:
+        return False
+    if not isinstance(meta["binding_id"], str) or not SAFE_ID_RE.fullmatch(meta["binding_id"]):
+        return False
+    if not isinstance(meta["snapshot_id"], str) or not SAFE_ID_RE.fullmatch(meta["snapshot_id"]):
+        return False
+    seed_count = meta.get("seed_count")
+    if seed_count is not None and (type(seed_count) is not int or seed_count < 0):
+        return False
+    return True
+
+
 def artifact(build_id, project_id, repository):
     return _artifact(build_id, read_file("artifacts.json").get(build_id), project_id, repository)
 
@@ -78,8 +87,8 @@ def _artifact(build_id, item, project_id, repository):
             DIGEST.fullmatch(item[k])
             for k in ("image_digest", "image_id", "source_digest", "lock_digest")
         )
-        or not re.fullmatch(r"3\.12\.\d+", item["python_version"])
-        or item["framework_version"] not in OUTPUT_VERSIONS
+        or not re.fullmatch(r"3\.\d+\.\d+", item["python_version"])
+        or not VERSION_RE.fullmatch(item["framework_version"])
     ):
         raise Rejected("build_identity")
     try:
@@ -117,23 +126,30 @@ def target(target_id, version, environment):
 
 
 def _target(target_id, plan, version, environment):
-    cooperative = isinstance(plan, dict) and "cooperation" in plan
-    local = isinstance(plan, dict) and "backend" in plan
-    if local and (
-        plan["backend"] != "local" or cooperative
-        or version["framework_version"] != COOPERATION_VERSION
-    ):
+    if not isinstance(plan, dict):
+        raise Rejected("invalid_catalog")
+    try:
+        manifest = parse_manifest(
+            version["manifest"], framework_version=version["framework_version"]
+        )
+    except ManifestError as exc:
+        raise Rejected("invalid_manifest") from exc
+
+    cooperative = "cooperation" in plan
+    has_backend = "backend" in plan
+    backend = plan.get("backend", "local")
+    if backend not in ("local", "docker"):
         raise Rejected("invalid_target")
     if cooperative:
-        entry = parse_manifest(
-            version["manifest"], framework_version=version["framework_version"]
-        ).spiders.get("catalog_list")
-        if not entry or not entry.cooperative or plan["cooperation"] != entry.name:
+        entry = manifest.spiders.get(plan["cooperation"])
+        if not entry or not entry.cooperative or backend != "docker":
             raise Rejected("invalid_cooperation")
+
     _fields(
         plan,
         "project_id environment release_id pool control_ref config_revision binding_revision bindings"
-        + (" cooperation" if cooperative else "") + (" backend" if local else ""),
+        + (" cooperation" if cooperative else "")
+        + (" backend" if has_backend else ""),
     )
     if (
         plan["project_id"] != version["project_id"]
@@ -149,20 +165,44 @@ def _target(target_id, plan, version, environment):
     )
     if len(namespace) > 192:
         raise Rejected("invalid_target")
+
     bindings = plan["bindings"]
-    _fields(bindings, "catalog_redis catalog_mysql")
-    for backend in bindings.values():
-        _fields(backend, "instance db")
-        if not isinstance(backend["instance"], str) or not ID.fullmatch(backend["instance"]):
-            raise Rejected("invalid_binding")
-    database = bindings["catalog_mysql"]["db"]
-    if (
-        not isinstance(database, str)
-        or not ID.fullmatch(database)
-        or type(bindings["catalog_redis"]["db"]) is not int
-        or bindings["catalog_redis"]["db"] != 0
-    ):
+    declared_aliases = {alias for entry in manifest.spiders.values() for alias in entry.connections}
+    if not isinstance(bindings, dict) or bindings.keys() != declared_aliases:
         raise Rejected("invalid_binding")
+    for spec in bindings.values():
+        if not isinstance(spec, dict) or "kind" not in spec:
+            raise Rejected("invalid_binding")
+        if spec["kind"] == "mysql":
+            _fields(spec, "kind instance db")
+            if (
+                not isinstance(spec["instance"], str)
+                or not ID.fullmatch(spec["instance"])
+                or not isinstance(spec["db"], str)
+                or not ID.fullmatch(spec["db"])
+            ):
+                raise Rejected("invalid_binding")
+        elif spec["kind"] == "redis":
+            if not {"kind", "instance", "db"} <= spec.keys() or spec.keys() - {
+                "kind",
+                "instance",
+                "db",
+                "generation",
+            }:
+                raise Rejected("invalid_binding")
+            if (
+                not isinstance(spec["instance"], str)
+                or not ID.fullmatch(spec["instance"])
+                or type(spec["db"]) is not int
+                or spec["db"] < 0
+                or (
+                    "generation" in spec
+                    and (type(spec["generation"]) is not int or spec["generation"] < 1)
+                )
+            ):
+                raise Rejected("invalid_binding")
+        else:
+            raise Rejected("invalid_binding")
     return {"id": target_id, "namespace": namespace, **plan}
 
 
@@ -249,7 +289,8 @@ def node_report(target_id, expected, node_id):
         or report.get("backend") != "docker"
         or report["capacity"] > 256
         or not isinstance(checks, dict)
-        or checks.get("strider") not in REMOTE_VERSIONS
+        or not isinstance(checks.get("strider"), str)
+        or not VERSION_RE.fullmatch(checks["strider"])
     ):
         raise Rejected("invalid_node_report")
     return report
@@ -273,8 +314,14 @@ def heartbeat(target_id, expected):
 
 
 def node_checks(checks):
-    # 预检子进程 PID 随节点和重启变化，不参与部署能力比较。
-    return request_digest({k: v for k, v in checks.items() if not k.endswith("_pid")})
+    # 预检子进程 PID 与 Redis 进程 run_id 随重启变化，不参与部署能力比较。
+    return request_digest(
+        {
+            k: v
+            for k, v in checks.items()
+            if k not in ("preflight_pids", "redis_process_ids") and not k.endswith("_pid")
+        }
+    )
 
 
 def live(target_id, expected):
@@ -292,95 +339,221 @@ def checked_deployment(target_id, version, environment):
     checks = report.get("checks")
     if not isinstance(checks, dict) or checks.get("image_id") != version["validation"]["image_id"]:
         raise Rejected("image_mismatch")
-    capabilities = {}
-    if "cooperation" in plan:
-        # 身份已覆盖整份可信计划，执行配置随部署修订冻结，不能由启动参数覆盖。
-        capabilities["cooperation"] = plan.pop("cooperation")
-    if "backend" in plan:
-        if report.get("backend") or report.get("node_id"):
-            raise Rejected("invalid_node_route")
-        capabilities["backend"] = plan.pop("backend")
-    if uses_nodes(version["framework_version"], capabilities):
+
+    manifest = parse_manifest(version["manifest"], framework_version=version["framework_version"])
+    expected_entries = {name: entry.kind for name, entry in manifest.spiders.items()}
+    planned_backend = plan.pop("backend", None)
+    reported_backend = report.get("backend")
+    backend = planned_backend or reported_backend or "local"
+    if backend == "local" and (reported_backend == "docker" or report.get("node_id")):
+        raise Rejected("invalid_node_route")
+    if backend == "docker" and (reported_backend != "docker" or not report.get("node_id")):
+        raise Rejected("invalid_node_route")
+
+    capabilities = {"backend": backend, "entries": expected_entries}
+    if uses_nodes(capabilities):
         if report.get("namespace") != node_namespace(plan["namespace"], report.get("node_id", "")):
             raise Rejected("invalid_node_route")
         capabilities["node_checks"] = node_checks(checks)
-    batch = "catalog_batch" in version["registry"]
-    if batch:
-        if checks.get("batch") != BATCH or "catalog_task" not in version["registry"]:
+
+    if "cooperation" in plan:
+        coop_entry = plan.pop("cooperation")
+        entry = manifest.spiders[coop_entry]
+        coop_meta = (checks.get("cooperation") or {}).get(coop_entry)
+        if not uses_nodes(capabilities) or not _valid_binding_meta(coop_meta):
             raise Rejected("preflight_failed")
-        capabilities["batch"] = BATCH
-    if "catalog_task" in version["registry"]:
+        capabilities["cooperation"] = {
+            "entry": coop_entry,
+            "consumers": entry.cooperative_consumers,
+            **coop_meta,
+        }
+
+    if checks.get("entries") != expected_entries:
+        raise Rejected("preflight_failed")
+
+    task_entries = [name for name, e in manifest.spiders.items() if e.kind == "TaskSpider"]
+    if task_entries:
+        task_tables = checks.get("task_tables")
         if (
-            "node_checks" in capabilities
-            or version["framework_version"] not in TASK_VERSIONS
-            or checks.get("entries") != (BATCH_ENTRIES if batch else TASK_ENTRIES)
-            or checks.get("task_table") != TASK_TABLE
+            not isinstance(task_tables, dict)
+            or set(task_tables) != set(task_entries)
+            or not all(valid_identifier(table) for table in task_tables.values())
         ):
             raise Rejected("preflight_failed")
-        capabilities.update(entries=checks["entries"], task_table=TASK_TABLE)
-    elif "catalog_air" in version["registry"]:
-        if checks.get("entries") != CATALOG_ENTRIES:
+        capabilities["task_tables"] = task_tables
+
+    batch_entries = [name for name, e in manifest.spiders.items() if e.kind == "BatchSpider"]
+    if batch_entries:
+        batches = checks.get("batches")
+        if (
+            not isinstance(batches, dict)
+            or set(batches) != set(batch_entries)
+            or not all(valid_batch_config(cfg, require_runs_table=True) for cfg in batches.values())
+        ):
             raise Rejected("preflight_failed")
-        capabilities["entries"] = checks["entries"]
-    targets = {}
-    if version["framework_version"] in COMMIT_VERSIONS:
-        targets = checks.get("sink_targets")
-        if not valid_targets(targets):
+        capabilities["batches"] = batches
+
+    recovery_entries = {
+        name: entry for name, entry in manifest.spiders.items() if entry.recovery_modes
+    }
+    if recovery_entries:
+        recovery = checks.get("recovery")
+        if not isinstance(recovery, dict) or set(recovery) != set(recovery_entries):
             raise Rejected("preflight_failed")
-    if version["framework_version"] in RECOVERY_VERSIONS:
-        entry = parse_manifest(
-            version["manifest"], framework_version=version["framework_version"]
-        ).spiders.get("catalog_list")
-        if entry and entry.recovery_modes:
+        for name, entry in recovery_entries.items():
+            item = recovery[name]
             if (
-                "node_checks" in capabilities
-                or checks.get("recovery_modes") != list(entry.recovery_modes)
-                or targets != CATALOG_TARGETS
+                not isinstance(item, dict)
+                or item.get("modes") != list(entry.recovery_modes)
+                or not _valid_binding_meta(item.get("plan"))
             ):
                 raise Rejected("preflight_failed")
-            capabilities["recovery_modes"] = checks["recovery_modes"]
+        capabilities["recovery"] = recovery
+
+    targets = checks.get("sink_targets")
+    if not valid_targets(targets):
+        raise Rejected("preflight_failed")
+
+    entry_targets = checks.get("entry_sink_targets")
+    entry_deliveries = checks.get("entry_deliveries")
+    if entry_targets is not None or entry_deliveries is not None:
+        if (
+            not isinstance(entry_targets, dict)
+            or not isinstance(entry_deliveries, dict)
+            or set(entry_targets) != set(manifest.spiders)
+            or set(entry_deliveries) != set(manifest.spiders)
+        ):
+            raise Rejected("preflight_failed")
+        for name in manifest.spiders:
+            sub = entry_targets[name]
+            if (
+                not valid_targets(sub)
+                or entry_deliveries[name] != ["transactional"] * len(sub)
+                or any(targets.get(k) != v for k, v in sub.items())
+            ):
+                raise Rejected("preflight_failed")
+        capabilities["entry_sink_targets"] = entry_targets
+        capabilities["entry_deliveries"] = entry_deliveries
+
+    sink_isolation = checks.get("sink_isolation")
+    if sink_isolation is not None and not isinstance(sink_isolation, dict):
+        raise Rejected("isolation_unverified")
+    verified_isolation = {}
+    for name, entry in manifest.spiders.items():
+        pol = entry.resource_policy
+        if pol.sink_lock == "exclusive_table":
+            continue
+        entry_sinks = (entry_targets or {}).get(name) if entry_targets else targets
+        if not isinstance(sink_isolation, dict) or not entry_sinks:
+            raise Rejected("isolation_unverified")
+        for sink_id in entry_sinks:
+            spec = sink_isolation.get(sink_id)
+            if not isinstance(spec, dict) or spec.get("mode") != pol.sink_lock:
+                raise Rejected("isolation_unverified")
+            if pol.sink_lock == "partition_mutex":
+                if (
+                    spec.get("partition_column") != pol.partition_column
+                    or spec.get("unique_constraint") is not True
+                ):
+                    raise Rejected("isolation_unverified")
+                verified = {
+                    "mode": "partition_mutex",
+                    "partition_column": pol.partition_column,
+                    "unique_constraint": True,
+                }
+            elif pol.sink_lock == "concurrent_write":
+                if (
+                    spec.get("write_policy") != pol.write_policy
+                    or spec.get("idempotent") is not True
+                ):
+                    raise Rejected("isolation_unverified")
+                verified = {
+                    "mode": "concurrent_write",
+                    "write_policy": pol.write_policy,
+                    "idempotent": True,
+                }
+            else:
+                raise Rejected("isolation_unverified")
+            if isinstance(spec.get("verified_indexes"), list) and all(
+                valid_identifier(idx) for idx in spec["verified_indexes"]
+            ):
+                verified["verified_indexes"] = list(spec["verified_indexes"])
+            if spec.get("source") == "information_schema":
+                verified["source"] = "information_schema"
+            verified_isolation[sink_id] = verified
+    if verified_isolation:
+        capabilities["sink_isolation"] = verified_isolation
+
     if (
         checks.get("python") != version["validation"]["python_version"]
         or checks.get("strider") != version["framework_version"]
         or checks.get("registry_digest") != request_digest(version["registry"])
         or checks.get("bindings") != plan["bindings"]
-        or checks.get("queue") != "catalog_list:{runtime_run_id}"
-        or checks.get("outbox") != checks["queue"]
-        or checks.get("pipeline") != "catalog.products"
-        or checks.get("delivery") != ["transactional"] * (len(targets) or 1)
+        or checks.get("delivery") != ["transactional"] * len(targets)
         or checks.get("strict") is not True
     ):
         raise Rejected("preflight_failed")
+
     bindings = plan["bindings"]
+    redis_aliases = {alias for alias, spec in bindings.items() if spec["kind"] == "redis"}
+    observed_generations = checks.get("redis_generations")
+    if observed_generations is not None:
+        if not isinstance(observed_generations, dict) or set(observed_generations) != redis_aliases:
+            raise Rejected("preflight_failed")
+        for alias in redis_aliases:
+            if observed_generations[alias] != bindings[alias].get("generation", 1):
+                raise Rejected("binding_mismatch")
+    observed_process_ids = checks.get("redis_process_ids")
+    if observed_process_ids is not None:
+        if (
+            not isinstance(observed_process_ids, dict)
+            or set(observed_process_ids) != redis_aliases
+            or not all(isinstance(v, str) and v for v in observed_process_ids.values())
+        ):
+            raise Rejected("preflight_failed")
+
+    resources = {}
+    for alias, spec in bindings.items():
+        if spec["kind"] == "redis":
+            resources[alias] = {
+                "kind": "redis",
+                "db": spec["db"],
+                "generation": spec.get("generation", 1),
+                "queue": "{entry}:{runtime_run_id}",
+                "outbox": "{entry}:{runtime_run_id}",
+            }
+        else:
+            resources[alias] = {
+                "kind": "mysql",
+                "db": spec["db"],
+            }
+
+    flat_bindings = {k: v["instance"] for k, v in bindings.items()}
+    readiness = {
+        **capabilities,
+        "ready": True,
+        "identity": proof,
+        "observed_at": report["observed_at"],
+        "capacity": report["capacity"],
+        "image_id": checks["image_id"],
+        "python": checks["python"],
+        "strider": checks["strider"],
+        **({"pipeline": checks["pipeline"]} if "pipeline" in checks else {}),
+        "delivery": checks["delivery"],
+        "sink_targets": targets,
+        **({"redis_process_ids": observed_process_ids} if observed_process_ids else {}),
+        "strict": True,
+        "registry_digest": checks["registry_digest"],
+        "resources": resources,
+    }
+    for entry in manifest.spiders.values():
+        try:
+            resolve_settlement(entry, flat_bindings, readiness)
+        except UnsupportedSettlement as exc:
+            raise Rejected(exc.reason) from exc
+
     return {
         **plan,
-        "bindings": {k: v["instance"] for k, v in bindings.items()},
-        "readiness": {
-            **capabilities,
-            "ready": True,
-            "identity": proof,
-            "observed_at": report["observed_at"],
-            "capacity": report["capacity"],
-            "image_id": checks["image_id"],
-            "python": checks["python"],
-            "strider": checks["strider"],
-            "pipeline": checks["pipeline"],
-            "delivery": checks["delivery"],
-            **({"sink_targets": targets} if targets else {}),
-            "strict": True,
-            "registry_digest": checks["registry_digest"],
-            "resources": {
-                "catalog_redis": {
-                    "kind": "redis",
-                    "db": bindings["catalog_redis"]["db"],
-                    "queue": checks["queue"],
-                    "outbox": checks["outbox"],
-                },
-                "catalog_mysql": {
-                    "kind": "mysql",
-                    "db": bindings["catalog_mysql"]["db"],
-                    "table": "products",
-                },
-            },
-        },
+        "bindings": flat_bindings,
+        "readiness": readiness,
     }

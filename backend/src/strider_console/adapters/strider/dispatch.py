@@ -8,13 +8,8 @@ from redis.retry import Retry
 from strider import control
 
 from strider_console.adapters.strider.evidence import execution_observation, settlement
-from strider_console.manifest import (
-    COOPERATION_VERSION,
-    DISPATCH_VERSION,
-    EXIT_VERSIONS,
-    RECOVERY_VERSIONS,
-    uses_nodes,
-)
+from strider_console.manifest import uses_nodes
+from strider_console.release_manifest import IncompatibleStriderError, probe_installed_strider
 from strider_console.services.publications import live, node_namespace
 from strider_console.services.snapshots import request_digest
 
@@ -32,7 +27,7 @@ class Conflict(Exception):
 
 
 class RejectedRecovery(Exception):
-    """ST-302 原子交接明确拒绝；不重试。"""
+    """框架原子交接明确拒绝；不重试。"""
 
 
 class AtCapacity(Exception):
@@ -42,10 +37,10 @@ class AtCapacity(Exception):
 class Control:
     def __init__(self, routes: dict):
         self.version = version("strider")
-        if self.version not in (DISPATCH_VERSION, *EXIT_VERSIONS) or not callable(
-            getattr(control.RunService, "create_run_once", None)
-        ):
-            raise RuntimeError(f"未验证此 Strider 版本的可靠派发能力：{self.version}")
+        try:
+            self.capabilities = probe_installed_strider()["capabilities"]
+        except IncompatibleStriderError as exc:
+            raise RuntimeError(str(exc)) from exc
         for route in routes.values():
             if isinstance(route, dict) and "terminal_retention_seconds" in route:
                 seconds = route["terminal_retention_seconds"]
@@ -62,7 +57,7 @@ class Control:
         dep, release = snapshot["deployment"], snapshot["release"]
         route = self.routes.get(dep["id"])
         node = dep.get("node")
-        if uses_nodes(self.version, dep) != bool(node):
+        if uses_nodes(dep) != bool(node):
             raise Unavailable
         base = dep["namespace"]
         if node:
@@ -70,7 +65,7 @@ class Control:
             if dep["namespace"] != node_namespace(base, node["id"]):
                 raise Conflict
         if not isinstance(route, dict) or (
-            route.get("backend") != dep.get("backend")
+            route.get("backend", "local") != dep.get("backend", "local")
             or route.get("control_ref") != dep["control_ref"]
             or route.get("namespace") != base
             or route.get("release_id") != release["id"]
@@ -111,21 +106,25 @@ class Control:
         )
 
     def group(self, snapshot, client):
-        from strider_console.services.resources import redis_key
+        from strider_console.adapters.strider.redis_identity import (
+            RedisIdentityError,
+            matches_redis_binding,
+            read_redis_identity,
+        )
 
         plan = control.CooperationPlan.from_dict(snapshot["cooperation"])
         group = control.RedisCooperation(client, snapshot["entry"], plan, snapshot["parameters"])
-        server = client.info("server")["run_id"]
-        db = self.routes[snapshot["deployment"]["id"]]["catalog"]["redis"].get("db", 0)
-        if not all(
-            redis_key(server, db, kind, group.namespace) in snapshot["resource_keys"]
-            for kind in ("queue", "outbox")
-        ):
+        try:
+            ident = read_redis_identity(client)
+        except RedisIdentityError as exc:
+            raise Conflict from exc
+        db = self.routes[snapshot["deployment"]["id"]]["business"]["redis"].get("db", 0)
+        if not matches_redis_binding(snapshot["resource_keys"], ident, db, group.namespace):
             raise Conflict
         return group
 
     def business_client(self, snapshot):
-        endpoint = self.routes[snapshot["deployment"]["id"]]["catalog"]["redis"]
+        endpoint = self.routes[snapshot["deployment"]["id"]]["business"]["redis"]
         return Redis(**endpoint, decode_responses=True, socket_timeout=2, socket_connect_timeout=2)
 
     def prepare_group(self, snapshot):
@@ -144,10 +143,14 @@ class Control:
             if sending:
                 options = {}
                 if "cooperation" in snapshot:
-                    options["cooperation"] = control.CooperationPlan.from_dict(snapshot["cooperation"])
+                    options["cooperation"] = control.CooperationPlan.from_dict(
+                        snapshot["cooperation"]
+                    )
                 if "recovery_plan" in snapshot:
                     options["recovery_plan"] = control.RecoveryPlan(**snapshot["recovery_plan"])
-                    options["previous_control_run_id"] = snapshot.get("recovery", {}).get("previous_control_run_id")
+                    options["previous_control_run_id"] = snapshot.get("recovery", {}).get(
+                        "previous_control_run_id"
+                    )
                 result = service.create_run_once(
                     run_id, snapshot["entry"], snapshot["parameters"], digest, **options
                 )
@@ -165,7 +168,11 @@ class Control:
         except RedisError as exc:
             raise Unconfirmed("control_unavailable") from exc
         except (KeyError, TypeError, ValueError) as exc:
-            if sending and "recovery_plan" in snapshot and isinstance(exc, control.RecoveryRejectedError):
+            if (
+                sending
+                and "recovery_plan" in snapshot
+                and isinstance(exc, control.RecoveryRejectedError)
+            ):
                 raise RejectedRecovery from exc
             # 旧记录或损坏的 Redis 内容可能在反序列化时失败。
             raise Unconfirmed("invalid_record") from exc
@@ -192,7 +199,7 @@ class Control:
         except (KeyError, TypeError, ValueError) as exc:
             raise Unconfirmed("invalid_record") from exc
         except RuntimeError as exc:
-            # 固定候选的 transition 在 Redis CAS 竞争耗尽时抛 RuntimeError。
+            # transition 在 Redis CAS 竞争耗尽时抛 RuntimeError。
             if not str(exc).startswith("Redis CAS transition failed after retries"):
                 raise
             raise Unconfirmed("transition_contended") from exc
@@ -218,30 +225,32 @@ class Control:
             record.execution_backend != "docker" or record.host_id != node["id"]
         ):
             raise Conflict
-        if snapshot["release"]["framework_version"] == COOPERATION_VERSION:
-            plan = snapshot.get("cooperation")
-            if record.cooperation != (control.CooperationPlan.from_dict(plan) if plan else None):
+        plan = snapshot.get("cooperation")
+        if hasattr(record, "cooperation") or plan is not None:
+            expected_coop = control.CooperationPlan.from_dict(plan) if plan else None
+            if getattr(record, "cooperation", None) != expected_coop:
                 raise Conflict
-        if snapshot["release"]["framework_version"] in RECOVERY_VERSIONS:
-            expected = None
-            if "recovery_plan" in snapshot:
-                previous = snapshot.get("recovery", {})
-                expected = control.RunContext(
-                    run_id, snapshot["runtime_run_id"], control.RecoveryPlan(**snapshot["recovery_plan"]),
-                    previous.get("previous_control_run_id"), previous.get("resume_from", 0),
-                )
-            if record.run_context != expected:
+        expected_context = None
+        if "recovery_plan" in snapshot:
+            previous = snapshot.get("recovery", {})
+            expected_context = control.RunContext(
+                run_id,
+                snapshot["runtime_run_id"],
+                control.RecoveryPlan(**snapshot["recovery_plan"]),
+                previous.get("previous_control_run_id"),
+                previous.get("resume_from", 0),
+            )
+        if hasattr(record, "run_context") or expected_context is not None:
+            if getattr(record, "run_context", None) != expected_context:
                 raise Conflict
-        result = {
+        return {
             "source": source,
             "control_run_id": run_id,
             "request_digest": digest,
             "status": record.status.value,
             "owner_epoch": record.owner_epoch,
+            "observation": execution_observation(record),
         }
-        if snapshot["release"]["framework_version"] in EXIT_VERSIONS:
-            result["observation"] = execution_observation(record)
-        return result
 
     def inspect_settlement(self, snapshot, result):
         if "cooperation" in snapshot:

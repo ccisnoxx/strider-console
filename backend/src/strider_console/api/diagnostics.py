@@ -23,7 +23,7 @@ def _scope(conn, run_id):
     grant = access.authorize(
         conn, g.operator, "diagnosis.read", run.project_id, run.environment, run.id
     )
-    if "diagnostics" not in local_operations(snapshot) or run.project_id != "catalog":
+    if "diagnostics" not in local_operations(snapshot):
         _deny(grant, "unsupported_release")
     return grant, snapshot
 

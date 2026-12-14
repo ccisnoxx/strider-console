@@ -1,6 +1,7 @@
 """START 派发、原实例追停与启动恢复。只有一次性通过发送边界的领取者可以创建。"""
 
 import logging
+from concurrent.futures import FIRST_COMPLETED, Future, wait
 from dataclasses import dataclass
 from types import SimpleNamespace
 
@@ -14,7 +15,14 @@ from strider_console.adapters.strider.dispatch import (
     Unavailable,
     Unconfirmed,
 )
-from strider_console.manifest import COOPERATION_VERSION, EXIT_VERSIONS
+from strider_console.dispatcher.isolation import (
+    DispatchPolicy,
+    RouteKey,
+    RouteTracker,
+    allocate_quotas,
+    engine_db_lock,
+    interleave_by_route,
+)
 from strider_console.models import (
     crawl_run,
     dispatch_outbox,
@@ -23,7 +31,11 @@ from strider_console.models import (
     run_event,
 )
 from strider_console.scheduler import tick
-from strider_console.services.evidence import apply_observation, needs_review
+from strider_console.services.evidence import (
+    apply_observation,
+    needs_review,
+    open_manual_review_clause,
+)
 from strider_console.services.snapshots import effective, request_digest
 from strider_console.services.stops import (
     TERMINAL,
@@ -38,6 +50,7 @@ ex = execution.c
 now = sa.text("UTC_TIMESTAMP(6)")
 retry = sa.text("UTC_TIMESTAMP(6) + INTERVAL 10 SECOND")
 lease = sa.text("UTC_TIMESTAMP(6) + INTERVAL 30 SECOND")
+TRANSPORT_REASONS = frozenset({"route_unavailable", "control_unavailable", "creation_unconfirmed"})
 
 
 @dataclass(frozen=True)
@@ -46,34 +59,38 @@ class Claim:
     epoch: int
 
 
-def claim(engine: sa.Engine) -> Claim | None:
+def claim(engine: sa.Engine, *, route: RouteKey | None = None) -> Claim | None:
     """短事务，只领取未发送或已过期且尚未进入 SENDING 的 START。"""
-    with engine.begin() as conn:
-        row = conn.execute(
-            sa.select(out.id, out.claim_epoch)
-            .join(execution)
-            .where(
-                out.action == "START",
-                ~ex.superseded,
-                ex.desired_state == "RUN",
-                sa.or_(
-                    sa.and_(out.phase == "PENDING", out.retry_at <= now),
-                    sa.and_(out.phase == "CLAIMED", out.lease_until <= now),
-                ),
+    conditions = [
+        out.action == "START",
+        ~ex.superseded,
+        ex.desired_state == "RUN",
+        sa.or_(
+            sa.and_(out.phase == "PENDING", out.retry_at <= now),
+            sa.and_(out.phase == "CLAIMED", out.lease_until <= now),
+        ),
+    ]
+    if route is not None:
+        conditions.extend((ex.control_ref == route[0], ex.namespace == route[1]))
+    with engine_db_lock(engine):
+        with engine.begin() as conn:
+            row = conn.execute(
+                sa.select(out.id, out.claim_epoch)
+                .join(execution)
+                .where(*conditions)
+                .order_by(out.retry_at, out.id)
+                .limit(1)
+                .with_for_update(skip_locked=True)
+            ).first()
+            if row is None:
+                return None
+            epoch = row.claim_epoch + 1
+            conn.execute(
+                dispatch_outbox.update()
+                .where(out.id == row.id)
+                .values(phase="CLAIMED", claim_epoch=epoch, lease_until=lease)
             )
-            .order_by(out.retry_at, out.id)
-            .limit(1)
-            .with_for_update(skip_locked=True)
-        ).first()
-        if row is None:
-            return None
-        epoch = row.claim_epoch + 1
-        conn.execute(
-            dispatch_outbox.update()
-            .where(out.id == row.id)
-            .values(phase="CLAIMED", claim_epoch=epoch, lease_until=lease)
-        )
-        return Claim(row.id, epoch)
+            return Claim(row.id, epoch)
 
 
 def _intent(conn, ticket: Claim):
@@ -96,7 +113,12 @@ def _intent(conn, ticket: Claim):
             crawl_run.c.snapshot,
         )
         .select_from(dispatch_outbox.join(execution).join(crawl_run))
-        .where(~ex.superseded, out.id == ticket.intent_id, out.action == "START", out.claim_epoch == ticket.epoch)
+        .where(
+            ~ex.superseded,
+            out.id == ticket.intent_id,
+            out.action == "START",
+            out.claim_epoch == ticket.epoch,
+        )
     )
     row = conn.execute(query).one_or_none()
     if row and (row.recovery or "members" in row.snapshot):
@@ -135,59 +157,65 @@ def _manual(row):
     return row.phase == "UNKNOWN" and (row.confirmation or {}).get("reason") == "identity_conflict"
 
 
-def send(engine: sa.Engine, control: Control, ticket: Claim):
-    with engine.begin() as conn:
-        row = _intent(conn, ticket)
-        if row is None:
-            return
-        worker, start = lock_attempt(conn, row.execution_id)
-        if (
-            worker.superseded or worker.desired_state != "RUN"
-            or start.phase != "CLAIMED"
-            or start.claim_epoch != ticket.epoch
-        ):
-            return
-        try:
-            if "node" in row.snapshot["deployment"]:
-                from strider_console.services.nodes import may_send
+def send(engine: sa.Engine, control: Control, ticket: Claim) -> bool:
+    """返回 True 表示遇到路由/控制传输故障（供路由退避统计），False 表示正常或业务拒绝。"""
+    with engine_db_lock(engine):
+        with engine.begin() as conn:
+            row = _intent(conn, ticket)
+            if row is None:
+                return False
+            worker, start = lock_attempt(conn, row.execution_id)
+            if (
+                worker.superseded
+                or worker.desired_state != "RUN"
+                or start.phase != "CLAIMED"
+                or start.claim_epoch != ticket.epoch
+            ):
+                return False
+            try:
+                if "node" in row.snapshot["deployment"]:
+                    from strider_console.services.nodes import may_send
 
-                if not may_send(conn, row.snapshot):
-                    _write(conn, row, "PENDING", {"reason": "node_not_ready"})
-                    return
-            service = _bind(control, row, sending=True)
-            if "cooperation" in row.snapshot:
-                try:
-                    control.prepare_group(row.snapshot)
-                except (Unavailable, Conflict):
-                    service.store.redis_client.close()
-                    raise
-            if row.recovery or row.snapshot.get("parent_run_id"):
-                from strider_console.dispatcher.recovery import Blocked, check_send
+                    if not may_send(conn, row.snapshot):
+                        _write(conn, row, "PENDING", {"reason": "node_not_ready"})
+                        return False
+                service = _bind(control, row, sending=True)
+                if "cooperation" in row.snapshot:
+                    try:
+                        control.prepare_group(row.snapshot)
+                    except (Unavailable, Conflict):
+                        service.store.redis_client.close()
+                        raise
+                if row.recovery or row.snapshot.get("parent_run_id"):
+                    from strider_console.dispatcher.recovery import Blocked, check_send
 
-                try:
-                    check_send(conn, control, worker, row.snapshot)
-                except Blocked as exc:
-                    service.store.redis_client.close()
-                    cancel_unstarted(conn, worker, start, rejected=True, reason=str(exc))
-                    return
-        except Unavailable:
-            _write(conn, row, "PENDING", {"reason": "route_not_ready"})
-            return
-        except Conflict:
-            _write(conn, row, "UNKNOWN", {"reason": "identity_conflict"})
-            return
-        # UTC_TIMESTAMP 取语句开始时间。锁定执行和意图后，在写入边界的语句再判租约。
-        changed = conn.execute(
-            dispatch_outbox.update()
-            .where(out.id == row.id, out.lease_until > now)
-            .values(phase="SENDING", lease_until=None, retry_at=retry, confirmation=None)
-        )
-        if not changed.rowcount:
-            return
-    _observe(engine, control, row, service, sending=True)
+                    try:
+                        check_send(conn, control, worker, row.snapshot)
+                    except Blocked as exc:
+                        service.store.redis_client.close()
+                        cancel_unstarted(conn, worker, start, rejected=True, reason=str(exc))
+                        return False
+            except Unavailable:
+                _write(conn, row, "PENDING", {"reason": "route_not_ready"})
+                return True
+            except Conflict:
+                _write(conn, row, "UNKNOWN", {"reason": "identity_conflict"})
+                return False
+            # UTC_TIMESTAMP 取语句开始时间。锁定执行和意图后，在写入边界的语句再判租约。
+            changed = conn.execute(
+                dispatch_outbox.update()
+                .where(out.id == row.id, out.lease_until > now)
+                .values(phase="SENDING", lease_until=None, retry_at=retry, confirmation=None)
+            )
+            if not changed.rowcount:
+                service.store.redis_client.close()
+                return False
+    return _observe(engine, control, row, service, sending=True)
 
 
-def _observe(engine, control, row, service, *, sending):
+def _observe(engine, control, row, service, *, sending) -> bool:
+    """执行单次观测并在锁内应用；返回是否发生控制传输故障。"""
+    transport_failed = False
     try:
         if not sending:
             service = _bind(control, row, sending=False)
@@ -199,65 +227,69 @@ def _observe(engine, control, row, service, *, sending):
         phase, result = "PENDING", {"reason": "quota"}
     except Unavailable:
         phase, result = "UNKNOWN", {"reason": "route_unavailable"}
+        transport_failed = True
     except Unconfirmed as exc:
-        phase, result = "UNKNOWN", {"reason": str(exc)}
+        reason = str(exc)
+        phase, result = "UNKNOWN", {"reason": reason}
+        transport_failed = reason in TRANSPORT_REASONS
     except Conflict:
         phase, result = "UNKNOWN", {"reason": "identity_conflict"}
 
     settlement = control.inspect_settlement(row.snapshot, result)
-    with engine.begin() as conn:
-        worker, current = lock_attempt(conn, row.execution_id)
-        if (
-            worker.superseded or current.claim_epoch != row.claim_epoch
-            or current.phase not in ("SENDING", "UNKNOWN", "CONFIRMED")
-            or _manual(current)
-            or (
-                worker.control_status in TERMINAL
-                and row.snapshot["release"]["framework_version"] not in EXIT_VERSIONS
-            )
-        ):
-            return
-        # 并发查询可能先报告查无记录。只有本代实际发送者拿到明确的配额拒绝，
-        # 才能用“确未创建”覆盖空读；不能据此覆盖历史残缺或已确认的记录。
-        if phase in ("REJECTED", "PENDING"):
-            if current.phase == "CONFIRMED" or not sending:
-                return
-            if current.phase == "UNKNOWN" and current.confirmation["reason"] not in (
-                "not_found",
-                "control_unavailable",
-                "route_unavailable",
+    ticket = None
+    with engine_db_lock(engine):
+        with engine.begin() as conn:
+            worker, current = lock_attempt(conn, row.execution_id)
+            if (
+                worker.superseded
+                or current.claim_epoch != row.claim_epoch
+                or current.phase not in ("SENDING", "UNKNOWN", "CONFIRMED")
+                or _manual(current)
             ):
-                return
-            if phase == "REJECTED" or worker.desired_state == "STOP":
-                cancel_unstarted(conn, worker, current, rejected=True, reason=result["reason"])
-                return
+                return transport_failed
+            # 并发查询可能先报告查无记录。只有本代实际发送者拿到明确的配额拒绝，
+            # 才能用“确未创建”覆盖空读；不能据此覆盖历史残缺或已确认的记录。
+            if phase in ("REJECTED", "PENDING"):
+                if current.phase == "CONFIRMED" or not sending:
+                    return transport_failed
+                if current.phase == "UNKNOWN" and current.confirmation["reason"] not in (
+                    "not_found",
+                    "control_unavailable",
+                    "route_unavailable",
+                ):
+                    return transport_failed
+                if phase == "REJECTED" or worker.desired_state == "STOP":
+                    cancel_unstarted(conn, worker, current, rejected=True, reason=result["reason"])
+                    return transport_failed
 
-        if current.phase == "CONFIRMED":
-            if worker.control_status in TERMINAL and needs_review(
-                conn, worker, control.retention(row.snapshot)
-            ):
-                return
-            # 原创建确认不可被后续空读或控制状态变化覆盖。
-            conn.execute(dispatch_outbox.update().where(out.id == row.id).values(retry_at=retry))
-            if phase != "CONFIRMED":
-                # 失败不是一次成功观测。较早发出的查询也不能把已刷新的投影标旧。
-                if worker.control_status not in TERMINAL and worker.observed_at == row.observed_at:
-                    conn.execute(
-                        execution.update()
-                        .where(ex.id == worker.id)
-                        .values(observation_failed_at=now)
-                    )
-                log.warning("已确认 START %s 核对异常 %s", row.id, result["reason"])
-        else:
-            _write(conn, row, phase, result)
+            if current.phase == "CONFIRMED":
+                if worker.control_status in TERMINAL and needs_review(
+                    conn, worker, control.retention(row.snapshot)
+                ):
+                    return transport_failed
+                # 原创建确认不可被后续空读或控制状态变化覆盖。
+                conn.execute(dispatch_outbox.update().where(out.id == row.id).values(retry_at=retry))
+                if phase != "CONFIRMED":
+                    # 失败不是一次成功观测。较早发出的查询也不能把已刷新的投影标旧。
+                    if worker.control_status not in TERMINAL and worker.observed_at == row.observed_at:
+                        conn.execute(
+                            execution.update()
+                            .where(ex.id == worker.id)
+                            .values(observation_failed_at=now)
+                        )
+                    log.warning("已确认 START %s 核对异常 %s", row.id, result["reason"])
+            else:
+                _write(conn, row, phase, result)
 
-        if phase == "CONFIRMED" and not _record_control(conn, worker, row, result, settlement):
-            return
-        if worker.desired_state != "STOP" or worker.control_status in TERMINAL:
-            return
-        ticket = _prepare_stop(conn, worker, phase, result)
+            if phase == "CONFIRMED" and not _record_control(conn, worker, row, result, settlement):
+                return transport_failed
+            if worker.desired_state != "STOP" or worker.control_status in TERMINAL:
+                return transport_failed
+            ticket = _prepare_stop(conn, worker, phase, result)
     if ticket:
-        _deliver_stop(engine, control, row, ticket)
+        stop_failed = _deliver_stop(engine, control, row, ticket)
+        transport_failed = transport_failed or stop_failed
+    return transport_failed
 
 
 def _record_control(conn, worker, row, result, settlement):
@@ -269,26 +301,10 @@ def _record_control(conn, worker, row, result, settlement):
     times = {}
     if not newer_failure or result["status"] in TERMINAL:
         times = {"observed_at": now, "observation_failed_at": None}
-    if "observation" in result:
-        if worker.observed_at != row.observed_at:
-            # 并发核对已推进投影，过时的业务读数不能裁决释放。
-            settlement = None
-        return apply_observation(conn, worker, row.snapshot, result, settlement, times)
-
-    # 同一实例的迟到观察不能将终态改回活跃，或退回上一任 Owner。
-    if worker.control_status in TERMINAL or (worker.owner_epoch or 0) > result["owner_epoch"]:
-        return False
-    conn.execute(
-        execution.update()
-        .where(ex.id == worker.id)
-        .values(
-            control_status=result["status"],
-            owner_epoch=result["owner_epoch"],
-            alert_due_at=now,
-            **times,
-        )
-    )
-    return True
+    if worker.observed_at != row.observed_at:
+        # 并发核对已推进投影，过时的业务读数不能裁决释放。
+        settlement = None
+    return apply_observation(conn, worker, row.snapshot, result, settlement, times)
 
 
 def _prepare_stop(conn, worker, phase, result):
@@ -314,81 +330,362 @@ def _prepare_stop(conn, worker, phase, result):
     return ticket
 
 
-def _deliver_stop(engine, control, row, ticket):
+def _deliver_stop(engine, control, row, ticket) -> bool:
+    transport_failed = False
     try:
         service = _bind(control, row, sending=False)
         result = control.stop(service, row.snapshot, row.request_digest)
         phase = "CONFIRMED"
     except Unavailable:
         phase, result = "UNKNOWN", {"reason": "route_unavailable"}
+        transport_failed = True
     except Unconfirmed as exc:
-        phase, result = "UNKNOWN", {"reason": str(exc)}
+        reason = str(exc)
+        phase, result = "UNKNOWN", {"reason": reason}
+        transport_failed = reason in TRANSPORT_REASONS
     except Conflict:
         phase, result = "UNKNOWN", {"reason": "identity_conflict"}
 
     settlement = control.inspect_settlement(row.snapshot, result)
-    with engine.begin() as conn:
-        worker, _ = lock_attempt(conn, row.execution_id)
-        stop = lock_intent(conn, worker.id, "STOP")
-        if worker.superseded or stop.phase != "SENDING" or stop.claim_epoch != ticket.epoch:
-            return
-        if phase == "CONFIRMED" and not _record_control(conn, worker, row, result, settlement):
-            return
-        _write(conn, stop, phase, result)
+    with engine_db_lock(engine):
+        with engine.begin() as conn:
+            worker, _ = lock_attempt(conn, row.execution_id)
+            stop = lock_intent(conn, worker.id, "STOP")
+            if worker.superseded or stop.phase != "SENDING" or stop.claim_epoch != ticket.epoch:
+                return transport_failed
+            if phase == "CONFIRMED" and not _record_control(conn, worker, row, result, settlement):
+                return transport_failed
+            _write(conn, stop, phase, result)
+    return transport_failed
 
 
-def reconcile(engine: sa.Engine, control: Control, *, startup: bool):
-    """以原 START 身份查回未决执行。STOP 与正常运行共享此观察，不按新路由寻址。"""
-    held = sa.exists(sa.select(1).where(resource_claim.c.crawl_run_id == ex.crawl_run_id))
-    # 已核实退出但业务未结算时仍须复查；只有历史 ST-101 沿用旧版终态扫描规则。
-    confirmed = sa.and_(out.phase == "CONFIRMED", held)
-    if control.version in EXIT_VERSIONS:
-        manual = sa.exists(
-            sa.select(1).where(
-                run_event.c.execution_id == ex.id,
-                run_event.c.source == "manual",
-                run_event.c.owner_epoch == ex.owner_epoch,
-            )
-        )
-        confirmed = sa.and_(confirmed, ~manual)
-    else:
-        confirmed = sa.and_(confirmed, ex.exit_status == "PENDING")
-        if not startup:
-            confirmed = sa.and_(
-                confirmed, sa.or_(ex.control_status.is_(None), ex.control_status.not_in(TERMINAL))
-            )
-    pending = sa.or_(out.phase.in_(("SENDING", "UNKNOWN")), confirmed)
-    if not startup:
-        pending = sa.and_(pending, out.retry_at <= now)
-    with engine.connect() as conn:
-        tickets = conn.execute(
-            sa.select(out.id, out.claim_epoch)
-            .join(execution)
-            .where(~ex.superseded, out.action == "START", pending)
-            .order_by(out.id)
-        ).all()
-    for ticket in tickets:
+def _run_route_budget(
+    items: list[tuple[RouteKey, object]],
+    *,
+    tracker: RouteTracker,
+    time_budget_sec: float,
+    item_id_fn,
+    worker_fn,
+) -> int:
+    """按路由并发上限、退避与耗时预算并发推进任务；返回本轮已启动处理的条目数。"""
+    if not items:
+        return 0
+    deadline = tracker.now() + time_budget_sec
+    pending = list(items)
+    started = 0
+    executor = tracker.executor
+
+    if executor is None:
+        for route, item in pending:
+            if tracker.now() >= deadline:
+                break
+            iid = item_id_fn(item)
+            if not tracker.try_acquire(route, item_id=iid):
+                continue
+            started += 1
+            failed = False
+            try:
+                failed = bool(worker_fn(route, item))
+            finally:
+                tracker.release(route, transport_failed=failed, item_id=iid)
+        return started
+
+    in_flight: dict[Future, tuple[RouteKey, str]] = {}
+
+    def _run_item(route: RouteKey, item: object, iid: str) -> None:
+        failed = False
+        try:
+            failed = bool(worker_fn(route, item))
+        except Exception:
+            log.exception("路由 %s 后台任务未捕获异常", route)
+        finally:
+            tracker.release(route, transport_failed=failed, item_id=iid)
+
+    while pending or in_flight:
+        now_t = tracker.now()
+        # 仅在时间预算内向池中提交新任务；超时后不阻塞健康通道等待慢路由。
+        if now_t < deadline and pending:
+            next_pending = []
+            submitted_any = False
+            for route, item in pending:
+                if len(in_flight) >= tracker.policy.max_workers:
+                    next_pending.append((route, item))
+                    continue
+                if tracker.is_backed_off(route, now_t):
+                    continue
+                iid = item_id_fn(item)
+                if tracker.is_item_active(iid):
+                    continue
+                if tracker.try_acquire(route, item_id=iid, now=now_t):
+                    fut = executor.submit(_run_item, route, item, iid)
+                    in_flight[fut] = (route, iid)
+                    started += 1
+                    submitted_any = True
+                else:
+                    next_pending.append((route, item))
+            pending = next_pending
+            if not in_flight and not submitted_any:
+                break
+
+        if not in_flight:
+            break
+        remaining = deadline - tracker.now()
+        if remaining <= 0:
+            break
+        done, _ = wait(in_flight.keys(), timeout=min(0.05, remaining), return_when=FIRST_COMPLETED)
+        for fut in done:
+            in_flight.pop(fut, None)
+    return started
+
+
+def _select_fair_tickets(
+    engine: sa.Engine,
+    *,
+    lane: str,
+    where_clause,
+    tracker: RouteTracker,
+    batch_limit: int,
+) -> list[tuple[RouteKey, tuple[str, int]]]:
+    with engine_db_lock(engine):
+        with engine.connect() as conn:
+            due_routes = [
+                (ref, ns)
+                for ref, ns in conn.execute(
+                    sa.select(ex.control_ref, ex.namespace)
+                    .distinct()
+                    .select_from(dispatch_outbox.join(execution))
+                    .where(~ex.superseded, out.action == "START", where_clause)
+                ).all()
+            ]
+            ordered = tracker.order_routes(lane, due_routes)
+            quotas = allocate_quotas(ordered, batch_limit)
+            buckets: list[tuple[RouteKey, list[tuple[str, int]]]] = []
+            for route, quota in quotas:
+                cursor = tracker.next_item_cursor(lane, route)
+                base_cond = sa.and_(
+                    ~ex.superseded,
+                    out.action == "START",
+                    ex.control_ref == route[0],
+                    ex.namespace == route[1],
+                    where_clause,
+                )
+                rows = []
+                if cursor is not None:
+                    rows = list(
+                        conn.execute(
+                            sa.select(out.id, out.claim_epoch)
+                            .join(execution)
+                            .where(base_cond, out.id > cursor)
+                            .order_by(out.id)
+                            .limit(quota)
+                        ).all()
+                    )
+                if len(rows) < quota:
+                    seen = {r[0] for r in rows}
+                    extra = conn.execute(
+                        sa.select(out.id, out.claim_epoch)
+                        .join(execution)
+                        .where(base_cond)
+                        .order_by(out.id)
+                        .limit(quota)
+                    ).all()
+                    for item in extra:
+                        if item[0] not in seen and len(rows) < quota:
+                            rows.append(item)
+                            seen.add(item[0])
+                if rows:
+                    tracker.update_item_cursor(
+                        lane, route, rows[-1][0], wrapped=len(rows) < quota
+                    )
+                    buckets.append((route, [(r[0], r[1]) for r in rows]))
+    return interleave_by_route(buckets)
+
+
+def _observe_ticket(engine: sa.Engine, control: Control, ticket: tuple[str, int]) -> bool:
+    with engine_db_lock(engine):
         with engine.connect() as conn:
             row = _intent(conn, Claim(*ticket))
             if row is None or row.phase not in ("SENDING", "UNKNOWN", "CONFIRMED") or _manual(row):
-                continue
+                return False
             # 候选列表和此处读快照之间可能已有并发进程完成结算。
             if row.control_status in TERMINAL and not conn.scalar(
                 sa.select(sa.exists().where(resource_claim.c.crawl_run_id == row.crawl_run_id))
             ):
-                continue
-        _observe(engine, control, row, None, sending=False)
+                return False
+    return _observe(engine, control, row, None, sending=False)
 
 
-def cycle(engine: sa.Engine, control: Control, *, startup: bool):
-    reconcile(engine, control, startup=startup)
-    tick(engine)
-    for _ in range(32):
-        ticket = claim(engine)
-        if ticket is None:
-            break
-        send(engine, control, ticket)
-    if control.version == COOPERATION_VERSION:
-        from strider_console.dispatcher.cooperation import finalize_groups
+def reconcile_stops(
+    engine: sa.Engine,
+    control: Control,
+    *,
+    startup: bool = False,
+    tracker: RouteTracker | None = None,
+    policy: DispatchPolicy | None = None,
+) -> int:
+    """独立高优停止追踪通道：不受存量对账与故障路由积压拖累。"""
+    owned = tracker is None
+    active_policy = policy or (tracker.policy if tracker else DispatchPolicy())
+    rt = tracker or RouteTracker(active_policy)
+    try:
+        manual_open = open_manual_review_clause(ex.id, ex.owner_epoch)
+        stop_out = dispatch_outbox.alias("stop_out")
+        unconfirmed_stop = sa.exists(
+            sa.select(1).where(
+                stop_out.c.execution_id == ex.id,
+                stop_out.c.action == "STOP",
+                stop_out.c.phase != "CONFIRMED",
+            )
+        )
+        where_clause = sa.and_(
+            ex.desired_state == "STOP",
+            out.phase.in_(("SENDING", "UNKNOWN", "CONFIRMED")),
+            ~manual_open,
+            sa.or_(
+                ex.control_status.is_(None),
+                ex.control_status.not_in(TERMINAL),
+                unconfirmed_stop,
+            ),
+        )
+        if not startup:
+            where_clause = sa.and_(where_clause, out.retry_at <= now)
+        items = _select_fair_tickets(
+            engine,
+            lane="stop",
+            where_clause=where_clause,
+            tracker=rt,
+            batch_limit=active_policy.stop_batch_limit,
+        )
+        return _run_route_budget(
+            items,
+            tracker=rt,
+            time_budget_sec=active_policy.stop_time_budget_sec,
+            item_id_fn=lambda ticket: f"stop:{ticket[0]}",
+            worker_fn=lambda _route, ticket: _observe_ticket(engine, control, ticket),
+        )
+    finally:
+        if owned:
+            rt.close(wait=True)
 
-        finalize_groups(engine, control)
+
+def dispatch_starts(
+    engine: sa.Engine,
+    control: Control,
+    *,
+    tracker: RouteTracker | None = None,
+    policy: DispatchPolicy | None = None,
+) -> int:
+    """按路由公平轮转并受预算保护的 START 派发通道；失联路由退避期间不占用启动配额。"""
+    owned = tracker is None
+    active_policy = policy or (tracker.policy if tracker else DispatchPolicy())
+    rt = tracker or RouteTracker(active_policy)
+    try:
+        due_start = sa.and_(
+            ex.desired_state == "RUN",
+            sa.or_(
+                sa.and_(out.phase == "PENDING", out.retry_at <= now),
+                sa.and_(out.phase == "CLAIMED", out.lease_until <= now),
+            ),
+        )
+        with engine_db_lock(engine):
+            with engine.connect() as conn:
+                due_routes = [
+                    (ref, ns)
+                    for ref, ns in conn.execute(
+                        sa.select(ex.control_ref, ex.namespace)
+                        .distinct()
+                        .select_from(dispatch_outbox.join(execution))
+                        .where(~ex.superseded, out.action == "START", due_start)
+                    ).all()
+                ]
+        ordered = rt.order_routes("start", due_routes)
+        quotas = allocate_quotas(ordered, active_policy.start_batch_limit)
+        # 按路由配额生成交错槽位，待拿到路由并发名额后再短事务 claim，避免未派出条目提前占住 30s 租约。
+        buckets: list[tuple[RouteKey, list[tuple[RouteKey, int]]]] = [
+            (route, [(route, slot) for slot in range(quota)]) for route, quota in quotas
+        ]
+        items = interleave_by_route(buckets)
+
+        def _claim_and_send(route: RouteKey, _slot_item: tuple[RouteKey, int]) -> bool:
+            ticket = claim(engine, route=route)
+            if ticket is None:
+                return False
+            return send(engine, control, ticket)
+
+        return _run_route_budget(
+            items,
+            tracker=rt,
+            time_budget_sec=active_policy.start_time_budget_sec,
+            item_id_fn=lambda slot_item: f"start:{id(items)}:{slot_item[0][0]}:{slot_item[0][1]}:{slot_item[1]}",
+            worker_fn=_claim_and_send,
+        )
+    finally:
+        if owned:
+            rt.close(wait=True)
+
+
+def reconcile(
+    engine: sa.Engine,
+    control: Control,
+    *,
+    startup: bool,
+    tracker: RouteTracker | None = None,
+    policy: DispatchPolicy | None = None,
+) -> int:
+    """以原 START 身份有限批、公平轮转核对未决执行；绝不因积压或退避释放未知占用。"""
+    owned = tracker is None
+    active_policy = policy or (tracker.policy if tracker else DispatchPolicy())
+    rt = tracker or RouteTracker(active_policy)
+    try:
+        held = sa.exists(sa.select(1).where(resource_claim.c.crawl_run_id == ex.crawl_run_id))
+        manual_open = open_manual_review_clause(ex.id, ex.owner_epoch)
+        confirmed = sa.and_(out.phase == "CONFIRMED", held, ~manual_open)
+        pending = sa.or_(out.phase.in_(("SENDING", "UNKNOWN")), confirmed)
+        if not startup:
+            pending = sa.and_(pending, out.retry_at <= now)
+        items = _select_fair_tickets(
+            engine,
+            lane="reconcile",
+            where_clause=pending,
+            tracker=rt,
+            batch_limit=active_policy.reconcile_batch_limit,
+        )
+        return _run_route_budget(
+            items,
+            tracker=rt,
+            time_budget_sec=active_policy.reconcile_time_budget_sec,
+            item_id_fn=lambda ticket: f"obs:{ticket[0]}",
+            worker_fn=lambda _route, ticket: _observe_ticket(engine, control, ticket),
+        )
+    finally:
+        if owned:
+            rt.close(wait=True)
+
+
+def cycle(
+    engine: sa.Engine,
+    control: Control,
+    *,
+    startup: bool,
+    tracker: RouteTracker | None = None,
+    policy: DispatchPolicy | None = None,
+    run_scheduler: bool = True,
+):
+    from strider_console.dispatcher.cooperation import finalize_groups
+
+    owned = tracker is None
+    active_policy = policy or (tracker.policy if tracker else DispatchPolicy())
+    rt = tracker or RouteTracker(active_policy)
+    try:
+        # 1. 高优停止追踪与新 START 派发先获得独立工作预算，避免被大存量或失联路由拖慢。
+        reconcile_stops(engine, control, startup=startup, tracker=rt, policy=active_policy)
+        if run_scheduler:
+            with engine_db_lock(engine):
+                tick(engine)
+        dispatch_starts(engine, control, tracker=rt, policy=active_policy)
+        # 2. 有界公平对账与协作组结算，均受路由并发上限、退避与耗时预算约束。
+        reconcile(engine, control, startup=startup, tracker=rt, policy=active_policy)
+        finalize_groups(engine, control, tracker=rt, policy=active_policy)
+    finally:
+        if owned:
+            rt.close(wait=True)

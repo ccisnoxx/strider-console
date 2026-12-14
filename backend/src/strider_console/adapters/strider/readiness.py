@@ -9,12 +9,7 @@ from importlib.metadata import distributions, version
 from pathlib import Path
 
 from strider_console.adapters.strider.preflight import PreflightError, preflight
-from strider_console.manifest import (
-    BATCH_ENTRIES,
-    CATALOG_ENTRIES,
-    TASK_ENTRIES,
-    parse_manifest,
-)
+from strider_console.manifest import parse_manifest
 from strider_console.services.publications import Rejected, identity
 from strider_console.services.snapshots import request_digest
 
@@ -39,12 +34,11 @@ def inspect(plan, build, *, image_id, baked, registry, env):
         or installed_lock() != build["lock_digest"]
     ):
         raise Rejected("runtime_mismatch")
+
     entries = parse_manifest(
         build["manifest"], framework_version=build["framework_version"]
     ).spiders
     kinds = {name: entry.kind for name, entry in entries.items()}
-    if kinds not in ({"catalog_list": "Spider"}, CATALOG_ENTRIES, TASK_ENTRIES, BATCH_ENTRIES):
-        raise Rejected("preflight_failed")
     results = {}
     for name, entry in entries.items():
         try:
@@ -58,52 +52,101 @@ def inspect(plan, build, *, image_id, baked, registry, env):
                 framework_version=build["framework_version"],
             )
         except PreflightError as exc:
-            reason = (
-                "binding_mismatch" if "bindings" in exc.report["errors"] else "preflight_failed"
-            )
+            errs = exc.report["errors"]
+            if "bindings" in errs:
+                reason = "binding_mismatch"
+            elif "sink_isolation" in errs:
+                reason = "isolation_unverified"
+            else:
+                reason = "preflight_failed"
             raise Rejected(reason) from exc
         except (KeyError, subprocess.TimeoutExpired) as exc:
             raise Rejected("preflight_failed") from exc
-    result = results["catalog_list"]
-    actual = result["actual"]
-    capabilities = {}
-    if "catalog_air" in results:
-        air = results["catalog_air"]
-        # 两个入口共用同一组事务目标，才能共享部署级门槛和业务表互斥。
-        if air["actual"]["sink_targets"] != actual["sink_targets"]:
+
+    merged_bindings = {}
+    merged_targets = {}
+    merged_isolation = {}
+    entry_targets = {}
+    entry_deliveries = {}
+    redis_process_ids = {}
+    redis_generations = {}
+    first_actual = None
+    task_tables = {}
+    batches = {}
+    recovery = {}
+    cooperation = {}
+    pids = {}
+
+    for name, entry in entries.items():
+        result = results[name]
+        actual = result["actual"]
+        pids[name] = result["pid"]
+        if first_actual is None:
+            first_actual = actual
+        for alias, spec in actual["bindings"].items():
+            if alias in merged_bindings and merged_bindings[alias] != spec:
+                raise Rejected("binding_mismatch")
+            merged_bindings[alias] = spec
+        for alias, proc_id in (actual.get("redis_process_ids") or {}).items():
+            redis_process_ids[alias] = proc_id
+        for alias, gen in (actual.get("redis_generations") or {}).items():
+            if alias in redis_generations and redis_generations[alias] != gen:
+                raise Rejected("binding_mismatch")
+            redis_generations[alias] = gen
+        targets = actual["sink_targets"]
+        delivery = actual["delivery"]
+        if delivery != ["transactional"] * len(targets):
             raise Rejected("preflight_failed")
-        capabilities = {
-            "entries": kinds,
-            "air_preflight_pid": air["pid"],
-            "air_seeded": air["actual"]["seeded"],
-        }
-    if entries["catalog_list"].recovery_modes:
-        capabilities["recovery_modes"] = list(entries["catalog_list"].recovery_modes)
-    if "catalog_task" in results:
-        task = results["catalog_task"]["actual"]
-        if task["sink_targets"] != actual["sink_targets"]:
-            raise Rejected("preflight_failed")
-        capabilities["task_table"] = task["task_table"]
-    if "catalog_batch" in results:
-        batch = results["catalog_batch"]["actual"]
-        if batch["sink_targets"] != actual["sink_targets"]:
-            raise Rejected("preflight_failed")
-        capabilities["batch"] = batch["batch"]
+        entry_targets[name] = targets
+        entry_deliveries[name] = delivery
+        for sink, table in targets.items():
+            if sink in merged_targets and merged_targets[sink] != table:
+                raise Rejected("preflight_failed")
+            merged_targets[sink] = table
+        for sink, spec in (actual.get("sink_isolation") or {}).items():
+            if sink in merged_isolation and merged_isolation[sink] != spec:
+                raise Rejected("isolation_unverified")
+            merged_isolation[sink] = spec
+        if entry.kind == "TaskSpider":
+            task_tables[name] = actual["task_table"]
+        if entry.kind == "BatchSpider":
+            batches[name] = actual["batch"]
+        if entry.recovery_modes:
+            recovery[name] = {
+                "modes": list(entry.recovery_modes),
+                "plan": actual["recovery_plan"],
+            }
+        if entry.cooperative:
+            cooperation[name] = actual["cooperation_binding"]
+
+    capabilities = {"entries": kinds}
+    if task_tables:
+        capabilities["task_tables"] = task_tables
+    if batches:
+        capabilities["batches"] = batches
+    if recovery:
+        capabilities["recovery"] = recovery
+    if cooperation:
+        capabilities["cooperation"] = cooperation
+    if len({tuple(sorted(t.items())) for t in entry_targets.values()}) > 1:
+        capabilities["entry_sink_targets"] = entry_targets
+        capabilities["entry_deliveries"] = entry_deliveries
+
     return {
         **capabilities,
         "image_id": image_id,
-        "python": actual["python_version"],
-        "strider": actual["strider"],
+        "python": first_actual["python_version"],
+        "strider": first_actual["strider"],
         "registry_digest": request_digest(registry),
-        "bindings": actual["bindings"],
-        "queue": actual["queue"].replace(result["run_id"], "{runtime_run_id}"),
-        "outbox": actual["outbox"].replace(result["run_id"], "{runtime_run_id}"),
-        "pipeline": actual["pipeline"],
-        "delivery": actual["delivery"],
-        **({"sink_targets": actual["sink_targets"]} if "sink_targets" in actual else {}),
-        "strict": actual["strict"],
-        "preflight_pid": result["pid"],
-        "seeded": actual["seeded"],
+        "bindings": merged_bindings,
+        **({"redis_process_ids": redis_process_ids} if redis_process_ids else {}),
+        **({"redis_generations": redis_generations} if redis_generations else {}),
+        "pipeline": first_actual["pipeline"],
+        "delivery": ["transactional"] * len(merged_targets),
+        "sink_targets": merged_targets,
+        **({"sink_isolation": merged_isolation} if merged_isolation else {}),
+        "strict": True,
+        "preflight_pids": pids,
     }
 
 

@@ -10,7 +10,7 @@ from strider_console.models import (
     execution,
     run_event,
 )
-from strider_console.services.access import NotFound, Operator, Session
+from strider_console.services.access import NotFound, Session
 from strider_console.services.resources import release_claims, unstarted_claims
 from strider_console.services.triggers import authorize_run
 
@@ -88,7 +88,7 @@ def cancel_unstarted(conn, worker, start, *, rejected=False, reason=None):
     _event(conn, worker, "not_started", {"reason": reason, "released": released})
 
 
-def submit(engine: sa.Engine, operator: Operator | Session, run_id: str) -> tuple[dict, int]:
+def submit(engine: sa.Engine, operator: Session, run_id: str) -> tuple[dict, int]:
     with engine.begin() as conn:
         run = conn.execute(
             sa.select(crawl_run.c.id, crawl_run.c.trigger_id, crawl_run.c.snapshot).where(

@@ -6,7 +6,7 @@ from uuid import uuid4
 
 from sqlalchemy import Connection, select, text
 
-from strider_console.manifest import RECOVERY_VERSION, TASK_VERSION, catalog_plan
+from strider_console.manifest import parse_manifest
 from strider_console.models import (
     crawl_run,
     deployment,
@@ -27,12 +27,7 @@ def request_digest(value: dict) -> str:
 
 
 def local_operations(snapshot):
-    """从冻结的本地部署能力决定可用工具；旧快照保持原合同。"""
-    version = snapshot["release"]["framework_version"]
-    if version == RECOVERY_VERSION:
-        return ["diagnostics", "recovery"]
-    if version == TASK_VERSION:
-        return ["diagnostics"]
+    """从冻结的本地部署能力决定可用运维工具。"""
     return snapshot["deployment"].get("local_operations", [])
 
 
@@ -81,12 +76,17 @@ def record_initial_run(
         .select_from(trigger_record.join(job).join(deployment).join(release))
         .where(trigger_record.c.id == trigger_id, trigger_record.c.decision == "ACCEPTED")
     ).one()
-    route = {"control_ref": row.control_ref, "namespace": row.namespace}
+    manifest = parse_manifest(row.manifest, framework_version=row.framework_version)
+    entry = manifest.spiders[row.entry]
+    entry_bindings = {k: row.bindings[k] for k in entry.connections if k in row.bindings}
+    backend = row.readiness.get("backend", "docker" if node else "local")
+
     snapshot = {
         "project_id": row.project_id,
         "job_id": row.job_id,
         "job_revision": row.revision,
         "entry": row.entry,
+        "spider_kind": entry.kind,
         "parameters": parameters,
         "mutex_rules": row.mutex_rules,
         "resource_keys": sorted(resource_keys),
@@ -105,10 +105,12 @@ def record_initial_run(
             "id": row.deployment_id,
             "environment": row.environment,
             "pool": row.pool,
-            **route,
+            "backend": backend,
+            "control_ref": row.control_ref,
+            "namespace": row.namespace,
             "config_revision": row.config_revision,
             "binding_revision": row.binding_revision,
-            "bindings": row.bindings,
+            "bindings": entry_bindings,
         },
         "trigger_id": trigger_id,
         "crawl_run_id": crawl_run_id,
@@ -116,23 +118,22 @@ def record_initial_run(
         "execution_id": execution_id,
         "control_run_id": control_run_id,
     }
-    if row.readiness.get("backend") == "local":
-        snapshot["deployment"]["backend"] = "local"
-        operations = []
-        if "task_table" in row.readiness:
-            operations.append("diagnostics")
-        if "recovery_modes" in row.readiness:
+    if backend == "local":
+        operations = ["diagnostics"]
+        if entry.kind in ("Spider", "AirSpider"):
             operations.append("recovery")
-        if operations:
-            snapshot["deployment"]["local_operations"] = operations
+        snapshot["deployment"]["local_operations"] = operations
     if node:
         from strider_console.services.publications import node_namespace
 
         primary = node[0]
         snapshot["deployment"].update(
-            node=primary, base_namespace=row.namespace, namespace=node_namespace(row.namespace, primary["id"])
+            node=primary,
+            base_namespace=row.namespace,
+            namespace=node_namespace(row.namespace, primary["id"]),
         )
         if len(node) > 1:
+            coop = row.readiness["cooperation"]
             members = [
                 {
                     "execution_id": execution_id if i == 0 else f"exec_{uuid4().hex}",
@@ -145,30 +146,57 @@ def record_initial_run(
             ]
             snapshot["members"] = members
             snapshot["control_run_id"] = members[0]["control_run_id"]
-            snapshot["cooperation"] = {
+            plan = {
                 "runtime_run_id": runtime_run_id,
                 "seeder_id": members[0]["control_run_id"],
                 "consumer_ids": [m["control_run_id"] for m in members[1:]],
-                "seed_count": 10, "binding_id": "catalog-v1", "snapshot_id": "P01-P10-v1",
+                "binding_id": coop["binding_id"],
+                "snapshot_id": coop["snapshot_id"],
             }
+            if coop.get("seed_count") is not None:
+                plan["seed_count"] = coop["seed_count"]
+            snapshot["cooperation"] = plan
     if "schedule" in row.response:
         snapshot["schedule"] = row.response["schedule"]
-    if "entries" in row.readiness:
-        snapshot["spider_kind"] = row.readiness["entries"][row.entry]
-        if snapshot["spider_kind"] == "TaskSpider":
-            snapshot["deployment"]["task_table"] = row.readiness["task_table"]
-        if snapshot["spider_kind"] == "BatchSpider":
-            snapshot["deployment"]["batch"] = row.readiness["batch"]
-        if snapshot["spider_kind"] == "AirSpider":
-            snapshot["deployment"]["bindings"] = {"catalog_mysql": row.bindings["catalog_mysql"]}
-    if "sink_targets" in row.readiness:
-        snapshot["deployment"]["sink_targets"] = row.readiness["sink_targets"]
+    if entry.kind == "TaskSpider":
+        snapshot["deployment"]["task_table"] = (
+            (row.readiness.get("task_tables") or {}).get(row.entry) or row.readiness["task_table"]
+        )
+    if entry.kind == "BatchSpider":
+        snapshot["deployment"]["batch"] = (
+            (row.readiness.get("batches") or {}).get(row.entry) or row.readiness["batch"]
+        )
+    from strider_console.services.settlement import entry_sink_targets, resolve_settlement
+
+    entry_targets = entry_sink_targets(row.readiness, row.entry)
+    if entry_targets:
+        snapshot["deployment"]["sink_targets"] = entry_targets
+    resources_meta = row.readiness.get("resources") or {}
+    redis_alias = next(
+        (
+            alias
+            for alias in entry.connections
+            if (resources_meta.get(alias) or {}).get("kind") == "redis"
+        ),
+        None,
+    )
+    if redis_alias is not None and redis_alias in row.bindings:
+        snapshot["deployment"]["redis_identity"] = {
+            "dataset_id": row.bindings[redis_alias],
+            "generation": resources_meta[redis_alias].get("generation", 1),
+            "process_run_id": (row.readiness.get("redis_process_ids") or {}).get(redis_alias),
+        }
+    snapshot["settlement"] = resolve_settlement(
+        entry, row.bindings, row.readiness, row.acceptance_rules
+    )
+    snapshot["resource_policy"] = entry.resource_policy.as_frozen(parameters)
     if row.readiness.get("identity"):
         snapshot["deployment"]["identity"] = row.readiness["identity"]
     if row.validation.get("kind") == "external_ci":
         snapshot["release"]["git_ref"] = row.validation["git_ref"]
     if row.recovery_mode != "none":
-        snapshot["recovery_plan"] = catalog_plan(row.recovery_mode)
+        entry_recovery = (row.readiness.get("recovery") or {})[row.entry]
+        snapshot["recovery_plan"] = {"mode": row.recovery_mode, **entry_recovery["plan"]}
     persist_start(conn, snapshot, intent_id)
     for member in snapshot.get("members", [])[1:]:
         persist_start(conn, member_snapshot(snapshot, member), f"start_{uuid4().hex}")
