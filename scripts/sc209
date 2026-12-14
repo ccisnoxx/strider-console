@@ -1,8 +1,0 @@
-#!/bin/sh
-set -eu
-cd "$(dirname "$0")/.."
-case "${1:-verify}" in
-    verify) npm --prefix frontend run build; exec ./scripts/dispatch-check sc209 ;;
-    up) exec ./scripts/sc208 up ;;
-    *) echo "usage: $0 [verify|up]" >&2; exit 2 ;;
-esac

@@ -1,8 +1,0 @@
-#!/bin/sh
-set -eu
-case "${1:-verify}" in
-    verify) export SC207_VERIFY=1 ;;
-    up) export SC207_VERIFY= ;;
-    *) echo "usage: $0 [verify|up]" >&2; exit 2 ;;
-esac
-exec "$(dirname "$0")/dispatch-check" sc207

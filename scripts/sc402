@@ -1,4 +1,0 @@
-#!/bin/sh
-set -eu
-. "$(dirname "$0")/regression-context"
-exec "$(dirname "$0")/dispatch-check" sc402

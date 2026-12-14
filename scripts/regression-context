@@ -1,6 +1,0 @@
-# 包含 Docker Worker 的验收只能指向本机专用 Colima 实例，不沿用当前默认上下文。
-export DOCKER_CONTEXT="${SC_DOCKER_CONTEXT:-colima-strider-c1}"
-case "$DOCKER_CONTEXT" in
-    colima-strider-?*) ;;
-    *) echo "请为回归指定专用 colima-strider-* 上下文" >&2; exit 2 ;;
-esac
