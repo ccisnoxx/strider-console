@@ -1,0 +1,164 @@
+#!/usr/bin/env python3
+"""独立交付核验入口：校验发布清单、Strider wheel/Git 源码摘要、运行时协议能力与远端可达性。"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import subprocess
+import sys
+import urllib.error
+import urllib.request
+from datetime import UTC, datetime
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+for candidate in (ROOT / "backend" / "src", ROOT / "src"):
+    if candidate.is_dir() and str(candidate) not in sys.path:
+        sys.path.insert(0, str(candidate))
+
+from strider_console.release_manifest import (  # noqa: E402
+    DeliveryError,
+    load_release_manifest,
+    probe_installed_strider,
+    verify_wheel,
+)
+
+
+def _console_git_state() -> dict:
+    try:
+        sha = subprocess.check_output(
+            ["git", "-C", str(ROOT), "rev-parse", "HEAD"],
+            text=True,
+            stderr=subprocess.DEVNULL,
+        ).strip()
+        dirty = bool(
+            subprocess.check_output(
+                ["git", "-C", str(ROOT), "status", "--porcelain"],
+                text=True,
+                stderr=subprocess.DEVNULL,
+            ).strip()
+        )
+        return {"git_sha": sha, "dirty": dirty}
+    except (OSError, subprocess.CalledProcessError):
+        return {"git_sha": None, "dirty": None}
+
+
+def _check_remote(manifest: dict) -> dict:
+    strider = manifest["strider"]
+    repo = strider["repository"]
+    tag = strider["tag"]
+    commit = strider["commit"]
+    wheel_url = strider["wheel_url"]
+
+    tag_sha = None
+    tag_reachable = False
+    try:
+        out = subprocess.check_output(
+            ["git", "ls-remote", repo, f"refs/tags/{tag}", f"refs/tags/{tag}^{{}}"],
+            text=True,
+            stderr=subprocess.PIPE,
+            timeout=15,
+        )
+        for line in out.splitlines():
+            parts = line.split()
+            if len(parts) == 2:
+                tag_sha = parts[0]
+        tag_reachable = tag_sha == commit
+    except (OSError, subprocess.CalledProcessError, subprocess.TimeoutExpired):
+        tag_reachable = False
+
+    wheel_status = None
+    wheel_reachable = False
+    try:
+        req = urllib.request.Request(wheel_url, method="HEAD")
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            wheel_status = resp.status
+            wheel_reachable = 200 <= resp.status < 300
+    except urllib.error.HTTPError as exc:
+        wheel_status = exc.code
+    except (urllib.error.URLError, TimeoutError, OSError):
+        wheel_status = None
+
+    return {
+        "repository": repo,
+        "tag": tag,
+        "expected_commit": commit,
+        "remote_tag_commit": tag_sha,
+        "tag_matches_commit": tag_reachable,
+        "wheel_url": wheel_url,
+        "wheel_http_status": wheel_status,
+        "wheel_reachable": wheel_reachable,
+        "publicly_ready": tag_reachable and wheel_reachable,
+    }
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="核验 Strider Console 联合发布清单与框架制品")
+    parser.add_argument("--manifest", default=str(ROOT / "release-manifest.json"))
+    parser.add_argument("--wheel", default=None, help="待核验的 Strider wheel 路径")
+    parser.add_argument(
+        "--strider-repo", default=None, help="可选本地 Strider Git 仓库，核对 wheel 与固定提交逐文件一致"
+    )
+    parser.add_argument(
+        "--verify-file-sha256",
+        action="store_true",
+        help="除确定性源码摘要外，同时强校验整包 wheel_sha256",
+    )
+    parser.add_argument("--installed", action="store_true", help="探测当前 Python 环境的 Strider 能力矩阵")
+    parser.add_argument(
+        "--require-exact-version",
+        action="store_true",
+        help="与 --installed 配合使用，强制要求已安装版本等于清单固定版本",
+    )
+    parser.add_argument("--check-remote", action="store_true", help="只读检查上游标签与 wheel URL 可达性")
+    parser.add_argument("--write-evidence", default=None, help="将绑定当前提交的核验结果写入 JSON 文件")
+    args = parser.parse_args(argv)
+
+    try:
+        manifest = load_release_manifest(args.manifest)
+        report: dict = {
+            "verified_at_utc": datetime.now(UTC).isoformat().replace("+00:00", "Z"),
+            "console": {**manifest["console"], **_console_git_state()},
+            "strider": {
+                "repository": manifest["strider"]["repository"],
+                "commit": manifest["strider"]["commit"],
+                "tag": manifest["strider"]["tag"],
+                "version": manifest["strider"]["version"],
+                "published": manifest["strider"]["published"],
+            },
+            "protocols": manifest["protocols"],
+        }
+        if args.wheel:
+            report["wheel_verification"] = verify_wheel(
+                args.wheel,
+                manifest,
+                strider_repo=args.strider_repo,
+                verify_file_sha256=args.verify_file_sha256,
+            )
+        if args.installed:
+            report["installed_probe"] = probe_installed_strider(
+                manifest, require_exact_version=args.require_exact_version
+            )
+        if args.check_remote:
+            remote = _check_remote(manifest)
+            report["remote_check"] = remote
+            if not remote["publicly_ready"]:
+                print(json.dumps(report, ensure_ascii=False, indent=2))
+                print("远端 Strider 固定标签或 wheel 尚未公开发布可达", file=sys.stderr)
+                return 1
+    except DeliveryError as exc:
+        print(json.dumps({"error": str(exc)}, ensure_ascii=False), file=sys.stderr)
+        return 1
+
+    output = json.dumps(report, ensure_ascii=False, indent=2)
+    if args.write_evidence:
+        target = Path(args.write_evidence)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(output + "\n", encoding="utf-8")
+    print(output)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

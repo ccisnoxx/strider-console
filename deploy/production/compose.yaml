@@ -1,0 +1,113 @@
+# 长期生产部署模板（独立于临时验收环境）。
+# 使用前请复制 .env.example 为 .env 并填写真实凭据与控制路由；
+# 构建前请先在仓库根目录运行 ./scripts/prepare-delivery 准备已校验的 Strider wheel。
+
+services:
+  mysql:
+    image: mysql:8.4.6
+    restart: unless-stopped
+    environment:
+      MYSQL_DATABASE: ${CONSOLE_MYSQL_DATABASE}
+      MYSQL_USER: ${CONSOLE_MYSQL_USER}
+      MYSQL_PASSWORD: ${CONSOLE_MYSQL_PASSWORD}
+      MYSQL_ROOT_PASSWORD: ${CONSOLE_MYSQL_ROOT_PASSWORD}
+    command:
+      - --character-set-server=utf8mb4
+      - --collation-server=utf8mb4_0900_bin
+      - --default-time-zone=+00:00
+      - --log-bin-trust-function-creators=1
+    volumes:
+      - console_mysql_data:/var/lib/mysql
+    healthcheck:
+      test: ["CMD-SHELL", "mysqladmin ping -h 127.0.0.1 -u$$MYSQL_USER -p$$MYSQL_PASSWORD --silent"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 20s
+
+  migrate:
+    build:
+      context: ../..
+      dockerfile: deploy/compose/console.Dockerfile
+      args:
+        STRIDER_WHEEL: ${STRIDER_WHEEL:-.delivery/strider-1.0.0a2+st402.1-py3-none-any.whl}
+    image: ${CONSOLE_IMAGE:-strider-console:prod}
+    restart: "no"
+    depends_on:
+      mysql:
+        condition: service_healthy
+    environment:
+      CONSOLE_MYSQL_HOST: mysql
+      CONSOLE_MYSQL_PORT: "3306"
+      CONSOLE_MYSQL_USER: ${CONSOLE_MIGRATE_MYSQL_USER:-${CONSOLE_MYSQL_USER}}
+      CONSOLE_MYSQL_PASSWORD: ${CONSOLE_MIGRATE_MYSQL_PASSWORD:-${CONSOLE_MYSQL_PASSWORD}}
+      CONSOLE_MYSQL_DATABASE: ${CONSOLE_MYSQL_DATABASE}
+    command: ["alembic", "-c", "/console/alembic.ini", "upgrade", "head"]
+
+  web:
+    image: ${CONSOLE_IMAGE:-strider-console:prod}
+    restart: unless-stopped
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    environment:
+      CONSOLE_MYSQL_HOST: mysql
+      CONSOLE_MYSQL_PORT: "3306"
+      CONSOLE_MYSQL_USER: ${CONSOLE_MYSQL_USER}
+      CONSOLE_MYSQL_PASSWORD: ${CONSOLE_MYSQL_PASSWORD}
+      CONSOLE_MYSQL_DATABASE: ${CONSOLE_MYSQL_DATABASE}
+      CONSOLE_LOG_ROOT: /var/lib/strider-console/logs
+      CONSOLE_NODE_LOG_PROXIES: ${CONSOLE_NODE_LOG_PROXIES:-}
+      CONSOLE_PUBLICATIONS: /var/lib/strider-console/publications
+      CONSOLE_UI_ROOT: /console/ui
+    volumes:
+      - ${CONSOLE_LOGS_HOST_DIR:-console_logs}:/var/lib/strider-console/logs:ro
+      - ${CONSOLE_PUBLICATIONS_HOST_DIR:-console_publications}:/var/lib/strider-console/publications:ro
+    healthcheck:
+      test: ["CMD-SHELL", "python -c \"import urllib.request; r = urllib.request.urlopen('http://127.0.0.1:8000/healthz', timeout=3); assert r.status == 200\""]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
+
+  dispatcher:
+    image: ${CONSOLE_IMAGE:-strider-console:prod}
+    restart: unless-stopped
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    environment:
+      CONSOLE_MYSQL_HOST: mysql
+      CONSOLE_MYSQL_PORT: "3306"
+      CONSOLE_MYSQL_USER: ${CONSOLE_MYSQL_USER}
+      CONSOLE_MYSQL_PASSWORD: ${CONSOLE_MYSQL_PASSWORD}
+      CONSOLE_MYSQL_DATABASE: ${CONSOLE_MYSQL_DATABASE}
+      CONSOLE_PUBLICATIONS: /var/lib/strider-console/publications
+      CONSOLE_CONTROL_ROUTES: ${CONSOLE_CONTROL_ROUTES}
+      CONSOLE_ALERT_WEBHOOK: ${CONSOLE_ALERT_WEBHOOK:-}
+      CONSOLE_DISPATCHER_HEALTH_FILE: /tmp/dispatcher.healthy
+    volumes:
+      - ${CONSOLE_PUBLICATIONS_HOST_DIR:-console_publications}:/var/lib/strider-console/publications:ro
+    command: ["python", "-m", "strider_console.dispatcher"]
+    healthcheck:
+      test: ["CMD-SHELL", "python -c \"import pathlib, time; p = pathlib.Path('/tmp/dispatcher.healthy'); assert p.is_file() and time.time() - int(p.read_text().strip()) < 30\""]
+      interval: 15s
+      timeout: 5s
+      retries: 4
+      start_period: 20s
+
+  proxy:
+    image: nginx:1.27-alpine
+    restart: unless-stopped
+    depends_on:
+      web:
+        condition: service_healthy
+    ports:
+      - "${CONSOLE_HTTP_BIND:-127.0.0.1:8080}:8080"
+    volumes:
+      - ./nginx.conf:/etc/nginx/conf.d/default.conf:ro
+
+volumes:
+  console_mysql_data:
+  console_logs:
+  console_publications:

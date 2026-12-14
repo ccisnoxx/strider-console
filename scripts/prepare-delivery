@@ -1,0 +1,153 @@
+#!/usr/bin/env bash
+# 独立交付准备脚本：按 release-manifest.json 获取并校验固定 Strider wheel，构建隔离运行环境并执行自检。
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+MANIFEST="${CONSOLE_RELEASE_MANIFEST:-$ROOT/release-manifest.json}"
+WHEEL_INPUT="${STRIDER_WHEEL:-}"
+STRIDER_REPO_INPUT="${STRIDER_REPO:-}"
+VENV_DIR="$ROOT/.venv"
+OUTPUT_DIR="$ROOT/.delivery"
+SKIP_FRONTEND=0
+SKIP_TESTS=0
+STRICT_WHEEL_SHA=0
+EVIDENCE_PATH=""
+
+usage() {
+  cat <<'EOF'
+用法: ./scripts/prepare-delivery [选项]
+  --wheel <path>           使用已下载或归档的 Strider wheel（优先于 --strider-repo）
+  --strider-repo <path>    从本地 Strider Git 仓库按清单固定提交导出并构建 wheel
+  --venv <path>            虚拟环境目录（默认: ./.venv）
+  --output-dir <path>      已校验制品输出目录（默认: ./.delivery）
+  --strict-wheel-sha256    强校验整包 wheel_sha256（用于已发布 release wheel）
+  --skip-frontend          跳过前端依赖安装与构建
+  --skip-tests             跳过后端 pytest 回归测试
+  --write-evidence <path>  输出绑定当前提交与制品摘要的 JSON 核验证据
+  -h, --help               显示帮助
+EOF
+}
+
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --wheel) WHEEL_INPUT="$2"; shift 2 ;;
+    --strider-repo) STRIDER_REPO_INPUT="$2"; shift 2 ;;
+    --venv) VENV_DIR="$2"; shift 2 ;;
+    --output-dir) OUTPUT_DIR="$2"; shift 2 ;;
+    --strict-wheel-sha256) STRICT_WHEEL_SHA=1; shift ;;
+    --skip-frontend) SKIP_FRONTEND=1; shift ;;
+    --skip-tests) SKIP_TESTS=1; shift ;;
+    --write-evidence) EVIDENCE_PATH="$2"; shift 2 ;;
+    -h|--help) usage; exit 0 ;;
+    *) echo "未知参数: $1" >&2; usage >&2; exit 2 ;;
+  esac
+done
+
+PYTHON_BIN="$(command -v python3 || true)"
+if [ -z "$PYTHON_BIN" ]; then
+  echo "缺少 python3（需要 Python 3.12+）" >&2
+  exit 2
+fi
+
+eval "$("$PYTHON_BIN" - "$MANIFEST" <<'PY'
+import json, shlex, sys
+from pathlib import Path
+data = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+s = data["strider"]
+print("STRIDER_COMMIT=" + shlex.quote(s["commit"]))
+print("STRIDER_TAG=" + shlex.quote(s["tag"]))
+print("STRIDER_VERSION=" + shlex.quote(s["version"]))
+print("WHEEL_FILENAME=" + shlex.quote(s["wheel_filename"]))
+print("WHEEL_URL=" + shlex.quote(s["wheel_url"]))
+print("STRIDER_PUBLISHED=" + ("1" if s["published"] else "0"))
+print("PYTHON_VERSION=" + shlex.quote(data["console"]["python_version"]))
+PY
+)"
+
+mkdir -p "$OUTPUT_DIR"
+WORK="$(mktemp -d "${TMPDIR:-/tmp}/strider-delivery.XXXXXX")"
+trap 'rm -rf "$WORK"' EXIT
+
+TARGET_WHEEL="$OUTPUT_DIR/$WHEEL_FILENAME"
+VERIFY_ARGS=("--manifest" "$MANIFEST")
+
+if [ -n "$WHEEL_INPUT" ]; then
+  if [ ! -f "$WHEEL_INPUT" ]; then
+    echo "指定的 Strider wheel 不存在: $WHEEL_INPUT" >&2
+    exit 2
+  fi
+  cp "$WHEEL_INPUT" "$TARGET_WHEEL"
+  if [ "$STRICT_WHEEL_SHA" -eq 1 ]; then
+    VERIFY_ARGS+=("--verify-file-sha256")
+  fi
+  if [ -n "$STRIDER_REPO_INPUT" ]; then
+    VERIFY_ARGS+=("--strider-repo" "$STRIDER_REPO_INPUT")
+  fi
+elif [ -n "$STRIDER_REPO_INPUT" ]; then
+  if ! command -v uv >/dev/null 2>&1; then
+    echo "从 Git 源码构建 wheel 需要安装 uv" >&2
+    exit 2
+  fi
+  git -C "$STRIDER_REPO_INPUT" cat-file -e "${STRIDER_COMMIT}^{commit}"
+  mkdir -p "$WORK/src" "$WORK/dist"
+  git -C "$STRIDER_REPO_INPUT" archive "$STRIDER_COMMIT" | tar -x -C "$WORK/src"
+  uv --no-cache build --wheel --out-dir "$WORK/dist" "$WORK/src"
+  BUILT_WHEEL="$WORK/dist/$WHEEL_FILENAME"
+  if [ ! -f "$BUILT_WHEEL" ]; then
+    echo "构建结果缺少预期制品: $WHEEL_FILENAME" >&2
+    exit 2
+  fi
+  cp "$BUILT_WHEEL" "$TARGET_WHEEL"
+  VERIFY_ARGS+=("--strider-repo" "$STRIDER_REPO_INPUT")
+else
+  if [ "$STRIDER_PUBLISHED" != "1" ]; then
+    cat >&2 <<EOF
+固定 Strider 候选尚未公开发布（release-manifest.json 中 published=false）：
+  commit:    $STRIDER_COMMIT
+  tag:       $STRIDER_TAG
+  wheel_url: $WHEEL_URL
+
+请使用以下任一方式完成独立构建：
+  1. 已持有候选 wheel：  ./scripts/prepare-delivery --wheel /path/to/$WHEEL_FILENAME
+  2. 已持有本地仓库：    ./scripts/prepare-delivery --strider-repo /path/to/strider
+  3. 维护者发布上游后：  按 docs/delivery.md 推送 tag、上传 wheel 并将 published 置为 true
+EOF
+    exit 2
+  fi
+  curl -fsSL "$WHEEL_URL" -o "$WORK/$WHEEL_FILENAME"
+  cp "$WORK/$WHEEL_FILENAME" "$TARGET_WHEEL"
+  VERIFY_ARGS+=("--verify-file-sha256")
+fi
+
+"$PYTHON_BIN" "$ROOT/scripts/verify-delivery" "${VERIFY_ARGS[@]}" --wheel "$TARGET_WHEEL" >/dev/null
+
+if command -v uv >/dev/null 2>&1; then
+  uv venv --clear "$VENV_DIR" --python "$PYTHON_VERSION"
+  INSTALL_PKGS=(-r "$ROOT/backend/requirements.txt" "$TARGET_WHEEL")
+  if [ "$SKIP_TESTS" -eq 0 ]; then
+    INSTALL_PKGS+=(pytest)
+  fi
+  uv pip install --python "$VENV_DIR/bin/python" "${INSTALL_PKGS[@]}"
+else
+  "$PYTHON_BIN" -m venv --clear "$VENV_DIR"
+  "$VENV_DIR/bin/python" -m pip install --disable-pip-version-check -r "$ROOT/backend/requirements.txt" "$TARGET_WHEEL"
+  if [ "$SKIP_TESTS" -eq 0 ]; then
+    "$VENV_DIR/bin/python" -m pip install --disable-pip-version-check pytest
+  fi
+fi
+
+FINAL_VERIFY=("$VENV_DIR/bin/python" "$ROOT/scripts/verify-delivery" "${VERIFY_ARGS[@]}" --wheel "$TARGET_WHEEL" --installed --require-exact-version)
+if [ -n "$EVIDENCE_PATH" ]; then
+  FINAL_VERIFY+=(--write-evidence "$EVIDENCE_PATH")
+fi
+"${FINAL_VERIFY[@]}" >/dev/null
+
+if [ "$SKIP_FRONTEND" -eq 0 ]; then
+  (cd "$ROOT/frontend" && npm ci --no-audit --no-fund && npm run build)
+fi
+
+if [ "$SKIP_TESTS" -eq 0 ]; then
+  PYTHONPATH="$ROOT/backend/src:$ROOT/backend" "$VENV_DIR/bin/pytest" "$ROOT/backend/tests" -q
+fi
+
+echo "PASS: prepare-delivery | strider=$STRIDER_VERSION ($STRIDER_COMMIT) | wheel=$TARGET_WHEEL | venv=$VENV_DIR"

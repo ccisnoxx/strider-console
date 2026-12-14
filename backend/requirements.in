@@ -5,3 +5,4 @@ PyMySQL[rsa]==1.2.4
 PyYAML==6.0.2
 croniter>=6,<7
 tzdata
+gunicorn~=23.0
