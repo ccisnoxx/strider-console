@@ -1,0 +1,396 @@
+"""P1 #3 回归测试：联合发布清单、Strider 制品与协议能力矩阵、交付脚本 CLI、运维 CLI 与生产部署模板一致性。"""
+
+import json
+import os
+import subprocess
+import sys
+import time
+import zipfile
+from pathlib import Path
+from unittest.mock import patch
+
+import pytest
+import yaml
+
+from strider_console.adapters.strider.dispatch import Control
+from strider_console.dispatcher.__main__ import _touch_health
+from strider_console.release_manifest import (
+    DeliveryError,
+    IncompatibleStriderError,
+    file_sha256,
+    git_tree_content_digest,
+    load_release_manifest,
+    probe_installed_strider,
+    verify_wheel,
+    wheel_content_digest,
+)
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+
+
+def _make_wheel(path: Path, files: dict[str, bytes], *, comment: bytes = b"") -> Path:
+    with zipfile.ZipFile(path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        for name, content in sorted(files.items()):
+            zf.writestr(name, content)
+        if comment:
+            zf.comment = comment
+    return path
+
+
+def _synthetic_manifest(wheel: Path, commit: str, version: str) -> dict:
+    ver, content_sha, count = wheel_content_digest(wheel)
+    assert ver == version
+    return {
+        "schema_version": "1",
+        "console": {
+            "repository": "https://github.com/ccisnoxx/strider-console.git",
+            "schema_revision": "0010",
+            "python_version": "3.12",
+            "base_image": "python:3.12.11-slim-bookworm",
+        },
+        "strider": {
+            "repository": "https://github.com/ccisnoxx/strider.git",
+            "commit": commit,
+            "tag": "v1.0.0a2-test",
+            "version": version,
+            "wheel_filename": wheel.name,
+            "wheel_sha256": file_sha256(wheel),
+            "content_sha256": content_sha,
+            "file_count": count,
+            "wheel_url": f"https://example.com/{wheel.name}",
+            "published": False,
+        },
+        "protocols": {
+            "manifest_api_version": "strider.console/v1",
+            "control_protocol_version": "1",
+            "evidence_schema_version": "1",
+            "storage_schema_version": "1",
+            "redis_identity_schema_version": "1",
+            "settlement_adapter_version": "1",
+            "required_capabilities": [
+                "control.create_run_once",
+                "control.cooperation",
+                "pipelines.commit_evidence",
+            ],
+        },
+        "services": {
+            "redis_image": "redis:7.4.5-bookworm",
+            "mysql_image": "mysql:8.4.6",
+        },
+    }
+
+
+def test_release_manifest_is_valid_and_matches_installed_strider_capabilities():
+    manifest = load_release_manifest(REPO_ROOT / "release-manifest.json")
+    assert manifest["console"]["schema_revision"] == "0010"
+    assert manifest["strider"]["commit"] == "6f96104d0bd863a8d477f34138f6746d617b8b1f"
+    assert manifest["strider"]["version"] == "1.0.0a2+st402.1"
+
+    probe = probe_installed_strider(manifest, require_exact_version=True)
+    assert probe["compatible"] is True
+    assert probe["installed_version"] == "1.0.0a2+st402.1"
+    for cap in manifest["protocols"]["required_capabilities"]:
+        assert probe["capabilities"][cap] is True
+
+
+def test_incompatible_strider_fails_fast_in_probe_and_control_init():
+    manifest = load_release_manifest(REPO_ROOT / "release-manifest.json")
+    degraded = {
+        "control.create_run_once": True,
+        "control.run_context": True,
+        "control.cooperation": False,
+        "control.admin_run_view": True,
+        "diagnostics.queue_inventory": True,
+        "diagnostics.event_inventory": True,
+        "diagnostics.task_inventory": True,
+        "diagnostics.batch_settlement": True,
+        "pipelines.commit_evidence": False,
+    }
+    with patch("strider_console.release_manifest._capability_checks", return_value=degraded):
+        with pytest.raises(IncompatibleStriderError) as exc_info:
+            probe_installed_strider(manifest)
+        assert exc_info.value.missing == ("control.cooperation", "pipelines.commit_evidence")
+
+        # 后台派发器启动时即失败，不允许带着残缺协议运行。
+        with pytest.raises(RuntimeError, match="control.cooperation"):
+            Control({})
+
+    with patch("strider_console.release_manifest.pkg_version", return_value="1.0.0a1"):
+        with pytest.raises(IncompatibleStriderError, match="版本不匹配"):
+            probe_installed_strider(manifest, require_exact_version=True)
+
+
+def test_verify_wheel_detects_tampering_version_mismatch_and_file_sha256(tmp_path):
+    files = {
+        "strider/VERSION": b"1.0.0a2+test.1\n",
+        "strider/__init__.py": b"__all__ = ['x']\n",
+        "strider/control.py": b"def create_run_once(): pass\n",
+    }
+    whl = _make_wheel(tmp_path / "strider-1.0.0a2+test.1-py3-none-any.whl", files)
+    manifest = _synthetic_manifest(whl, "a" * 40, "1.0.0a2+test.1")
+
+    verified = verify_wheel(whl, manifest, verify_file_sha256=True)
+    assert verified["wheel_sha256_matches_manifest"] is True
+    assert verified["file_count"] == 3
+
+    # 同源码重新打包（zip 注释/时间戳不同）：内容摘要校验通过，整包强校验拒绝。
+    rebuilt = _make_wheel(
+        tmp_path / "rebuilt.whl", files, comment=b"rebuilt-different-timestamp"
+    )
+    rebuilt_res = verify_wheel(rebuilt, manifest, verify_file_sha256=False)
+    assert rebuilt_res["wheel_sha256_matches_manifest"] is False
+    with pytest.raises(DeliveryError, match="整包摘要不匹配"):
+        verify_wheel(rebuilt, manifest, verify_file_sha256=True)
+
+    # 篡改源码 1 字节：确定性源码摘要立即报错。
+    tampered = _make_wheel(
+        tmp_path / "tampered.whl",
+        {**files, "strider/control.py": b"def create_run_once(): return 1\n"},
+    )
+    with pytest.raises(DeliveryError, match="源码内容摘要不匹配"):
+        verify_wheel(tampered, manifest)
+
+    # 版本号篡改或缺失 VERSION：立即拒绝。
+    wrong_ver = _make_wheel(
+        tmp_path / "wrong_ver.whl", {**files, "strider/VERSION": b"1.0.0a2+other\n"}
+    )
+    with pytest.raises(DeliveryError, match="版本不匹配"):
+        verify_wheel(wrong_ver, manifest)
+
+    missing_ver = _make_wheel(
+        tmp_path / "missing_ver.whl", {"strider/__init__.py": b""}
+    )
+    with pytest.raises(DeliveryError, match="缺少 strider/VERSION"):
+        verify_wheel(missing_ver, manifest)
+
+
+def test_verify_wheel_matches_git_archive_commit_deterministically(tmp_path):
+    repo = tmp_path / "fake-strider"
+    (repo / "strider").mkdir(parents=True)
+    (repo / "strider" / "VERSION").write_text("1.0.0a2+git.1\n", encoding="utf-8")
+    (repo / "strider" / "__init__.py").write_text("VALUE = 42\n", encoding="utf-8")
+
+    env = {
+        **os.environ,
+        "GIT_AUTHOR_NAME": "test",
+        "GIT_AUTHOR_EMAIL": "test@example.com",
+        "GIT_COMMITTER_NAME": "test",
+        "GIT_COMMITTER_EMAIL": "test@example.com",
+    }
+    subprocess.run(["git", "-C", str(repo), "init", "-q"], check=True, env=env)
+    subprocess.run(["git", "-C", str(repo), "add", "."], check=True, env=env)
+    subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "init"], check=True, env=env)
+    commit = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip()
+
+    whl = _make_wheel(
+        tmp_path / "strider-1.0.0a2+git.1-py3-none-any.whl",
+        {
+            "strider/VERSION": b"1.0.0a2+git.1\n",
+            "strider/__init__.py": b"VALUE = 42\n",
+        },
+    )
+    manifest = _synthetic_manifest(whl, commit, "1.0.0a2+git.1")
+    result = verify_wheel(whl, manifest, strider_repo=repo)
+    assert result["git_verified"] is True
+    assert git_tree_content_digest(repo, commit) == wheel_content_digest(whl)
+
+    # 若 Git 仓库缺少清单中声明的提交，必须拒绝。
+    bad_manifest = {**manifest, "strider": {**manifest["strider"], "commit": "b" * 40}}
+    with pytest.raises(DeliveryError):
+        verify_wheel(whl, bad_manifest, strider_repo=repo)
+
+
+def test_verify_delivery_cli_and_evidence_generation(tmp_path):
+    evidence_path = tmp_path / "evidence.json"
+    proc = subprocess.run(
+        [
+            sys.executable,
+            str(REPO_ROOT / "scripts" / "verify-delivery"),
+            "--installed",
+            "--require-exact-version",
+            "--write-evidence",
+            str(evidence_path),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    report = json.loads(evidence_path.read_text(encoding="utf-8"))
+    assert report["console"]["schema_revision"] == "0010"
+    if (REPO_ROOT / ".git").exists():
+        assert report["console"]["git_sha"]
+    else:
+        assert report["console"]["git_sha"] is None
+    assert report["strider"]["commit"] == "6f96104d0bd863a8d477f34138f6746d617b8b1f"
+    assert report["installed_probe"]["compatible"] is True
+    assert report["installed_probe"]["installed_version"] == "1.0.0a2+st402.1"
+
+
+def test_prepare_delivery_explains_unpublished_strider_without_local_input(tmp_path):
+    clean_env = {k: v for k, v in os.environ.items() if k not in ("STRIDER_WHEEL", "STRIDER_REPO")}
+    proc = subprocess.run(
+        [
+            str(REPO_ROOT / "scripts" / "prepare-delivery"),
+            "--venv",
+            str(tmp_path / "venv"),
+            "--output-dir",
+            str(tmp_path / "out"),
+        ],
+        env=clean_env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 2
+    assert "published=false" in proc.stderr
+    assert "--wheel" in proc.stderr
+    assert "--strider-repo" in proc.stderr
+
+
+def test_redis_identity_cli_init_show_rotate_across_real_restart(redis_factory):
+    redis_inst = redis_factory("cli_ident")
+    base_cmd = [
+        sys.executable,
+        "-m",
+        "strider_console.adapters.strider.redis_identity",
+        "--host",
+        "127.0.0.1",
+        "--port",
+        str(redis_inst.port),
+        "--db",
+        "0",
+    ]
+    env = {**os.environ, "PYTHONPATH": str(REPO_ROOT / "backend" / "src")}
+
+    # 1. 未初始化时 show 必须返回非零退出码。
+    missing = subprocess.run([*base_cmd, "show"], env=env, capture_output=True, text=True)
+    assert missing.returncode == 1
+    assert "queue_identity_missing" in missing.stderr
+
+    # 2. 初始化持久身份。
+    init = subprocess.run(
+        [*base_cmd, "init", "--dataset-id", "ds_cli_prod", "--generation", "1"],
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+    assert init.returncode == 0, init.stderr
+    init_data = json.loads(init.stdout)
+    assert init_data["dataset_id"] == "ds_cli_prod"
+    assert init_data["generation"] == 1
+
+    # 3. 真实重启 Redis：process_run_id 变化，show 返回的 dataset_id 与 generation 保持不变。
+    new_proc = redis_inst.restart(save=True)
+    assert new_proc != init_data["process_run_id"]
+    shown = subprocess.run([*base_cmd, "show"], env=env, capture_output=True, text=True)
+    assert shown.returncode == 0, shown.stderr
+    shown_data = json.loads(shown.stdout)
+    assert shown_data == {
+        "dataset_id": "ds_cli_prod",
+        "generation": 1,
+        "process_run_id": new_proc,
+    }
+
+    # 4. 克隆/回档切换后 rotate 递增世代到 2。
+    rotated = subprocess.run(
+        [*base_cmd, "rotate", "--expected-dataset-id", "ds_cli_prod"],
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+    assert rotated.returncode == 0, rotated.stderr
+    assert json.loads(rotated.stdout)["generation"] == 2
+
+
+def test_dispatcher_health_file_updates_atomically(tmp_path):
+    target = tmp_path / "dispatcher.healthy"
+    _touch_health(str(target))
+    assert target.is_file()
+    stamp = int(target.read_text(encoding="utf-8").strip())
+    assert abs(time.time() - stamp) < 5
+    assert not target.with_suffix(".healthy.tmp").exists()
+
+
+def test_platform_engine_enables_pool_pre_ping_and_recycle(monkeypatch):
+    from strider_console.db import platform_engine
+
+    monkeypatch.setenv("CONSOLE_MYSQL_HOST", "127.0.0.1")
+    monkeypatch.setenv("CONSOLE_MYSQL_PORT", "3306")
+    monkeypatch.setenv("CONSOLE_MYSQL_USER", "console_app")
+    monkeypatch.setenv("CONSOLE_MYSQL_PASSWORD", "secret")
+    monkeypatch.setenv("CONSOLE_MYSQL_DATABASE", "strider_console")
+    engine = platform_engine()
+    try:
+        assert engine.pool._pre_ping is True
+        assert engine.pool._recycle == 1800
+    finally:
+        engine.dispose()
+
+
+def test_dispatcher_main_exits_cleanly_on_sigterm(tmp_path):
+    import signal
+
+    health = tmp_path / "dispatcher.healthy"
+    script = f"""
+import os, sys
+from unittest.mock import MagicMock, patch
+import strider_console.dispatcher.__main__ as m
+
+with patch.object(m, "Control", return_value=MagicMock()), \\
+     patch.object(m, "platform_engine", return_value=MagicMock()), \\
+     patch.object(m, "cycle"), \\
+     patch.object(m, "process_one"), \\
+     patch.object(m, "process_recovery"):
+    sys.argv = ["dispatcher"]
+    m.main()
+"""
+    env = {
+        **os.environ,
+        "PYTHONPATH": str(REPO_ROOT / "backend" / "src"),
+        "CONSOLE_CONTROL_ROUTES": '{"dep_1": {"ready": false}}',
+        "CONSOLE_DISPATCHER_HEALTH_FILE": str(health),
+    }
+    proc = subprocess.Popen([sys.executable, "-c", script], env=env, stderr=subprocess.PIPE, text=True)
+    try:
+        deadline = time.time() + 10
+        while not health.exists() and time.time() < deadline:
+            time.sleep(0.05)
+        assert health.exists(), "dispatcher did not write initial health file"
+        t0 = time.monotonic()
+        proc.send_signal(signal.SIGTERM)
+        rc = proc.wait(timeout=5)
+        elapsed = time.monotonic() - t0
+        assert rc == 0, proc.stderr.read()
+        assert elapsed < 2.0, f"SIGTERM exit took too long: {elapsed:.2f}s"
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=5)
+
+
+def test_production_deployment_templates_match_manifest_and_use_wsgi():
+    manifest = load_release_manifest(REPO_ROOT / "release-manifest.json")
+    dockerfile = (REPO_ROOT / "deploy" / "compose" / "console.Dockerfile").read_text(encoding="utf-8")
+    assert "gunicorn" in dockerfile
+    assert "flask --app" not in dockerfile
+    assert "scripts/verify-delivery" in dockerfile
+    assert "--require-exact-version" in dockerfile
+    assert "/tmp/wheels/" in dockerfile  # 保留 PEP 427 wheel 原文件名
+    assert "USER console" in dockerfile
+
+    dockerignore = (REPO_ROOT / ".dockerignore").read_text(encoding="utf-8")
+    for ignored in (".git/", ".venv/", "frontend/node_modules/", "deploy/production/.env"):
+        assert ignored in dockerignore
+
+    compose = yaml.safe_load(
+        (REPO_ROOT / "deploy" / "production" / "compose.yaml").read_text(encoding="utf-8")
+    )
+    services = compose["services"]
+    assert set(services) == {"mysql", "migrate", "web", "dispatcher", "proxy"}
+    assert services["mysql"]["image"] == manifest["services"]["mysql_image"]
+    assert "--log-bin-trust-function-creators=1" in services["mysql"]["command"]
+    assert "alembic" in " ".join(services["migrate"]["command"])
+    assert "healthcheck" in services["web"]
+    assert "healthcheck" in services["dispatcher"]
+    assert services["dispatcher"]["environment"]["CONSOLE_DISPATCHER_HEALTH_FILE"] == "/tmp/dispatcher.healthy"
