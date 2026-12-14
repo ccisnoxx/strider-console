@@ -20,6 +20,14 @@ type Tab = keyof typeof tabs
 const tab = ref<Tab>('delivery')
 const run = ref<Detail>()
 const stop = computed(() => run.value?.actions.stop)
+const deliverySummaryText = computed(() => {
+  const current = run.value
+  if (!current) return ''
+  if (current.batch_monitor?.origin === 'not_due') return '本次未开批'
+  if (current.delivery_summaries?.length) return `已核对 ${current.delivery_summaries.length} 个目标端`
+  if (current.run_result?.succeeded != null) return `成功请求 ${current.run_result.succeeded}`
+  return '交付读数未知'
+})
 const reasons = {
   already_finished: '已结束，查看依据', forbidden: '无停止权限，查看依据', stop_requested: '已请求停止，查看依据',
 }
@@ -136,7 +144,7 @@ onUnmounted(() => {
         <div>
           框架交付
           <b class="status" :data-state="run.delivery_status">{{ delivery[run.delivery_status] }}</b>
-          <span>{{ run.business ? '商品 ' + run.business.committed_count + ' 件' : run.batch_monitor?.origin === 'not_due' ? '本次未开批' : '商品数未知' }}</span>
+          <span>{{ deliverySummaryText }}</span>
         </div>
         <div>
           业务验收
@@ -162,7 +170,7 @@ onUnmounted(() => {
       <DeliveryEvidence v-if="tab === 'delivery'" :run="run" />
       <ExecutionEvents v-else-if="tab === 'execution'" :run="run" :role="role" />
       <InstanceLogs v-else-if="tab === 'logs'" :run="run" :key="run.execution_id + ':' + run.owner_epoch" />
-      <RunIssues v-else :run="run" @locate="locate" @refresh="load" />
+      <RunIssues v-else :run="run" :role="role" @locate="locate" @refresh="load" />
     </div>
     <ElDialog v-if="confirm" :model-value="true" title="停止运行" width="500px" align-center
       :show-close="!busy" :close-on-click-modal="false" :close-on-press-escape="!busy" @close="cancel">

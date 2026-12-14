@@ -22,9 +22,9 @@ const reasons: Record<string, string> = {
   binding_or_identity: '原实例或部署未核实', role_forbidden: '处置权限已变更',
 }
 type Proof = 'absent' | 'matched' | 'conflict'
-const status = { absent: '无写入', matched: '值、收据及提交一致', conflict: '证据不符' }
+const status = { absent: '无写入', matched: '收据与提交一致', conflict: '证据不符' }
 type Item = { ticket: string; label: string; blocked: string | null; native_id: string | null; attempts: number | null
-  targets?: { products?: Proof; product_mirror?: Proof } }
+  targets?: Record<string, Proof> }
 type Result = { id: string; state: string; reason: string; can_apply: boolean
   report?: { items: Item[]; epoch: number; truncated: boolean } }
 
@@ -96,8 +96,8 @@ async function send(key: Kind, item?: Item) {
         <div>
           <strong>{{ item.label }}</strong> · <span v-if="item.attempts != null">已尝试 {{ item.attempts }} 次 · </span>
           <code>{{ kind === 'event' && item.native_id ? item.native_id : item.ticket.slice(0, 10) }}</code>
-          <p v-if="item.targets?.products && item.targets.product_mirror">
-            主表：{{ status[item.targets.products] }}　镜像：{{ status[item.targets.product_mirror] }}
+          <p v-if="item.targets && Object.keys(item.targets).length">
+            <span v-for="(state, table) in item.targets" :key="table">{{ table }}：{{ status[state] }}　</span>
           </p>
         </div>
         <span v-if="item.blocked" class="warning">{{ reasons[item.blocked] }}</span>
@@ -108,8 +108,8 @@ async function send(key: Kind, item?: Item) {
       width="min(460px, 92vw)" @close="selected = undefined">
       <p>{{ run.project_id }} / {{ run.environment }} · {{ run.entry }} · 执行代次 {{ result?.report?.epoch }}</p>
       <p class="object">对象 {{ selected.native_id ?? selected.ticket.slice(0, 10) }}</p>
-      <p v-if="selected.targets?.products && selected.targets.product_mirror">
-        主表：{{ status[selected.targets.products] }}<br>镜像：{{ status[selected.targets.product_mirror] }}
+      <p v-if="selected.targets && Object.keys(selected.targets).length">
+        <template v-for="(state, table) in selected.targets" :key="table">{{ table }}：{{ status[state] }}<br></template>
       </p>
       <p>{{ kinds[kind][3] }}</p>
       <template #footer>

@@ -1,15 +1,51 @@
 <script setup lang="ts">
-import { roles, type Detail as Project } from '../api'
-import { control, exits, states, utc, verdicts, type Detail, type Status } from '../api/runs'
+import { ref, watch } from 'vue'
+import { ElButton } from 'element-plus'
+import { message, roles, type Detail as Project } from '../api'
+import { control, exits, readRunEvents, states, utc, verdicts, type Detail, type Status } from '../api/runs'
 
-defineProps<{ run: Detail; role: Project['role'] }>()
+const props = defineProps<{ run: Detail; role: Project['role'] }>()
+const pagedEvents = ref<Detail['events']>()
+const pageCursor = ref<string | null>(null)
+const hasMore = ref(false)
+const loadingEvents = ref(false)
+const pageError = ref('')
+
+watch(() => props.run.crawl_run_id, () => {
+  pagedEvents.value = undefined
+  pageCursor.value = null
+  hasMore.value = false
+  pageError.value = ''
+})
+
+async function loadMoreEvents(reset = false) {
+  if (loadingEvents.value) return
+  loadingEvents.value = true
+  pageError.value = ''
+  try {
+    const res = await readRunEvents(props.run.crawl_run_id, {
+      cursor: reset ? undefined : pageCursor.value ?? undefined,
+      limit: 100,
+    })
+    pagedEvents.value = reset || !pagedEvents.value ? res.items : [...pagedEvents.value, ...res.items]
+    pageCursor.value = res.next_cursor
+    hasMore.value = res.has_more
+  } catch (e) {
+    pageError.value = message(e)
+  } finally {
+    loadingEvents.value = false
+  }
+}
 const sources: Record<string, string> = {
   assessment: '验收评估', control: '控制观测', receipt: 'Worker 回执', exit: '退出证明',
-  release: '释放占用', conflict: '证据冲突', console: '平台操作', manual: '转人工',
+  release: '释放占用', conflict: '证据冲突', console: '平台操作', manual: '转人工', manual_close: '人工结案',
 }
 function describe(event: Detail['events'][number]) {
   return [
-    event.action, event.reason, event.status && (states[event.status as Status] ?? event.status),
+    event.action, event.outcome, event.reason,
+    event.operator_id && '操作人 ' + event.operator_id,
+    event.evidence_ref && '依据 ' + event.evidence_ref,
+    event.status && (states[event.status as Status] ?? event.status),
     event.activation_stage, event.backend, event.exit_code != null && '退出码 ' + event.exit_code,
     event.acceptance_status && verdicts[event.acceptance_status],
     ...Object.entries(event.delivery_revisions ?? {}).map(([key, rev]) => key + ' 修订 ' + rev),
@@ -66,11 +102,23 @@ function describe(event: Detail['events'][number]) {
     <dt>Runtime ID</dt><dd><code>{{ run.runtime_run_id }}</code></dd>
     <dt>派发 / 激活</dt><dd>{{ run.dispatch_phase }} / {{ run.activation_stage ?? '—' }}</dd>
   </dl>
-  <h3>事件时间线 · UTC</h3>
-  <table v-if="run.events.length" class="events" aria-label="事件时间线">
+  <div class="run-row">
+    <h3>事件时间线 · UTC<template v-if="run.events_total != null">（共 {{ run.events_total }} 条）</template></h3>
+    <ElButton v-if="run.events_truncated && !pagedEvents" size="small" :loading="loadingEvents" @click="loadMoreEvents(true)">
+      按页浏览全部历史
+    </ElButton>
+    <ElButton v-else-if="hasMore" size="small" :loading="loadingEvents" @click="loadMoreEvents(false)">
+      加载下一页
+    </ElButton>
+  </div>
+  <p v-if="run.events_truncated && !pagedEvents" class="muted">
+    详情默认展示最近 {{ run.events.length }} 条事件；点击右上角可按游标分页读取完整事件历史。
+  </p>
+  <p v-if="pageError" role="alert">{{ pageError }}</p>
+  <table v-if="(pagedEvents ?? run.events).length" class="events" aria-label="事件时间线">
     <thead><tr><th>发生 / 观测</th><th>来源</th><th>记录</th></tr></thead>
     <tbody>
-      <tr v-for="(event, i) in run.events" :key="i">
+      <tr v-for="(event, i) in (pagedEvents ?? run.events)" :key="i">
         <td>{{ utc(event.occurred_at) }}<span class="sub">{{ utc(event.observed_at) }}</span></td>
         <td>{{ sources[event.source] ?? event.source }}<span class="sub">Owner {{ event.owner_epoch ?? '—' }}</span></td>
         <td>{{ describe(event) }}</td>

@@ -8,7 +8,7 @@ type Rule = { minimum: number; maximum: number; default: number }
 export type Creation = {
   default_revision: number
   deployment_id: string
-  entries: { name: string; kind: string; recovery_modes: string[]; parameters: Record<string, Rule> }[]
+  entries: { name: string; kind: string; recovery_modes: string[]; sink_ids?: string[]; parameters: Record<string, Rule> }[]
   sink_ids: string[]
 }
 type Calendar = { cron: string; timezone: string }
@@ -78,6 +78,7 @@ const reasons: Record<string, string> = {
   job_overlap: '上次运行尚未结束',
   resource_busy: '所需资源正被其他作业占用',
   deployment_not_ready: '部署未就绪',
+  unsupported_settlement: '当前入口缺少匹配的结算能力',
   invalid_job_parameters: '作业参数不符合当前版本',
   schedule_scope_changed: '作业环境已变更',
   misfire_expired: '已超出补跑窗口',

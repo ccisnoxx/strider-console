@@ -35,9 +35,12 @@ type Counts = Record<string, number | null>
 type Target = {
   sink_id: string; target_table: string; evidence_source: string; revision: number
   committed_count: number | null; inserted_count: number | null; updated_count: number | null
-  affected_rows: number | null; breakdown_ambiguous: boolean | null; commit_ids: string[]
+  affected_rows: number | null; breakdown_ambiguous: boolean | null
+  commit_ids: string[]; commit_count?: number; commit_ids_truncated?: boolean
+  commit_range?: { first: string; last: string } | null; commit_digest?: string | null
+  watermark?: { cursor: string | null; sealed: boolean; source_total: number | null }
   min_inserted: { minimum: number; verdict: Verdict } | null
-  coverage: { covered: number | null; receipts: number | null; complete: boolean; gaps: string[]; conflicting_ids?: string[] }
+  coverage: { covered: number | null; receipts: number | null; complete: boolean; gaps: string[]; conflicting_ids?: string[]; conflict_count?: number }
 }
 type Claim = { kind: string; generation: number }
 type RecordEvent = {
@@ -45,8 +48,37 @@ type RecordEvent = {
   action?: string; status?: string; reason?: string; exit_code?: number | null; backend?: string
   activation_stage?: string; acceptance_status?: Verdict; released?: Claim[]
   delivery_revisions?: Record<string, number>
+  operator_id?: string; evidence_ref?: string; outcome?: string
+}
+export type ManualReviewTicket = {
+  crawl_run_id: string; execution_id: string; control_run_id: string
+  owner_epoch: number | null; control_status: Status | null; exit_status: keyof typeof exits
+  evidence_status: keyof typeof evidence; acceptance_status: Verdict; settled: boolean
+  open: boolean; closed: boolean
+  held_claims: { resource_key: string; kind: string; generation: number; reason: string | null }[]
+  expected_generations: Record<string, number>
+  missing_evidence: { delivery_status: keyof typeof delivery; risks: string[]; conflicts: string[] }
+  eligible_modes: {
+    reverify: { enabled: boolean; disabled_reason: string | null }
+    release_verified_exit: { enabled: boolean; disabled_reason: string | null }
+  }
+  operations: {
+    id: string; execution_id: string; account_id: string; state: 'PENDING' | 'ACCEPTED' | 'REJECTED'
+    reason: string | null; created_at: string; result: Record<string, unknown> | null
+  }[]
+}
+export type RunOperation = {
+  id: string; kind: string; state: 'PENDING' | 'ACCEPTED' | 'REJECTED'
+  reason: string | null; result: Record<string, unknown> | null
+}
+export type BackendCapabilities = {
+  execution_backend: 'local' | 'docker' | string
+  logs: { available: boolean; mode: 'local_journal' | 'central_journal' | 'node_proxy' | 'unconfigured'; reason: string | null }
+  metrics: { available: boolean; mode: string; structured: boolean; reason: string | null }
+  cooperation: boolean; recovery: boolean
 }
 export type Detail = Run & {
+  capabilities?: BackendCapabilities
   local_operations: ('diagnostics' | 'recovery')[]
   parameters: Record<string, number>; config_revision: string; binding_revision: string
   seeds: { cursor: number | null; complete: boolean } | null
@@ -62,13 +94,7 @@ export type Detail = Run & {
     pending_events: number | null; failed_events: number | null; missing_evidence: string[] | null
   } | null
   delivery_status: keyof typeof delivery; delivery_summaries?: Target[]
-  business: {
-    committed_count: number; catalog_revision: number
-    diff: { missing: string[]; extra: string[]; duplicates: string[]
-      mismatch: { key: string; expected_cents: number; actual_cents: number }[] }
-    receipt_diff: { missing: string[]; extra: string[] } | null
-  } | null
-  risks: string[]; conflicts: string[]; settled: boolean; manual_review: boolean
+  risks: string[]; conflicts: string[]; settled: boolean; manual_review: boolean; manual_closed?: boolean
   batch_monitor?: {
     coordinator: string; batch_name: string; origin: 'new' | 'takeover' | 'not_due' | null
     batch_id: string | null; batch_epoch: number | null; closed_by: 'local' | 'peer' | null
@@ -83,15 +109,17 @@ export type Detail = Run & {
   }
   inventory: { queue: Counts; outbox: Counts; task_dispatch?: Counts | 'NOT_APPLICABLE' | null } | null
   held: (Claim & { reason: string })[]; events: RecordEvent[]
+  events_total?: number; events_truncated?: boolean
+  events_before_cursor?: string | null; events_next_cursor?: string | null
 }
 export type LogEvent = {
-  cursor: string; at?: number; stream?: string
+  cursor: string; at?: number; stream?: string; seq?: number
 } & (
-  { type: 'log'; message: string } |
-  { type: 'gap'; reason: string; count?: number; metrics_lost?: boolean } |
-  { type: 'metric'; sample: number; succeeded: number; failed: number; ready: number; processing?: number
-    success_ratio: number | null; sink_pending?: number; events_pending?: number } |
-  { type: 'end' }
+  { type: 'log'; message: string; level?: string; event?: string; component?: string; fields?: Record<string, string | number | boolean> }
+  | { type: 'gap'; reason: string; count?: number; metrics_lost?: boolean }
+  | { type: 'metric'; sample: number; succeeded: number; failed: number; ready: number; processing?: number
+      success_ratio: number | null; sink_pending?: number; events_pending?: number; custom?: Record<string, number> }
+  | { type: 'end' }
 )
 
 export function utc(value: string | null) {
@@ -120,6 +148,53 @@ const path = (id: string) => 'runs/' + encodeURIComponent(id)
 export const runDetail = (id: string) => request<Detail>(path(id))
 export const stopRun = (id: string) =>
   request<Pick<Run, 'control_status' | 'exit_status' | 'desired_state'>>(path(id) + '/stop', {})
+export const manualReviewTicket = (id: string) =>
+  request<ManualReviewTicket>(path(id) + '/manual-review')
+export const submitManualReview = (
+  id: string,
+  body: {
+    execution_id: string
+    mode: 'reverify' | 'release_verified_exit'
+    reason: string
+    evidence_ref?: string
+    expected_owner_epoch?: number
+    expected_generations?: Record<string, number>
+  },
+  key: string,
+) => request<RunOperation>(path(id) + '/manual-review', body, { key })
+export const readRunOperation = (runId: string, operationId: string) =>
+  request<RunOperation>(path(runId) + '/operations/' + encodeURIComponent(operationId))
+export function readRunEvents(
+  runId: string,
+  opts: { cursor?: string; limit?: number; source?: string; direction?: 'asc' | 'desc' } = {},
+) {
+  const args = new URLSearchParams()
+  if (opts.cursor) args.set('cursor', opts.cursor)
+  if (opts.limit) args.set('limit', String(opts.limit))
+  if (opts.source) args.set('source', opts.source)
+  if (opts.direction) args.set('direction', opts.direction)
+  const q = args.toString()
+  return request<{
+    items: RecordEvent[]
+    next_cursor: string | null
+    has_more: boolean
+    total_count: number
+    direction?: 'asc' | 'desc'
+  }>(
+    path(runId) + '/events' + (q ? '?' + q : ''),
+  )
+}
+export function readRunCommits(runId: string, opts: { sinkId?: string; cursor?: string; limit?: number } = {}) {
+  const args = new URLSearchParams()
+  if (opts.sinkId) args.set('sink_id', opts.sinkId)
+  if (opts.cursor) args.set('cursor', opts.cursor)
+  if (opts.limit) args.set('limit', String(opts.limit))
+  const q = args.toString()
+  return request<{
+    items: { sink_id: string; commit_id: string; committed_count: number; inserted_count: number | null; status: string }[]
+    next_cursor: string | null; has_more: boolean; total_count: number
+  }>(path(runId) + '/commits' + (q ? '?' + q : ''))
+}
 
 export function readLogs(run: Detail, cursor?: string) {
   const args = new URLSearchParams({

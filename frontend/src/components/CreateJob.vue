@@ -8,6 +8,7 @@ const props = defineProps<{ scope: Scope; options: Creation }>()
 const emit = defineEmits<{ close: [jobId?: string] }>()
 const selected = ref(props.options.entries[0].name)
 const entry = computed(() => props.options.entries.find(e => e.name === selected.value)!)
+const sinkIds = computed(() => entry.value.sink_ids ?? props.options.sink_ids)
 const mode = ref('none')
 const fields = ref<Record<string, string>>({})
 const thresholds = ref<Record<string, string>>({})
@@ -48,7 +49,7 @@ async function submit() {
       parameters[key] = value
     }
     const minimum: Record<string, unknown> = {}
-    for (const id of props.options.sink_ids) {
+    for (const id of sinkIds.value) {
       const raw = thresholds.value[id]?.trim()
       if (raw) minimum[id] = limit(raw)
     }
@@ -83,9 +84,9 @@ async function submit() {
           <option v-for="key in ['none', ...entry.recovery_modes]" :key="key" :value="key">{{ modes[key] }}</option>
         </select>
       </label>
-      <details v-if="options.sink_ids.length" class="thresholds">
+      <details v-if="sinkIds.length" class="thresholds">
         <summary>最低新增量（可选）</summary>
-        <label v-for="id in options.sink_ids" :key="id">{{ id }}
+        <label v-for="id in sinkIds" :key="id">{{ id }}
           <ElInput v-model="thresholds[id]" :aria-label="id" maxlength="19" inputmode="numeric"
             placeholder="留空不设门槛" :disabled="busy" />
         </label>
