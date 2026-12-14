@@ -1,0 +1,154 @@
+# 生产部署与运维手册
+
+本文档面向长期运行的生产环境，明确区分于临时验收环境。生产部署采用“独立迁移作业 + Gunicorn WSGI Web + 独立 Dispatcher 后台 + Nginx 反向代理”拓扑。
+
+## 1. 运行拓扑与隔离边界
+
+| 组件 | 入口 | 职责与隔离边界 |
+| --- | --- | --- |
+| `mysql`（平台库） | `mysql:8.4.6` | 仅保存 Console 元数据、运行快照、资源占用、归档证据与审计日志，不与业务爬虫表混库 |
+| `migrate` | `alembic -c /console/alembic.ini upgrade head` | 一次性迁移容器；完成后才启动 `web` 与 `dispatcher` |
+| `web` | `gunicorn ... strider_console.api:create_app()` | 处理认证、权限、只读详情、日志订阅与静态前端；**不加载业务爬虫代码，不持有控制路由凭据** |
+| `dispatcher` | `python -m strider_console.dispatcher` | 持有 `CONSOLE_CONTROL_ROUTES`，执行计划推进、START/STOP 派发、证据核对、协作结算与恢复 |
+| `proxy` | `nginx:1.27-alpine` | 对外暴露入口，转发 API 与静态资源，为 SSE 日志关闭代理缓冲 |
+
+## 2. 环境变量说明
+
+完整模板见 `deploy/production/.env.example`。
+
+| 变量 | 适用服务 | 说明 |
+| --- | --- | --- |
+| `CONSOLE_MYSQL_HOST` / `PORT` / `USER` / `PASSWORD` / `DATABASE` | `migrate` / `web` / `dispatcher` | 平台专用 MySQL 连接参数（会话强制 UTC） |
+| `CONSOLE_MIGRATE_MYSQL_USER` / `PASSWORD` | 仅 `migrate`（可选） | 迁移脚本会创建防篡改触发器；使用开启 binlog 的托管 MySQL 时可配置具备建触发器权限的迁移账号（内置 MySQL 模板已开启 `--log-bin-trust-function-creators=1`） |
+| `CONSOLE_UI_ROOT` | `web` | 前端构建产物目录，镜像内默认 `/console/ui` |
+| `CONSOLE_LOG_ROOT` | `web` | 本地或中央共享执行实例日志根目录（只读挂载） |
+| `CONSOLE_NODE_LOG_PROXIES` | `web`（可选） | 远程 Docker 节点日志代理 JSON，格式 `{"<node_id>": {"base_url": "http://...", "token": "..."}}` |
+| `CONSOLE_PUBLICATIONS` | `web` / `dispatcher` | 外部 CI 与节点心跳交接目录（只读挂载） |
+| `CONSOLE_CONTROL_ROUTES` | 仅 `dispatcher` | 按 `deployment_id` 映射控制 Redis 与业务存储只读连接的 JSON |
+| `CONSOLE_DISPATCHER_HEALTH_FILE` | 仅 `dispatcher` | 每轮主循环完成后原子刷新的心跳文件路径（用于容器健康检查） |
+| `CONSOLE_ALERT_WEBHOOK` | 仅 `dispatcher` | 可选告警 Webhook 地址 |
+| `CONSOLE_SCHEDULER_INTERVAL_SEC` / `CONSOLE_DISPATCH_*` | 仅 `dispatcher`（可选） | 独立计划推进间隔与各通道批次/耗时预算、路由并发及指数退避参数（详见 `dispatcher/isolation.py`） |
+
+## 3. 首次生产部署步骤
+
+### 步骤 1：准备并校验 Strider 制品
+
+在仓库根目录执行（离线/预发布时传入 `--wheel` 或 `--strider-repo`，参见 `docs/delivery.md`）：
+
+```sh
+./scripts/prepare-delivery --wheel /path/to/strider-1.0.0a2+st402.1-py3-none-any.whl
+```
+
+构建镜像时，`deploy/compose/console.Dockerfile` 会在镜像内再次运行 `scripts/verify-delivery --wheel` 与 `--installed --require-exact-version`，拒绝任何摘要或能力不符的制品。
+
+### 步骤 2：配置生产环境文件
+
+```sh
+cp deploy/production/.env.example deploy/production/.env
+# 编辑 deploy/production/.env，填写真实强口令、持久卷目录与 CONSOLE_CONTROL_ROUTES
+```
+
+### 步骤 3：构建镜像并执行数据库迁移
+
+```sh
+docker compose -f deploy/production/compose.yaml --env-file deploy/production/.env build
+docker compose -f deploy/production/compose.yaml --env-file deploy/production/.env up -d mysql
+docker compose -f deploy/production/compose.yaml --env-file deploy/production/.env run --rm migrate
+```
+
+### 步骤 4：创建初始账号
+
+```sh
+# 先在平台库 project 表登记首个项目，再创建该范围管理员（交互输入 15～256 位口令）
+docker compose -f deploy/production/compose.yaml --env-file deploy/production/.env run --rm web \
+  python -m flask --app strider_console.api create-account ops_admin --admin <project_id> prod
+```
+
+也可直接调用 `create-account <username>` 不带 `--admin` 创建账号，再由管理员通过接口授予 `operator` / `developer` / `viewer` 角色（口令要求 15～256 位可打印字符）。
+
+### 步骤 5：初始化业务 Redis 持久数据集身份
+
+每个接入平台的业务 Redis 数据库在首次预检和部署登记前，必须显式初始化持久数据集身份（写入持久化 Hash 键 `strider:console:dataset_identity`），控制台不会在只读核对路径中自动创建该键：
+
+```sh
+python -m strider_console.adapters.strider.redis_identity \
+  --host <redis-host> --port 6379 --db 0 \
+  init --dataset-id ds_<project>_prod --generation 1
+```
+
+只读查看当前身份与进程 `run_id`：
+
+```sh
+python -m strider_console.adapters.strider.redis_identity \
+  --host <redis-host> --port 6379 --db 0 show
+```
+
+随后在外部部署计划（`targets.json`）的对应 Redis 绑定中填写相同的 `instance`（即 `dataset_id`）与 `generation`（如 `1`）。
+
+### 步骤 6：启动服务并验证健康检查
+
+```sh
+docker compose -f deploy/production/compose.yaml --env-file deploy/production/.env up -d web dispatcher proxy
+curl -fsS http://127.0.0.1:8080/healthz
+```
+
+预期返回 `{"database": "ok", "revision": "0010"}`。同时可通过 `docker compose -f deploy/production/compose.yaml ps` 确认 `mysql`、`web`、`dispatcher` 均为 `healthy`。
+
+## 4. 新业务项目接入检查项
+
+接入任意自定义项目（无须修改 Console 源码）前请确认：
+
+1. 项目清单遵循 `strider.console/v1`，框架版本与发布清单一致；可选声明已登记的 `settlement: {adapter, version}`。
+2. Worker 的所有输出 Pipeline 使用同库事务收据与 `strider_sink_commits` 提交证据表（`delivery_guarantee == "transactional"`）。
+3. 使用 `RedisLeaseQueue` 的爬虫保持启用已完成请求墓碑（`completed_tombstone_ttl_seconds > 0`），确保业务 Redis 重启后可交叉核验已完成记录。
+4. 若为 `BatchSpider`，必须配置有效的 `batch_runs_table`，否则预检与部署登记会在执行前拒绝。
+5. 业务 Redis 已执行过 `redis_identity init`，且 RDB/AOF 持久化已启用。
+6. 若需对高并发共享输出表放开整表独占，可在清单入口声明受控 `resources` 策略；`preflight.py` 与 `readiness.py` 会在隔离子进程中自动查询 MySQL `information_schema.COLUMNS` / `STATISTICS` 与 `MysqlPipeline.insert_policy` 生成并签发 `sink_isolation` 证明（含 `source: "information_schema"` 与 `verified_indexes`）：
+   - 默认不声明即为 `exclusive_table`（整表独占）。
+   - `partition_mutex`：声明已定义的有界整数 `partition_param` 与合法列名 `partition_column`。自动探测要求：`partition_column` 为 `NOT NULL`、至少存在一个全列覆盖该列的唯一索引（非前缀索引 `SUB_PART IS NULL`），且表上不得存在未包含 `partition_column` 的非自增代理唯一索引或函数唯一索引；否则预检与部署登记以 `isolation_unverified` 拒绝。
+   - `concurrent_write`：仅允许幂等 `write_policy`（`upsert` 或 `ignore_duplicate`，禁止 `strict`）。自动探测要求 `MysqlPipeline.insert_policy` 与清单声明一致，且目标表除单列 `AUTO_INCREMENT PRIMARY KEY` 外至少存在一个业务唯一索引；结算期同时逐条核对实际提交的 `write_policy`，不符即以 `write_policy_mismatch` 拒绝结算。
+   - 无论输出表采用何种策略，`TaskSpider` 的任务源表与 `BatchSpider` 的任务源表/批次协调器始终保持独占锁，不降级。
+
+## 5. 备份、重启与灾难恢复
+
+### 平台 MySQL 备份与恢复
+
+- 定期对 `console_mysql_data` 执行逻辑一致性备份（`mysqldump --single-transaction --routines --triggers`）。
+- 升级前先备份平台库，再运行 `migrate` 容器；若 `/healthz` 返回 `503 migration_required`，说明代码版本与数据库迁移版本不一致，应先完成迁移或回滚镜像。
+
+### 业务 Redis 正常重启与主备切换
+
+- **保留 RDB/AOF 数据的正常重启或主备切换**：`strider:console:dataset_identity` 中的 `dataset_id` 与 `generation` 随数据保留，仅进程 `run_id` 变化。Console 会检测到重启并在核验已完成/协作 ACK 证据完整后自动继续单实例结算、恢复、协作组结算与诊断，**不要**递增 `generation`。
+
+### 业务 Redis 克隆、迁移或旧备份回档
+
+- 若将业务 Redis 克隆到新实例、从历史备份回档，或进行存储迁移切换，必须在新环境显式递增数据集世代（或更换新 `dataset_id`），使旧世代未结算运行无法静默复用失真现场：
+
+```sh
+python -m strider_console.adapters.strider.redis_identity \
+  --host <new-redis-host> --port 6379 --db 0 \
+  rotate --expected-dataset-id ds_<project>_prod
+```
+
+- 即使操作人员在恢复旧备份时忘记递增世代，只要旧备份丢失了已提交或已投种的请求记录，Console 仍会在重启核验阶段以 `queue_evidence_lost`（结算）或 `queue_unverified`（恢复）保守阻断并保留资源占用。
+
+### 人工核对与受控结案
+
+当运行因证据保留窗口超时转入人工核对（`manual_review: true`）或因旧备份回档等不可自动恢复故障保留资源占用时，可通过平台人工核对工单完成受控处置：
+
+1. 查询 `GET /api/v1/runs/<run_id>/manual-review` 获取当前仍被占用的资源键、精确 `expected_generations`、当前 `owner_epoch` 及缺失证据摘要。
+2. 优先提交 `mode: "reverify"`（携带 `Idempotency-Key`）：由可信 `dispatcher` 在平台事务外重新查询控制端退出证明与业务队列/存储现场，若证据已补齐则沿标准状态机自动结算释放并追加 `manual_close`。
+3. 若离线核实物理进程已退出且无可补齐的在线证据，由具备 `operator` 权限的操作人提交 `mode: "release_verified_exit"`，必须同时提供 `reason`、离线核查编号 `evidence_ref`、`expected_owner_epoch` 与 `expected_generations`。派发器会再次确认所有实例已退出、无在途队列/Outbox 租约且原代次未变化，然后释放原代占用并追加不可变 `manual_close` 事件；**该路径绝不将 `acceptance_status` 伪造为 `PASSED`**。
+
+### 大运行证据分页查询与受控清理
+
+- **运行事件分页**：`GET /api/v1/runs/<run_id>` 仅内联最近 100 条事件；超出时返回 `events_truncated: true`、`events_before_cursor` 与 `events_next_cursor`。调用 `GET /api/v1/runs/<run_id>/events?direction=desc&cursor=<events_before_cursor>` 可无重无漏回翻被截断的历史事件，调用 `?direction=asc&cursor=<events_next_cursor>` 可增量尾随新事件，并支持按 `source` 过滤。
+- **提交明细分页**：`delivery_summary` 仅保留前 50 条提交编号预览及 `commit_range` / `commit_digest` / `watermark`；全量明细通过 `GET /api/v1/runs/<run_id>/commits` 按 `(sink_id, commit_id)` 游标分页读取（传入 `sink_id` 过滤时会校验游标归属，跨 `sink_id` 游标返回 HTTP 400）。
+- **已结算明细清理**：定期维护可调用 `strider_console.services.commits.prune_settled_evidence(conn, older_than_days=30, batch_limit=200)` 分批清理过期原始 `delivery_commit` 行并完整保留 `delivery_summary` 审计摘要。清理严格要求目标运行同时满足 5 项前置条件：无存活 `resource_claim`、所有非替代执行均为终态、无未结案 `manual` 事件、无 `PENDING` 运维工单、且不存在仍持锁的子运行（`parent_run_id`）。
+
+## 6. 版本升级与回滚
+
+1. 按 `docs/delivery.md` 准备并核验新版本 `release-manifest.json` 对应的 Strider wheel。
+2. 备份平台 MySQL，构建新镜像并运行一次性 `migrate`。
+3. 滚动重建 `web` 与 `dispatcher`，确认 `/healthz` 返回 `200` 且 `dispatcher` 心跳文件持续刷新。
+4. 若新部署与旧版本共享业务存储且发生协议切换，遵循平台 `cold_cutover_required` 保护：先排空并结算旧版本运行，再隔离存储完成冷切换。
