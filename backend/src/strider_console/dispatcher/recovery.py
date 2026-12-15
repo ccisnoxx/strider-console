@@ -37,13 +37,19 @@ class Blocked(Exception):
     """可向操作者展示的拒绝原因。"""
 
 
-def _read_previous_control(control, snapshot, control_run_id, start_digest):
+def _read_previous_control(
+    control, snapshot, control_run_id, start_digest, *, raise_transport: bool = False
+):
     """在平台事务外只读查询前序执行的控制端记录并校验身份摘要。"""
     service = control.bind(snapshot, sending=True)
     try:
         record = service.get_run(control_run_id)
         current = control._checked(record, snapshot, start_digest, "lookup")
-    except (RedisError, KeyError, ValueError, TypeError, Unconfirmed, Conflict) as exc:
+    except RedisError as exc:
+        if raise_transport:
+            raise Unavailable("control_unavailable") from exc
+        raise Blocked("previous_unverified") from exc
+    except (KeyError, ValueError, TypeError, Unconfirmed, Conflict) as exc:
         raise Blocked("previous_unverified") from exc
     finally:
         service.store.redis_client.close()

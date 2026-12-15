@@ -31,6 +31,18 @@ RouteKey = tuple[str, str]
 OUTCOME_REMOTE_SUCCESS = "remote_success"
 OUTCOME_TRANSPORT_FAILURE = "transport_failure"
 OUTCOME_NOOP = "noop"
+_VALID_OUTCOMES = (OUTCOME_REMOTE_SUCCESS, OUTCOME_TRANSPORT_FAILURE, OUTCOME_NOOP)
+
+
+def normalize_route_outcome(raw) -> str:
+    """将路由任务返回值归一化为显式三态 outcome；None 视为 NOOP，仅保留底层测试替身的 bool 兼容，非法类型显式报错。"""
+    if isinstance(raw, str) and raw in _VALID_OUTCOMES:
+        return raw
+    if raw is None:
+        return OUTCOME_NOOP
+    if isinstance(raw, bool):
+        return OUTCOME_TRANSPORT_FAILURE if raw else OUTCOME_REMOTE_SUCCESS
+    raise ValueError(f"非法路由任务 outcome: {raw!r}")
 
 _STATIC_POOL_LOCKS: dict[int, threading.RLock] = {}
 _STATIC_POOL_GUARD = threading.Lock()
@@ -470,18 +482,11 @@ class RouteTracker:
             with self._lock:
                 acct.queued = max(0, acct.queued - 1)
                 acct.running += 1
-            outcome = OUTCOME_REMOTE_SUCCESS
+            outcome = OUTCOME_NOOP
             try:
                 with operation_deadline(self.policy.io_deadline_sec, clock=self._clock):
                     raw = fn()
-                if isinstance(raw, str) and raw in (
-                    OUTCOME_REMOTE_SUCCESS,
-                    OUTCOME_TRANSPORT_FAILURE,
-                    OUTCOME_NOOP,
-                ):
-                    outcome = raw
-                else:
-                    outcome = OUTCOME_TRANSPORT_FAILURE if bool(raw) else OUTCOME_REMOTE_SUCCESS
+                outcome = normalize_route_outcome(raw)
             except IoDeadlineExceeded:
                 outcome = OUTCOME_TRANSPORT_FAILURE
                 log.warning("路由 %s 后台任务达到总 I/O 截止时间 (pool=%s)", route, pool)

@@ -1059,6 +1059,65 @@ def test_stage5_mysql_innodb_migration_and_concurrent_locks_gate():
                 assert "inherit_blocked" in inh_outcome
                 assert any(o.startswith("rival:") for o in inh_outcome)
                 assert final_inh_owners == {k_inh_job: inh_rival, k_inh_tbl: inh_run}
+
+            # 5. R6 真实 InnoDB 并发门禁：diagnostics.process_one 与 access.logout（ON DELETE SET NULL）多轮 Barrier 竞争，零未捕获 1213 死锁
+            from unittest.mock import patch as _patch
+            from strider_console.dispatcher import diagnostics as _diag
+            from strider_console.models import diagnostic_operation as _diag_op
+
+            diag_run = f"run_diag_{suffix}"
+            with engine.begin() as conn:
+                _seed_fk_run(conn, diag_run, exec_id=f"ex_diag_{suffix}")
+                diag_uid = access.create_account(
+                    conn, f"s5_diag_{suffix}", "StrongPass_12345678!", [(proj_id, "prod")]
+                )
+            for round_idx in range(10):
+                with engine.begin() as conn:
+                    tok = access.login(conn, f"s5_diag_{suffix}", "StrongPass_12345678!")["access_token"]
+                    sess = access.authenticate(conn, f"Bearer {tok}", "diagnosis.read")
+                    access.set_role(conn, sess, proj_id, "prod", diag_uid, "operator")
+                    op_id = f"diag_{suffix}_{round_idx}"
+                    conn.execute(
+                        _diag_op.insert().values(
+                            id=op_id,
+                            crawl_run_id=diag_run,
+                            account_id=sess.caller,
+                            session_ref=sess.token_hash,
+                            kind="uncertain",
+                            state="PENDING",
+                        )
+                    )
+                b_diag = threading.Barrier(2)
+                diag_errs: list[BaseException] = []
+
+                def _do_logout(s=sess):
+                    try:
+                        b_diag.wait(timeout=10.0)
+                        with engine.begin() as c:
+                            access.logout(c, s)
+                    except BaseException as exc:
+                        with guard:
+                            diag_errs.append(exc)
+
+                def _do_claim():
+                    try:
+                        b_diag.wait(timeout=10.0)
+                        with _patch.object(_diag, "inspect_object", return_value=("DONE", "ok", {"items": []})):
+                            _diag.process_one(engine, control=object())
+                    except BaseException as exc:
+                        with guard:
+                            diag_errs.append(exc)
+
+                t_lo = threading.Thread(target=_do_logout)
+                t_cl = threading.Thread(target=_do_claim)
+                t_lo.start()
+                t_cl.start()
+                t_lo.join(timeout=10.0)
+                t_cl.join(timeout=10.0)
+                assert not diag_errs, f"InnoDB logout/diagnostics race failed on round {round_idx}: {diag_errs!r}"
+                with engine.connect() as conn:
+                    st = conn.scalar(sa.select(_diag_op.c.state).where(_diag_op.c.id == op_id))
+                assert st in ("DONE", "REJECTED")
         finally:
             with engine.begin() as conn:
                 conn.execute(

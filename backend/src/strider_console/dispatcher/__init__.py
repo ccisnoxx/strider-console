@@ -16,6 +16,9 @@ from strider_console.adapters.strider.dispatch import (
     Unconfirmed,
 )
 from strider_console.dispatcher.isolation import (
+    OUTCOME_NOOP,
+    OUTCOME_REMOTE_SUCCESS,
+    OUTCOME_TRANSPORT_FAILURE,
     DispatchPolicy,
     IoDeadlineExceeded,
     RouteKey,
@@ -23,6 +26,7 @@ from strider_console.dispatcher.isolation import (
     allocate_quotas,
     engine_db_lock,
     interleave_by_route,
+    normalize_route_outcome,
     operation_deadline,
 )
 from strider_console.models import (
@@ -159,8 +163,8 @@ def _manual(row):
     return row.phase == "UNKNOWN" and (row.confirmation or {}).get("reason") == "identity_conflict"
 
 
-def send(engine: sa.Engine, control: Control, ticket: Claim, *, runtime_metrics=None) -> bool:
-    """返回 True 表示遇到路由/控制传输故障（供路由退避统计），False 表示正常或业务拒绝。"""
+def send(engine: sa.Engine, control: Control, ticket: Claim, *, runtime_metrics=None) -> str:
+    """执行 START 派发；返回显式路由三态 outcome，本地早退/未触及远端一律返回 OUTCOME_NOOP。"""
     from strider_console.dispatcher.recovery import (
         Blocked,
         _fetch_business_facts,
@@ -177,7 +181,7 @@ def send(engine: sa.Engine, control: Control, ticket: Claim, *, runtime_metrics=
         with engine.begin() as conn:
             row = _intent(conn, ticket)
             if row is None:
-                return False
+                return OUTCOME_NOOP
             worker, start = lock_attempt(conn, row.execution_id)
             if (
                 worker.superseded
@@ -185,18 +189,18 @@ def send(engine: sa.Engine, control: Control, ticket: Claim, *, runtime_metrics=
                 or start.phase != "CLAIMED"
                 or start.claim_epoch != ticket.epoch
             ):
-                return False
+                return OUTCOME_NOOP
             if "node" in row.snapshot["deployment"]:
                 from strider_console.services.nodes import may_send
 
                 if not may_send(conn, row.snapshot):
                     _write(conn, row, "PENDING", {"reason": "node_not_ready"})
-                    return False
+                    return OUTCOME_NOOP
             needs_check = bool(row.recovery or row.snapshot.get("parent_run_id"))
             if needs_check:
                 if not resource_service.owns_claims(conn, worker, row.snapshot):
                     cancel_unstarted(conn, worker, start, rejected=True, reason="resource_changed")
-                    return False
+                    return OUTCOME_NOOP
                 if worker.recovery:
                     previous, prev_start = lock_attempt(
                         conn, worker.recovery["previous_execution_id"]
@@ -220,9 +224,11 @@ def send(engine: sa.Engine, control: Control, ticket: Claim, *, runtime_metrics=
     service = None
     ext_error = None
     ext_payload = None
+    remote_contacted = False
     try:
         service = _bind(control, row, sending=True)
         if "cooperation" in row.snapshot:
+            # prepare_group 仅访问业务 Redis，不应把其本地/业务身份冲突误记为控制路由健康成功。
             control.prepare_group(row.snapshot)
         if needs_check:
             route = control.routes.get(row.snapshot["deployment"]["id"])
@@ -231,8 +237,9 @@ def send(engine: sa.Engine, control: Control, ticket: Claim, *, runtime_metrics=
             if prev_info is not None:
                 _, prev_ctrl_id, prev_digest, source = prev_info
                 prev_record, prev_current = _read_previous_control(
-                    control, source, prev_ctrl_id, prev_digest
+                    control, source, prev_ctrl_id, prev_digest, raise_transport=True
                 )
+                remote_contacted = True
                 facts = _fetch_business_facts(route, source)
                 ext_payload = ("recovery", prev_record, prev_current, facts)
             else:
@@ -266,24 +273,24 @@ def send(engine: sa.Engine, control: Control, ticket: Claim, *, runtime_metrics=
             ):
                 if service is not None:
                     service.store.redis_client.close()
-                return False
+                return OUTCOME_NOOP
             if ext_error is not None:
                 kind, exc = ext_error
                 if kind == "unavailable":
                     _write(conn, row, "PENDING", {"reason": "route_not_ready"})
-                    return True
+                    return OUTCOME_TRANSPORT_FAILURE
                 if kind == "conflict":
                     _write(conn, row, "UNKNOWN", {"reason": "identity_conflict"})
-                    return False
+                    return OUTCOME_REMOTE_SUCCESS if remote_contacted else OUTCOME_NOOP
                 cancel_unstarted(conn, worker, start, rejected=True, reason=str(exc))
-                return False
+                return OUTCOME_NOOP
             if "node" in row.snapshot["deployment"]:
                 from strider_console.services.nodes import may_send
 
                 if not may_send(conn, row.snapshot):
                     service.store.redis_client.close()
                     _write(conn, row, "PENDING", {"reason": "node_not_ready"})
-                    return False
+                    return OUTCOME_NOOP
             if needs_check:
                 try:
                     if not resource_service.owns_claims(conn, worker, row.snapshot):
@@ -311,7 +318,7 @@ def send(engine: sa.Engine, control: Control, ticket: Claim, *, runtime_metrics=
                 except Blocked as exc:
                     service.store.redis_client.close()
                     cancel_unstarted(conn, worker, start, rejected=True, reason=str(exc))
-                    return False
+                    return OUTCOME_NOOP
             # UTC_TIMESTAMP 取语句开始时间。锁定执行和意图后，在写入边界的语句再判租约。
             changed = conn.execute(
                 dispatch_outbox.update()
@@ -320,7 +327,7 @@ def send(engine: sa.Engine, control: Control, ticket: Claim, *, runtime_metrics=
             )
             if not changed.rowcount:
                 service.store.redis_client.close()
-                return False
+                return OUTCOME_NOOP
     return _observe(engine, control, row, service, sending=True, runtime_metrics=runtime_metrics)
 
 
@@ -353,12 +360,14 @@ def _inspect_settlement_with_watermarks(engine, control, snapshot, result, *, ph
     return call_inspect_settlement(control, snapshot, result, watermarks=watermarks)
 
 
-def _observe(engine, control, row, service, *, sending, runtime_metrics=None) -> bool:
-    """执行单次观测并在锁内应用；返回是否发生控制传输故障。"""
+def _observe(engine, control, row, service, *, sending, runtime_metrics=None) -> str:
+    """执行单次观测并在锁内应用；返回显式路由三态 outcome。"""
     transport_failed = False
+    remote_contacted = False
     try:
         if not sending:
             service = _bind(control, row, sending=False)
+        remote_contacted = True
         result = control.observe(service, row.snapshot, row.request_digest, sending=sending)
         phase = "CONFIRMED"
     except RejectedRecovery:
@@ -378,6 +387,11 @@ def _observe(engine, control, row, service, *, sending, runtime_metrics=None) ->
     except Conflict:
         phase, result = "UNKNOWN", {"reason": "identity_conflict"}
 
+    def _outcome() -> str:
+        if transport_failed:
+            return OUTCOME_TRANSPORT_FAILURE
+        return OUTCOME_REMOTE_SUCCESS if remote_contacted else OUTCOME_NOOP
+
     settlement = _inspect_settlement_with_watermarks(
         engine, control, row.snapshot, result, phase=phase
     )
@@ -392,21 +406,21 @@ def _observe(engine, control, row, service, *, sending, runtime_metrics=None) ->
                 or current.phase not in ("SENDING", "UNKNOWN", "CONFIRMED")
                 or _manual(current)
             ):
-                return transport_failed
+                return _outcome()
             # 并发查询可能先报告查无记录。只有本代实际发送者拿到明确的配额拒绝，
             # 才能用“确未创建”覆盖空读；不能据此覆盖历史残缺或已确认的记录。
             if phase in ("REJECTED", "PENDING"):
                 if current.phase == "CONFIRMED" or not sending:
-                    return transport_failed
+                    return _outcome()
                 if current.phase == "UNKNOWN" and current.confirmation["reason"] not in (
                     "not_found",
                     "control_unavailable",
                     "route_unavailable",
                 ):
-                    return transport_failed
+                    return _outcome()
                 if phase == "REJECTED" or worker.desired_state == "STOP":
                     cancel_unstarted(conn, worker, current, rejected=True, reason=result["reason"])
-                    return transport_failed
+                    return _outcome()
 
             start_newly_confirmed = current.phase != "CONFIRMED" and phase == "CONFIRMED"
             was_stop_unverified = worker.desired_state == "STOP" and worker.exit_status != "VERIFIED"
@@ -415,7 +429,7 @@ def _observe(engine, control, row, service, *, sending, runtime_metrics=None) ->
                 if worker.control_status in TERMINAL and needs_review(
                     conn, worker, control.retention(row.snapshot)
                 ):
-                    return transport_failed
+                    return _outcome()
                 # 原创建确认不可被后续空读或控制状态变化覆盖。
                 conn.execute(dispatch_outbox.update().where(out.id == row.id).values(retry_at=retry))
                 if phase != "CONFIRMED":
@@ -431,7 +445,7 @@ def _observe(engine, control, row, service, *, sending, runtime_metrics=None) ->
                 _write(conn, row, phase, result)
 
             if phase == "CONFIRMED" and not _record_control(conn, worker, row, result, settlement):
-                return transport_failed
+                return _outcome()
 
             db_now = None
             if runtime_metrics is not None and (start_newly_confirmed or worker.desired_state == "STOP"):
@@ -474,9 +488,9 @@ def _observe(engine, control, row, service, *, sending, runtime_metrics=None) ->
                 runtime_metrics.observe_stop_exit_verified(ev[1], ev[2], ev[3])
 
     if ticket:
-        stop_failed = _deliver_stop(engine, control, row, ticket, runtime_metrics=runtime_metrics)
-        transport_failed = transport_failed or stop_failed
-    return transport_failed
+        stop_outcome = _deliver_stop(engine, control, row, ticket, runtime_metrics=runtime_metrics)
+        transport_failed = transport_failed or (stop_outcome == OUTCOME_TRANSPORT_FAILURE)
+    return _outcome()
 
 
 def _record_control(conn, worker, row, result, settlement):
@@ -523,10 +537,12 @@ def _prepare_stop(conn, worker, phase, result, *, db_now=None):
     return ticket, None, stop.created_at
 
 
-def _deliver_stop(engine, control, row, ticket, *, runtime_metrics=None) -> bool:
+def _deliver_stop(engine, control, row, ticket, *, runtime_metrics=None) -> str:
     transport_failed = False
+    remote_contacted = False
     try:
         service = _bind(control, row, sending=False)
+        remote_contacted = True
         result = control.stop(service, row.snapshot, row.request_digest)
         phase = "CONFIRMED"
     except Unavailable:
@@ -542,6 +558,11 @@ def _deliver_stop(engine, control, row, ticket, *, runtime_metrics=None) -> bool
     except Conflict:
         phase, result = "UNKNOWN", {"reason": "identity_conflict"}
 
+    outcome = (
+        OUTCOME_TRANSPORT_FAILURE
+        if transport_failed
+        else (OUTCOME_REMOTE_SUCCESS if remote_contacted else OUTCOME_NOOP)
+    )
     settlement = _inspect_settlement_with_watermarks(
         engine, control, row.snapshot, result, phase=phase
     )
@@ -551,10 +572,10 @@ def _deliver_stop(engine, control, row, ticket, *, runtime_metrics=None) -> bool
             worker, _ = lock_attempt(conn, row.execution_id)
             stop = lock_intent(conn, worker.id, "STOP")
             if worker.superseded or stop.phase != "SENDING" or stop.claim_epoch != ticket.epoch:
-                return transport_failed
+                return outcome
             was_stop_unverified = worker.desired_state == "STOP" and worker.exit_status != "VERIFIED"
             if phase == "CONFIRMED" and not _record_control(conn, worker, row, result, settlement):
-                return transport_failed
+                return outcome
             _write(conn, stop, phase, result)
             if runtime_metrics is not None and phase == "CONFIRMED":
                 db_now = conn.scalar(sa.select(sa.func.utc_timestamp(6)))
@@ -570,7 +591,7 @@ def _deliver_stop(engine, control, row, ticket, *, runtime_metrics=None) -> bool
                 runtime_metrics.record_stop_confirmed(ev[1], ev[2], ev[3])
             elif ev[0] == "stop_exit":
                 runtime_metrics.observe_stop_exit_verified(ev[1], ev[2], ev[3])
-    return transport_failed
+    return outcome
 
 
 def _run_route_budget(
@@ -598,15 +619,15 @@ def _run_route_budget(
             if not tracker.try_acquire(route, item_id=iid):
                 continue
             started += 1
-            failed = False
+            outcome = OUTCOME_NOOP
             try:
                 with operation_deadline(tracker.policy.io_deadline_sec, clock=tracker.now):
-                    failed = bool(worker_fn(route, item))
+                    outcome = normalize_route_outcome(worker_fn(route, item))
             except IoDeadlineExceeded:
-                failed = True
+                outcome = OUTCOME_TRANSPORT_FAILURE
                 log.warning("路由 %s 同步任务达到总 I/O 截止时间 (pool=%s)", route, pool)
             finally:
-                tracker.release(route, transport_failed=failed, item_id=iid)
+                tracker.release(route, outcome=outcome, item_id=iid)
         return started
 
     in_flight: dict[Future, tuple[RouteKey, str]] = {}
@@ -719,17 +740,17 @@ def _select_fair_tickets(
 
 def _observe_ticket(
     engine: sa.Engine, control: Control, ticket: tuple[str, int], *, runtime_metrics=None
-) -> bool:
+) -> str:
     with engine_db_lock(engine):
         with engine.connect() as conn:
             row = _intent(conn, Claim(*ticket))
             if row is None or row.phase not in ("SENDING", "UNKNOWN", "CONFIRMED") or _manual(row):
-                return False
+                return OUTCOME_NOOP
             # 候选列表和此处读快照之间可能已有并发进程完成结算。
             if row.control_status in TERMINAL and not conn.scalar(
                 sa.select(sa.exists().where(resource_claim.c.crawl_run_id == row.crawl_run_id))
             ):
-                return False
+                return OUTCOME_NOOP
     return _observe(engine, control, row, None, sending=False, runtime_metrics=runtime_metrics)
 
 
@@ -829,10 +850,10 @@ def dispatch_starts(
         ]
         items = interleave_by_route(buckets)
 
-        def _claim_and_send(route: RouteKey, _slot_item: tuple[RouteKey, int]) -> bool:
+        def _claim_and_send(route: RouteKey, _slot_item: tuple[RouteKey, int]) -> str:
             ticket = claim(engine, route=route)
             if ticket is None:
-                return False
+                return OUTCOME_NOOP
             return send(engine, control, ticket, runtime_metrics=runtime_metrics)
 
         return _run_route_budget(
