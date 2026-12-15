@@ -13,7 +13,15 @@ import sqlalchemy as sa
 from sqlalchemy.dialects.mysql import insert
 
 from strider_console.dispatcher.isolation import engine_db_lock
-from strider_console.models import alert_notification, alert_state, crawl_run, execution, run_event
+from strider_console.models import (
+    alert_notification,
+    alert_state,
+    crawl_run,
+    execution,
+    job,
+    run_event,
+    trigger_record,
+)
 from strider_console.services.resources import job_slot, original_claims
 from strider_console.services.stops import TERMINAL
 
@@ -23,6 +31,7 @@ START_TIMEOUT = timedelta(seconds=60)
 DEFAULT_AM_RESYNC_INTERVAL_SEC = 60.0
 DEFAULT_AM_ALERT_TTL_SEC = 240.0
 DEFAULT_AM_RESOLVED_WINDOW_SEC = 180.0
+ALERT_CONDITION_SCHEMA_VERSION = 2
 
 
 def _iso_utc(dt: datetime) -> str:
@@ -86,6 +95,347 @@ def _verdicts(conn, worker, acceptance):
     return verdicts, due
 
 
+def _is_v2_entry(entry) -> bool:
+    if not isinstance(entry, dict):
+        return False
+    if entry.get("schema_version") != ALERT_CONDITION_SCHEMA_VERSION:
+        return False
+    payload = entry.get("payload")
+    if not isinstance(payload, dict) or not str(payload.get("project_id") or "").strip():
+        return False
+    if bool(entry.get("active", False)):
+        starts_at = entry.get("starts_at") or payload.get("starts_at")
+        if _parse_iso_utc(starts_at) is None:
+            return False
+    return True
+
+
+def _notif_generation(payload: dict) -> int | None:
+    raw = payload.get("job_generation")
+    if isinstance(raw, bool) or raw is None:
+        return None
+    try:
+        return int(raw)
+    except (TypeError, ValueError):
+        return None
+
+
+def _recover_legacy_entry(
+    conn,
+    job_id: str,
+    environment: str,
+    reason: str,
+    entry: dict,
+    *,
+    now_utc: datetime,
+) -> tuple[dict, str]:
+    """将旧版 {generation, active} 告警状态升级为 v2 结构，优先从历史通知与运行事实恢复身份与首次触发时间。"""
+    if _is_v2_entry(entry):
+        return entry, "already_v2"
+
+    raw_gen = entry.get("generation", 0) if isinstance(entry, dict) else 0
+    if isinstance(raw_gen, bool) or not isinstance(raw_gen, (int, str)):
+        generation: int | None = None
+    elif isinstance(raw_gen, str):
+        stripped = raw_gen.strip()
+        generation = int(stripped) if stripped.isdecimal() else None
+    else:
+        generation = raw_gen if raw_gen >= 0 else None
+    is_active = bool(entry.get("active", False)) if isinstance(entry, dict) else False
+    if generation is None:
+        incomplete = {
+            **(entry if isinstance(entry, dict) else {}),
+            "active": is_active,
+            "migration_status": "incomplete",
+            "migration_error": "invalid_generation",
+        }
+        return incomplete, "incomplete"
+    raw_payload = entry.get("payload") if isinstance(entry, dict) else None
+    payload: dict = dict(raw_payload) if isinstance(raw_payload, dict) else {}
+
+    # 1. 优先从历史 alert_notification 恢复原始 payload、project_id 与首次触发时间；
+    #    严格按 job_generation <= 当前代次过滤，且禁止跨已结束周期复用旧 firing 或拿 resolved 时间冒充 starts_at。
+    notif_rows = conn.execute(
+        sa.select(alert_notification.c.payload)
+        .where(
+            alert_notification.c.job_id == job_id,
+            alert_notification.c.environment == environment,
+            alert_notification.c.reason == reason,
+        )
+        .order_by(alert_notification.c.id.desc())
+        .limit(10)
+    ).scalars().all()
+    notif_payloads = [p for p in notif_rows if isinstance(p, dict)]
+    eligible_notifs = [
+        p for p in notif_payloads if (ng := _notif_generation(p)) is None or ng <= generation
+    ]
+    latest_notif = eligible_notifs[0] if eligible_notifs else None
+
+    cycle_firing_notif: dict | None = None
+    cycle_resolved_notif: dict | None = None
+    preceding_firing_notif: dict | None = None
+    if is_active:
+        if latest_notif is not None and latest_notif.get("transition") == "firing":
+            cycle_firing_notif = latest_notif
+            for field, value in cycle_firing_notif.items():
+                if field not in payload or payload[field] in (None, ""):
+                    payload[field] = value
+        else:
+            # 最新通知不是 firing（例如旧周期已 resolved 而本代 firing 通知缺失）：只继承任务级 project_id，不串用旧周期时间与运行 ID。
+            if not str(payload.get("project_id") or "").strip():
+                for notif in eligible_notifs:
+                    proj = notif.get("project_id")
+                    if isinstance(proj, str) and proj.strip():
+                        payload["project_id"] = proj.strip()
+                        break
+    else:
+        if latest_notif is not None and latest_notif.get("transition") == "resolved":
+            cycle_resolved_notif = latest_notif
+            for notif in eligible_notifs[1:]:
+                if notif.get("transition") == "firing":
+                    preceding_firing_notif = notif
+                break
+            for src in (cycle_resolved_notif, preceding_firing_notif):
+                if not isinstance(src, dict):
+                    continue
+                for field, value in src.items():
+                    if field not in payload or payload[field] in (None, ""):
+                        payload[field] = value
+        else:
+            if not str(payload.get("project_id") or "").strip():
+                for notif in eligible_notifs:
+                    proj = notif.get("project_id")
+                    if isinstance(proj, str) and proj.strip():
+                        payload["project_id"] = proj.strip()
+                        break
+
+    starts_at = None
+    if is_active:
+        start_candidates = (
+            entry.get("starts_at") if isinstance(entry, dict) else None,
+            payload.get("starts_at"),
+            cycle_firing_notif.get("starts_at") if cycle_firing_notif else None,
+            cycle_firing_notif.get("checked_at") if cycle_firing_notif else None,
+        )
+    else:
+        start_candidates = (
+            entry.get("starts_at") if isinstance(entry, dict) else None,
+            payload.get("starts_at"),
+            cycle_resolved_notif.get("starts_at") if cycle_resolved_notif else None,
+            preceding_firing_notif.get("starts_at") if preceding_firing_notif else None,
+            preceding_firing_notif.get("checked_at") if preceding_firing_notif else None,
+        )
+    for candidate in start_candidates:
+        if _parse_iso_utc(candidate) is not None:
+            starts_at = candidate
+            break
+
+    resolved_at = None
+    if not is_active:
+        for candidate in (
+            entry.get("resolved_at") if isinstance(entry, dict) else None,
+            payload.get("resolved_at"),
+            cycle_resolved_notif.get("resolved_at") if cycle_resolved_notif else None,
+            cycle_resolved_notif.get("checked_at") if cycle_resolved_notif else None,
+        ):
+            if _parse_iso_utc(candidate) is not None:
+                resolved_at = candidate
+                break
+
+    # 2. 优先用主键查 job.project_id；仅在仍缺少 project_id 或活跃告警缺少时间/运行线索时再走索引化的 crawl_run 回查。
+    if not str(payload.get("project_id") or "").strip():
+        job_project = conn.scalar(sa.select(job.c.project_id).where(job.c.id == job_id))
+        if isinstance(job_project, str) and job_project.strip():
+            payload["project_id"] = job_project.strip()
+
+    need_project = not str(payload.get("project_id") or "").strip()
+    need_active_facts = is_active and (starts_at is None or not payload.get("crawl_run_id"))
+    if need_project or need_active_facts:
+        where_clauses = [
+            trigger_record.c.job_id == job_id,
+            trigger_record.c.decision == "ACCEPTED",
+            crawl_run.c.environment == environment,
+        ]
+        resolved_project = str(payload.get("project_id") or "").strip()
+        if resolved_project:
+            where_clauses.append(crawl_run.c.project_id == resolved_project)
+        latest_run = conn.execute(
+            sa.select(
+                crawl_run.c.id.label("run_id"),
+                crawl_run.c.project_id,
+                crawl_run.c.acceptance_status,
+                crawl_run.c.created_at.label("run_created_at"),
+                execution.c.id.label("exec_id"),
+                execution.c.owner_epoch,
+                execution.c.control_status,
+                execution.c.exit_status,
+                execution.c.observed_at,
+                execution.c.created_at.label("exec_created_at"),
+            )
+            .select_from(
+                crawl_run.join(trigger_record, crawl_run.c.trigger_id == trigger_record.c.id).outerjoin(
+                    execution,
+                    sa.and_(execution.c.crawl_run_id == crawl_run.c.id, ~execution.c.superseded),
+                )
+            )
+            .where(*where_clauses)
+            .order_by(
+                crawl_run.c.created_at.desc(),
+                crawl_run.c.id.desc(),
+                execution.c.id.asc(),
+            )
+            .limit(1)
+        ).first()
+        if latest_run is not None:
+            if not str(payload.get("project_id") or "").strip() and latest_run.project_id:
+                payload["project_id"] = latest_run.project_id
+            payload.setdefault("crawl_run_id", latest_run.run_id)
+            if latest_run.exec_id is not None:
+                payload.setdefault("execution_id", latest_run.exec_id)
+            if latest_run.owner_epoch is not None:
+                payload.setdefault("owner_epoch", latest_run.owner_epoch)
+            if latest_run.control_status is not None:
+                payload.setdefault("control_status", latest_run.control_status)
+            if latest_run.exit_status is not None:
+                payload.setdefault("exit_status", latest_run.exit_status)
+            payload.setdefault("acceptance_status", latest_run.acceptance_status)
+            if is_active and starts_at is None:
+                anchor = latest_run.observed_at or latest_run.exec_created_at or latest_run.run_created_at
+                if isinstance(anchor, datetime):
+                    starts_at = _iso_utc(anchor)
+
+    if not str(payload.get("project_id") or "").strip():
+        incomplete = {
+            **(entry if isinstance(entry, dict) else {}),
+            "generation": generation,
+            "active": is_active,
+            "migration_status": "incomplete",
+            "migration_error": "missing_project_id",
+        }
+        return incomplete, "incomplete"
+
+    if is_active and starts_at is None:
+        # 仅在完全无历史时间线索时固化一次当前时间并持久化，保证后续周期冷却稳定生效。
+        starts_at = _iso_utc(now_utc)
+    elif not is_active:
+        if starts_at is None and resolved_at is not None:
+            starts_at = resolved_at
+        elif starts_at is not None and resolved_at is not None:
+            starts_dt = _parse_iso_utc(starts_at)
+            resolved_dt = _parse_iso_utc(resolved_at)
+            if starts_dt is not None and resolved_dt is not None and starts_dt > resolved_dt:
+                starts_at = resolved_at
+
+    payload["job_id"] = job_id
+    payload["environment"] = environment
+    payload["reason"] = reason
+    payload["transition"] = "firing" if is_active else "resolved"
+    payload["job_generation"] = generation
+    payload.setdefault("event_id", f"migrated-{job_id}-{environment}-{reason}-{generation}")
+    if starts_at is not None:
+        payload["starts_at"] = starts_at
+        payload.setdefault("checked_at", resolved_at or starts_at)
+    if not is_active and resolved_at is not None:
+        payload["resolved_at"] = resolved_at
+    elif is_active:
+        payload.pop("resolved_at", None)
+
+    migrated = {
+        "schema_version": ALERT_CONDITION_SCHEMA_VERSION,
+        "generation": generation,
+        "active": is_active,
+        "starts_at": starts_at,
+        "resolved_at": None if is_active else resolved_at,
+        "payload": payload,
+        "migrated_from": "v1",
+    }
+    return migrated, "migrated"
+
+
+def migrate_legacy_alert_states(
+    engine,
+    *,
+    now_utc: datetime | None = None,
+    include_incomplete: bool = True,
+) -> dict[str, int]:
+    """扫描并持久化升级旧版 alert_state.conditions JSON；无法恢复必需身份时明确报告 migration_incomplete。"""
+    stats = {"migrated": 0, "incomplete": 0, "newly_incomplete": 0, "already_v2": 0}
+    with engine_db_lock(engine), engine.connect() as conn:
+        if now_utc is None:
+            db_now = conn.scalar(sa.select(NOW))
+            utc_now = (
+                db_now.astimezone(UTC).replace(tzinfo=None)
+                if isinstance(db_now, datetime) and db_now.tzinfo is not None
+                else (db_now if isinstance(db_now, datetime) else datetime.now(UTC).replace(tzinfo=None))
+            )
+        else:
+            utc_now = now_utc.astimezone(UTC).replace(tzinfo=None) if now_utc.tzinfo else now_utc
+        candidates = conn.execute(
+            sa.select(alert_state.c.job_id, alert_state.c.environment, alert_state.c.conditions)
+        ).all()
+
+    keys_to_upgrade: list[tuple[str, str]] = []
+    for job_id, environment, conditions in candidates:
+        if not isinstance(conditions, dict):
+            continue
+        needs_row = any(
+            isinstance(entry, dict)
+            and not _is_v2_entry(entry)
+            and (include_incomplete or entry.get("migration_status") != "incomplete")
+            for entry in conditions.values()
+        )
+        if needs_row:
+            keys_to_upgrade.append((job_id, environment))
+        else:
+            stats["already_v2"] += sum(
+                1 for entry in conditions.values() if isinstance(entry, dict) and _is_v2_entry(entry)
+            )
+
+    for job_id, environment in keys_to_upgrade:
+        with engine_db_lock(engine), engine.begin() as conn:
+            conditions = conn.scalar(
+                sa.select(alert_state.c.conditions)
+                .filter_by(job_id=job_id, environment=environment)
+                .with_for_update()
+            )
+            if not isinstance(conditions, dict):
+                continue
+            updated = dict(conditions)
+            changed = False
+            for reason, entry in list(updated.items()):
+                if not isinstance(entry, dict):
+                    continue
+                if (
+                    not include_incomplete
+                    and not _is_v2_entry(entry)
+                    and entry.get("migration_status") == "incomplete"
+                ):
+                    continue
+                was_incomplete = entry.get("migration_status") == "incomplete"
+                new_entry, status = _recover_legacy_entry(
+                    conn, job_id, environment, reason, entry, now_utc=utc_now
+                )
+                stats[status] += 1
+                if status == "incomplete" and not was_incomplete:
+                    stats["newly_incomplete"] += 1
+                    log.warning(
+                        "旧告警状态迁移不完整（缺少必需项目身份，跳过伪造续报）：job_id=%s environment=%s reason=%s",
+                        job_id,
+                        environment,
+                        reason,
+                    )
+                if new_entry != entry:
+                    updated[reason] = new_entry
+                    changed = True
+            if changed:
+                conn.execute(
+                    alert_state.update()
+                    .filter_by(job_id=job_id, environment=environment)
+                    .values(conditions=updated)
+                )
+    return stats
+
+
 def _record(conn, worker, run, verdicts):
     key = {"job_id": run.snapshot["job_id"], "environment": run.environment}
     owner = run.snapshot["execution_id"] if "members" in run.snapshot else worker.id
@@ -93,40 +443,56 @@ def _record(conn, worker, run, verdicts):
     stmt = insert(alert_state).values(**key, conditions={})
     conn.execute(stmt.on_duplicate_key_update(job_id=key["job_id"]))
     conditions = conn.scalar(sa.select(alert_state.c.conditions).filter_by(**key).with_for_update())
+    conditions = dict(conditions) if isinstance(conditions, dict) else {}
     changed = False
     for reason, active in verdicts.items():
         previous = conditions.get(reason, {"generation": 0, "active": False})
+        raw_prev_gen = previous.get("generation", 0) if isinstance(previous, dict) else 0
+        prev_gen = (
+            raw_prev_gen
+            if isinstance(raw_prev_gen, int) and not isinstance(raw_prev_gen, bool)
+            else 0
+        )
         # 释放计算槽后旧运行仍可补交付证据，不能覆盖更新一代的结论。
-        if generation < previous["generation"]:
+        if generation < prev_gen:
             continue
-        if generation == previous["generation"] and active == previous["active"]:
+        same_state = generation == prev_gen and active == bool(previous.get("active", False))
+        if same_state and _is_v2_entry(previous):
             continue
         checked_at = worker.checked_at.isoformat() + "Z"
         was_active = bool(previous.get("active", False))
-        if active:
-            starts_at = (
-                previous.get("starts_at")
-                if was_active and isinstance(previous.get("starts_at"), str)
-                else checked_at
+        # 若旧条目为 v1 结构，先尝试从历史通知恢复原始 starts_at，避免原地升级重置首次触发时间。
+        prior_for_time = previous
+        if reason in conditions and not _is_v2_entry(previous):
+            recovered, _ = _recover_legacy_entry(
+                conn, key["job_id"], key["environment"], reason, previous, now_utc=worker.checked_at
             )
+            prior_for_time = recovered
+        prior_start_raw = prior_for_time.get("starts_at") if isinstance(prior_for_time, dict) else None
+        prior_start = prior_start_raw if _parse_iso_utc(prior_start_raw) is not None else None
+        prior_resolved_raw = prior_for_time.get("resolved_at") if isinstance(prior_for_time, dict) else None
+        prior_resolved = prior_resolved_raw if _parse_iso_utc(prior_resolved_raw) is not None else None
+        if active:
+            starts_at = prior_start if (was_active and prior_start is not None) else checked_at
             resolved_at = None
         else:
-            starts_at = (
-                previous.get("starts_at")
-                if isinstance(previous.get("starts_at"), str)
-                else checked_at
-            )
-            resolved_at = (
-                checked_at
-                if was_active
-                else (previous.get("resolved_at") if isinstance(previous.get("resolved_at"), str) else None)
-            )
+            starts_at = prior_start if prior_start is not None else checked_at
+            resolved_at = checked_at if was_active else prior_resolved
+            if resolved_at is not None:
+                s_dt = _parse_iso_utc(starts_at)
+                r_dt = _parse_iso_utc(resolved_at)
+                if s_dt is not None and r_dt is not None and s_dt > r_dt:
+                    starts_at = resolved_at
         payload = {
             **key,
             "project_id": run.project_id,
             "reason": reason,
             "transition": "firing" if active else "resolved",
-            "event_id": uuid4().hex,
+            "event_id": (
+                prior_for_time.get("payload", {}).get("event_id")
+                if same_state and isinstance(prior_for_time.get("payload"), dict) and prior_for_time["payload"].get("event_id")
+                else uuid4().hex
+            ),
             "crawl_run_id": run.id,
             "execution_id": worker.id,
             "owner_epoch": worker.owner_epoch,
@@ -139,6 +505,7 @@ def _record(conn, worker, run, verdicts):
             **({"resolved_at": resolved_at} if resolved_at is not None else {}),
         }
         entry = {
+            "schema_version": ALERT_CONDITION_SCHEMA_VERSION,
             "generation": generation,
             "active": active,
             "starts_at": starts_at,
@@ -277,12 +644,17 @@ def format_alertmanager_payload(
         "event_id": str(payload.get("event_id", "")),
     }
     alert: dict = {"labels": labels, "annotations": annotations}
-    if starts_at:
-        alert["startsAt"] = starts_at
-    if ends_at is not None:
-        alert["endsAt"] = ends_at
-    elif transition == "resolved" and resolved_at:
-        alert["endsAt"] = resolved_at
+    final_ends_at = ends_at if ends_at is not None else (resolved_at if transition == "resolved" and resolved_at else None)
+    final_starts_at = starts_at
+    if transition == "resolved" and final_starts_at and final_ends_at:
+        s_dt = _parse_iso_utc(final_starts_at)
+        e_dt = _parse_iso_utc(final_ends_at)
+        if s_dt is not None and e_dt is not None and s_dt > e_dt:
+            final_starts_at = final_ends_at
+    if final_starts_at:
+        alert["startsAt"] = final_starts_at
+    if final_ends_at is not None:
+        alert["endsAt"] = final_ends_at
     if console_base_url and payload.get("crawl_run_id"):
         alert["generatorURL"] = f"{console_base_url.rstrip('/')}/runs/{payload['crawl_run_id']}"
     return [alert]
@@ -298,6 +670,7 @@ class Webhook:
         resync_interval_sec: float = DEFAULT_AM_RESYNC_INTERVAL_SEC,
         alert_ttl_sec: float = DEFAULT_AM_ALERT_TTL_SEC,
         resolved_resend_window_sec: float = DEFAULT_AM_RESOLVED_WINDOW_SEC,
+        incomplete_retry_interval_sec: float = 300.0,
     ):
         target = urlsplit(url)
         if target.scheme == "https" and target.hostname:
@@ -310,7 +683,12 @@ class Webhook:
             raise ValueError("告警 Webhook 不接受用户信息或片段")
         if format not in ("custom", "alertmanager"):
             raise ValueError("告警 Webhook 格式仅支持 custom 或 alertmanager")
-        if resync_interval_sec <= 0 or alert_ttl_sec <= 0 or resolved_resend_window_sec < 0:
+        if (
+            resync_interval_sec <= 0
+            or alert_ttl_sec <= 0
+            or resolved_resend_window_sec < 0
+            or incomplete_retry_interval_sec < 0
+        ):
             raise ValueError("Alertmanager 续报周期与有效期必须为正数")
         self.host, self.port = target.hostname, target.port
         self.path = target.path or "/"
@@ -321,7 +699,14 @@ class Webhook:
         self.resync_interval_sec = float(resync_interval_sec)
         self.alert_ttl_sec = float(alert_ttl_sec)
         self.resolved_resend_window_sec = float(resolved_resend_window_sec)
+        self.incomplete_retry_interval_sec = float(incomplete_retry_interval_sec)
         self._last_synced: dict[tuple[str, str, str], tuple[bool, str | None, float]] = {}
+        self.legacy_entries_migrated_total: int = 0
+        self.legacy_migration_failures_total: int = 0
+        self.incomplete_migrations: list[tuple[str, str, str, str]] = []
+        self._warned_incomplete: set[tuple[str, str, str, str]] = set()
+        self._last_incomplete_retry_mono: float | None = None
+        self.last_sync_success_at: datetime | None = None
 
     def encode_payload(self, payload, *, ends_at: str | None = None):
         if self.format == "alertmanager":
@@ -385,14 +770,18 @@ class Webhook:
         """
         if self.format != "alertmanager":
             return 0
-        utc_now = (
-            datetime.now(UTC).replace(tzinfo=None)
-            if now_utc is None
-            else (now_utc.astimezone(UTC).replace(tzinfo=None) if now_utc.tzinfo else now_utc)
-        )
         mono_now = time.monotonic() if monotonic_now is None else float(monotonic_now)
 
         with engine_db_lock(engine), engine.connect() as conn:
+            if now_utc is None:
+                db_now = conn.scalar(sa.select(NOW))
+                utc_now = (
+                    db_now.astimezone(UTC).replace(tzinfo=None)
+                    if isinstance(db_now, datetime) and db_now.tzinfo is not None
+                    else (db_now if isinstance(db_now, datetime) else datetime.now(UTC).replace(tzinfo=None))
+                )
+            else:
+                utc_now = now_utc.astimezone(UTC).replace(tzinfo=None) if now_utc.tzinfo else now_utc
             rows = conn.execute(
                 sa.select(
                     alert_state.c.job_id,
@@ -401,8 +790,54 @@ class Webhook:
                 )
             ).all()
 
+        # 首次遇到尚未处理的旧版告警 JSON 时立即回填并持久化 v2 结构；
+        # 已持久化标记 incomplete 的条目按 incomplete_retry_interval_sec 低频重试，元数据恢复后可自动自愈。
+        has_unprocessed_legacy = any(
+            isinstance(conditions, dict)
+            and any(
+                isinstance(entry, dict)
+                and not _is_v2_entry(entry)
+                and entry.get("migration_status") != "incomplete"
+                for entry in conditions.values()
+            )
+            for _, _, conditions in rows
+        )
+        has_incomplete_legacy = any(
+            isinstance(conditions, dict)
+            and any(
+                isinstance(entry, dict)
+                and not _is_v2_entry(entry)
+                and entry.get("migration_status") == "incomplete"
+                for entry in conditions.values()
+            )
+            for _, _, conditions in rows
+        )
+        retry_incomplete_due = has_incomplete_legacy and (
+            self._last_incomplete_retry_mono is None
+            or (mono_now - self._last_incomplete_retry_mono) >= self.incomplete_retry_interval_sec
+        )
+        if has_unprocessed_legacy or retry_incomplete_due:
+            mig = migrate_legacy_alert_states(
+                engine,
+                now_utc=utc_now,
+                include_incomplete=retry_incomplete_due,
+            )
+            self.legacy_entries_migrated_total += mig["migrated"]
+            self.legacy_migration_failures_total += mig["newly_incomplete"]
+            if retry_incomplete_due or mig["incomplete"] > 0:
+                self._last_incomplete_retry_mono = mono_now
+            with engine_db_lock(engine), engine.connect() as conn:
+                rows = conn.execute(
+                    sa.select(
+                        alert_state.c.job_id,
+                        alert_state.c.environment,
+                        alert_state.c.conditions,
+                    )
+                ).all()
+
         due_items: list[tuple[tuple[str, str, str], bool, str | None, dict]] = []
         active_keys: set[tuple[str, str, str]] = set()
+        incomplete_now: list[tuple[str, str, str, str]] = []
         for job_id, environment, conditions in rows:
             if not isinstance(conditions, dict):
                 continue
@@ -413,6 +848,24 @@ class Webhook:
                 is_active = bool(entry.get("active", False))
                 raw_payload = entry.get("payload")
                 payload = dict(raw_payload) if isinstance(raw_payload, dict) else {}
+                if (
+                    entry.get("migration_status") == "incomplete"
+                    or not str(payload.get("project_id") or "").strip()
+                ):
+                    if is_active:
+                        err = str(entry.get("migration_error") or "missing_project_id")
+                        inc_item = (str(job_id), str(environment), str(reason), err)
+                        incomplete_now.append(inc_item)
+                        if inc_item not in self._warned_incomplete:
+                            self._warned_incomplete.add(inc_item)
+                            log.warning(
+                                "跳过身份不完整的旧活跃告警续报：job_id=%s environment=%s reason=%s error=%s",
+                                job_id,
+                                environment,
+                                reason,
+                                err,
+                            )
+                    continue
                 payload.setdefault("job_id", job_id)
                 payload.setdefault("environment", environment)
                 payload.setdefault("reason", reason)
@@ -420,7 +873,11 @@ class Webhook:
 
                 if is_active:
                     active_keys.add(key)
-                    starts_at = entry.get("starts_at") or payload.get("starts_at") or payload.get("checked_at") or _iso_utc(utc_now)
+                    starts_at = entry.get("starts_at") or payload.get("starts_at") or payload.get("checked_at")
+                    starts_dt = _parse_iso_utc(starts_at)
+                    if starts_dt is None:
+                        incomplete_now.append((str(job_id), str(environment), str(reason), "missing_starts_at"))
+                        continue
                     payload["transition"] = "firing"
                     payload["starts_at"] = starts_at
                     prev_sync = self._last_synced.get(key)
@@ -431,7 +888,12 @@ class Webhook:
                         and (mono_now - prev_sync[2]) < self.resync_interval_sec
                     ):
                         continue
-                    ends_at = _iso_utc(utc_now + timedelta(seconds=self.alert_ttl_sec))
+                    ends_dt = (
+                        max(utc_now, starts_dt) + timedelta(seconds=self.alert_ttl_sec)
+                        if now_utc is None
+                        else utc_now + timedelta(seconds=self.alert_ttl_sec)
+                    )
+                    ends_at = _iso_utc(ends_dt)
                     alert_obj = format_alertmanager_payload(
                         payload,
                         console_base_url=self.console_base_url,
@@ -447,7 +909,12 @@ class Webhook:
                     if age_sec < 0 or age_sec > self.resolved_resend_window_sec:
                         continue
                     active_keys.add(key)
-                    starts_at = entry.get("starts_at") or payload.get("starts_at") or resolved_at
+                    cand_starts = entry.get("starts_at") or payload.get("starts_at")
+                    starts_dt = _parse_iso_utc(cand_starts)
+                    if starts_dt is None or starts_dt > resolved_dt:
+                        starts_at = resolved_at
+                    else:
+                        starts_at = cand_starts
                     payload["transition"] = "resolved"
                     payload["starts_at"] = starts_at
                     payload["resolved_at"] = resolved_at
@@ -466,22 +933,29 @@ class Webhook:
                     )[0]
                     due_items.append((key, False, resolved_at, alert_obj))
 
+        self.incomplete_migrations = incomplete_now
+        self._warned_incomplete.intersection_update(incomplete_now)
+
         # 清理已脱离活跃与恢复重报窗口的旧键，防止内存无限增长
         for stale_key in list(self._last_synced):
             if stale_key not in active_keys:
                 self._last_synced.pop(stale_key, None)
 
         synced = 0
+        all_batches_ok = True
         chunk_size = max(1, int(batch_size))
         for idx in range(0, len(due_items), chunk_size):
             chunk = due_items[idx : idx + chunk_size]
             batch_alerts = [item[3] for item in chunk]
             if not self._post_json(batch_alerts, idempotency_key=f"resync-{uuid4().hex}"):
+                all_batches_ok = False
                 log.warning("Alertmanager 周期状态同步失败，将在下一轮重试（%d 条）", len(chunk))
                 break
             for key, is_active, marker, _ in chunk:
                 self._last_synced[key] = (is_active, marker, mono_now)
             synced += len(chunk)
+        if all_batches_ok and (synced > 0 or (not due_items and not incomplete_now)):
+            self.last_sync_success_at = utc_now
         return synced
 
 
