@@ -229,7 +229,12 @@ def _read_instance(run_id, *, metrics):
         and page.get("gap") in ("unavailable", "remote_proxy_unavailable")
     ):
         loki_page = fallback_loki.page(None, limit)
-        if loki_page["events"] or loki_page["closed"]:
+        if (
+            loki_page["events"]
+            or loki_page["closed"]
+            or loki_page.get("source_ended")
+            or loki_page.get("gap") == "loki_ingestion_incomplete"
+        ):
             reader = fallback_loki
             page = loki_page
     headers = {"Cache-Control": "private, no-store"}

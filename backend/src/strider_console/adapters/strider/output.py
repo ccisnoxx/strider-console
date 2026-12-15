@@ -394,6 +394,14 @@ class Capture:
         self._resume_floor_ns = resume_floor_ns
         self._resume_seen_fps: dict[str, int] = dict(resume_seen_fingerprints or {})
         self._initial_metric_counts = initial_metric_counts
+        if hasattr(self.journal, "set_identity"):
+            self.journal.set_identity(
+                {
+                    "control_run_id": control_run_id,
+                    "execution_id": execution_id,
+                    "owner_epoch": owner_epoch,
+                }
+            )
 
     def _run_key(self) -> tuple[str, int]:
         return (self.control_run_id or self.execution_id or "unknown", int(self.owner_epoch or 0))
@@ -413,10 +421,11 @@ class Capture:
             enriched["execution_id"] = self.execution_id
         if self.owner_epoch is not None:
             enriched["owner_epoch"] = self.owner_epoch
-        failed_before = self.journal.failed
+        failed_before = getattr(self.journal, "failed_total", self.journal.failed)
         self.journal.emit(enriched)
-        if self.stats is not None and self.journal.failed > failed_before:
-            self.stats.record_write_failed(self.journal.failed - failed_before)
+        failed_after = getattr(self.journal, "failed_total", self.journal.failed)
+        if self.stats is not None and failed_after > failed_before:
+            self.stats.record_write_failed(failed_after - failed_before)
 
     def drain(self, channel, pipe):
         # 限制未换行的长度。只在整条边界丢弃，不能把被截断的凭据后缀当成新日志。
@@ -460,6 +469,7 @@ class Capture:
                     "type": "gap",
                     "reason": "metrics_missing",
                     "count": missing,
+                    "permanent": True,
                 }
             )
         if current > self.sequence:
@@ -493,6 +503,7 @@ class Capture:
                     "observed_at": observed,
                     "type": "gap",
                     "reason": "line_too_long",
+                    "permanent": True,
                 }
             )
             return
@@ -557,6 +568,7 @@ class Capture:
                             "type": "gap",
                             "reason": "metrics_missing",
                             "count": missing,
+                            "permanent": True,
                         }
                     )
                 if ended:
@@ -636,6 +648,7 @@ class Capture:
                                 "reason": "backpressure",
                                 "count": dropped,
                                 "metrics_lost": metrics_lost,
+                                "permanent": True,
                                 "stream": channel,
                                 "at": observed,
                                 "observed_at": observed,
@@ -651,6 +664,7 @@ class Capture:
                         {
                             "type": "gap",
                             "reason": "metrics_interrupted",
+                            "permanent": True,
                             "at": now_ts,
                             "observed_at": now_ts,
                         }
@@ -692,39 +706,48 @@ class LoggingBackend(LocalProcessExecutionBackend):
         except OSError as exc:
             LOG.error("实例日志存储不可用：%s", type(exc).__name__)
         finally:
+            capture.journal.release_reservation()
             capture.done.set()
             with self._lock:
-                self._writers.remove(capture)
+                self._writers.discard(capture)
 
     def spawn(self, *, run_id, owner_epoch, **kwargs):
         path = directory(self.root, run_id, owner_epoch)
+        journal = Journal(path, self.segment_bytes, self.keep)
+        journal.reserve()
         capture = Capture(
-            Journal(path, self.segment_bytes, self.keep),
+            journal,
             self.capacity,
             owner_epoch=owner_epoch,
             control_run_id=run_id,
         )
-        with ExitStack() as handles:
-            sinks = {}
-            for channel in ("stdout", "stderr"):
-                read_fd, write_fd = os.pipe()
-                sinks[channel] = handles.enter_context(os.fdopen(write_fd, "wb", buffering=0))
-                pipe = os.fdopen(read_fd, "rb")
-                Thread(target=capture.drain, args=(channel, pipe), daemon=True).start()
-            capture.thread = Thread(target=self._persist, args=(capture,), daemon=True)
-            with self._lock:
-                capture.thread.start()
-                self._writers.add(capture)
+        started = False
+        try:
+            with ExitStack() as handles:
+                sinks = {}
+                for channel in ("stdout", "stderr"):
+                    read_fd, write_fd = os.pipe()
+                    sinks[channel] = handles.enter_context(os.fdopen(write_fd, "wb", buffering=0))
+                    pipe = os.fdopen(read_fd, "rb")
+                    Thread(target=capture.drain, args=(channel, pipe), daemon=True).start()
+                capture.thread = Thread(target=self._persist, args=(capture,), daemon=True)
+                with self._lock:
+                    capture.thread.start()
+                    started = True
+                    self._writers.add(capture)
 
-            def output(rid, epoch, channel):
-                if (rid, epoch) != (run_id, owner_epoch):
-                    raise ValueError("实例身份不匹配")
-                return sinks[channel]
+                def output(rid, epoch, channel):
+                    if (rid, epoch) != (run_id, owner_epoch):
+                        raise ValueError("实例身份不匹配")
+                    return sinks[channel]
 
-            backend = LocalProcessExecutionBackend(
-                python_executable=self.python_executable, output_factory=output
-            )
-            return backend.spawn(run_id=run_id, owner_epoch=owner_epoch, **kwargs)
+                backend = LocalProcessExecutionBackend(
+                    python_executable=self.python_executable, output_factory=output
+                )
+                return backend.spawn(run_id=run_id, owner_epoch=owner_epoch, **kwargs)
+        finally:
+            if not started:
+                journal.release_reservation()
 
     def flush(self, timeout=3):
         """停止 Supervisor 后等待日志落盘。不得用此结果推断 Worker 已退出。"""
@@ -951,6 +974,7 @@ class DockerLoggingBackend(DockerExecutionBackend):
                         "type": "gap",
                         "reason": "collector_interrupted",
                         "source": "docker_logs",
+                        "permanent": True,
                         "at": now_ts,
                         "observed_at": now_ts,
                     }
@@ -969,6 +993,7 @@ class DockerLoggingBackend(DockerExecutionBackend):
                         "type": "gap",
                         "reason": "collector_interrupted",
                         "source": "docker_logs",
+                        "permanent": True,
                         "exit_code": rc,
                         "at": now_ts,
                         "observed_at": now_ts,
@@ -989,10 +1014,12 @@ class DockerLoggingBackend(DockerExecutionBackend):
             try:
                 now_ts = time.time()
                 with capture.journal.writing():
-                    capture.journal.emit(
+                    capture._emit(
                         {
                             "type": "gap",
                             "reason": "collector_interrupted",
+                            "source": "docker_logs",
+                            "permanent": True,
                             "at": now_ts,
                             "observed_at": now_ts,
                         }
@@ -1006,6 +1033,7 @@ class DockerLoggingBackend(DockerExecutionBackend):
                     proc.wait(timeout=1.0)
                 except Exception:
                     pass
+            capture.journal.release_reservation()
             capture.done.set()
             with self._lock:
                 self._writers.discard(capture)
@@ -1016,16 +1044,21 @@ class DockerLoggingBackend(DockerExecutionBackend):
         spawned = super().spawn(run_id=run_id, owner_epoch=owner_epoch, **kwargs)
         ref = getattr(spawned, "execution_ref", None)
         if ref:
+            journal = None
+            capture = None
+            started = False
+            key = (run_id, int(owner_epoch))
             try:
                 verify_img = (
                     self.expected_image_id
                     if (self.verify_container_image and self.expected_image_id)
                     else None
                 )
-                key = (run_id, int(owner_epoch))
                 path = directory(self.log_root, run_id, owner_epoch, node_id=self.node_id)
+                journal = Journal(path, self.segment_bytes, self.keep)
+                journal.reserve()
                 capture = Capture(
-                    Journal(path, self.segment_bytes, self.keep),
+                    journal,
                     self.capacity,
                     owner_epoch=owner_epoch,
                     control_run_id=run_id,
@@ -1041,10 +1074,19 @@ class DockerLoggingBackend(DockerExecutionBackend):
                 )
                 with self._lock:
                     self._attached.add(key)
-                    self._writers.add(capture)
                     capture.thread.start()
+                    self._writers.add(capture)
+                    started = True
             except Exception as exc:
                 LOG.warning("启动 Docker 日志采集器失败（Worker 已正常创建）: %s", type(exc).__name__)
+            finally:
+                if not started:
+                    if journal is not None:
+                        journal.release_reservation()
+                    with self._lock:
+                        if capture is not None:
+                            self._writers.discard(capture)
+                        self._attached.discard(key)
         return spawned
 
     def reattach(
@@ -1055,25 +1097,34 @@ class DockerLoggingBackend(DockerExecutionBackend):
         execution_ref: str,
         since: str | int | None = None,
     ) -> bool:
-        """节点重启后重新关联已有容器的日志采集；以已落盘源日志水位续采并对重叠边界去重。"""
+        """节点重启后重新关联已有容器的日志采集；先同步取得写锁再检查状态，消除与 GC 删除的竞态窗口。"""
         if not execution_ref or type(owner_epoch) is not int or owner_epoch < 1:
             return False
         key = (run_id, owner_epoch)
         path = directory(self.log_root, run_id, owner_epoch, node_id=self.node_id)
-        state = inspect_journal_state(path)
-        if state["sealed"]:
-            return False
         with self._lock:
             if key in self._attached:
                 return False
             self._attached.add(key)
-        if since is not None:
-            effective_since: str | int | None = since if isinstance(since, str) else int(since)
-        else:
-            effective_since = state.get("resume_since")
+        journal = Journal(path, self.segment_bytes, self.keep, resume=True)
+        existed_before = path.is_dir()
+        reserved = False
+        capture = None
+        started = False
         try:
+            # 非阻塞获取写锁：若旧节点进程仍持有该目录写锁，立即返回 False 绝不卡死心跳与启动主线程。
+            reserved = journal.reserve(nonblocking=True)
+            if not reserved:
+                return False
+            state = inspect_journal_state(path)
+            if state["sealed"]:
+                return False
+            if since is not None:
+                effective_since: str | int | None = since if isinstance(since, str) else int(since)
+            else:
+                effective_since = state.get("resume_since")
             capture = Capture(
-                Journal(path, self.segment_bytes, self.keep, resume=True),
+                journal,
                 self.capacity,
                 owner_epoch=owner_epoch,
                 control_run_id=run_id,
@@ -1097,14 +1148,25 @@ class DockerLoggingBackend(DockerExecutionBackend):
                 daemon=True,
             )
             with self._lock:
-                self._writers.add(capture)
                 capture.thread.start()
+                self._writers.add(capture)
+                started = True
             return True
         except Exception as exc:
-            with self._lock:
-                self._attached.discard(key)
             LOG.warning("重启重关联 Docker 日志采集失败 %s: %s", execution_ref, type(exc).__name__)
             return False
+        finally:
+            if not started:
+                try:
+                    # 仅在当前调用确实持有排他写锁且目录系本次新建时，在释放锁之前于锁内安全清理空目录。
+                    if reserved and not existed_before:
+                        journal.cleanup_empty_reserved_dir()
+                finally:
+                    journal.release_reservation()
+                    with self._lock:
+                        if capture is not None:
+                            self._writers.discard(capture)
+                        self._attached.discard(key)
 
     def flush(self, timeout: float = 3.0) -> bool:
         deadline = time.monotonic() + timeout

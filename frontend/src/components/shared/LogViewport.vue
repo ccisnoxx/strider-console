@@ -3,7 +3,7 @@ import { computed, nextTick, onMounted, onUnmounted, ref } from 'vue'
 import { ElButton } from 'element-plus'
 import { Pause, Play } from 'lucide-vue-next'
 import { message } from '../../api'
-import { readLogs, type Detail, type LogEvent } from '../../api/runs'
+import { readLogs, type Detail, type LogEvent, type PermanentLogGap } from '../../api/runs'
 
 // 父视图按执行和代次重建此组件。仅在整页读取成功后推进游标。
 const props = defineProps<{ run: Detail }>()
@@ -15,20 +15,43 @@ const nowSec = ref(Date.now() / 1000)
 const closed = ref(false)
 const sourceEnded = ref(false)
 const ingestionComplete = ref(true)
+const historyComplete = ref<boolean | null>(null)
+const ingestionWaiting = ref(false)
+const confirmedSeq = ref<number | null>(null)
+const highestSeenSeq = ref<number | null>(null)
 const paused = ref(false)
 const error = ref('')
 const trimmed = ref(false)
 const cursorLabel = ref<string>()
 const output = ref<HTMLElement>()
-// 持久累计历史缺口事实：即使缺口行被 500 条窗口裁剪、下一次 HTTP 恢复或日志最终封口，均不清除。
+// 仅持久累计真实/不可恢复缺口事实；暂时性摄取延迟（loki_ingestion_incomplete）绝不计入永久缺口。
 const logGapCounts = ref<Record<string, number>>({})
 const metricGapCounts = ref<Record<string, number>>({})
+const permanentGapDetails = ref<PermanentLogGap[]>([])
+const seenPermanentKeys = new Set<string>()
 let cursor: string | undefined
 let timer: number
 let clockTimer: number
 let sequence = 0
+let ingestionRetryAttempt = 0
 
 const METRIC_GAP_REASONS = new Set(['metrics_missing', 'metrics_interrupted', 'metrics_unavailable'])
+const PERMANENT_LOG_GAP_REASONS = new Set([
+  'write_failed',
+  'backpressure',
+  'line_too_long',
+  'expired',
+  'collector_interrupted',
+  'metrics_missing',
+  'metrics_interrupted',
+])
+const TRANSIENT_INGESTION_GAPS = new Set(['loki_ingestion_incomplete'])
+const TRANSIENT_TRANSPORT_GAPS = new Set([
+  'loki_unavailable',
+  'remote_proxy_unavailable',
+  'remote_logs_unavailable',
+  'unavailable',
+])
 const METRIC_STALE_SEC = 30
 
 const gaps: Record<string, string> = {
@@ -59,14 +82,15 @@ const modeLabels: Record<string, string> = {
   unconfigured: '未接入',
 }
 
-// 维度 1：传输状态
-type TransportState = 'unconfigured' | 'waiting' | 'streaming' | 'paused' | 'unreachable' | 'closed'
+// 维度 1：传输状态（区分暂时补采等待、用户手动暂停与真实传输中断）
+type TransportState = 'unconfigured' | 'waiting' | 'streaming' | 'catching_up' | 'paused' | 'unreachable' | 'closed'
 
 const transportState = computed<TransportState>(() => {
   if (props.run.capabilities && !props.run.capabilities.logs.available) return 'unconfigured'
   if (closed.value) return 'closed'
   if (error.value) return 'unreachable'
   if (paused.value) return 'paused'
+  if (ingestionWaiting.value) return 'catching_up'
   if (records.value.length > 0) return 'streaming'
   return 'waiting'
 })
@@ -75,27 +99,39 @@ const transportLabels: Record<TransportState, string> = {
   unconfigured: '未配置采集',
   waiting: '等待首条日志',
   streaming: '跟随中',
+  catching_up: '补采等待中',
   paused: '已暂停',
   unreachable: '传输中断',
   closed: '已封口',
 }
 
-// 维度 2：数据完整性（独立于传输状态，允许“已封口但存在缺口”）
-type CompletenessState = 'complete' | 'log_gaps' | 'metric_gaps' | 'log_and_metric_gaps'
+// 维度 2：数据完整性（独立于传输状态，暂时摄取延迟补齐后自动恢复为完整，永久缺失长期保留）
+type CompletenessState = 'complete' | 'catching_up' | 'log_gaps' | 'metric_gaps' | 'log_and_metric_gaps'
 
-const hasLogGaps = computed(() => Object.keys(logGapCounts.value).length > 0)
-const hasMetricGaps = computed(() => Object.keys(metricGapCounts.value).length > 0)
+const hasHistoryIncomplete = computed(() => closed.value && historyComplete.value === false)
+const hasPermanentLogGaps = computed(() =>
+  permanentGapDetails.value.some((pg) => !METRIC_GAP_REASONS.has(pg.reason)),
+)
+const hasPermanentMetricGaps = computed(() =>
+  permanentGapDetails.value.some((pg) => METRIC_GAP_REASONS.has(pg.reason)),
+)
+const hasLogGaps = computed(
+  () => Object.keys(logGapCounts.value).length > 0 || hasPermanentLogGaps.value || hasHistoryIncomplete.value,
+)
+const hasMetricGaps = computed(() => Object.keys(metricGapCounts.value).length > 0 || hasPermanentMetricGaps.value)
 const hasAnyGap = computed(() => hasLogGaps.value || hasMetricGaps.value)
 
 const completenessState = computed<CompletenessState>(() => {
   if (hasLogGaps.value && hasMetricGaps.value) return 'log_and_metric_gaps'
   if (hasLogGaps.value) return 'log_gaps'
   if (hasMetricGaps.value) return 'metric_gaps'
+  if (ingestionWaiting.value || (!closed.value && !ingestionComplete.value)) return 'catching_up'
   return 'complete'
 })
 
 const completenessLabels: Record<CompletenessState, string> = {
   complete: '数据完整',
+  catching_up: '摄取补齐中',
   log_gaps: '日志存在缺口',
   metric_gaps: '指标缺样/中断',
   log_and_metric_gaps: '日志与指标均存在缺口',
@@ -105,11 +141,13 @@ const gapSummaryEntries = computed(() => {
   const merged: Record<string, number> = {}
   for (const [k, v] of Object.entries(logGapCounts.value)) merged[k] = (merged[k] ?? 0) + v
   for (const [k, v] of Object.entries(metricGapCounts.value)) merged[k] = (merged[k] ?? 0) + v
-  return Object.entries(merged).map(([reason, count]) => ({
-    reason,
-    label: gaps[reason] ?? reason,
-    count,
-  }))
+  return Object.entries(merged)
+    .filter(([, count]) => count > 0)
+    .map(([reason, count]) => ({
+      reason,
+      label: gaps[reason] ?? reason,
+      count,
+    }))
 })
 
 // 维度 3：指标新鲜度
@@ -131,7 +169,42 @@ const metricFreshnessLabel = computed(() => {
   return `最后采样 ${stamp}`
 })
 
+function isPermanentGapEvent(event: Extract<LogEvent, { type: 'gap' }>): boolean {
+  if (event.permanent === true) return true
+  if (event.permanent === false) return false
+  return PERMANENT_LOG_GAP_REASONS.has(event.reason)
+}
+
+function recordPermanentRange(detail: PermanentLogGap, uniqueKey?: string): boolean {
+  const hasSeq = detail.from_seq !== undefined || detail.to_seq !== undefined
+  const key = hasSeq
+    ? `seq:${detail.reason}:${detail.from_seq ?? ''}:${detail.to_seq ?? ''}`
+    : (uniqueKey ?? `anon:${detail.reason}:${permanentGapDetails.value.length}`)
+  if (seenPermanentKeys.has(key)) {
+    if (hasSeq) {
+      const idx = permanentGapDetails.value.findIndex(
+        (item) =>
+          item.reason === detail.reason &&
+          item.from_seq === detail.from_seq &&
+          item.to_seq === detail.to_seq,
+      )
+      if (idx >= 0 && detail.count > permanentGapDetails.value[idx].count) {
+        const next = [...permanentGapDetails.value]
+        next[idx] = { ...next[idx], count: detail.count }
+        permanentGapDetails.value = next
+      }
+    }
+    return false
+  }
+  seenPermanentKeys.add(key)
+  permanentGapDetails.value = [...permanentGapDetails.value, detail]
+  return true
+}
+
 function recordGap(reason: string, metricsLost = false) {
+  if (TRANSIENT_INGESTION_GAPS.has(reason)) {
+    return
+  }
   if (METRIC_GAP_REASONS.has(reason)) {
     metricGapCounts.value = {
       ...metricGapCounts.value,
@@ -172,7 +245,13 @@ function timeTooltip(item: LogEvent) {
 function pause() {
   sequence++
   clearTimeout(timer)
+  ingestionWaiting.value = false
   paused.value = true
+}
+
+function resumeFollow() {
+  ingestionRetryAttempt = 0
+  follow()
 }
 
 async function follow() {
@@ -189,13 +268,51 @@ async function follow() {
     if (current !== sequence) return
     const box = output.value
     const atBottom = !box || box.scrollHeight - box.scrollTop - box.clientHeight < 20
+    const pageSeqlessPermRecorded: Record<string, number> = {}
     for (const event of page.events) {
       records.value.push(event)
       if (event.type === 'metric') {
         metric.value = event
         lastMetricAt.value = event.observed_at ?? event.at ?? Date.now() / 1000
       } else if (event.type === 'gap') {
-        recordGap(event.reason, Boolean(event.metrics_lost))
+        if (isPermanentGapEvent(event)) {
+          const fromSeq = event.lost_seq_from ?? event.seq
+          const toSeq = event.lost_seq_to ?? event.seq
+          const defaultCount =
+            fromSeq !== undefined && toSeq !== undefined && toSeq >= fromSeq ? toSeq - fromSeq + 1 : 1
+          const hasSeq = fromSeq !== undefined || toSeq !== undefined
+          recordPermanentRange(
+            {
+              reason: event.reason,
+              from_seq: fromSeq,
+              to_seq: toSeq,
+              count: event.count ?? defaultCount,
+            },
+            hasSeq ? undefined : `cur:${event.cursor}`,
+          )
+          if (!hasSeq) {
+            pageSeqlessPermRecorded[event.reason] = (pageSeqlessPermRecorded[event.reason] ?? 0) + 1
+          }
+          if (event.metrics_lost && !METRIC_GAP_REASONS.has(event.reason)) {
+            recordGap('metrics_missing')
+          }
+        } else {
+          recordGap(event.reason, Boolean(event.metrics_lost))
+        }
+      }
+    }
+    if (page.permanent_gaps?.length) {
+      const seqlessSeenInSummary: Record<string, number> = {}
+      for (const pg of page.permanent_gaps) {
+        const hasSeq = pg.from_seq !== undefined || pg.to_seq !== undefined
+        if (!hasSeq) {
+          const seen = (seqlessSeenInSummary[pg.reason] ?? 0) + 1
+          seqlessSeenInSummary[pg.reason] = seen
+          if (seen <= (pageSeqlessPermRecorded[pg.reason] ?? 0)) {
+            continue
+          }
+        }
+        recordPermanentRange(pg)
       }
     }
     if (records.value.length > 500) {
@@ -205,14 +322,48 @@ async function follow() {
     cursor = page.next_cursor ?? undefined
     cursorLabel.value = cursor
     closed.value = page.closed
-    if (page.source_ended !== undefined) sourceEnded.value = page.source_ended
-    if (page.ingestion_complete !== undefined) ingestionComplete.value = page.ingestion_complete
-    if (page.gap) {
+    const isTransientTransport = Boolean(page.gap && TRANSIENT_TRANSPORT_GAPS.has(page.gap))
+    if (!(isTransientTransport && page.events.length === 0)) {
+      if (page.source_ended !== undefined) sourceEnded.value = page.source_ended
+      if (page.ingestion_complete !== undefined) {
+        ingestionComplete.value = page.ingestion_complete
+      } else if (!page.gap) {
+        ingestionComplete.value = true
+      }
+      if (page.history_complete !== undefined) {
+        historyComplete.value = page.history_complete
+      } else if (!page.gap) {
+        historyComplete.value = null
+      }
+    }
+    if (page.confirmed_seq !== undefined) confirmedSeq.value = page.confirmed_seq
+    if (page.highest_seen_seq !== undefined) highestSeenSeq.value = page.highest_seen_seq
+
+    if (page.gap && TRANSIENT_INGESTION_GAPS.has(page.gap)) {
+      // 暂时性摄取延迟：保持等待态并自动退避重试，绝不写入永久缺口也不误置手动暂停。
+      ingestionWaiting.value = true
+      ingestionComplete.value = false
+      const delayMs = Math.min(8000, 1000 * Math.pow(2, ingestionRetryAttempt))
+      ingestionRetryAttempt = Math.min(ingestionRetryAttempt + 1, 4)
+      timer = window.setTimeout(follow, delayMs)
+    } else if (isTransientTransport && page.gap) {
+      // 后端存储/代理暂时不可达属于传输层中断，不应污染永久数据完整性状态。
+      ingestionWaiting.value = false
+      ingestionRetryAttempt = 0
+      error.value = gaps[page.gap] ?? page.gap
+      pause()
+    } else if (page.gap) {
+      ingestionWaiting.value = false
+      ingestionRetryAttempt = 0
       recordGap(page.gap)
       error.value = gaps[page.gap] ?? page.gap
       pause()
-    } else if (!page.closed) {
-      timer = window.setTimeout(follow, page.events.length ? 250 : 1500)
+    } else {
+      ingestionWaiting.value = false
+      ingestionRetryAttempt = 0
+      if (!page.closed) {
+        timer = window.setTimeout(follow, page.events.length ? 250 : 1500)
+      }
     }
     if (atBottom && box) {
       await nextTick()
@@ -220,6 +371,7 @@ async function follow() {
     }
   } catch (e) {
     if (current !== sequence) return
+    ingestionWaiting.value = false
     error.value = message(e)
     pause()
   }
@@ -263,7 +415,7 @@ onUnmounted(() => {
       <div class="log-controls">
         <span v-if="closed && !hasAnyGap" class="badge ok">正常封口</span>
         <span v-else-if="closed && hasAnyGap" class="badge warn">已封口 · 存在缺口</span>
-        <ElButton v-else-if="paused" size="small" type="primary" @click="follow">
+        <ElButton v-else-if="paused" size="small" type="primary" @click="resumeFollow">
           <Play :size="14" />继续跟随
         </ElButton>
         <ElButton v-else size="small" @click="pause">
@@ -273,13 +425,35 @@ onUnmounted(() => {
     </div>
 
     <p v-if="error" role="alert">{{ error }}</p>
-    <p v-if="sourceEnded && !ingestionComplete && !closed" class="warning" role="status">
-      源实例已结束，但历史日志库尚未完成全部历史分段摄取，请稍后继续跟随。
+    <p v-if="ingestionWaiting && !paused && !error && !closed" class="warning" role="status">
+      <template v-if="sourceEnded">源实例已结束，</template>历史日志库仍在异步补齐入库，正在自动退避重试…<template
+        v-if="confirmedSeq !== null && highestSeenSeq !== null && highestSeenSeq > confirmedSeq"
+      >（已连续确认至 seq #{{ confirmedSeq }}，已见最高 seq #{{ highestSeenSeq }}）</template>
     </p>
-    <div v-if="gapSummaryEntries.length" class="log-gap-summary" role="status">
+    <p v-else-if="!ingestionComplete && (paused || error) && !closed" class="warning" role="status">
+      <template v-if="sourceEnded">源实例已结束，但</template>历史日志库尚未补齐入库（当前已停止自动重试，可点击「继续跟随」恢复补采）<template
+        v-if="confirmedSeq !== null && highestSeenSeq !== null && highestSeenSeq > confirmedSeq"
+      >（已连续确认至 seq #{{ confirmedSeq }}，已见最高 seq #{{ highestSeenSeq }}）</template>
+    </p>
+    <div v-if="gapSummaryEntries.length || permanentGapDetails.length || hasHistoryIncomplete" class="log-gap-summary" role="status">
       <strong>完整性提示：</strong>
       <span v-for="entry in gapSummaryEntries" :key="entry.reason" class="log-gap-chip">
         {{ entry.label }} ×{{ entry.count }}
+      </span>
+      <span
+        v-for="(pg, idx) in permanentGapDetails"
+        :key="`perm-${idx}`"
+        class="log-gap-chip permanent"
+      >
+        永久缺失 {{ gaps[pg.reason] ?? pg.reason }}<template v-if="pg.from_seq !== undefined">
+          （seq {{ pg.from_seq }}<template v-if="pg.to_seq !== undefined && pg.to_seq !== pg.from_seq">–{{ pg.to_seq }}</template>）
+        </template>
+      </span>
+      <span
+        v-if="hasHistoryIncomplete && !gapSummaryEntries.length && !permanentGapDetails.length"
+        class="log-gap-chip permanent"
+      >
+        早期页面存在永久日志缺口（历史不完整）
       </span>
     </div>
 
@@ -315,8 +489,8 @@ onUnmounted(() => {
           采样 #{{ item.sample }} · 成功 {{ item.succeeded }} · 失败 {{ item.failed }} · 就绪 {{ item.ready }}
         </span>
         <span v-else-if="item.type === 'gap'">
-          缺口 · {{ gaps[item.reason] ?? item.reason }}
-          {{ item.count ?? '' }}{{ item.exit_code !== undefined ? `（退出码 ${item.exit_code}）` : '' }}{{ item.metrics_lost ? '（含指标）' : '' }}
+          <template v-if="item.permanent">永久缺口</template><template v-else>缺口</template> · {{ gaps[item.reason] ?? item.reason }}
+          {{ item.count ?? '' }}<template v-if="item.lost_seq_from !== undefined">（seq {{ item.lost_seq_from }}<template v-if="item.lost_seq_to !== undefined && item.lost_seq_to !== item.lost_seq_from">–{{ item.lost_seq_to }}</template>）</template>{{ item.exit_code !== undefined ? `（退出码 ${item.exit_code}）` : '' }}{{ item.metrics_lost ? '（含指标）' : '' }}
         </span>
         <span v-else>日志结束</span>
       </div>
@@ -388,6 +562,11 @@ onUnmounted(() => {
 .log-completeness-pill[data-completeness='complete'] {
   color: #34d399;
   border-color: rgba(52, 211, 153, 0.35);
+}
+.log-completeness-pill[data-completeness='catching_up'] {
+  color: #60a5fa;
+  border-color: rgba(96, 165, 250, 0.4);
+  background: rgba(96, 165, 250, 0.1);
 }
 .log-completeness-pill[data-completeness='log_gaps'],
 .log-completeness-pill[data-completeness='metric_gaps'],

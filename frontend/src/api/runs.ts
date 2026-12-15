@@ -116,7 +116,7 @@ export type LogEvent = {
   cursor: string; at?: number; observed_at?: number; source_ts?: string; stream?: string; seq?: number
 } & (
   { type: 'log'; message: string; level?: string; event?: string; component?: string; fields?: Record<string, string | number | boolean> }
-  | { type: 'gap'; reason: string; count?: number; metrics_lost?: boolean; source?: string; exit_code?: number }
+  | { type: 'gap'; reason: string; count?: number; metrics_lost?: boolean; source?: string; exit_code?: number; permanent?: boolean; lost_seq_from?: number; lost_seq_to?: number }
   | { type: 'metric'; sample: number; succeeded: number; failed: number; ready: number; processing?: number
       success_ratio: number | null; sink_pending?: number; events_pending?: number; custom?: Record<string, number> }
   | { type: 'end' }
@@ -197,6 +197,13 @@ export function readRunCommits(runId: string, opts: { sinkId?: string; cursor?: 
   }>(path(runId) + '/commits' + (q ? '?' + q : ''))
 }
 
+export type PermanentLogGap = {
+  reason: string
+  from_seq?: number
+  to_seq?: number
+  count: number
+}
+
 export function readLogs(run: Detail, cursor?: string) {
   const args = new URLSearchParams({
     execution_id: run.execution_id, owner_epoch: String(run.owner_epoch),
@@ -209,6 +216,11 @@ export function readLogs(run: Detail, cursor?: string) {
     gap?: string
     source_ended?: boolean
     ingestion_complete?: boolean
+    history_complete?: boolean
+    permanent_gaps?: PermanentLogGap[]
+    confirmed_seq?: number
+    highest_seen_seq?: number
+    end_seq?: number
   }>(
     path(run.crawl_run_id) + '/logs?' + args,
   )

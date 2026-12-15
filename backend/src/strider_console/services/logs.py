@@ -12,6 +12,7 @@ import urllib.request
 from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
+from uuid import uuid4
 
 import sqlalchemy as sa
 
@@ -20,6 +21,17 @@ from strider_console.services.access import Denied, NotFound
 from strider_console.services.triggers import authorize_run
 
 NODE_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}")
+PERMANENT_LOG_GAP_REASONS = frozenset(
+    {
+        "write_failed",
+        "backpressure",
+        "line_too_long",
+        "expired",
+        "collector_interrupted",
+        "metrics_missing",
+        "metrics_interrupted",
+    }
+)
 
 
 class InvalidCursor(ValueError):
@@ -316,29 +328,33 @@ class LokiReader:
         self.run_created_at = run_created_at
         self.prefix = f"{execution_id}:{epoch}:loki:"
 
-    def _build_query(self) -> str:
+    def _build_query(self, *, min_seq: int | None = None) -> str:
         selectors = ['service="strider-console"']
         if self.node_id:
             selectors.append(f'node="{self.node_id}"')
-        return (
+        base = (
             "{"
             + ", ".join(selectors)
             + f'}} | json | control_run_id="{self.control_id}" | owner_epoch="{self.epoch}"'
         )
+        if min_seq is not None and min_seq > 0:
+            return f"{base} | seq >= {int(min_seq)}"
+        return base
 
-    def _parse_cursor(self, cursor: str | None) -> tuple[int, int, int | None] | None:
+    def _parse_cursor(self, cursor: str | None) -> tuple[int, int, int | None, bool] | None:
         if cursor is None:
             return None
         if not cursor.startswith(self.prefix):
             raise InvalidCursor
         match = re.fullmatch(
-            r"([0-9]{1,22}):([0-9]{1,9})(?::s([0-9]{1,12}))?",
+            r"([0-9]{1,22}):([0-9]{1,9})(?::s([0-9]{1,12}))?(?::g([01]))?",
             cursor[len(self.prefix) :],
         )
         if not match:
             raise InvalidCursor
         last_seq = int(match[3]) if match[3] is not None else None
-        return int(match[1]), int(match[2]), last_seq
+        had_perm_gap = match[4] == "1"
+        return int(match[1]), int(match[2]), last_seq, had_perm_gap
 
     def _default_start_ns(self, now_ts: float) -> int:
         if self.run_created_at is not None:
@@ -348,18 +364,21 @@ class LokiReader:
             return max(0, int((dt.timestamp() - 60.0) * 1_000_000_000))
         return max(0, int((now_ts - 7 * 86400) * 1_000_000_000))
 
-    def page(self, cursor, limit):
-        parsed_cursor = self._parse_cursor(cursor)
-        now_ts = time.time()
-        start_ns = parsed_cursor[0] if parsed_cursor is not None else self._default_start_ns(now_ts)
-        end_ns = int((now_ts + 60.0) * 1_000_000_000)
-        fetch_limit = min(500, limit + (parsed_cursor[1] + 2 if parsed_cursor is not None else 0))
+    def _fetch_range(
+        self,
+        *,
+        start_ns: int,
+        end_ns: int,
+        fetch_limit: int,
+        direction: str = "FORWARD",
+        min_seq: int | None = None,
+    ) -> tuple[list[tuple[int, int | None, str, dict]], bool]:
         params = {
-            "query": self._build_query(),
+            "query": self._build_query(min_seq=min_seq),
             "start": str(start_ns),
             "end": str(end_ns),
             "limit": str(fetch_limit),
-            "direction": "FORWARD",
+            "direction": direction,
         }
         url = f"{self.base_url}/loki/api/v1/query_range?{urllib.parse.urlencode(params)}"
         headers = {"Accept": "application/json"}
@@ -372,17 +391,9 @@ class LokiReader:
             with urllib.request.urlopen(req, timeout=3.0) as resp:
                 data = json.loads(resp.read().decode("utf-8"))
         except (urllib.error.HTTPError, OSError, ValueError):
-            return {
-                "execution_id": self.execution_id,
-                "owner_epoch": self.epoch,
-                "events": [],
-                "next_cursor": cursor,
-                "closed": False,
-                "gap": "loki_unavailable",
-            }
+            return [], True
         streams = ((data.get("data") or {}).get("result") or []) if isinstance(data, dict) else []
-        parsed_rows: list[tuple[int, int, int, dict]] = []
-        order_idx = 0
+        batch: list[tuple[int, int | None, str, dict]] = []
         for stream in streams:
             for item in stream.get("values") or ():
                 if not (isinstance(item, list) and len(item) == 2 and str(item[0]).isdecimal()):
@@ -398,20 +409,189 @@ class LokiReader:
                 parsed.setdefault("type", "log")
                 parsed.setdefault("at", ts_ns / 1_000_000_000)
                 seq_val = parsed.get("seq")
-                seq_key = seq_val if type(seq_val) is int and seq_val > 0 else (1 << 62)
-                parsed_rows.append((ts_ns, seq_key, order_idx, parsed))
-                order_idx += 1
+                ev_seq = seq_val if type(seq_val) is int and seq_val > 0 else None
+                batch.append((ts_ns, ev_seq, raw_line, parsed))
+        batch.sort(key=lambda r: r[0])
+        return batch, False
 
-        # 优先按事件源序号 seq + 时间戳稳定排序，抵抗 Alloy 多分段异步乱序摄取。
-        all_have_seq = bool(parsed_rows) and all(row[1] < (1 << 62) for row in parsed_rows)
-        if all_have_seq:
-            parsed_rows.sort(key=lambda r: (r[1], r[0], r[2]))
-        else:
-            parsed_rows.sort(key=lambda r: (r[0], r[1], r[2]))
+    @staticmethod
+    def _is_permanent_gap(ev: dict) -> bool:
+        if ev.get("type") != "gap":
+            return False
+        if ev.get("permanent") is True:
+            return True
+        if ev.get("permanent") is False:
+            return False
+        return str(ev.get("reason", "")) in PERMANENT_LOG_GAP_REASONS
 
-        has_end_event = any(row[3].get("type") == "end" for row in parsed_rows)
+    @classmethod
+    def _contiguous_ready(cls, by_seq: dict[int, tuple[int, dict]], expected_seq: int, target_count: int) -> bool:
+        cur = expected_seq
+        count = 0
+        while count < target_count:
+            item = by_seq.get(cur)
+            if item is None:
+                return False
+            _, ev = item
+            count += 1
+            if ev.get("type") == "end":
+                return True
+            if cls._is_permanent_gap(ev):
+                lost_from = ev.get("lost_seq_from")
+                lost_to = ev.get("lost_seq_to")
+                if type(lost_from) is int and type(lost_to) is int and lost_from == cur and lost_to >= lost_from:
+                    cur = lost_to + 1
+                    continue
+            cur += 1
+        return True
+
+    def _collect_window(
+        self,
+        *,
+        start_ns: int,
+        end_ns: int,
+        initial_limit: int,
+        expected_seq: int | None,
+        target_count: int,
+        by_seq: dict[int, tuple[int, dict]],
+        raw_rows: list[tuple[int, int | None, int, dict]],
+        seen_raw_keys: set[tuple[int, str, int]],
+        max_pages: int = 10,
+        direction: str = "FORWARD",
+        min_seq: int | None = None,
+    ) -> bool:
+        """在 Loki query_range 时间分页契约下有界前向或反向拉取并去重合并，支持 seq 下推过滤。"""
+        cur_start = start_ns
+        cur_end = end_ns
+        chunk_limit = min(500, max(1, initial_limit))
+        for _ in range(max_pages):
+            batch, failed = self._fetch_range(
+                start_ns=cur_start,
+                end_ns=cur_end,
+                fetch_limit=chunk_limit,
+                direction=direction,
+                min_seq=min_seq,
+            )
+            if failed:
+                return False
+            per_ts_occ: dict[tuple[int, str], int] = {}
+            added_any = False
+            for ts_ns, ev_seq, raw_line, parsed in batch:
+                occ_key = (ts_ns, raw_line)
+                occ = per_ts_occ.get(occ_key, 0)
+                per_ts_occ[occ_key] = occ + 1
+                if ev_seq is not None:
+                    if ev_seq not in by_seq:
+                        by_seq[ev_seq] = (ts_ns, parsed)
+                        added_any = True
+                raw_key = (ts_ns, raw_line, occ)
+                if raw_key not in seen_raw_keys:
+                    seen_raw_keys.add(raw_key)
+                    raw_rows.append((ts_ns, ev_seq, len(raw_rows), parsed))
+                    added_any = True
+
+            if len(batch) < chunk_limit:
+                break
+            if expected_seq is not None and by_seq and self._contiguous_ready(by_seq, expected_seq, target_count):
+                break
+            if direction == "BACKWARD":
+                first_ts = batch[0][0]
+                if first_ts < cur_end:
+                    cur_end = first_ts
+                else:
+                    if chunk_limit >= 5000:
+                        break
+                    chunk_limit = min(5000, max(chunk_limit * 2, len(batch) * 2))
+            else:
+                last_ts = batch[-1][0]
+                if last_ts > cur_start:
+                    cur_start = last_ts
+                else:
+                    if chunk_limit >= 5000:
+                        break
+                    chunk_limit = min(5000, max(chunk_limit * 2, len(batch) * 2))
+        return True
+
+    def page(self, cursor, limit):
+        parsed_cursor = self._parse_cursor(cursor)
+        now_ts = time.time()
+        default_start_ns = self._default_start_ns(now_ts)
+        start_ns = parsed_cursor[0] if parsed_cursor is not None else default_start_ns
+        end_ns = int((now_ts + 60.0) * 1_000_000_000)
+        initial_limit = min(500, max(1, limit) + (parsed_cursor[1] + 2 if parsed_cursor is not None else 0))
+
         prev_seq: int | None = 0 if parsed_cursor is None else parsed_cursor[2]
+        prior_had_perm_gap = bool(parsed_cursor[3]) if parsed_cursor is not None else False
         expected_seq: int | None = (prev_seq + 1) if prev_seq is not None else None
+
+        by_seq: dict[int, tuple[int, dict]] = {}
+        raw_rows: list[tuple[int, int | None, int, dict]] = []
+        seen_raw_keys: set[tuple[int, str, int]] = set()
+
+        def _unavailable_page():
+            return {
+                "execution_id": self.execution_id,
+                "owner_epoch": self.epoch,
+                "events": [],
+                "next_cursor": cursor,
+                "closed": False,
+                "source_ended": False,
+                "ingestion_complete": False,
+                "history_complete": False,
+                "permanent_gaps": [],
+                "gap": "loki_unavailable",
+            }
+
+        ok = self._collect_window(
+            start_ns=start_ns,
+            end_ns=end_ns,
+            initial_limit=initial_limit,
+            expected_seq=expected_seq,
+            target_count=limit,
+            by_seq=by_seq,
+            raw_rows=raw_rows,
+            seen_raw_keys=seen_raw_keys,
+        )
+        if not ok:
+            return _unavailable_page()
+
+        sequenced = (parsed_cursor is not None and prev_seq is not None) or bool(by_seq)
+
+        # 若增量时间窗未找到下一个连续序号：
+        # 1) 优先通过 LogQL `| seq >= expected_seq` 下推全窗定点回查，跳过全部已确认历史（抵御万行级大运行活锁及 >60s 积压回放）；
+        # 2) 若后端替身未解析 `seq >=` 过滤仍未命中，再从 start_ns 向 default_start_ns 反向翻页覆盖紧邻乱序时间戳。
+        if sequenced and expected_seq is not None and start_ns > default_start_ns and expected_seq not in by_seq:
+            has_higher_seq = any(s >= expected_seq for s in by_seq)
+            ok_seq = self._collect_window(
+                start_ns=default_start_ns,
+                end_ns=end_ns,
+                initial_limit=max(initial_limit, 200) if has_higher_seq else max(initial_limit, limit),
+                expected_seq=expected_seq,
+                target_count=limit,
+                by_seq=by_seq,
+                raw_rows=raw_rows,
+                seen_raw_keys=seen_raw_keys,
+                max_pages=10 if has_higher_seq else 2,
+                direction="FORWARD",
+                min_seq=expected_seq,
+            )
+            if not ok_seq:
+                return _unavailable_page()
+            if expected_seq not in by_seq:
+                ok_back = self._collect_window(
+                    start_ns=default_start_ns,
+                    end_ns=start_ns,
+                    initial_limit=max(initial_limit, 500) if has_higher_seq else max(initial_limit, 200),
+                    expected_seq=expected_seq,
+                    target_count=limit,
+                    by_seq=by_seq,
+                    raw_rows=raw_rows,
+                    seen_raw_keys=seen_raw_keys,
+                    max_pages=10 if has_higher_seq else 2,
+                    direction="BACKWARD",
+                )
+                if not ok_back:
+                    return _unavailable_page()
 
         events = []
         next_cursor = cursor
@@ -419,60 +599,120 @@ class LokiReader:
         source_ended = False
         ingestion_complete = True
         gap: str | None = None
-        same_ts_index: dict[int, int] = {}
-        emitted_seqs: set[int] = set()
+        permanent_gaps: list[dict] = []
+        seen_perm_gap = prior_had_perm_gap
 
-        for ts_ns, _seq_key, _ord, parsed in parsed_rows:
-            idx = same_ts_index.get(ts_ns, 0)
-            same_ts_index[ts_ns] = idx + 1
-            ev_seq = parsed.get("seq") if type(parsed.get("seq")) is int and parsed.get("seq") > 0 else None
-            if parsed_cursor is not None:
-                if prev_seq is not None and ev_seq is not None:
-                    if ev_seq <= prev_seq:
-                        continue
-                elif (ts_ns, idx) <= (parsed_cursor[0], parsed_cursor[1]):
-                    continue
-            if ev_seq is not None:
-                if ev_seq in emitted_seqs:
-                    continue
-                if expected_seq is not None and ev_seq > expected_seq and has_end_event:
-                    # 尾段 end 已先到但更早分段序号缺失：明确区分“源已结束”与“历史库已完整摄取”，
-                    # 绝不跳过缺失段也绝不过早置 closed=True。
-                    source_ended = True
-                    ingestion_complete = False
-                    gap = "loki_ingestion_incomplete"
+        if sequenced and prev_seq is not None and expected_seq is not None:
+            confirmed_seq = prev_seq
+            highest_seen_seq = max(by_seq.keys(), default=confirmed_seq)
+            end_seqs = [s for s, (_, ev) in by_seq.items() if ev.get("type") == "end"]
+            end_seq = min(end_seqs) if end_seqs else None
+            source_ended = end_seq is not None
+
+            while len(events) < limit:
+                item = by_seq.get(expected_seq)
+                if item is None:
+                    if highest_seen_seq >= expected_seq:
+                        # 无论当前页是否已出现 end，严禁越过缺失序号推进连续确认水位。
+                        ingestion_complete = False
+                        gap = "loki_ingestion_incomplete"
                     break
 
-            if parsed["type"] == "end":
-                source_ended = True
-                if ev_seq is not None and expected_seq is not None and ev_seq > expected_seq:
-                    ingestion_complete = False
-                    gap = "loki_ingestion_incomplete"
-                    break
-                cur = (
-                    f"{self.prefix}{ts_ns}:{idx}:s{ev_seq}"
-                    if ev_seq is not None
-                    else f"{self.prefix}{ts_ns}:{idx}"
-                )
+                ts_ns, parsed = item
+                next_confirmed = expected_seq
+                if self._is_permanent_gap(parsed):
+                    seen_perm_gap = True
+                    lost_from = parsed.get("lost_seq_from")
+                    lost_to = parsed.get("lost_seq_to")
+                    if (
+                        type(lost_from) is int
+                        and type(lost_to) is int
+                        and lost_from == expected_seq
+                        and lost_to >= lost_from
+                    ):
+                        next_confirmed = lost_to
+                        permanent_gaps.append(
+                            {
+                                "reason": str(parsed.get("reason", "unknown")),
+                                "from_seq": lost_from,
+                                "to_seq": lost_to,
+                                "count": int(parsed.get("count", lost_to - lost_from + 1)),
+                            }
+                        )
+                    else:
+                        permanent_gaps.append(
+                            {
+                                "reason": str(parsed.get("reason", "unknown")),
+                                "from_seq": expected_seq,
+                                "to_seq": expected_seq,
+                                "count": int(parsed.get("count", 1)),
+                            }
+                        )
+
+                confirmed_seq = next_confirmed
+                if parsed["type"] == "end":
+                    scan_ts_ns = ts_ns
+                else:
+                    unemitted_ts = [t for s, (t, _) in by_seq.items() if s > confirmed_seq]
+                    scan_ts_ns = min([ts_ns, *unemitted_ts]) if unemitted_ts else ts_ns
+                gap_flag = ":g1" if seen_perm_gap else ""
+                cur = f"{self.prefix}{scan_ts_ns}:0:s{confirmed_seq}{gap_flag}"
                 events.append({**parsed, "cursor": cur})
                 next_cursor = cur
-                closed = True
-                break
+                if parsed["type"] == "end":
+                    source_ended = True
+                    closed = True
+                    break
+                expected_seq = confirmed_seq + 1
 
-            cur = (
-                f"{self.prefix}{ts_ns}:{idx}:s{ev_seq}"
-                if ev_seq is not None
-                else f"{self.prefix}{ts_ns}:{idx}"
-            )
+            history_complete = bool(closed and ingestion_complete and not seen_perm_gap)
+            result = {
+                "execution_id": self.execution_id,
+                "owner_epoch": self.epoch,
+                "events": events,
+                "next_cursor": next_cursor,
+                "closed": closed,
+                "source_ended": source_ended,
+                "ingestion_complete": ingestion_complete,
+                "history_complete": history_complete,
+                "permanent_gaps": permanent_gaps,
+                "confirmed_seq": confirmed_seq,
+                "highest_seen_seq": highest_seen_seq,
+            }
+            if end_seq is not None:
+                result["end_seq"] = end_seq
+            if gap is not None:
+                result["gap"] = gap
+            return result
+
+        # 兼容无 seq 的历史日志记录（按时间戳与同毫秒偏移稳定分页）。
+        raw_rows.sort(key=lambda r: (r[0], r[2]))
+        same_ts_index: dict[int, int] = {}
+        for ts_ns, _ev_seq, _ord, parsed in raw_rows:
+            idx = same_ts_index.get(ts_ns, 0)
+            same_ts_index[ts_ns] = idx + 1
+            if parsed_cursor is not None and (ts_ns, idx) <= (parsed_cursor[0], parsed_cursor[1]):
+                continue
+            if self._is_permanent_gap(parsed):
+                seen_perm_gap = True
+                permanent_gaps.append(
+                    {
+                        "reason": str(parsed.get("reason", "unknown")),
+                        "count": int(parsed.get("count", 1)),
+                    }
+                )
+            gap_flag = ":g1" if seen_perm_gap else ""
+            cur = f"{self.prefix}{ts_ns}:{idx}{gap_flag}"
             events.append({**parsed, "cursor": cur})
             next_cursor = cur
-            if ev_seq is not None:
-                emitted_seqs.add(ev_seq)
-                if expected_seq is not None:
-                    expected_seq = ev_seq + 1
+            if parsed["type"] == "end":
+                source_ended = True
+                closed = True
+                break
             if len(events) >= limit:
                 break
 
+        history_complete = bool(closed and ingestion_complete and not seen_perm_gap)
         result = {
             "execution_id": self.execution_id,
             "owner_epoch": self.epoch,
@@ -481,36 +721,90 @@ class LokiReader:
             "closed": closed,
             "source_ended": source_ended,
             "ingestion_complete": ingestion_complete,
+            "history_complete": history_complete,
+            "permanent_gaps": permanent_gaps,
         }
         if gap is not None:
             result["gap"] = gap
         return result
 
     def stream(self, page, limit, *, authorized=None):
-        return ProxyReader.stream(self, page, limit, authorized=authorized)
+        """SSE 流式读取：对暂时性 loki_ingestion_incomplete 退避等待并保活重试，仅在致命缺口或封口时终止。"""
+        heartbeat = time.monotonic()
+        retry_attempt = 0
+        yield ": connected\n\n"
+        while True:
+            if authorized and not authorized():
+                return
+            for event in page["events"]:
+                data = json.dumps(event, ensure_ascii=False)
+                yield f"id: {event['cursor']}\nevent: {event['type']}\ndata: {data}\n\n"
+            gap_reason = page.get("gap")
+            if gap_reason == "loki_ingestion_incomplete":
+                delay = min(4.0, 0.5 * (2**retry_attempt))
+                retry_attempt = min(retry_attempt + 1, 4)
+                if time.monotonic() - heartbeat >= 10:
+                    yield ": heartbeat\n\n"
+                    heartbeat = time.monotonic()
+                time.sleep(delay)
+                page = self.page(page["next_cursor"], limit)
+                continue
+            retry_attempt = 0
+            if gap_reason:
+                data = json.dumps({"type": "gap", "reason": gap_reason})
+                yield f"event: gap\ndata: {data}\n\n"
+                return
+            if page["closed"]:
+                return
+            if not page["events"]:
+                if time.monotonic() - heartbeat >= 10:
+                    yield ": heartbeat\n\n"
+                    heartbeat = time.monotonic()
+                time.sleep(0.2)
+            page = self.page(page["next_cursor"], limit)
 
 
 def _iter_journal_dirs(root: str | Path):
     base = Path(root)
     if not base.is_dir():
         return
-    # 支持 <root>/<run_id>/<epoch> 与 <root>/nodes/<node_id>/<run_id>/<epoch> 两种布局
+    # 支持 <root>/<run_id>/<epoch> 与 <root>/nodes/<node_id>/<run_id>/<epoch> 两种布局；容忍并发 GC 删除空父目录。
     run_re = re.compile(r"run_[0-9a-f]{32}")
-    for candidate in base.iterdir():
+    try:
+        top_entries = list(base.iterdir())
+    except OSError:
+        return
+    for candidate in top_entries:
         if not candidate.is_dir():
             continue
         if candidate.name == "nodes":
-            for node_dir in candidate.iterdir():
+            try:
+                node_dirs = list(candidate.iterdir())
+            except OSError:
+                continue
+            for node_dir in node_dirs:
                 if not node_dir.is_dir() or not NODE_ID_RE.fullmatch(node_dir.name):
                     continue
-                for run_dir in node_dir.iterdir():
+                try:
+                    run_dirs = list(node_dir.iterdir())
+                except OSError:
+                    continue
+                for run_dir in run_dirs:
                     if not run_dir.is_dir() or not run_re.fullmatch(run_dir.name):
                         continue
-                    for epoch_dir in run_dir.iterdir():
+                    try:
+                        epoch_dirs = list(run_dir.iterdir())
+                    except OSError:
+                        continue
+                    for epoch_dir in epoch_dirs:
                         if epoch_dir.is_dir() and epoch_dir.name.isdecimal():
                             yield epoch_dir
         elif run_re.fullmatch(candidate.name):
-            for epoch_dir in candidate.iterdir():
+            try:
+                epoch_dirs = list(candidate.iterdir())
+            except OSError:
+                continue
+            for epoch_dir in epoch_dirs:
                 if epoch_dir.is_dir() and epoch_dir.name.isdecimal():
                     yield epoch_dir
 
@@ -530,6 +824,98 @@ def journal_disk_usage(root: str | Path) -> tuple[int, int]:
     return dir_count, total_bytes
 
 
+def _cleanup_stale_gc_tombstones(root: str | Path) -> None:
+    """清理先前进程异常退出遗留的 .gc-deleting-* 墓碑目录（仅在取得非阻塞排他锁时删除）。"""
+    base = Path(root)
+    if not base.is_dir():
+        return
+    run_re = re.compile(r"run_[0-9a-f]{32}")
+    run_dirs: list[Path] = []
+    try:
+        for candidate in base.iterdir():
+            if not candidate.is_dir():
+                continue
+            if candidate.name == "nodes":
+                for node_dir in candidate.iterdir():
+                    if not node_dir.is_dir() or not NODE_ID_RE.fullmatch(node_dir.name):
+                        continue
+                    for run_dir in node_dir.iterdir():
+                        if run_dir.is_dir() and run_re.fullmatch(run_dir.name):
+                            run_dirs.append(run_dir)
+            elif run_re.fullmatch(candidate.name):
+                run_dirs.append(candidate)
+    except OSError:
+        return
+    for run_dir in run_dirs:
+        try:
+            for item in run_dir.iterdir():
+                if not (item.is_dir() and item.name.startswith(".gc-deleting-")):
+                    continue
+                try:
+                    fd = os.open(item, os.O_DIRECTORY | os.O_RDONLY)
+                except OSError:
+                    continue
+                try:
+                    try:
+                        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    except BlockingIOError:
+                        continue
+                    shutil.rmtree(item, ignore_errors=True)
+                finally:
+                    os.close(fd)
+        except OSError:
+            continue
+
+
+def _dir_size_and_mtime(target: Path) -> tuple[int, float]:
+    size = 0
+    latest_mtime = target.stat().st_mtime
+    for item in target.iterdir():
+        if item.is_file():
+            st = item.stat()
+            size += st.st_size
+            if st.st_mtime > latest_mtime:
+                latest_mtime = st.st_mtime
+    return size, latest_mtime
+
+
+def _acquire_live_write_lease(
+    path: Path, *, exist_ok: bool, nonblocking: bool = False
+) -> int | None:
+    """获取目录排他写锁，并在持锁后复核目录仍在原路径且 inode 未被 GC 改名替换。"""
+    allow_existing = bool(exist_ok)
+    lock_flags = fcntl.LOCK_EX | fcntl.LOCK_NB if nonblocking else fcntl.LOCK_EX
+    for _ in range(8):
+        try:
+            path.mkdir(mode=0o700, parents=True, exist_ok=allow_existing)
+            fd = os.open(path, os.O_DIRECTORY | os.O_RDONLY)
+        except FileNotFoundError:
+            # 父目录可能正被并发 GC 的 rmdir() 清理，或刚创建即被改名：重试创建与加锁。
+            allow_existing = True
+            continue
+        try:
+            try:
+                fcntl.flock(fd, lock_flags)
+            except BlockingIOError:
+                os.close(fd)
+                return None
+            fd_stat = os.fstat(fd)
+            try:
+                live_stat = os.stat(path)
+            except FileNotFoundError:
+                os.close(fd)
+                allow_existing = True
+                continue
+            if fd_stat.st_dev == live_stat.st_dev and fd_stat.st_ino == live_stat.st_ino:
+                return fd
+        except BaseException:
+            os.close(fd)
+            raise
+        os.close(fd)
+        allow_existing = True
+    raise OSError(f"无法获取稳定的 Journal 目录写锁: {path}")
+
+
 def prune_node_journals(
     root: str | Path,
     *,
@@ -537,8 +923,9 @@ def prune_node_journals(
     max_age_seconds: float | None = None,
     now: float | None = None,
 ) -> dict[str, int]:
-    """按时间与节点总容量上限安全清理非活跃历史 Journal 目录，绝不删除正在写入中的实例目录。"""
+    """按时间与节点总容量上限安全清理非活跃历史 Journal 目录，绝不删除正在写入或刚恢复的实例目录。"""
     now_ts = time.time() if now is None else float(now)
+    _cleanup_stale_gc_tombstones(root)
     removed_dirs = 0
     freed_bytes = 0
     skipped_active = 0
@@ -549,14 +936,7 @@ def prune_node_journals(
     for epoch_dir in _iter_journal_dirs(root):
         try:
             with _lease(epoch_dir, write=False) as inactive:
-                size = 0
-                latest_mtime = epoch_dir.stat().st_mtime
-                for item in epoch_dir.iterdir():
-                    if item.is_file():
-                        st = item.stat()
-                        size += st.st_size
-                        if st.st_mtime > latest_mtime:
-                            latest_mtime = st.st_mtime
+                size, latest_mtime = _dir_size_and_mtime(epoch_dir)
                 if not inactive:
                     skipped_active += 1
                     active_dirs += 1
@@ -566,24 +946,69 @@ def prune_node_journals(
         except OSError:
             continue
 
-    def _delete_dir(target: Path) -> bool:
+    def _delete_dir(
+        target: Path, *, expected_mtime: float, require_age_check: bool
+    ) -> tuple[str, int]:
+        """持排他非阻塞锁复核目录活性、inode 与 mtime 未刷新后，先原子改名为墓碑目录再删除。"""
         try:
-            shutil.rmtree(target)
+            fd = os.open(target, os.O_DIRECTORY | os.O_RDONLY)
+        except FileNotFoundError:
+            return "already_gone", 0
+        except OSError:
+            return "error", 0
+        try:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                # 扫描与删除之间已有写者（如 reattach/spawn）或读者取得锁：立即放弃删除。
+                return "active_conflict", 0
+            fd_stat = os.fstat(fd)
+            try:
+                live_stat = os.stat(target)
+            except FileNotFoundError:
+                return "already_gone", 0
+            if fd_stat.st_dev != live_stat.st_dev or fd_stat.st_ino != live_stat.st_ino:
+                return "active_conflict", 0
+            fresh_size, fresh_mtime = _dir_size_and_mtime(target)
+            if fresh_mtime > expected_mtime + 1e-6:
+                # 扫描后曾有新写入并已关闭，无论 Phase 1 还是 Phase 2 均放弃删除。
+                return "active_conflict", fresh_size
+            if (
+                require_age_check
+                and max_age_seconds is not None
+                and (now_ts - fresh_mtime) <= max_age_seconds
+            ):
+                return "active_conflict", fresh_size
+            tombstone = target.parent / f".gc-deleting-{target.name}-{uuid4().hex[:8]}"
+            os.rename(target, tombstone)
+            shutil.rmtree(tombstone)
             try:
                 target.parent.rmdir()
             except OSError:
                 pass
-            return True
+            return "deleted", fresh_size
+        except FileNotFoundError:
+            return "already_gone", 0
         except OSError:
-            return False
+            return "error", 0
+        finally:
+            os.close(fd)
 
     survivors: list[tuple[float, Path, int]] = []
     # 阶段 1：先按最大保留时长清理过期历史目录
     for mtime, target, size in sorted(inactive_entries, key=lambda item: (item[0], str(item[1]))):
         if max_age_seconds is not None and (now_ts - mtime) > max_age_seconds:
-            if _delete_dir(target):
+            status, actual_size = _delete_dir(target, expected_mtime=mtime, require_age_check=True)
+            if status == "deleted":
                 removed_dirs += 1
-                freed_bytes += size
+                freed_bytes += actual_size or size
+                continue
+            if status == "already_gone":
+                continue
+            if status == "active_conflict":
+                skipped_active += 1
+                active_dirs += 1
+                active_bytes += actual_size or size
                 continue
         survivors.append((mtime, target, size))
 
@@ -592,19 +1017,30 @@ def prune_node_journals(
     if max_total_bytes is not None and remaining_bytes > max_total_bytes:
         kept: list[tuple[float, Path, int]] = []
         for mtime, target, size in survivors:
-            if remaining_bytes > max_total_bytes and _delete_dir(target):
-                removed_dirs += 1
-                freed_bytes += size
-                remaining_bytes -= size
-            else:
-                kept.append((mtime, target, size))
+            if remaining_bytes > max_total_bytes:
+                status, actual_size = _delete_dir(target, expected_mtime=mtime, require_age_check=False)
+                if status == "deleted":
+                    removed_dirs += 1
+                    freed_bytes += actual_size or size
+                    remaining_bytes -= size
+                    continue
+                if status == "already_gone":
+                    remaining_bytes -= size
+                    continue
+                if status == "active_conflict":
+                    skipped_active += 1
+                    new_size = actual_size or size
+                    remaining_bytes += new_size - size
+                    kept.append((mtime, target, new_size))
+                    continue
+            kept.append((mtime, target, size))
         survivors = kept
 
     return {
         "removed_dirs": removed_dirs,
         "freed_bytes": freed_bytes,
         "remaining_dirs": active_dirs + len(survivors),
-        "remaining_bytes": remaining_bytes,
+        "remaining_bytes": max(0, remaining_bytes),
         "skipped_active": skipped_active,
     }
 
@@ -675,6 +1111,9 @@ def inspect_journal_state(path: Path) -> dict:
                     seq = event.get("seq")
                     if type(seq) is int and seq > last_seq:
                         last_seq = seq
+                    lost_to = event.get("lost_seq_to")
+                    if type(lost_to) is int and lost_to > last_seq:
+                        last_seq = lost_to
                     if ev_type == "metric":
                         sample = event.get("sample")
                         if type(sample) is int and sample > last_metric_sample:
@@ -781,7 +1220,7 @@ def _tail_event_is_end(file_path: Path) -> bool:
 class Journal:
     """只接收已脱敏的单行事件。失败后换代，不能在半行后面续写。"""
 
-    def __init__(self, path, segment_bytes, keep, *, resume: bool = False):
+    def __init__(self, path, segment_bytes, keep, *, resume: bool = False, identity: dict | None = None):
         self.path = path
         self.segment_bytes = segment_bytes
         self.keep = keep
@@ -789,6 +1228,57 @@ class Journal:
         self.generation = 0
         self.file = None
         self.failed = 0
+        self.failed_total = 0
+        self.failed_seq_start: int | None = None
+        self.failed_seq_end: int | None = None
+        self.identity: dict = {}
+        self._reserved_fd: int | None = None
+        self._initialized: bool = False
+        if identity:
+            self.set_identity(identity)
+
+    def reserve(self, *, nonblocking: bool = False) -> bool:
+        """在启动后台采集线程前同步取得目标目录的活体排他写锁；nonblocking=True 时遇其他活跃写者立即返回 False。"""
+        if self._reserved_fd is not None:
+            return True
+        fd = _acquire_live_write_lease(
+            self.path, exist_ok=(self.resume or self._initialized), nonblocking=nonblocking
+        )
+        if fd is None:
+            return False
+        self._reserved_fd = fd
+        self._initialized = True
+        return True
+
+    def cleanup_empty_reserved_dir(self) -> None:
+        """仅在仍持有目录排他写锁且路径指向同一 inode 时尝试删除空目录，避免 TOCTOU 误删其他活跃写者目录。"""
+        fd = self._reserved_fd
+        if fd is None:
+            return
+        try:
+            fd_st = os.fstat(fd)
+            path_st = os.stat(self.path)
+            if fd_st.st_dev != path_st.st_dev or fd_st.st_ino != path_st.st_ino:
+                return
+            self.path.rmdir()
+            try:
+                self.path.parent.rmdir()
+            except OSError:
+                pass
+        except OSError:
+            pass
+
+    def release_reservation(self) -> None:
+        """释放尚未转交 writing() 的预留写锁（幂等）。"""
+        fd, self._reserved_fd = self._reserved_fd, None
+        if fd is not None:
+            os.close(fd)
+
+    def set_identity(self, identity: dict) -> None:
+        for field in ("control_run_id", "execution_id", "owner_epoch"):
+            val = identity.get(field)
+            if val is not None:
+                self.identity[field] = val
 
     def close(self):
         if self.file is not None:
@@ -812,28 +1302,73 @@ class Journal:
             pending.rename(self.path / f"{number}.jsonl")
             self.generation = number
 
+    def _flush_pending_gap(self) -> None:
+        if not self.failed:
+            return
+        now_ts = time.time()
+        gap_event = {
+            **self.identity,
+            "type": "gap",
+            "reason": "write_failed",
+            "count": self.failed,
+            "permanent": True,
+            "at": now_ts,
+            "observed_at": now_ts,
+            "ts_ns": int(now_ts * 1_000_000_000),
+        }
+        if self.failed_seq_start is not None and self.failed_seq_end is not None:
+            gap_event["seq"] = self.failed_seq_start
+            gap_event["lost_seq_from"] = self.failed_seq_start
+            gap_event["lost_seq_to"] = self.failed_seq_end
+        self._append(gap_event)
+        self.failed = 0
+        self.failed_seq_start = None
+        self.failed_seq_end = None
+
     def emit(self, event):
+        if isinstance(event, dict):
+            for field in ("control_run_id", "execution_id", "owner_epoch"):
+                if field not in self.identity and event.get(field) is not None:
+                    self.identity[field] = event[field]
+        ev_seq = (
+            event.get("seq")
+            if isinstance(event, dict) and type(event.get("seq")) is int and event.get("seq") > 0
+            else None
+        )
         try:
-            if self.failed:
-                self._append({"type": "gap", "reason": "write_failed", "count": self.failed})
-                self.failed = 0
+            self._flush_pending_gap()
             self._append(event)
         except OSError:
             self.failed += 1
+            self.failed_total += 1
+            if ev_seq is not None:
+                if self.failed_seq_start is None:
+                    self.failed_seq_start = ev_seq
+                self.failed_seq_end = ev_seq
             self.close()
 
     @contextmanager
     def writing(self):
-        self.path.mkdir(mode=0o700, parents=True, exist_ok=self.resume)
-        with _lease(self.path, write=True):
-            if self.resume:
+        fd, self._reserved_fd = self._reserved_fd, None
+        if fd is None:
+            fd = _acquire_live_write_lease(self.path, exist_ok=(self.resume or self._initialized))
+        self._initialized = True
+        try:
+            if self.resume or self.generation > 0:
                 existing = [int(p.stem) for p in self.path.glob("*.jsonl") if p.stem.isdecimal()]
                 if existing:
                     self.generation = max(self.generation, max(existing))
             try:
                 yield
             finally:
+                if self.failed:
+                    try:
+                        self._flush_pending_gap()
+                    except OSError:
+                        pass
                 self.close()
+        finally:
+            os.close(fd)
 
 
 class Reader:
