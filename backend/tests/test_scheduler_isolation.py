@@ -679,3 +679,416 @@ def test_independent_scheduler_thread_advances_due_schedule_while_control_is_sta
         stall_done.set()
         t.join(timeout=2)
         stall_thread.join(timeout=2)
+
+
+def test_route_tracker_backoff_never_overflows_on_long_failure_streak():
+    now = [100.0]
+    policy = DispatchPolicy(
+        route_failure_threshold=2,
+        route_backoff_base_sec=2.0,
+        route_backoff_max_sec=30.0,
+        max_workers=1,
+    )
+    tracker = RouteTracker(policy, clock=lambda: now[0])
+    route = ("ctrl_long_fail", "ns_long_fail")
+    expected_prefix = [0.0, 2.0, 4.0, 8.0, 16.0, 30.0, 30.0]
+
+    for i in range(1500):
+        assert tracker.try_acquire(route, item_id=f"item-{i}") is True
+        tracker.release(route, transport_failed=True, item_id=f"item-{i}")
+        snap = tracker.snapshot()[route]
+        assert snap["consecutive_failures"] == i + 1
+        assert snap["in_flight"] == 0
+        assert snap["probing"] is False
+        assert 0.0 <= snap["backoff_remaining_sec"] <= policy.route_backoff_max_sec
+        if i < len(expected_prefix):
+            assert snap["backoff_remaining_sec"] == expected_prefix[i]
+        else:
+            assert snap["backoff_remaining_sec"] == policy.route_backoff_max_sec
+        now[0] += snap["backoff_remaining_sec"] + 1.0
+
+    # 长期连续故障后成功一次半开探测，路由状态应完整恢复
+    assert tracker.try_acquire(route, item_id="item-recover") is True
+    tracker.release(route, transport_failed=False, item_id="item-recover")
+    recovered = tracker.snapshot()[route]
+    assert recovered["consecutive_failures"] == 0
+    assert recovered["backed_off"] is False
+    assert recovered["backoff_remaining_sec"] == 0.0
+
+
+def test_cooperation_finalize_groups_rotates_past_stuck_first_batch_and_across_routes(
+    console_engine, redis_factory, tmp_path, monkeypatch
+):
+    """超过单批上限（16）的合作组中，首批持续未决时，后续合作组及另一路由合作组必须在有限轮次内得到结算。"""
+    from strider_console.dispatcher import cooperation
+
+    pub_root = tmp_path / "pub"
+    pub_root.mkdir()
+    monkeypatch.setenv("CONSOLE_PUBLICATIONS", str(pub_root))
+    biz_redis = redis_factory("iso_coop_rot")
+
+    proj_a = _setup_route_project(
+        console_engine, pub_root, biz_redis, project_id="coopa", entry="coop_a", table="t_ca", ctrl_ref="ctrl_ca"
+    )
+    proj_b = _setup_route_project(
+        console_engine, pub_root, biz_redis, project_id="coopb", entry="coop_b", table="t_cb", ctrl_ref="ctrl_cb"
+    )
+
+    def _seed_groups(proj_info: dict, prefix: str, count: int) -> list[str]:
+        now_dt = datetime.now(UTC).replace(tzinfo=None)
+        rids = []
+        with console_engine.begin() as conn:
+            from strider_console.models import job
+
+            job_id = f"job_{prefix}_{uuid4().hex[:6]}"
+            conn.execute(
+                job.insert().values(
+                    id=job_id,
+                    project_id=proj_info["project_id"],
+                    deployment_id=proj_info["target_id"],
+                    revision=1,
+                    entry=proj_info["entry"],
+                    parameters={"threads": 2},
+                    mutex_rules=[],
+                    acceptance_rules={},
+                    recovery_mode="none",
+                )
+            )
+            for idx in range(count):
+                tid = f"tr_{prefix}_{idx:03d}"
+                rid = f"cr_{prefix}_{idx:03d}"
+                eid = f"exec_{prefix}_{idx:03d}"
+                cid = f"run_{prefix}_{idx:03d}"
+                rkey = json.dumps(["job", f"{prefix}_{idx:03d}"])
+                snap = {
+                    "crawl_run_id": rid,
+                    "execution_id": eid,
+                    "runtime_run_id": cid,
+                    "members": [{"execution_id": eid, "control_run_id": cid, "role": "seeder", "slot": 0}],
+                    "deployment": {"id": proj_info["target_id"]},
+                }
+                conn.execute(
+                    trigger_record.insert().values(
+                        id=tid,
+                        job_id=job_id,
+                        trigger_key=f"coop:{tid}",
+                        source="manual",
+                        caller="tester",
+                        request_digest="a" * 64,
+                        decision="ACCEPTED",
+                        response={"crawl_run_id": rid},
+                    )
+                )
+                conn.execute(
+                    crawl_run.insert().values(id=rid, trigger_id=tid, runtime_run_id=cid, snapshot=snap)
+                )
+                conn.execute(
+                    execution.insert().values(
+                        id=eid,
+                        crawl_run_id=rid,
+                        control_run_id=cid,
+                        role="seeder",
+                        slot=0,
+                        attempt=1,
+                        control_ref=proj_info["control_ref"],
+                        namespace=proj_info["namespace"],
+                        desired_state="RUN",
+                        control_status="running",
+                        owner_epoch=1,
+                        observed_at=now_dt,
+                    )
+                )
+                conn.execute(
+                    resource_claim.insert().values(
+                        resource_key=rkey, crawl_run_id=rid, generation=1, reason="in_flight"
+                    )
+                )
+                rids.append(rid)
+        return rids
+
+    # Route A 放入 18 个合作组（前 16 个长期未决，最后 2 个已满足结算条件）；Route B 放入 2 个 ID 更大的已就绪组
+    group_a_ids = _seed_groups(proj_a, "aa_grp", 18)
+    group_b_ids = _seed_groups(proj_b, "zz_grp", 2)
+    ready_ids = set(group_a_ids[16:] + group_b_ids)
+    settled_ids: list[str] = []
+
+    def _fake_finalize(engine, _control, snapshot):
+        rid = snapshot["crawl_run_id"]
+        if rid in ready_ids:
+            settled_ids.append(rid)
+            with engine_db_lock(engine):
+                with engine.begin() as conn:
+                    conn.execute(
+                        resource_claim.update()
+                        .where(resource_claim.c.crawl_run_id == rid)
+                        .values(crawl_run_id=None)
+                    )
+
+    policy = DispatchPolicy(group_batch_limit=16, group_time_budget_sec=5.0, max_workers=1)
+    tracker = RouteTracker(policy)
+    try:
+        with patch.object(cooperation, "_finalize", side_effect=_fake_finalize):
+            # 第 1 轮：跨路由配额分配使 Route B 的 2 个就绪组立刻得到结算，不被 Route A 前 16 个未决组阻塞
+            cooperation.finalize_groups(console_engine, object(), tracker=tracker, policy=policy)
+            assert set(group_b_ids) <= set(settled_ids)
+
+            # 后续有限轮次内，Route A 游标越过前 16 个持续未决组，结算第 17、18 个已就绪组
+            for _ in range(3):
+                cooperation.finalize_groups(console_engine, object(), tracker=tracker, policy=policy)
+            assert set(group_a_ids[16:]) <= set(settled_ids)
+    finally:
+        tracker.close(wait=True)
+
+    # 紧耗时预算下（每轮仅能推进 3 个），游标仍应顺次推进且不跳漏尾部组
+    settled_budget: list[str] = []
+    extra_ids = _seed_groups(proj_b, "tb_grp", 7)
+    target_tail = extra_ids[-1]
+    fake_now = [0.0]
+
+    def _slow_finalize(engine, _control, snapshot):
+        rid = snapshot["crawl_run_id"]
+        fake_now[0] += 0.4
+        if rid == target_tail:
+            settled_budget.append(rid)
+            with engine_db_lock(engine):
+                with engine.begin() as conn:
+                    conn.execute(
+                        resource_claim.update()
+                        .where(resource_claim.c.crawl_run_id == rid)
+                        .values(crawl_run_id=None)
+                    )
+
+    tight_policy = DispatchPolicy(group_batch_limit=16, group_time_budget_sec=1.0, max_workers=1)
+    tight_tracker = RouteTracker(tight_policy, clock=lambda: fake_now[0])
+    try:
+        with patch.object(cooperation, "_finalize", side_effect=_slow_finalize):
+            for _ in range(10):
+                cooperation.finalize_groups(console_engine, object(), tracker=tight_tracker, policy=tight_policy)
+                if target_tail in settled_budget:
+                    break
+            assert target_tail in settled_budget
+    finally:
+        tight_tracker.close(wait=True)
+
+
+def test_multiple_faulty_routes_saturate_normal_pool_while_healthy_stop_arrives_fast(
+    console_engine, redis_factory, tmp_path, monkeypatch
+):
+    """验收核心场景：多条慢/故障路由跨周期占满常规执行池与有界队列后，健康路由的 STOP 仍通过独立 STOP 池快速送达。"""
+    pub_root = tmp_path / "pub"
+    pub_root.mkdir()
+    monkeypatch.setenv("CONSOLE_PUBLICATIONS", str(pub_root))
+    biz_redis = redis_factory("iso_hard_stop_biz")
+
+    bad_projs = [
+        _setup_route_project(
+            console_engine,
+            pub_root,
+            biz_redis,
+            project_id=f"badp{i}",
+            entry=f"bad_sync_{i}",
+            table=f"t_bad_{i}",
+            ctrl_ref=f"ctrl_bad_{i}",
+        )
+        for i in range(4)
+    ]
+    good_proj = _setup_route_project(
+        console_engine,
+        pub_root,
+        biz_redis,
+        project_id="goodstp",
+        entry="good_stop_sync",
+        table="t_good_stop",
+        ctrl_ref="ctrl_good_stop",
+    )
+
+    for idx, proj in enumerate(bad_projs):
+        _seed_confirmed_backlog(console_engine, proj, 2, id_prefix=f"stalled_{idx}")
+    good_run_ids = _seed_confirmed_backlog(console_engine, good_proj, 1, id_prefix="good_stp")
+    good_run_id = good_run_ids[0]
+    with console_engine.begin() as conn:
+        stops.submit(console_engine, good_proj["op_sess"], good_run_id)
+
+    release_stalled = threading.Event()
+    stalled_entered = threading.Event()
+    stalled_count = [0]
+    stalled_lock = threading.Lock()
+    stop_called = threading.Event()
+
+    class _FakeControl:
+        def __init__(self):
+            self.routes = {}
+
+        def retention(self, _snapshot):
+            return 60
+
+        def bind(self, snapshot, *, sending: bool):
+            return SimpleNamespace(snapshot=snapshot, store=SimpleNamespace(redis_client=SimpleNamespace(close=lambda: None)))
+
+        def observe(self, service, snapshot, digest, *, sending: bool):
+            if snapshot["deployment"]["control_ref"].startswith("ctrl_bad_"):
+                with stalled_lock:
+                    stalled_count[0] += 1
+                    if stalled_count[0] >= 2:
+                        stalled_entered.set()
+                release_stalled.wait(timeout=5.0)
+                raise Unconfirmed("control_unavailable")
+            return {
+                "source": "lookup",
+                "control_run_id": snapshot["control_run_id"],
+                "request_digest": digest,
+                "status": "running",
+                "owner_epoch": 1,
+                "observation": {
+                    "activation_stage": "activated",
+                    "launch_pending": False,
+                    "termination_unverified": False,
+                    "exit_proof": None,
+                    "exit_code": None,
+                    "finished_at": None,
+                    "identity": {"host_id": "h1", "supervisor_id": "s1", "pid": 100, "execution_ref": "pid:100"},
+                },
+            }
+
+        def stop(self, _service, snapshot, digest):
+            stop_called.set()
+            return {
+                "source": "stop",
+                "control_run_id": snapshot["control_run_id"],
+                "request_digest": digest,
+                "status": "stopping",
+                "owner_epoch": 1,
+                "observation": {
+                    "activation_stage": "activated",
+                    "launch_pending": False,
+                    "termination_unverified": False,
+                    "exit_proof": None,
+                    "exit_code": None,
+                    "finished_at": None,
+                    "identity": {"host_id": "h1", "supervisor_id": "s1", "pid": 100, "execution_ref": "pid:100"},
+                },
+            }
+
+        def inspect_settlement(self, _snapshot, _result):
+            return None
+
+    from types import SimpleNamespace
+
+    policy = DispatchPolicy(
+        max_workers=2,
+        stop_workers=2,
+        max_queued_tasks=2,
+        per_route_concurrency=1,
+        reconcile_batch_limit=16,
+        reconcile_time_budget_sec=0.15,
+        stop_time_budget_sec=2.0,
+        io_deadline_sec=6.0,
+    )
+    tracker = RouteTracker(policy)
+    ctrl = _FakeControl()
+    try:
+        # 1. 第 1 轮对账：4 条故障路由占满 normal 池全部 2 个工作线程 + 2 个有界排队槽位，随后预算到期返回。
+        reconcile(console_engine, ctrl, startup=True, tracker=tracker, policy=policy)
+        assert stalled_entered.wait(timeout=2.0), "stalled routes did not saturate normal pool"
+
+        # 2. 跨周期总量统计真实反映 normal 池饱和；再提交一批常规对账触发有界队列拒绝且不突破上限。
+        snap_before = tracker.pool_snapshot()
+        assert snap_before["normal"]["running"] == 2
+        assert snap_before["normal"]["total_active"] <= policy.max_workers + policy.max_queued_tasks
+
+        # 构造一条额外路由向已满的 normal 池提交，确认有界队列触发背压而不无限积压
+        extra_proj = _setup_route_project(
+            console_engine,
+            pub_root,
+            biz_redis,
+            project_id="extrap",
+            entry="extra_sync",
+            table="t_extra",
+            ctrl_ref="ctrl_extra",
+        )
+        _seed_confirmed_backlog(console_engine, extra_proj, 1, id_prefix="extra_q")
+        reconcile(console_engine, ctrl, startup=True, tracker=tracker, policy=policy)
+        snap_saturated = tracker.pool_snapshot()
+        assert snap_saturated["normal"]["total_active"] <= policy.max_workers + policy.max_queued_tasks
+        assert snap_saturated["normal"]["rejected_queue_full"] >= 1
+
+        # 3. 在 normal 池 100% 阻塞期间，健康路由的 STOP 经独立 stop 池立即送达并确认！
+        t0 = time.monotonic()
+        reconcile_stops(console_engine, ctrl, startup=True, tracker=tracker, policy=policy)
+        elapsed = time.monotonic() - t0
+        assert stop_called.is_set()
+        assert elapsed < 0.8, f"STOP delayed while normal pool saturated: {elapsed:.2f}s"
+
+        with console_engine.connect() as conn:
+            stop_row = conn.execute(
+                sa.select(dispatch_outbox.c.phase)
+                .join(execution)
+                .where(execution.c.crawl_run_id == good_run_id, dispatch_outbox.c.action == "STOP")
+            ).scalar_one()
+        assert stop_row == "CONFIRMED"
+    finally:
+        release_stalled.set()
+        tracker.close(wait=True)
+
+    final_pools = tracker.pool_snapshot()
+    assert final_pools["normal"]["running"] == 0 and final_pools["normal"]["queued"] == 0
+    assert final_pools["stop"]["running"] == 0 and final_pools["stop"]["queued"] == 0
+
+
+def test_operation_io_deadline_clamps_timeouts_and_preserves_claims_on_expiry(
+    console_engine, redis_factory, tmp_path, monkeypatch
+):
+    from strider_console.dispatcher.isolation import (
+        IoDeadlineExceeded,
+        operation_deadline,
+        remaining_io_timeout,
+    )
+
+    clock = [10.0]
+    with operation_deadline(1.5, clock=lambda: clock[0]):
+        assert remaining_io_timeout(2.0) == 1.5
+        clock[0] = 11.1
+        assert abs(remaining_io_timeout(2.0) - 0.4) < 1e-6
+        clock[0] = 11.6
+        import pytest
+
+        with pytest.raises(IoDeadlineExceeded):
+            remaining_io_timeout(2.0)
+    assert remaining_io_timeout(2.0) == 2.0
+
+    # 端到端核对：操作触达总 I/O deadline 时转为控制传输故障并触发退避，绝不释放资源占用
+    pub_root = tmp_path / "pub"
+    pub_root.mkdir()
+    monkeypatch.setenv("CONSOLE_PUBLICATIONS", str(pub_root))
+    biz_redis = redis_factory("iso_deadline_biz")
+    proj = _setup_route_project(
+        console_engine, pub_root, biz_redis, project_id="dlp", entry="dl_sync", table="t_dl", ctrl_ref="ctrl_dl"
+    )
+    run_id = _seed_confirmed_backlog(console_engine, proj, 1, id_prefix="dl_run")[0]
+
+    class _DeadlineControl:
+        def retention(self, _snapshot):
+            return 60
+
+        def bind(self, _snapshot, *, sending: bool):
+            raise IoDeadlineExceeded("io_deadline_exceeded")
+
+        def inspect_settlement(self, _snapshot, _result):
+            return None
+
+    policy = DispatchPolicy(max_workers=1, route_failure_threshold=1, io_deadline_sec=0.5)
+    tracker = RouteTracker(policy)
+    try:
+        reconcile(console_engine, _DeadlineControl(), startup=True, tracker=tracker, policy=policy)
+        snap = tracker.snapshot()[proj["route_key"]]
+        assert snap["consecutive_failures"] == 1
+        assert snap["backed_off"] is True
+        with console_engine.connect() as conn:
+            held = conn.scalar(
+                sa.select(sa.func.count())
+                .select_from(resource_claim)
+                .where(resource_claim.c.crawl_run_id == run_id)
+            )
+        assert held == 1
+    finally:
+        tracker.close(wait=True)

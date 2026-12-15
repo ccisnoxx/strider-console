@@ -1,5 +1,6 @@
 """后台进程先对账，再处理到期计划。计划只落 MySQL，不直接派发。"""
 
+import time
 from datetime import timedelta
 
 import sqlalchemy as sa
@@ -7,7 +8,7 @@ import sqlalchemy as sa
 from strider_console.models import deployment, job, schedule, trigger_record
 from strider_console.scheduler.cron import Calendar, utc_text
 from strider_console.services.snapshots import request_digest
-from strider_console.services.triggers import Conflict, decide
+from strider_console.services.triggers import Conflict, decide, is_mysql_deadlock
 
 s = schedule.c
 
@@ -58,11 +59,11 @@ def _advance(conn, job_id):
         sa.select(job).where(job.c.id == job_id).with_for_update(skip_locked=True)
     ).one_or_none()
     if current is None:
-        return []
+        return [], []
     plan = conn.execute(sa.select(schedule).where(s.job_id == job_id).with_for_update()).one()
     now = conn.scalar(sa.select(sa.func.utc_timestamp(6)))
     if not plan.enabled or plan.next_at > now:
-        return []
+        return [], []
     target = conn.execute(
         sa.select(deployment).where(deployment.c.id == current.deployment_id)
     ).one()
@@ -70,6 +71,7 @@ def _advance(conn, job_id):
     moment = plan.next_at
     upcoming = Calendar(plan.cron, plan.timezone).after(moment)
     results = []
+    due_lags = []
     # 长时间停机按批保留每个错过的决定；不能把批末误认为最近一次。
     for _ in range(120):
         following = next(upcoming)
@@ -79,6 +81,8 @@ def _advance(conn, job_id):
         elif following <= now:
             skip = "misfire_superseded"
         results.append(_trigger(conn, current, target, plan, moment, skip))
+        if skip is None:
+            due_lags.append((now, moment))
         moment = following
         if moment > now:
             break
@@ -87,10 +91,10 @@ def _advance(conn, job_id):
         .where(s.id == plan.id)
         .values(next_at=moment, last_trigger_id=results[-1]["trigger_id"])
     )
-    return results
+    return results, due_lags
 
 
-def tick(engine):
+def tick(engine, *, runtime_metrics=None):
     with engine.connect() as conn:
         candidates = conn.scalars(
             sa.select(s.job_id)
@@ -100,6 +104,18 @@ def tick(engine):
         ).all()
     results = []
     for job_id in candidates:
-        with engine.execution_options(isolation_level="READ COMMITTED").begin() as conn:
-            results.extend(_advance(conn, job_id))
+        for attempt in range(4):
+            try:
+                with engine.execution_options(isolation_level="READ COMMITTED").begin() as conn:
+                    batch, due_lags = _advance(conn, job_id)
+                break
+            except sa.exc.OperationalError as exc:
+                if attempt < 3 and is_mysql_deadlock(exc):
+                    time.sleep(0.01 * (attempt + 1))
+                    continue
+                raise
+        results.extend(batch)
+        if runtime_metrics is not None:
+            for observed_at, scheduled_at in due_lags:
+                runtime_metrics.observe_schedule_due_lag(observed_at, scheduled_at)
     return results

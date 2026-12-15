@@ -1,13 +1,23 @@
 """整组核对。Redis 的单次结算可以重读；平台验收和释放在同一组行锁内提交。"""
 
 import logging
+import time
 
 import sqlalchemy as sa
 from redis import RedisError
 
 from strider_console.adapters.strider.dispatch import Conflict, Unavailable, Unconfirmed
 from strider_console.adapters.strider.evidence import settlement
-from strider_console.dispatcher.isolation import DispatchPolicy, RouteTracker, engine_db_lock
+from strider_console.dispatcher.isolation import (
+    DispatchPolicy,
+    IoDeadlineExceeded,
+    RouteKey,
+    RouteTracker,
+    allocate_quotas,
+    engine_db_lock,
+    interleave_by_route,
+    operation_deadline,
+)
 from strider_console.models import crawl_run, execution, resource_claim
 from strider_console.services.delivery import aborted_group
 from strider_console.services.evidence import Archive, _assess_and_release, _claims
@@ -130,6 +140,91 @@ def _finalize(engine, control, snapshot):
             )
 
 
+def _select_fair_groups(
+    engine,
+    *,
+    tracker: RouteTracker | None,
+    batch_limit: int,
+) -> tuple[list[tuple[RouteKey, tuple[str, dict]]], dict[RouteKey, bool], dict[RouteKey, int]]:
+    """按路由轮转与组 ID 游标公平选择待结算合作组，避免前序长期未决组饿死后续候选。"""
+    base_cond = sa.and_(
+        execution.c.role == "seeder",
+        ~execution.c.superseded,
+        sa.exists().where(resource_claim.c.crawl_run_id == crawl_run.c.id),
+    )
+    with engine_db_lock(engine):
+        with engine.connect() as conn:
+            if tracker is None:
+                rows = conn.execute(
+                    sa.select(
+                        crawl_run.c.id,
+                        crawl_run.c.snapshot,
+                        execution.c.control_ref,
+                        execution.c.namespace,
+                    )
+                    .join(execution)
+                    .where(base_cond)
+                    .order_by(crawl_run.c.id)
+                    .limit(batch_limit)
+                ).all()
+                return (
+                    [((ref, ns), (run_id, snap)) for run_id, snap, ref, ns in rows],
+                    {},
+                    {},
+                )
+
+            due_routes = [
+                (ref, ns)
+                for ref, ns in conn.execute(
+                    sa.select(execution.c.control_ref, execution.c.namespace)
+                    .distinct()
+                    .select_from(crawl_run.join(execution))
+                    .where(base_cond)
+                ).all()
+            ]
+            ordered = tracker.order_routes("group", due_routes)
+            quotas = allocate_quotas(ordered, batch_limit)
+            buckets: list[tuple[RouteKey, list[tuple[str, dict]]]] = []
+            exhausted: dict[RouteKey, bool] = {}
+            selected_counts: dict[RouteKey, int] = {}
+            for route, quota in quotas:
+                cursor = tracker.next_item_cursor("group", route)
+                route_cond = sa.and_(
+                    base_cond,
+                    execution.c.control_ref == route[0],
+                    execution.c.namespace == route[1],
+                )
+                rows = []
+                if cursor is not None:
+                    rows = list(
+                        conn.execute(
+                            sa.select(crawl_run.c.id, crawl_run.c.snapshot)
+                            .join(execution)
+                            .where(route_cond, crawl_run.c.id > cursor)
+                            .order_by(crawl_run.c.id)
+                            .limit(quota)
+                        ).all()
+                    )
+                if len(rows) < quota:
+                    seen = {r[0] for r in rows}
+                    extra = conn.execute(
+                        sa.select(crawl_run.c.id, crawl_run.c.snapshot)
+                        .join(execution)
+                        .where(route_cond)
+                        .order_by(crawl_run.c.id)
+                        .limit(quota)
+                    ).all()
+                    for item in extra:
+                        if item[0] not in seen and len(rows) < quota:
+                            rows.append(item)
+                            seen.add(item[0])
+                if rows:
+                    exhausted[route] = len(rows) < quota
+                    selected_counts[route] = len(rows)
+                    buckets.append((route, [(r[0], r[1]) for r in rows]))
+    return interleave_by_route(buckets), exhausted, selected_counts
+
+
 def finalize_groups(
     engine,
     control,
@@ -139,36 +234,42 @@ def finalize_groups(
 ):
     active_policy = policy or (tracker.policy if tracker else DispatchPolicy())
     deadline = (tracker.now() if tracker else 0.0) + active_policy.group_time_budget_sec
-    with engine_db_lock(engine):
-        with engine.connect() as conn:
-            groups = conn.execute(
-                sa.select(crawl_run.c.snapshot, execution.c.control_ref, execution.c.namespace)
-                .join(execution)
-                .where(
-                    execution.c.role == "seeder",
-                    sa.exists().where(resource_claim.c.crawl_run_id == crawl_run.c.id),
-                )
-                .order_by(crawl_run.c.id)
-                .limit(active_policy.group_batch_limit)
-            ).all()
-    for snapshot, control_ref, namespace in groups:
-        if tracker is not None and tracker.now() >= deadline:
-            break
-        route = (control_ref, namespace)
-        if tracker is not None and not tracker.try_acquire(route, item_id=f"grp:{snapshot['crawl_run_id']}"):
-            continue
-        transport_failed = False
-        try:
-            _finalize(engine, control, snapshot)
-        except (Unavailable, Unconfirmed, RedisError) as exc:
-            transport_failed = True
-            log.warning("协作结算待核对 %s: %s", snapshot["crawl_run_id"], type(exc).__name__)
-        except (Conflict, ValueError) as exc:
-            log.warning("协作结算待核对 %s: %s", snapshot["crawl_run_id"], type(exc).__name__)
-        finally:
-            if tracker is not None:
-                tracker.release(
-                    route,
-                    transport_failed=transport_failed,
-                    item_id=f"grp:{snapshot['crawl_run_id']}",
-                )
+    candidates, exhausted, selected_counts = _select_fair_groups(
+        engine,
+        tracker=tracker,
+        batch_limit=active_policy.group_batch_limit,
+    )
+    last_visited: dict[RouteKey, str] = {}
+    visited_counts: dict[RouteKey, int] = {}
+    try:
+        for route, (run_id, snapshot) in candidates:
+            if tracker is not None and tracker.now() >= deadline:
+                break
+            last_visited[route] = run_id
+            visited_counts[route] = visited_counts.get(route, 0) + 1
+            if tracker is not None and not tracker.try_acquire(route, item_id=f"grp:{run_id}"):
+                continue
+            transport_failed = False
+            try:
+                clock = tracker.now if tracker is not None else time.monotonic
+                with operation_deadline(active_policy.io_deadline_sec, clock=clock):
+                    _finalize(engine, control, snapshot)
+            except (Unavailable, Unconfirmed, RedisError, IoDeadlineExceeded) as exc:
+                transport_failed = True
+                log.warning("协作结算待核对 %s: %s", run_id, type(exc).__name__)
+            except (Conflict, ValueError) as exc:
+                log.warning("协作结算待核对 %s: %s", run_id, type(exc).__name__)
+            finally:
+                if tracker is not None:
+                    tracker.release(
+                        route,
+                        transport_failed=transport_failed,
+                        item_id=f"grp:{run_id}",
+                    )
+    finally:
+        if tracker is not None:
+            for route, total_selected in selected_counts.items():
+                if route not in last_visited:
+                    continue
+                wrapped = exhausted[route] and visited_counts.get(route, 0) == total_selected
+                tracker.update_item_cursor("group", route, last_visited[route], wrapped=wrapped)

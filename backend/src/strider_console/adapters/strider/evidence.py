@@ -13,6 +13,7 @@ from strider_console.adapters.strider.redis_identity import (
     matches_redis_binding,
     read_redis_identity,
 )
+from strider_console.io_deadline import IoDeadlineExceeded, remaining_io_timeout
 from strider_console.services.delivery import DELIVERY, storage_observation
 from strider_console.services.settlement import verify_snapshot_settlement
 
@@ -144,8 +145,12 @@ def _inventory(endpoint, snapshot, *, admission=False):
     namespace = snapshot["entry"] + ":" + snapshot["runtime_run_id"]
     db = endpoint.get("db", 0)
     try:
+        timeout = remaining_io_timeout(2.0)
         with Redis(
-            **endpoint, decode_responses=True, socket_connect_timeout=2, socket_timeout=2
+            **endpoint,
+            decode_responses=True,
+            socket_connect_timeout=timeout,
+            socket_timeout=timeout,
         ) as client:
             ident = read_redis_identity(client)
             if not matches_redis_binding(snapshot["resource_keys"], ident, db, namespace):
@@ -171,7 +176,7 @@ def _inventory(endpoint, snapshot, *, admission=False):
         return None, ["queue_identity_missing"]
     except RedisIdentityInvalid:
         return None, ["queue_binding_mismatch"]
-    except (QueueConnectionError, RedisError, ValueError, KeyError):
+    except (QueueConnectionError, RedisError, IoDeadlineExceeded, ValueError, KeyError):
         return None, ["queue_unavailable"]
     pending = [
         f"queue.{k}"
@@ -209,13 +214,18 @@ def settlement(route, snapshot, *, tasks_only=False, admission=False):
         inventory, gaps = _inventory(config.get("redis"), snapshot, admission=admission)
     check = None
     if config.get("mysql"):
+        try:
+            connect_timeout = remaining_io_timeout(2.0)
+            read_timeout = remaining_io_timeout(3.0)
+        except IoDeadlineExceeded:
+            return {"inventory": inventory, "check": None, "gaps": gaps}
         engine = sa.create_engine(
             sa.URL.create("mysql+pymysql", **config["mysql"]),
             hide_parameters=True,
             connect_args={
                 "init_command": "SET SESSION TRANSACTION READ ONLY",
-                "connect_timeout": 2,
-                "read_timeout": 3,
+                "connect_timeout": connect_timeout,
+                "read_timeout": read_timeout,
             },
         )
         try:

@@ -8,15 +8,24 @@
 
 from __future__ import annotations
 
+import logging
+import math
 import os
 import threading
 import time
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import nullcontext
 from dataclasses import dataclass
 
 import sqlalchemy as sa
 
+from strider_console.io_deadline import (
+    IoDeadlineExceeded,
+    operation_deadline,
+    remaining_io_timeout,
+)
+
+log = logging.getLogger(__name__)
 RouteKey = tuple[str, str]
 
 _STATIC_POOL_LOCKS: dict[int, threading.RLock] = {}
@@ -66,6 +75,9 @@ class DispatchPolicy:
     group_batch_limit: int = 16
     group_time_budget_sec: float = 2.0
     max_workers: int = 6
+    stop_workers: int = 2
+    max_queued_tasks: int = 32
+    io_deadline_sec: float = 6.0
     per_route_concurrency: int = 2
     route_failure_threshold: int = 2
     route_backoff_base_sec: float = 2.0
@@ -94,6 +106,13 @@ class DispatchPolicy:
                 "CONSOLE_DISPATCH_GROUP_BUDGET_SEC", cls.group_time_budget_sec
             ),
             max_workers=_env_int("CONSOLE_DISPATCH_MAX_WORKERS", cls.max_workers, maximum=64),
+            stop_workers=_env_int("CONSOLE_DISPATCH_STOP_WORKERS", cls.stop_workers, maximum=32),
+            max_queued_tasks=_env_int(
+                "CONSOLE_DISPATCH_MAX_QUEUED_TASKS", cls.max_queued_tasks, maximum=1000
+            ),
+            io_deadline_sec=_env_float(
+                "CONSOLE_DISPATCH_IO_DEADLINE_SEC", cls.io_deadline_sec, minimum=0.1
+            ),
             per_route_concurrency=_env_int(
                 "CONSOLE_DISPATCH_PER_ROUTE_CONCURRENCY", cls.per_route_concurrency, maximum=32
             ),
@@ -112,6 +131,23 @@ class DispatchPolicy:
         )
 
 
+def _capped_backoff_delay(base: float, maximum: float, exponent: int) -> float:
+    """先封顶指数再计算退避时长，避免长期连续失败后大整数幂与浮点溢出。"""
+    if maximum <= 0.0 or base <= 0.0:
+        return 0.0
+    if base >= maximum or exponent <= 0:
+        return min(maximum, base)
+    ratio = maximum / base
+    if math.isfinite(ratio) and exponent >= math.ceil(math.log2(ratio)):
+        return maximum
+    if exponent >= 2098:
+        return maximum
+    try:
+        return min(maximum, math.ldexp(base, exponent))
+    except OverflowError:
+        return maximum
+
+
 @dataclass
 class _RouteState:
     consecutive_failures: int = 0
@@ -120,8 +156,17 @@ class _RouteState:
     probing: bool = False
 
 
+@dataclass
+class _PoolState:
+    max_workers: int
+    max_queued: int
+    running: int = 0
+    queued: int = 0
+    rejected_queue_full: int = 0
+
+
 class RouteTracker:
-    """跨周期持久化的路由并发限制、退避状态机、轮转游标与工作线程池。"""
+    """跨周期持久化的路由并发限制、退避状态机、轮转游标、独立 STOP 池与全局有界提交队列。"""
 
     def __init__(self, policy: DispatchPolicy | None = None, *, clock=time.monotonic):
         self.policy = policy or DispatchPolicy()
@@ -131,10 +176,28 @@ class RouteTracker:
         self._lane_cursor: dict[str, RouteKey | None] = {}
         self._item_cursor: dict[tuple[str, RouteKey], str] = {}
         self._active_items: set[str] = set()
+        self._pools: dict[str, _PoolState] = {
+            "normal": _PoolState(
+                max_workers=self.policy.max_workers,
+                max_queued=self.policy.max_queued_tasks,
+            ),
+            "stop": _PoolState(
+                max_workers=self.policy.stop_workers,
+                max_queued=self.policy.max_queued_tasks,
+            ),
+        }
         self._executor: ThreadPoolExecutor | None = (
             ThreadPoolExecutor(
                 max_workers=self.policy.max_workers,
                 thread_name_prefix="dispatch-io",
+            )
+            if self.policy.max_workers > 1
+            else None
+        )
+        self._stop_executor: ThreadPoolExecutor | None = (
+            ThreadPoolExecutor(
+                max_workers=self.policy.stop_workers,
+                thread_name_prefix="dispatch-stop-io",
             )
             if self.policy.max_workers > 1
             else None
@@ -144,6 +207,15 @@ class RouteTracker:
     def executor(self) -> ThreadPoolExecutor | None:
         return self._executor
 
+    @property
+    def stop_executor(self) -> ThreadPoolExecutor | None:
+        return self._stop_executor
+
+    def executor_for(self, pool: str = "normal") -> ThreadPoolExecutor | None:
+        if pool == "stop":
+            return self._stop_executor
+        return self._executor
+
     def now(self) -> float:
         return self._clock()
 
@@ -151,6 +223,9 @@ class RouteTracker:
         if self._executor is not None:
             self._executor.shutdown(wait=wait)
             self._executor = None
+        if self._stop_executor is not None:
+            self._stop_executor.shutdown(wait=wait)
+            self._stop_executor = None
 
     def _state(self, route: RouteKey) -> _RouteState:
         state = self._routes.get(route)
@@ -258,7 +333,7 @@ class RouteTracker:
                 self._active_items.add(item_id)
             return True
 
-    def release(
+    def _release_locked(
         self,
         route: RouteKey,
         *,
@@ -267,24 +342,126 @@ class RouteTracker:
         now: float | None = None,
     ) -> None:
         t = self._clock() if now is None else now
+        if item_id is not None:
+            self._active_items.discard(item_id)
+        state = self._state(route)
+        state.in_flight = max(0, state.in_flight - 1)
+        state.probing = False
+        if transport_failed:
+            state.consecutive_failures += 1
+            if state.consecutive_failures >= self.policy.route_failure_threshold:
+                exponent = state.consecutive_failures - self.policy.route_failure_threshold
+                delay = _capped_backoff_delay(
+                    self.policy.route_backoff_base_sec,
+                    self.policy.route_backoff_max_sec,
+                    exponent,
+                )
+                state.backoff_until = t + delay
+        else:
+            state.consecutive_failures = 0
+            state.backoff_until = 0.0
+
+    def release(
+        self,
+        route: RouteKey,
+        *,
+        transport_failed: bool,
+        item_id: str | None = None,
+        now: float | None = None,
+    ) -> None:
         with self._lock:
-            if item_id is not None:
-                self._active_items.discard(item_id)
+            self._release_locked(
+                route, transport_failed=transport_failed, item_id=item_id, now=now
+            )
+
+    def submit(
+        self,
+        pool: str,
+        route: RouteKey,
+        *,
+        item_id: str,
+        fn,
+        now: float | None = None,
+    ) -> tuple[Future | None, str | None]:
+        """在指定隔离池（normal/stop）的有界队列与路由并发上限下原子提交任务。"""
+        executor = self.executor_for(pool)
+        if executor is None:
+            return None, "sync_mode"
+        t = self._clock() if now is None else now
+        probed = False
+        with self._lock:
+            acct = self._pools[pool]
+            if item_id in self._active_items:
+                return None, "item_active"
             state = self._state(route)
-            state.in_flight = max(0, state.in_flight - 1)
-            state.probing = False
-            if transport_failed:
-                state.consecutive_failures += 1
-                if state.consecutive_failures >= self.policy.route_failure_threshold:
-                    exponent = state.consecutive_failures - self.policy.route_failure_threshold
-                    delay = min(
-                        self.policy.route_backoff_max_sec,
-                        self.policy.route_backoff_base_sec * (2**exponent),
-                    )
-                    state.backoff_until = t + delay
-            else:
-                state.consecutive_failures = 0
-                state.backoff_until = 0.0
+            if t < state.backoff_until:
+                return None, "backed_off"
+            if state.consecutive_failures >= self.policy.route_failure_threshold:
+                if state.in_flight > 0 or state.probing:
+                    return None, "route_busy"
+                probed = True
+            elif state.in_flight >= self.policy.per_route_concurrency:
+                return None, "route_busy"
+            if acct.running + acct.queued >= acct.max_workers + acct.max_queued:
+                acct.rejected_queue_full += 1
+                return None, "queue_full"
+            if probed:
+                state.probing = True
+            state.in_flight += 1
+            self._active_items.add(item_id)
+            acct.queued += 1
+
+        def _run_wrapped() -> None:
+            with self._lock:
+                acct.queued = max(0, acct.queued - 1)
+                acct.running += 1
+            failed = False
+            try:
+                with operation_deadline(self.policy.io_deadline_sec, clock=self._clock):
+                    failed = bool(fn())
+            except IoDeadlineExceeded:
+                failed = True
+                log.warning("路由 %s 后台任务达到总 I/O 截止时间 (pool=%s)", route, pool)
+            except Exception:
+                log.exception("路由 %s 后台任务未捕获异常 (pool=%s)", route, pool)
+            finally:
+                with self._lock:
+                    acct.running = max(0, acct.running - 1)
+                    self._release_locked(route, transport_failed=failed, item_id=item_id)
+
+        try:
+            return executor.submit(_run_wrapped), None
+        except Exception:
+            with self._lock:
+                acct.queued = max(0, acct.queued - 1)
+                self._active_items.discard(item_id)
+                state = self._state(route)
+                state.in_flight = max(0, state.in_flight - 1)
+                if probed:
+                    state.probing = False
+            raise
+
+    def pool_snapshot(self) -> dict[str, dict]:
+        """返回各隔离执行池的跨周期实时运行与排队总量，供监控与压测验收使用。"""
+        with self._lock:
+            return {
+                name: {
+                    "max_workers": acct.max_workers,
+                    "max_queued": acct.max_queued,
+                    "running": acct.running,
+                    "queued": acct.queued,
+                    "total_active": acct.running + acct.queued,
+                    "rejected_queue_full": acct.rejected_queue_full,
+                }
+                for name, acct in self._pools.items()
+            }
+
+    def total_in_flight(self, pool: str | None = None) -> int:
+        with self._lock:
+            if pool is not None:
+                acct = self._pools[pool]
+                return acct.running + acct.queued
+            return sum(acct.running + acct.queued for acct in self._pools.values())
 
     def snapshot(self, now: float | None = None) -> dict[RouteKey, dict]:
         t = self._clock() if now is None else now

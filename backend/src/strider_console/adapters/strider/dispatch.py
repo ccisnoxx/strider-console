@@ -8,6 +8,7 @@ from redis.retry import Retry
 from strider import control
 
 from strider_console.adapters.strider.evidence import execution_observation, settlement
+from strider_console.io_deadline import IoDeadlineExceeded, remaining_io_timeout
 from strider_console.manifest import uses_nodes
 from strider_console.release_manifest import IncompatibleStriderError, probe_installed_strider
 from strider_console.services.publications import live, node_namespace
@@ -95,8 +96,12 @@ class Control:
             or endpoint.keys() - {"host", "port", "db", "username", "password", "ssl"}
         ):
             raise Unavailable
+        timeout = remaining_io_timeout(2.0)
         client = Redis(
-            **endpoint, retry=Retry(NoBackoff(), 0), socket_timeout=2, socket_connect_timeout=2
+            **endpoint,
+            retry=Retry(NoBackoff(), 0),
+            socket_timeout=timeout,
+            socket_connect_timeout=timeout,
         )
         return control.RunService(
             control.RedisRunStore(client, dep["namespace"]),
@@ -125,7 +130,13 @@ class Control:
 
     def business_client(self, snapshot):
         endpoint = self.routes[snapshot["deployment"]["id"]]["business"]["redis"]
-        return Redis(**endpoint, decode_responses=True, socket_timeout=2, socket_connect_timeout=2)
+        timeout = remaining_io_timeout(2.0)
+        return Redis(
+            **endpoint,
+            decode_responses=True,
+            socket_timeout=timeout,
+            socket_connect_timeout=timeout,
+        )
 
     def prepare_group(self, snapshot):
         try:
@@ -255,6 +266,10 @@ class Control:
     def inspect_settlement(self, snapshot, result):
         if "cooperation" in snapshot:
             return None  # 必须由全组对账读取一次共享库存，不能按单个回执裁决。
+        try:
+            remaining_io_timeout(2.0)
+        except IoDeadlineExceeded:
+            return None
         observation = result.get("observation")
         if (
             observation
