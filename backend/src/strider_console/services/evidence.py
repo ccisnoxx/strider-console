@@ -456,6 +456,9 @@ def apply_observation(conn, worker, snapshot, result, settlement, times):
         "exit_code": code,
         "evidence_status": evidence,
     }
+    if verified and worker.exit_verified_at is None:
+        # 仅在首次核实物理退出时固化时间戳；后续终态对账只刷新 observed_at 新鲜度，不重置未结算等待时长。
+        values["exit_verified_at"] = NOW
     conn.execute(
         execution.update()
         .where(execution.c.id == worker.id)

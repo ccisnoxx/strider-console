@@ -39,31 +39,48 @@ const current = computed(() => scope.value?.deployments.find(
 const dialog = ref<{ id?: string; confirm?: boolean }>()
 const errorText = ref('')
 const notice = ref('')
-let timer: number
-let sequence = 0
+const scopeLoading = ref(false)
+let pollTimer: number
+let scopeSequence = 0
 
-// 弹窗保留操作者核对过的修订；迟到的轮询不能重置弹窗或覆盖切换结果。
-async function load() {
-  window.clearTimeout(timer)
-  const request = ++sequence
+function clearPollTimer() {
+  window.clearTimeout(pollTimer)
+}
+
+function scheduleVersionsPoll() {
+  clearPollTimer()
+  if (section.value === 'versions' && scope.value?.deployments.length && !dialog.value) {
+    pollTimer = window.setTimeout(() => {
+      loadScope()
+    }, 10000)
+  }
+}
+
+// 公共项目作用域加载与页面专属轮询分离：项目/环境未变时切页不会取消在途 scope 请求，
+// 弹窗期间暂停 versions 轮询，防止迟到响应重置弹窗或覆盖切换结果。
+async function loadScope() {
+  clearPollTimer()
+  const request = ++scopeSequence
+  const targetProject = props.project.project_id
+  const targetEnv = props.environment
+  scopeLoading.value = true
   errorText.value = ''
   try {
-    const result = await detail(props.project.project_id, props.environment)
-    if (request !== sequence) return
+    const result = await detail(targetProject, targetEnv)
+    if (request !== scopeSequence) return
     scope.value = result
-    if (section.value === 'versions' && result.deployments.length) {
-      timer = window.setTimeout(load, 10000)
-    }
+    scheduleVersionsPoll()
   } catch (error) {
-    if (request !== sequence) return
+    if (request !== scopeSequence) return
     scope.value = undefined
     errorText.value = message(error)
+  } finally {
+    if (request === scopeSequence) scopeLoading.value = false
   }
 }
 
 function open(id?: string, confirm = false) {
-  window.clearTimeout(timer)
-  sequence++
+  clearPollTimer()
   notice.value = ''
   dialog.value = { id, confirm }
 }
@@ -71,8 +88,16 @@ function open(id?: string, confirm = false) {
 function close(result = '') {
   dialog.value = undefined
   notice.value = result
-  load()
+  loadScope()
 }
+
+watch(
+  () => [props.project.project_id, props.environment] as const,
+  () => {
+    scope.value = undefined
+    loadScope()
+  },
+)
 
 watch(
   () => props.initialRun,
@@ -85,8 +110,7 @@ watch(
 )
 
 watch(section, active => {
-  sequence++
-  window.clearTimeout(timer)
+  clearPollTimer()
   notice.value = ''
   if (active !== 'runs') {
     linkedRun.value = undefined
@@ -95,16 +119,22 @@ watch(section, active => {
       window.history.replaceState(null, '', '/')
     }
   }
-  if (active === 'versions' || active === 'overview') load()
+  if (!scope.value) {
+    if (!scopeLoading.value) loadScope()
+    return
+  }
+  if (active === 'versions' || active === 'overview') {
+    if (!scopeLoading.value) loadScope()
+  }
 })
 
 onMounted(() => {
   if (props.initialRun) emit('clear-initial-run')
-  load()
+  loadScope()
 })
 onUnmounted(() => {
-  sequence++
-  window.clearTimeout(timer)
+  scopeSequence++
+  clearPollTimer()
 })
 </script>
 

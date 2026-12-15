@@ -326,15 +326,19 @@ class LokiReader:
             + f'}} | json | control_run_id="{self.control_id}" | owner_epoch="{self.epoch}"'
         )
 
-    def _parse_cursor(self, cursor: str | None) -> tuple[int, int] | None:
+    def _parse_cursor(self, cursor: str | None) -> tuple[int, int, int | None] | None:
         if cursor is None:
             return None
         if not cursor.startswith(self.prefix):
             raise InvalidCursor
-        match = re.fullmatch(r"([0-9]{1,22}):([0-9]{1,9})", cursor[len(self.prefix) :])
+        match = re.fullmatch(
+            r"([0-9]{1,22}):([0-9]{1,9})(?::s([0-9]{1,12}))?",
+            cursor[len(self.prefix) :],
+        )
         if not match:
             raise InvalidCursor
-        return int(match[1]), int(match[2])
+        last_seq = int(match[3]) if match[3] is not None else None
+        return int(match[1]), int(match[2]), last_seq
 
     def _default_start_ns(self, now_ts: float) -> int:
         if self.run_created_at is not None:
@@ -377,45 +381,110 @@ class LokiReader:
                 "gap": "loki_unavailable",
             }
         streams = ((data.get("data") or {}).get("result") or []) if isinstance(data, dict) else []
-        raw_rows: list[tuple[int, str]] = []
+        parsed_rows: list[tuple[int, int, int, dict]] = []
+        order_idx = 0
         for stream in streams:
             for item in stream.get("values") or ():
-                if isinstance(item, list) and len(item) == 2 and str(item[0]).isdecimal():
-                    raw_rows.append((int(item[0]), str(item[1])))
-        raw_rows.sort(key=lambda pair: pair[0])
+                if not (isinstance(item, list) and len(item) == 2 and str(item[0]).isdecimal()):
+                    continue
+                ts_ns = int(item[0])
+                raw_line = str(item[1])
+                try:
+                    parsed = json.loads(raw_line)
+                except ValueError:
+                    parsed = {"type": "log", "message": raw_line}
+                if not isinstance(parsed, dict):
+                    parsed = {"type": "log", "message": str(parsed)}
+                parsed.setdefault("type", "log")
+                parsed.setdefault("at", ts_ns / 1_000_000_000)
+                seq_val = parsed.get("seq")
+                seq_key = seq_val if type(seq_val) is int and seq_val > 0 else (1 << 62)
+                parsed_rows.append((ts_ns, seq_key, order_idx, parsed))
+                order_idx += 1
+
+        # 优先按事件源序号 seq + 时间戳稳定排序，抵抗 Alloy 多分段异步乱序摄取。
+        all_have_seq = bool(parsed_rows) and all(row[1] < (1 << 62) for row in parsed_rows)
+        if all_have_seq:
+            parsed_rows.sort(key=lambda r: (r[1], r[0], r[2]))
+        else:
+            parsed_rows.sort(key=lambda r: (r[0], r[1], r[2]))
+
+        has_end_event = any(row[3].get("type") == "end" for row in parsed_rows)
+        prev_seq: int | None = 0 if parsed_cursor is None else parsed_cursor[2]
+        expected_seq: int | None = (prev_seq + 1) if prev_seq is not None else None
 
         events = []
         next_cursor = cursor
         closed = False
+        source_ended = False
+        ingestion_complete = True
+        gap: str | None = None
         same_ts_index: dict[int, int] = {}
-        for ts_ns, raw_line in raw_rows:
+        emitted_seqs: set[int] = set()
+
+        for ts_ns, _seq_key, _ord, parsed in parsed_rows:
             idx = same_ts_index.get(ts_ns, 0)
             same_ts_index[ts_ns] = idx + 1
-            if parsed_cursor is not None and (ts_ns, idx) <= parsed_cursor:
-                continue
-            try:
-                parsed = json.loads(raw_line)
-            except ValueError:
-                parsed = {"type": "log", "message": raw_line}
-            if not isinstance(parsed, dict):
-                parsed = {"type": "log", "message": str(parsed)}
-            parsed.setdefault("type", "log")
-            parsed.setdefault("at", ts_ns / 1_000_000_000)
-            cur = f"{self.prefix}{ts_ns}:{idx}"
-            events.append({**parsed, "cursor": cur})
-            next_cursor = cur
+            ev_seq = parsed.get("seq") if type(parsed.get("seq")) is int and parsed.get("seq") > 0 else None
+            if parsed_cursor is not None:
+                if prev_seq is not None and ev_seq is not None:
+                    if ev_seq <= prev_seq:
+                        continue
+                elif (ts_ns, idx) <= (parsed_cursor[0], parsed_cursor[1]):
+                    continue
+            if ev_seq is not None:
+                if ev_seq in emitted_seqs:
+                    continue
+                if expected_seq is not None and ev_seq > expected_seq and has_end_event:
+                    # 尾段 end 已先到但更早分段序号缺失：明确区分“源已结束”与“历史库已完整摄取”，
+                    # 绝不跳过缺失段也绝不过早置 closed=True。
+                    source_ended = True
+                    ingestion_complete = False
+                    gap = "loki_ingestion_incomplete"
+                    break
+
             if parsed["type"] == "end":
+                source_ended = True
+                if ev_seq is not None and expected_seq is not None and ev_seq > expected_seq:
+                    ingestion_complete = False
+                    gap = "loki_ingestion_incomplete"
+                    break
+                cur = (
+                    f"{self.prefix}{ts_ns}:{idx}:s{ev_seq}"
+                    if ev_seq is not None
+                    else f"{self.prefix}{ts_ns}:{idx}"
+                )
+                events.append({**parsed, "cursor": cur})
+                next_cursor = cur
                 closed = True
                 break
+
+            cur = (
+                f"{self.prefix}{ts_ns}:{idx}:s{ev_seq}"
+                if ev_seq is not None
+                else f"{self.prefix}{ts_ns}:{idx}"
+            )
+            events.append({**parsed, "cursor": cur})
+            next_cursor = cur
+            if ev_seq is not None:
+                emitted_seqs.add(ev_seq)
+                if expected_seq is not None:
+                    expected_seq = ev_seq + 1
             if len(events) >= limit:
                 break
-        return {
+
+        result = {
             "execution_id": self.execution_id,
             "owner_epoch": self.epoch,
             "events": events,
             "next_cursor": next_cursor,
             "closed": closed,
+            "source_ended": source_ended,
+            "ingestion_complete": ingestion_complete,
         }
+        if gap is not None:
+            result["gap"] = gap
+        return result
 
     def stream(self, page, limit, *, authorized=None):
         return ProxyReader.stream(self, page, limit, authorized=authorized)

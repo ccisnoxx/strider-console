@@ -22,7 +22,7 @@ local.file_match "strider_journals" {
 
 loki.process "strider_journal_pipeline" {
   // 从路径中提取低基数 node 标签（仅在 nodes/<node_id>/... 路径下生效）；
-  // 严禁把 crawl_run_id、execution_id、control_run_id、trace_id 等高基数字段提升为索引标签。
+  // 严禁把 filename（含 run_id/epoch/分段号）或 crawl_run_id、execution_id、control_run_id、trace_id 等高基数字段带入索引标签。
   stage.regex {
     source     = "filename"
     expression = "/nodes/(?P<node>[A-Za-z0-9][A-Za-z0-9_.-]{0,63})/run_[0-9a-f]{32}/"
@@ -34,18 +34,42 @@ loki.process "strider_journal_pipeline" {
     }
   }
 
-  // 解析已脱敏 JSON 行的事件时间戳与低基数 level，高基数字段保留在日志 JSON 正文中供 | json 过滤。
+  // 解析已脱敏 JSON 行的源时间戳与低基数 level，高基数字段保留在日志 JSON 正文中供 | json 过滤。
   stage.json {
     expressions = {
-      at    = "at",
-      level = "level",
+      source_ts = "source_ts",
+      ts_ns     = "ts_ns",
+      level     = "level",
     }
+  }
+
+  // 优先按容器原生高精度源时间 source_ts（RFC3339Nano）定标，缺失时回退至事件纳秒时间 ts_ns（UnixNs），
+  // 避免多分段历史补采按 Alloy 异步摄取时间错序。
+  stage.timestamp {
+    source            = "ts_ns"
+    format            = "UnixNs"
+    action_on_failure = "skip"
+  }
+
+  stage.timestamp {
+    source            = "source_ts"
+    format            = "RFC3339Nano"
+    action_on_failure = "skip"
   }
 
   stage.labels {
     values = {
       level = "",
     }
+  }
+
+  // 显式删除 loki.source.file 默认注入的 filename 标签，并收紧最终索引标签允许列表，杜绝高基数流膨胀。
+  stage.label_drop {
+    values = ["filename"]
+  }
+
+  stage.label_keep {
+    values = ["service", "environment", "component", "node", "level"]
   }
 
   forward_to = [loki.write.default.receiver]

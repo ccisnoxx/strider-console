@@ -192,6 +192,7 @@ execution = table(
     sa.Column("owner_epoch", sa.BigInteger),
     sa.Column("exit_status", sa.String(24), nullable=False, server_default="PENDING"),
     sa.Column("exit_code", sa.Integer),
+    sa.Column("exit_verified_at", TIME),
     sa.Column("evidence_status", sa.String(24), nullable=False, server_default="PENDING"),
     sa.Column("observed_at", TIME),
     sa.Column("observation_failed_at", TIME),

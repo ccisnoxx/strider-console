@@ -113,7 +113,7 @@ export type Detail = Run & {
   events_before_cursor?: string | null; events_next_cursor?: string | null
 }
 export type LogEvent = {
-  cursor: string; at?: number; stream?: string; seq?: number
+  cursor: string; at?: number; observed_at?: number; source_ts?: string; stream?: string; seq?: number
 } & (
   { type: 'log'; message: string; level?: string; event?: string; component?: string; fields?: Record<string, string | number | boolean> }
   | { type: 'gap'; reason: string; count?: number; metrics_lost?: boolean; source?: string; exit_code?: number }
@@ -177,6 +177,7 @@ export function readRunEvents(
   return request<{
     items: RecordEvent[]
     next_cursor: string | null
+    tail_cursor?: string | null
     has_more: boolean
     total_count: number
     direction?: 'asc' | 'desc'
@@ -201,7 +202,14 @@ export function readLogs(run: Detail, cursor?: string) {
     execution_id: run.execution_id, owner_epoch: String(run.owner_epoch),
   })
   if (cursor) args.set('cursor', cursor)
-  return request<{ events: LogEvent[]; closed: boolean; next_cursor: string | null; gap?: string }>(
+  return request<{
+    events: LogEvent[]
+    closed: boolean
+    next_cursor: string | null
+    gap?: string
+    source_ended?: boolean
+    ingestion_complete?: boolean
+  }>(
     path(run.crawl_run_id) + '/logs?' + args,
   )
 }

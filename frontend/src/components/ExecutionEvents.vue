@@ -1,29 +1,42 @@
 <script setup lang="ts">
-import { onUnmounted, ref, watch } from 'vue'
+import { computed, onUnmounted, ref, watch } from 'vue'
 import { ElButton } from 'element-plus'
 import { message, roles, type Detail as Project } from '../api'
 import { control, exits, readRunEvents, states, utc, verdicts, type Detail, type Status } from '../api/runs'
 
 const props = defineProps<{ run: Detail; role: Project['role'] }>()
+const mode = ref<'live' | 'history'>('live')
 const pagedEvents = ref<Detail['events']>()
 const pageCursor = ref<string | null>(null)
+const tailCursor = ref<string | null>(null)
 const hasMore = ref(false)
 const loadingEvents = ref(false)
 const pageError = ref('')
 let requestSeq = 0
 let disposed = false
 
-watch(
-  () => props.run.crawl_run_id,
-  () => {
-    requestSeq++
-    pagedEvents.value = undefined
-    pageCursor.value = null
-    hasMore.value = false
-    loadingEvents.value = false
-    pageError.value = ''
-  },
+const displayedEvents = computed(() =>
+  mode.value === 'history' && pagedEvents.value ? pagedEvents.value : props.run.events,
 )
+
+const newEventsDelta = computed(() => {
+  if (mode.value !== 'history' || !pagedEvents.value || hasMore.value) return 0
+  const total = props.run.events_total ?? props.run.events.length
+  return Math.max(0, total - pagedEvents.value.length)
+})
+
+function resetHistory() {
+  requestSeq++
+  mode.value = 'live'
+  pagedEvents.value = undefined
+  pageCursor.value = null
+  tailCursor.value = null
+  hasMore.value = false
+  loadingEvents.value = false
+  pageError.value = ''
+}
+
+watch(() => props.run.crawl_run_id, resetHistory)
 
 onUnmounted(() => {
   disposed = true
@@ -37,13 +50,21 @@ async function loadMoreEvents(reset = false) {
   loadingEvents.value = true
   pageError.value = ''
   try {
+    const cursor = reset ? undefined : (pageCursor.value ?? tailCursor.value ?? undefined)
     const res = await readRunEvents(runId, {
-      cursor: reset ? undefined : pageCursor.value ?? undefined,
+      cursor,
       limit: 100,
+      direction: 'asc',
     })
     if (disposed || seq !== requestSeq || props.run.crawl_run_id !== runId) return
+    mode.value = 'history'
     pagedEvents.value = reset || !pagedEvents.value ? res.items : [...pagedEvents.value, ...res.items]
     pageCursor.value = res.next_cursor
+    if (res.tail_cursor) {
+      tailCursor.value = res.tail_cursor
+    } else if (res.next_cursor) {
+      tailCursor.value = res.next_cursor
+    }
     hasMore.value = res.has_more
   } catch (e) {
     if (disposed || seq !== requestSeq || props.run.crawl_run_id !== runId) return
@@ -155,20 +176,47 @@ function describe(event: Detail['events'][number]) {
   <div class="run-row" style="margin-top: 20px">
     <h3 style="margin: 0">
       事件时间线 · UTC<template v-if="run.events_total != null">（共 {{ run.events_total }} 条）</template>
+      <span class="muted" style="margin-left: 8px; font-size: 12px; font-weight: 400">
+        {{ mode === 'history' ? '历史浏览模式' : '实时尾随模式' }}
+      </span>
     </h3>
-    <ElButton v-if="run.events_truncated && !pagedEvents" size="small" :loading="loadingEvents" @click="loadMoreEvents(true)">
-      按页浏览全部历史
-    </ElButton>
-    <ElButton v-else-if="hasMore" size="small" :loading="loadingEvents" @click="loadMoreEvents(false)">
-      加载下一页
-    </ElButton>
+    <div style="display: flex; gap: 8px; align-items: center">
+      <ElButton
+        v-if="mode === 'live' && run.events_truncated"
+        size="small"
+        :loading="loadingEvents"
+        @click="loadMoreEvents(true)"
+      >
+        按页浏览全部历史
+      </ElButton>
+      <template v-else-if="mode === 'history'">
+        <ElButton v-if="hasMore" size="small" :loading="loadingEvents" @click="loadMoreEvents(false)">
+          加载下一页
+        </ElButton>
+        <ElButton
+          v-else-if="newEventsDelta > 0"
+          size="small"
+          type="primary"
+          :loading="loadingEvents"
+          @click="loadMoreEvents(false)"
+        >
+          拉取新增事件（+{{ newEventsDelta }}）
+        </ElButton>
+        <ElButton size="small" @click="resetHistory">
+          返回实时
+        </ElButton>
+      </template>
+    </div>
   </div>
 
-  <p v-if="run.events_truncated && !pagedEvents" class="muted" style="margin: 8px 0 10px; font-size: 13px">
-    详情默认展示最近 {{ run.events.length }} 条事件；点击右上角可按游标分页读取完整事件历史。
+  <p v-if="mode === 'live' && run.events_truncated" class="muted" style="margin: 8px 0 10px; font-size: 13px">
+    实时尾随默认展示最近 {{ run.events.length }} 条事件；点击右上角可按游标分页读取完整事件历史。
+  </p>
+  <p v-else-if="mode === 'history'" class="muted" style="margin: 8px 0 10px; font-size: 13px">
+    当前处于历史分页快照（已载入 {{ displayedEvents.length }} 条）。<template v-if="newEventsDelta > 0">检测到 {{ newEventsDelta }} 条新事件，可点击「拉取新增事件」续读或「返回实时」。</template><template v-else>可随时点击「返回实时」继续跟随最新事件。</template>
   </p>
   <p v-if="pageError" role="alert" style="margin: 10px 0">{{ pageError }}</p>
-  <table v-if="(pagedEvents ?? run.events).length" class="events" aria-label="事件时间线" style="margin-top: 10px">
+  <table v-if="displayedEvents.length" class="events" aria-label="事件时间线" style="margin-top: 10px">
     <thead>
       <tr>
         <th>发生 / 观测</th>
@@ -177,7 +225,7 @@ function describe(event: Detail['events'][number]) {
       </tr>
     </thead>
     <tbody>
-      <tr v-for="(event, i) in (pagedEvents ?? run.events)" :key="i">
+      <tr v-for="(event, i) in displayedEvents" :key="i">
         <td>
           <span class="mono">{{ utc(event.occurred_at) }}</span>
           <span class="sub mono">{{ utc(event.observed_at) }}</span>

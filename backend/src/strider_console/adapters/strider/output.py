@@ -242,7 +242,7 @@ def _source_fingerprint(channel: str, source_ts_ns: int | None, payload: bytes) 
 
 
 class TelemetryStats:
-    """长生命周期节点采集统计：追踪丢弃、写入失败、采集中断、新鲜度与按执行身份去重的增量累计。"""
+    """长生命周期节点采集统计：活跃运行基线随生命周期保留，已结束运行单独进入有界去重历史。"""
 
     def __init__(self, *, max_tracked_runs: int = 2048):
         self._lock = Lock()
@@ -253,7 +253,8 @@ class TelemetryStats:
         self.last_sample_timestamp: float | None = None
         self.worker_requests_succeeded_total: int = 0
         self.worker_requests_failed_total: int = 0
-        self._last_worker_counts: dict[tuple[str, int], tuple[int, int]] = {}
+        self._active_worker_counts: dict[tuple[str, int], tuple[int, int]] = {}
+        self._finished_worker_counts: dict[tuple[str, int], tuple[int, int]] = {}
 
     def record_dropped(self, stream: str, count: int) -> None:
         if count <= 0:
@@ -271,6 +272,37 @@ class TelemetryStats:
         with self._lock:
             self.collector_interrupted_total += 1
 
+    def register_run(
+        self,
+        run_key: tuple[str, int],
+        *,
+        initial_succeeded: int = 0,
+        initial_failed: int = 0,
+    ) -> None:
+        """登记活跃运行基线；在运行结束前绝不因短任务周转被淘汰。"""
+        with self._lock:
+            prev = self._active_worker_counts.get(run_key)
+            if prev is None:
+                prev = self._finished_worker_counts.pop(run_key, (0, 0))
+            self._active_worker_counts[run_key] = (
+                max(prev[0], max(0, int(initial_succeeded))),
+                max(prev[1], max(0, int(initial_failed))),
+            )
+
+    def finish_run(self, run_key: tuple[str, int]) -> None:
+        """将已结束或断开的运行基线转入有界历史去重缓存（LRU 淘汰）。"""
+        with self._lock:
+            counts = self._active_worker_counts.pop(run_key, None)
+            if counts is None:
+                return
+            self._finished_worker_counts.pop(run_key, None)
+            self._finished_worker_counts[run_key] = counts
+            while len(self._finished_worker_counts) > self._max_tracked:
+                oldest = next(iter(self._finished_worker_counts))
+                if oldest == run_key:
+                    break
+                self._finished_worker_counts.pop(oldest, None)
+
     def record_metric_sample(
         self,
         run_key: tuple[str, int],
@@ -278,23 +310,41 @@ class TelemetryStats:
         succeeded: int,
         failed: int,
         observed_at: float,
+        active: bool | None = None,
     ) -> None:
-        """按 (control_run_id, owner_epoch) 计算非负增量，避免短生命周期 Worker 重置或重复采样造成重复叠加。"""
+        """按 (control_run_id, owner_epoch) 计算非负增量，活跃基线独立于历史淘汰缓存。"""
         with self._lock:
             if self.last_sample_timestamp is None or observed_at > self.last_sample_timestamp:
                 self.last_sample_timestamp = float(observed_at)
-            prev_s, prev_f = self._last_worker_counts.get(run_key, (0, 0))
+            in_active = run_key in self._active_worker_counts
+            if in_active or active is True:
+                prev_s, prev_f = (
+                    self._active_worker_counts[run_key]
+                    if in_active
+                    else self._finished_worker_counts.pop(run_key, (0, 0))
+                )
+                if succeeded > prev_s:
+                    self.worker_requests_succeeded_total += succeeded - prev_s
+                    prev_s = succeeded
+                if failed > prev_f:
+                    self.worker_requests_failed_total += failed - prev_f
+                    prev_f = failed
+                self._active_worker_counts[run_key] = (prev_s, prev_f)
+                return
+
+            prev_s, prev_f = self._finished_worker_counts.pop(run_key, (0, 0))
             if succeeded > prev_s:
                 self.worker_requests_succeeded_total += succeeded - prev_s
                 prev_s = succeeded
             if failed > prev_f:
                 self.worker_requests_failed_total += failed - prev_f
                 prev_f = failed
-            self._last_worker_counts[run_key] = (prev_s, prev_f)
-            if len(self._last_worker_counts) > self._max_tracked:
-                oldest = next(iter(self._last_worker_counts))
-                if oldest != run_key:
-                    self._last_worker_counts.pop(oldest, None)
+            self._finished_worker_counts[run_key] = (prev_s, prev_f)
+            while len(self._finished_worker_counts) > self._max_tracked:
+                oldest = next(iter(self._finished_worker_counts))
+                if oldest == run_key:
+                    break
+                self._finished_worker_counts.pop(oldest, None)
 
     def snapshot(self) -> dict:
         with self._lock:
@@ -305,6 +355,8 @@ class TelemetryStats:
                 "last_sample_timestamp": self.last_sample_timestamp,
                 "worker_requests_succeeded_total": self.worker_requests_succeeded_total,
                 "worker_requests_failed_total": self.worker_requests_failed_total,
+                "active_tracked_runs": len(self._active_worker_counts),
+                "finished_tracked_runs": len(self._finished_worker_counts),
             }
 
 
@@ -320,6 +372,7 @@ class Capture:
         collector_source: str | None = None,
         initial_event_seq: int = 0,
         initial_metric_sequence: int = 0,
+        initial_metric_counts: tuple[int, int] | None = None,
         stats: TelemetryStats | None = None,
         parse_docker_timestamps: bool = False,
         resume_floor_ns: int | None = None,
@@ -339,6 +392,10 @@ class Capture:
         self.parse_docker_timestamps = bool(parse_docker_timestamps)
         self._resume_floor_ns = resume_floor_ns
         self._resume_seen_fps: dict[str, int] = dict(resume_seen_fingerprints or {})
+        self._initial_metric_counts = initial_metric_counts
+
+    def _run_key(self) -> tuple[str, int]:
+        return (self.control_run_id or self.execution_id or "unknown", int(self.owner_epoch or 0))
 
     def _emit(self, payload: dict) -> None:
         self.event_seq += 1
@@ -419,10 +476,11 @@ class Capture:
             )
             if self.stats is not None:
                 self.stats.record_metric_sample(
-                    (self.control_run_id or self.execution_id or "unknown", int(self.owner_epoch or 0)),
+                    self._run_key(),
                     succeeded=counts["succeeded"],
                     failed=counts["failed"],
                     observed_at=base.get("observed_at", base.get("at", time.time())),
+                    active=True,
                 )
 
     def record(self, channel, line, observed):
@@ -529,10 +587,11 @@ class Capture:
                     )
                     if self.stats is not None:
                         self.stats.record_metric_sample(
-                            (self.control_run_id or self.execution_id or "unknown", int(self.owner_epoch or 0)),
+                            self._run_key(),
                             succeeded=counts["succeeded"],
                             failed=counts["failed"],
                             observed_at=base.get("observed_at", base.get("at", time.time())),
+                            active=True,
                         )
                 return
         if channel == "stderr" and self.collector_source == "docker_logs":
@@ -556,44 +615,52 @@ class Capture:
         self._emit({**base, "type": "log", "message": _safe_log(text)})
 
     def persist(self, *, on_open=None, finalize=None):
-        with self.journal.writing():
-            if on_open is not None:
-                on_open(self)
-            active = 2
-            while active:
-                channel, line, dropped, metrics_lost, observed = self.queue.get()
-                if dropped:
-                    if self.stats is not None:
-                        self.stats.record_dropped(channel, dropped)
+        run_key = self._run_key()
+        if self.stats is not None:
+            init_s, init_f = self._initial_metric_counts or (0, 0)
+            self.stats.register_run(run_key, initial_succeeded=init_s, initial_failed=init_f)
+        try:
+            with self.journal.writing():
+                if on_open is not None:
+                    on_open(self)
+                active = 2
+                while active:
+                    channel, line, dropped, metrics_lost, observed = self.queue.get()
+                    if dropped:
+                        if self.stats is not None:
+                            self.stats.record_dropped(channel, dropped)
+                        self._emit(
+                            {
+                                "type": "gap",
+                                "reason": "backpressure",
+                                "count": dropped,
+                                "metrics_lost": metrics_lost,
+                                "stream": channel,
+                                "at": observed,
+                                "observed_at": observed,
+                            }
+                        )
+                    if line is None:
+                        active -= 1
+                    else:
+                        self.record(channel, line, observed)
+                if self.metrics_active:
+                    now_ts = time.time()
                     self._emit(
                         {
                             "type": "gap",
-                            "reason": "backpressure",
-                            "count": dropped,
-                            "metrics_lost": metrics_lost,
-                            "stream": channel,
-                            "at": observed,
-                            "observed_at": observed,
+                            "reason": "metrics_interrupted",
+                            "at": now_ts,
+                            "observed_at": now_ts,
                         }
                     )
-                if line is None:
-                    active -= 1
+                if finalize is None:
+                    self._emit({"type": "end"})
                 else:
-                    self.record(channel, line, observed)
-            if self.metrics_active:
-                now_ts = time.time()
-                self._emit(
-                    {
-                        "type": "gap",
-                        "reason": "metrics_interrupted",
-                        "at": now_ts,
-                        "observed_at": now_ts,
-                    }
-                )
-            if finalize is None:
-                self._emit({"type": "end"})
-            else:
-                finalize(self)
+                    finalize(self)
+        finally:
+            if self.stats is not None:
+                self.stats.finish_run(run_key)
 
 
 class LoggingBackend(LocalProcessExecutionBackend):
@@ -904,6 +971,7 @@ class DockerLoggingBackend(DockerExecutionBackend):
                 collector_source="docker_logs",
                 initial_event_seq=state["last_seq"],
                 initial_metric_sequence=state.get("last_metric_sample", 0),
+                initial_metric_counts=state.get("last_metric_counts"),
                 stats=self.telemetry_stats,
                 parse_docker_timestamps=True,
                 resume_floor_ns=state.get("durable_source_ts_ns"),

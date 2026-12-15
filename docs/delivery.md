@@ -8,7 +8,7 @@
 
 | 字段 | 作用 |
 | --- | --- |
-| `console.schema_revision` | 平台数据库要求的 Alembic 迁移版本（当前 `0010`） |
+| `console.schema_revision` | 平台数据库要求的 Alembic 迁移版本（当前 `0011`） |
 | `console.python_version` / `base_image` | 运行时 Python 与基础镜像版本 |
 | `strider.commit` / `tag` / `version` | 固定依赖的 Strider 源码提交、不可变标签与精确包版本 |
 | `strider.wheel_sha256` | 已发布 release wheel 文件的整包 SHA-256 |
@@ -78,7 +78,7 @@ python3 scripts/verify-delivery --check-remote
 
 ## 4. 当前版本验收矩阵与实测记录
 
-在保持数据库迁移修订为 `0010`、Web 进程不加载控制路由和业务代码的前提下，当前交付版本已补齐以下核心闭环并完成自动化与实栈复验：
+在保持 Web 进程不加载控制路由和业务代码的前提下，当前交付版本（Alembic 修订 `0011`）已补齐以下核心闭环并完成自动化与实栈复验：
 
 | 验收域 | 覆盖能力与关键约束 | 回归与实栈验收依据 |
 | --- | --- | --- |

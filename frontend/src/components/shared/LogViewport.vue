@@ -10,15 +10,26 @@ const props = defineProps<{ run: Detail }>()
 
 const records = ref<LogEvent[]>([])
 const metric = ref<Extract<LogEvent, { type: 'metric' }>>()
+const lastMetricAt = ref<number | null>(null)
+const nowSec = ref(Date.now() / 1000)
 const closed = ref(false)
+const sourceEnded = ref(false)
+const ingestionComplete = ref(true)
 const paused = ref(false)
 const error = ref('')
 const trimmed = ref(false)
 const cursorLabel = ref<string>()
 const output = ref<HTMLElement>()
+// 持久累计历史缺口事实：即使缺口行被 500 条窗口裁剪、下一次 HTTP 恢复或日志最终封口，均不清除。
+const logGapCounts = ref<Record<string, number>>({})
+const metricGapCounts = ref<Record<string, number>>({})
 let cursor: string | undefined
 let timer: number
+let clockTimer: number
 let sequence = 0
+
+const METRIC_GAP_REASONS = new Set(['metrics_missing', 'metrics_interrupted', 'metrics_unavailable'])
+const METRIC_STALE_SEC = 30
 
 const gaps: Record<string, string> = {
   unavailable: '日志目录不可读',
@@ -35,6 +46,7 @@ const gaps: Record<string, string> = {
   remote_logs_unavailable: '远程节点尚未落盘或暂未同步到中央日志目录',
   remote_proxy_unavailable: '受控节点日志代理暂不可达',
   loki_unavailable: 'Loki 历史日志服务暂不可达',
+  loki_ingestion_incomplete: '历史日志仍在异步补采入库，暂未封口',
   logs_unconfigured: '平台未配置日志目录',
 }
 
@@ -46,27 +58,114 @@ const modeLabels: Record<string, string> = {
   unconfigured: '未接入',
 }
 
-type StreamState = 'unconfigured' | 'waiting' | 'streaming' | 'interrupted' | 'closed'
+// 维度 1：传输状态
+type TransportState = 'unconfigured' | 'waiting' | 'streaming' | 'paused' | 'unreachable' | 'closed'
 
-const streamState = computed<StreamState>(() => {
+const transportState = computed<TransportState>(() => {
   if (props.run.capabilities && !props.run.capabilities.logs.available) return 'unconfigured'
   if (closed.value) return 'closed'
-  if (error.value) return 'interrupted'
+  if (error.value) return 'unreachable'
+  if (paused.value) return 'paused'
   if (records.value.length > 0) return 'streaming'
   return 'waiting'
 })
 
-const streamStateLabels: Record<StreamState, string> = {
+const transportLabels: Record<TransportState, string> = {
   unconfigured: '未配置采集',
-  waiting: '已连接，等待首条日志',
-  streaming: '正常采集',
-  interrupted: '采集中断（有缺口）',
-  closed: '正常封口',
+  waiting: '等待首条日志',
+  streaming: '跟随中',
+  paused: '已暂停',
+  unreachable: '传输中断',
+  closed: '已封口',
+}
+
+// 维度 2：数据完整性（独立于传输状态，允许“已封口但存在缺口”）
+type CompletenessState = 'complete' | 'log_gaps' | 'metric_gaps' | 'log_and_metric_gaps'
+
+const hasLogGaps = computed(() => Object.keys(logGapCounts.value).length > 0)
+const hasMetricGaps = computed(() => Object.keys(metricGapCounts.value).length > 0)
+const hasAnyGap = computed(() => hasLogGaps.value || hasMetricGaps.value)
+
+const completenessState = computed<CompletenessState>(() => {
+  if (hasLogGaps.value && hasMetricGaps.value) return 'log_and_metric_gaps'
+  if (hasLogGaps.value) return 'log_gaps'
+  if (hasMetricGaps.value) return 'metric_gaps'
+  return 'complete'
+})
+
+const completenessLabels: Record<CompletenessState, string> = {
+  complete: '数据完整',
+  log_gaps: '日志存在缺口',
+  metric_gaps: '指标缺样/中断',
+  log_and_metric_gaps: '日志与指标均存在缺口',
+}
+
+const gapSummaryEntries = computed(() => {
+  const merged: Record<string, number> = {}
+  for (const [k, v] of Object.entries(logGapCounts.value)) merged[k] = (merged[k] ?? 0) + v
+  for (const [k, v] of Object.entries(metricGapCounts.value)) merged[k] = (merged[k] ?? 0) + v
+  return Object.entries(merged).map(([reason, count]) => ({
+    reason,
+    label: gaps[reason] ?? reason,
+    count,
+  }))
+})
+
+// 维度 3：指标新鲜度
+const metricAgeSec = computed(() => {
+  if (lastMetricAt.value === null) return null
+  return Math.max(0, Math.floor(nowSec.value - lastMetricAt.value))
+})
+
+const metricStale = computed(() => {
+  if (lastMetricAt.value === null || closed.value) return false
+  return metricAgeSec.value !== null && metricAgeSec.value > METRIC_STALE_SEC
+})
+
+const metricFreshnessLabel = computed(() => {
+  if (lastMetricAt.value === null) return ''
+  const stamp = new Date(lastMetricAt.value * 1000).toISOString().slice(11, 19) + ' UTC'
+  if (closed.value) return `终态末次采样 ${stamp}`
+  if (metricStale.value) return `采样已过期（${metricAgeSec.value}s 前 · ${stamp}）`
+  return `最后采样 ${stamp}`
+})
+
+function recordGap(reason: string, metricsLost = false) {
+  if (METRIC_GAP_REASONS.has(reason)) {
+    metricGapCounts.value = {
+      ...metricGapCounts.value,
+      [reason]: (metricGapCounts.value[reason] ?? 0) + 1,
+    }
+    return
+  }
+  logGapCounts.value = {
+    ...logGapCounts.value,
+    [reason]: (logGapCounts.value[reason] ?? 0) + 1,
+  }
+  if (metricsLost) {
+    metricGapCounts.value = {
+      ...metricGapCounts.value,
+      metrics_missing: (metricGapCounts.value.metrics_missing ?? 0) + 1,
+    }
+  }
 }
 
 function formatFields(fields?: Record<string, string | number | boolean>) {
   if (!fields) return ''
   return Object.entries(fields).map(([k, v]) => `${k}=${v}`).join(' ')
+}
+
+function formatTime(item: LogEvent) {
+  if (item.source_ts) return item.source_ts.slice(11, 23) + ' UTC'
+  if (item.at) return new Date(item.at * 1000).toISOString().slice(11, 23) + ' UTC'
+  return ''
+}
+
+function timeTooltip(item: LogEvent) {
+  const parts: string[] = []
+  if (item.source_ts) parts.push(`源时间 ${item.source_ts}`)
+  if (item.observed_at) parts.push(`采集时间 ${new Date(item.observed_at * 1000).toISOString()}`)
+  return parts.join(' / ') || undefined
 }
 
 function pause() {
@@ -91,7 +190,12 @@ async function follow() {
     const atBottom = !box || box.scrollHeight - box.scrollTop - box.clientHeight < 20
     for (const event of page.events) {
       records.value.push(event)
-      if (event.type === 'metric') metric.value = event
+      if (event.type === 'metric') {
+        metric.value = event
+        lastMetricAt.value = event.observed_at ?? event.at ?? Date.now() / 1000
+      } else if (event.type === 'gap') {
+        recordGap(event.reason, Boolean(event.metrics_lost))
+      }
     }
     if (records.value.length > 500) {
       records.value = records.value.slice(-500)
@@ -100,7 +204,10 @@ async function follow() {
     cursor = page.next_cursor ?? undefined
     cursorLabel.value = cursor
     closed.value = page.closed
+    if (page.source_ended !== undefined) sourceEnded.value = page.source_ended
+    if (page.ingestion_complete !== undefined) ingestionComplete.value = page.ingestion_complete
     if (page.gap) {
+      recordGap(page.gap)
       error.value = gaps[page.gap] ?? page.gap
       pause()
     } else if (!page.closed) {
@@ -117,8 +224,16 @@ async function follow() {
   }
 }
 
-onMounted(follow)
-onUnmounted(pause)
+onMounted(() => {
+  clockTimer = window.setInterval(() => {
+    nowSec.value = Date.now() / 1000
+  }, 5000)
+  follow()
+})
+onUnmounted(() => {
+  window.clearInterval(clockTimer)
+  pause()
+})
 </script>
 
 <template>
@@ -137,10 +252,16 @@ onUnmounted(pause)
     <div class="run-row log-header">
       <div class="log-meta-group">
         <code>{{ run.execution_id }} · Owner {{ run.owner_epoch }}</code>
-        <span class="log-state-pill" :data-log-state="streamState">{{ streamStateLabels[streamState] }}</span>
+        <span class="log-state-pill" :data-log-state="transportState">
+          {{ transportLabels[transportState] }}
+        </span>
+        <span class="log-completeness-pill" :data-completeness="completenessState">
+          {{ completenessLabels[completenessState] }}
+        </span>
       </div>
       <div class="log-controls">
-        <span v-if="closed" class="badge ok">日志已封口</span>
+        <span v-if="closed && !hasAnyGap" class="badge ok">正常封口</span>
+        <span v-else-if="closed && hasAnyGap" class="badge warn">已封口 · 存在缺口</span>
         <ElButton v-else-if="paused" size="small" type="primary" @click="follow">
           <Play :size="14" />继续跟随
         </ElButton>
@@ -151,8 +272,17 @@ onUnmounted(pause)
     </div>
 
     <p v-if="error" role="alert">{{ error }}</p>
+    <p v-if="sourceEnded && !ingestionComplete && !closed" class="warning" role="status">
+      源实例已结束，但历史日志库尚未完成全部历史分段摄取，请稍后继续跟随。
+    </p>
+    <div v-if="gapSummaryEntries.length" class="log-gap-summary" role="status">
+      <strong>完整性提示：</strong>
+      <span v-for="entry in gapSummaryEntries" :key="entry.reason" class="log-gap-chip">
+        {{ entry.label }} ×{{ entry.count }}
+      </span>
+    </div>
 
-    <div v-if="metric" class="log-metric-strip">
+    <div v-if="metric" class="log-metric-strip" :class="{ stale: metricStale }">
       <span>采样 <b>#{{ metric.sample }}</b></span>
       <span>成功 <b>{{ metric.succeeded }}</b></span>
       <span>失败 <b>{{ metric.failed }}</b></span>
@@ -164,16 +294,19 @@ onUnmounted(pause)
       <template v-if="metric.custom && Object.keys(metric.custom).length">
         <span v-for="(val, key) in metric.custom" :key="key">{{ key }} <b>{{ val }}</b></span>
       </template>
+      <span v-if="metricFreshnessLabel" class="metric-freshness" :class="{ expired: metricStale }">
+        {{ metricFreshnessLabel }}<template v-if="hasMetricGaps">（含缺样/中断）</template>
+      </span>
     </div>
 
     <p v-if="trimmed" class="muted" style="margin-top: 8px; font-size: 12.5px">
-      此窗口仅保留最近 500 条。重新打开此页签可从最早保留段读取。
+      此窗口仅保留最近 500 条（完整性缺口摘要保持累计）。重新打开此页签可从最早保留段读取。
     </p>
 
     <div ref="output" class="log-lines" role="log" aria-label="实例日志（UTC）" tabindex="0">
       <div v-if="!records.length" class="muted">暂无日志记录</div>
       <div v-for="item in records" :key="item.cursor" :data-type="item.type">
-        <time v-if="item.at">{{ new Date(item.at * 1000).toISOString().slice(11, 23) }} UTC</time>
+        <time v-if="formatTime(item)" :title="timeTooltip(item)">{{ formatTime(item) }}</time>
         <span v-if="item.type === 'log'">
           {{ item.stream }} <template v-if="item.level">[{{ item.level }}] </template><template v-if="item.component">{{ item.component }} </template>{{ item.message }}<template v-if="item.fields"> {{ formatFields(item.fields) }}</template>
         </span>
@@ -227,5 +360,62 @@ onUnmounted(pause)
   font-family: var(--font-mono);
   color: var(--text-primary);
   font-weight: 600;
+}
+.log-metric-strip.stale {
+  border-color: rgba(245, 158, 11, 0.45);
+}
+.metric-freshness {
+  margin-left: auto;
+  font-size: 12px;
+  color: var(--text-muted);
+}
+.metric-freshness.expired {
+  color: #f59e0b;
+  font-weight: 560;
+}
+.log-completeness-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 9px;
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 540;
+  border: 1px solid var(--border-subtle);
+  background: var(--surface-inset);
+  color: var(--text-muted);
+}
+.log-completeness-pill[data-completeness='complete'] {
+  color: #34d399;
+  border-color: rgba(52, 211, 153, 0.35);
+}
+.log-completeness-pill[data-completeness='log_gaps'],
+.log-completeness-pill[data-completeness='metric_gaps'],
+.log-completeness-pill[data-completeness='log_and_metric_gaps'] {
+  color: #f59e0b;
+  border-color: rgba(245, 158, 11, 0.45);
+  background: rgba(245, 158, 11, 0.1);
+}
+.log-gap-summary {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 10px;
+  margin-top: 8px;
+  padding: 8px 12px;
+  border-radius: var(--radius-control);
+  border: 1px solid rgba(245, 158, 11, 0.4);
+  background: rgba(245, 158, 11, 0.08);
+  font-size: 12.5px;
+  color: #fbbf24;
+}
+.log-gap-chip {
+  padding: 1px 7px;
+  border-radius: 6px;
+  background: rgba(245, 158, 11, 0.14);
+}
+.badge.warn {
+  color: #fbbf24;
+  border-color: rgba(245, 158, 11, 0.45);
+  background: rgba(245, 158, 11, 0.12);
 }
 </style>

@@ -9,6 +9,9 @@ from redis import RedisError
 from strider_console.adapters.strider.dispatch import Conflict, Unavailable, Unconfirmed
 from strider_console.adapters.strider.evidence import settlement
 from strider_console.dispatcher.isolation import (
+    OUTCOME_NOOP,
+    OUTCOME_REMOTE_SUCCESS,
+    OUTCOME_TRANSPORT_FAILURE,
     DispatchPolicy,
     IoDeadlineExceeded,
     RouteKey,
@@ -80,7 +83,7 @@ def _cancel(conn, workers, leader, snapshot):
     )
 
 
-def _finalize(engine, control, snapshot):
+def _finalize(engine, control, snapshot) -> str:
     run_id = snapshot["crawl_run_id"]
     with engine_db_lock(engine):
         with engine.begin() as conn:
@@ -95,24 +98,24 @@ def _finalize(engine, control, snapshot):
             ):
                 if owns_claims(conn, leader, snapshot):
                     _cancel(conn, workers, leader, snapshot)
-                return
+                return OUTCOME_NOOP
             if any(
                 w.exit_status != "VERIFIED"
                 or w.control_status != "succeeded"
                 or w.evidence_status != "CONFIRMED"
                 for w in workers
             ):
-                return
+                return OUTCOME_NOOP
 
     # 外部读写不持有平台锁；Redis 已结算但 SQL 未提交时，下次从同一份证据继续。
     decision = _read_group(control, snapshot)
     if decision is None:
-        return
+        return OUTCOME_REMOTE_SUCCESS
     succeeded, observations, facts = decision
     with engine_db_lock(engine):
         with engine.begin() as conn:
             if lock_members(conn, run_id) != workers or not owns_claims(conn, leader, snapshot):
-                return
+                return OUTCOME_REMOTE_SUCCESS
             archives = {}
             for worker in workers:
                 event = Archive(conn, worker, worker.owner_epoch)
@@ -138,6 +141,7 @@ def _finalize(engine, control, snapshot):
                 False,
                 group_succeeded=succeeded,
             )
+    return OUTCOME_REMOTE_SUCCESS
 
 
 def _select_fair_groups(
@@ -249,13 +253,13 @@ def finalize_groups(
             visited_counts[route] = visited_counts.get(route, 0) + 1
             if tracker is not None and not tracker.try_acquire(route, item_id=f"grp:{run_id}"):
                 continue
-            transport_failed = False
+            outcome = OUTCOME_NOOP
             try:
                 clock = tracker.now if tracker is not None else time.monotonic
                 with operation_deadline(active_policy.io_deadline_sec, clock=clock):
-                    _finalize(engine, control, snapshot)
+                    outcome = _finalize(engine, control, snapshot)
             except (Unavailable, Unconfirmed, RedisError, IoDeadlineExceeded) as exc:
-                transport_failed = True
+                outcome = OUTCOME_TRANSPORT_FAILURE
                 log.warning("协作结算待核对 %s: %s", run_id, type(exc).__name__)
             except (Conflict, ValueError) as exc:
                 log.warning("协作结算待核对 %s: %s", run_id, type(exc).__name__)
@@ -263,7 +267,7 @@ def finalize_groups(
                 if tracker is not None:
                     tracker.release(
                         route,
-                        transport_failed=transport_failed,
+                        outcome=outcome,
                         item_id=f"grp:{run_id}",
                     )
     finally:

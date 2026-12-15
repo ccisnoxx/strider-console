@@ -282,7 +282,13 @@ def collect_platform_metrics(
             exited_unsettled_count, oldest_unsettled_dt = conn.execute(
                 sa.select(
                     sa.func.count(),
-                    sa.func.min(sa.func.coalesce(execution.c.observed_at, execution.c.created_at)),
+                    sa.func.min(
+                        sa.func.coalesce(
+                            execution.c.exit_verified_at,
+                            execution.c.observed_at,
+                            execution.c.created_at,
+                        )
+                    ),
                 ).where(
                     ~execution.c.superseded,
                     execution.c.exit_status == "VERIFIED",

@@ -2,7 +2,7 @@
   "schema_version": "1",
   "console": {
     "repository": "https://github.com/ccisnoxx/strider-console.git",
-    "schema_revision": "0010",
+    "schema_revision": "0011",
     "python_version": "3.12",
     "base_image": "python:3.12.11-slim-bookworm"
   },

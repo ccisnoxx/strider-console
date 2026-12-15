@@ -352,6 +352,7 @@ def events_page(
     return {
         "items": [_format_event(r, task_tables) for r in page_rows],
         "next_cursor": _encode_event_cursor(page_rows[-1]) if has_more and page_rows else None,
+        **({"tail_cursor": _encode_event_cursor(page_rows[-1])} if page_rows else {}),
         "has_more": has_more,
         "total_count": total_count,
         "direction": direction,

@@ -663,7 +663,7 @@ def test_stage5_mysql_innodb_migration_and_concurrent_locks_gate():
         app = create_app()
         health = app.test_client().get("/healthz")
         assert health.status_code == 200
-        assert health.get_json() == {"database": "ok", "revision": "0010"}
+        assert health.get_json() == {"database": "ok", "revision": "0011"}
 
         suffix = uuid4().hex[:8]
         key_a = resources.mysql_key("s5_mysql", f"db_{suffix}", "orders_v2")

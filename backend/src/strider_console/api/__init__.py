@@ -59,7 +59,7 @@ def create_app() -> Flask:
             return {"database": "unavailable"}, 503
         if revision is None:
             return {"database": "unmigrated"}, 503
-        if revision != "0010":
+        if revision != "0011":
             return {"database": "migration_required", "revision": revision}, 503
         return {"database": "ok", "revision": revision}
 

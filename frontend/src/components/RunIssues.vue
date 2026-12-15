@@ -138,6 +138,10 @@ const dialogMode = ref<'reverify' | 'release_verified_exit' | null>(null)
 const formReason = ref('')
 const formEvidenceRef = ref('')
 const submitting = ref(false)
+// 同一表单提交保留稳定幂等键与已创建工单 ID，防止弱网响应丢失后重试产生重复工单。
+let pendingKey: string | null = null
+let pendingDigest = ''
+let pendingOpId: string | null = null
 let disposed = false
 let ticketSeq = 0
 
@@ -176,6 +180,9 @@ function openDialog(mode: 'reverify' | 'release_verified_exit') {
   formReason.value = mode === 'reverify' ? '重新核验控制退出与业务结算证据' : ''
   formEvidenceRef.value = ''
   ticketNotice.value = ''
+  pendingKey = null
+  pendingDigest = ''
+  pendingOpId = null
 }
 
 async function submitTicket() {
@@ -205,13 +212,25 @@ async function submitTicket() {
       ...(current.owner_epoch !== null ? { expected_owner_epoch: current.owner_epoch } : {}),
       ...(mode === 'release_verified_exit' ? { expected_generations: current.expected_generations } : {}),
     }
-    let op = await submitManualReview(props.run.crawl_run_id, body, crypto.randomUUID())
+    const digest = JSON.stringify(body)
+    if (!pendingKey || pendingDigest !== digest) {
+      pendingKey = crypto.randomUUID()
+      pendingDigest = digest
+      pendingOpId = null
+    }
+    let op = pendingOpId
+      ? await readRunOperation(props.run.crawl_run_id, pendingOpId)
+      : await submitManualReview(props.run.crawl_run_id, body, pendingKey)
+    pendingOpId = op.id
     while (!disposed && op.state === 'PENDING') {
       await new Promise(resolve => window.setTimeout(resolve, 800))
       if (disposed) return
       op = await readRunOperation(props.run.crawl_run_id, op.id)
     }
     if (disposed) return
+    pendingKey = null
+    pendingDigest = ''
+    pendingOpId = null
     dialogMode.value = null
     if (op.state === 'ACCEPTED') {
       ticketNotice.value =
@@ -225,7 +244,7 @@ async function submitTicket() {
     emit('refresh')
     await loadTicket()
   } catch (e) {
-    ticketNotice.value = message(e)
+    ticketNotice.value = message(e) + '（重试将沿用同一幂等请求键，不会重复建单）'
   } finally {
     submitting.value = false
   }

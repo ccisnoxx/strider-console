@@ -28,6 +28,10 @@ from strider_console.io_deadline import (
 log = logging.getLogger(__name__)
 RouteKey = tuple[str, str]
 
+OUTCOME_REMOTE_SUCCESS = "remote_success"
+OUTCOME_TRANSPORT_FAILURE = "transport_failure"
+OUTCOME_NOOP = "noop"
+
 _STATIC_POOL_LOCKS: dict[int, threading.RLock] = {}
 _STATIC_POOL_GUARD = threading.Lock()
 
@@ -383,7 +387,12 @@ class RouteTracker:
         state = self._state(route)
         state.in_flight = max(0, state.in_flight - 1)
         state.probing = False
-        if transport_failed:
+        effective = (
+            outcome
+            if outcome is not None
+            else (OUTCOME_TRANSPORT_FAILURE if transport_failed else OUTCOME_REMOTE_SUCCESS)
+        )
+        if effective == OUTCOME_TRANSPORT_FAILURE:
             state.consecutive_failures += 1
             if state.consecutive_failures >= self.policy.route_failure_threshold:
                 exponent = state.consecutive_failures - self.policy.route_failure_threshold
@@ -393,21 +402,31 @@ class RouteTracker:
                     exponent,
                 )
                 state.backoff_until = t + delay
-        else:
+        elif effective == OUTCOME_REMOTE_SUCCESS:
             state.consecutive_failures = 0
             state.backoff_until = 0.0
+        elif effective == OUTCOME_NOOP:
+            # 未触达外部路由的本地空操作仅释放并发与半开占位，绝不清除故障历史或退避。
+            pass
+        else:
+            raise ValueError(f"未知的路由执行结果: {effective!r}")
 
     def release(
         self,
         route: RouteKey,
         *,
-        transport_failed: bool,
+        transport_failed: bool = False,
+        outcome: str | None = None,
         item_id: str | None = None,
         now: float | None = None,
     ) -> None:
         with self._lock:
             self._release_locked(
-                route, transport_failed=transport_failed, item_id=item_id, now=now
+                route,
+                transport_failed=transport_failed,
+                outcome=outcome,
+                item_id=item_id,
+                now=now,
             )
 
     def submit(
@@ -451,19 +470,28 @@ class RouteTracker:
             with self._lock:
                 acct.queued = max(0, acct.queued - 1)
                 acct.running += 1
-            failed = False
+            outcome = OUTCOME_REMOTE_SUCCESS
             try:
                 with operation_deadline(self.policy.io_deadline_sec, clock=self._clock):
-                    failed = bool(fn())
+                    raw = fn()
+                if isinstance(raw, str) and raw in (
+                    OUTCOME_REMOTE_SUCCESS,
+                    OUTCOME_TRANSPORT_FAILURE,
+                    OUTCOME_NOOP,
+                ):
+                    outcome = raw
+                else:
+                    outcome = OUTCOME_TRANSPORT_FAILURE if bool(raw) else OUTCOME_REMOTE_SUCCESS
             except IoDeadlineExceeded:
-                failed = True
+                outcome = OUTCOME_TRANSPORT_FAILURE
                 log.warning("路由 %s 后台任务达到总 I/O 截止时间 (pool=%s)", route, pool)
             except Exception:
+                outcome = OUTCOME_NOOP
                 log.exception("路由 %s 后台任务未捕获异常 (pool=%s)", route, pool)
             finally:
                 with self._lock:
                     acct.running = max(0, acct.running - 1)
-                    self._release_locked(route, transport_failed=failed, item_id=item_id)
+                    self._release_locked(route, outcome=outcome, item_id=item_id)
 
         try:
             return executor.submit(_run_wrapped), None
