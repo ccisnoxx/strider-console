@@ -209,7 +209,7 @@ def attach_claims(conn, run_id, execution_id, generations, attempt):
     )
 
 
-def _is_mysql_deadlock(exc: BaseException) -> bool:
+def is_mysql_deadlock(exc: BaseException) -> bool:
     """识别 InnoDB 死锁（1213）及其在 SAVEPOINT 回滚时触发的级联 1305。"""
     seen = set()
     cur: BaseException | None = exc
@@ -221,6 +221,9 @@ def _is_mysql_deadlock(exc: BaseException) -> bool:
             return True
         cur = cur.__cause__ or cur.__context__
     return False
+
+
+_is_mysql_deadlock = is_mysql_deadlock
 
 
 def submit(

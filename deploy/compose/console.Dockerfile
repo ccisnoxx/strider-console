@@ -29,7 +29,7 @@ COPY ${STRIDER_WHEEL} /tmp/wheels/
 RUN set -eu \
     && wheel="$(find /tmp/wheels -maxdepth 1 -name '*.whl' | head -n 1)" \
     && [ -n "$wheel" ] \
-    && python scripts/verify-delivery --manifest /console/release-manifest.json --wheel "$wheel" \
+    && python scripts/verify-delivery --manifest /console/release-manifest.json --wheel "$wheel" --verify-file-sha256 \
     && python -m pip install --disable-pip-version-check --no-cache-dir -r requirements.txt "$wheel" \
     && python -m pip check \
     && python scripts/verify-delivery --manifest /console/release-manifest.json --installed --require-exact-version \

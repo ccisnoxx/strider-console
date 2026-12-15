@@ -103,7 +103,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--verify-file-sha256",
         action="store_true",
-        help="除确定性源码摘要外，同时强校验整包 wheel_sha256",
+        help="强校验整包 wheel_sha256（已默认开启，保留此参数兼容既有调用）",
+    )
+    parser.add_argument(
+        "--allow-source-rebuild",
+        action="store_true",
+        help="仅限配合 --strider-repo 使用：允许本地从固定 Git 提交重建的 wheel 跳过预制整包 wheel_sha256 比对",
     )
     parser.add_argument("--installed", action="store_true", help="探测当前 Python 环境的 Strider 能力矩阵")
     parser.add_argument(
@@ -129,12 +134,16 @@ def main(argv: list[str] | None = None) -> int:
             },
             "protocols": manifest["protocols"],
         }
+        if args.allow_source_rebuild and not args.strider_repo:
+            raise DeliveryError("--allow-source-rebuild 必须同时提供 --strider-repo 进行源码溯源核验")
+        if args.allow_source_rebuild and args.verify_file_sha256:
+            raise DeliveryError("--verify-file-sha256 与 --allow-source-rebuild 不可同时指定")
         if args.wheel:
             report["wheel_verification"] = verify_wheel(
                 args.wheel,
                 manifest,
                 strider_repo=args.strider_repo,
-                verify_file_sha256=args.verify_file_sha256,
+                verify_file_sha256=not args.allow_source_rebuild,
             )
         if args.installed:
             report["installed_probe"] = probe_installed_strider(

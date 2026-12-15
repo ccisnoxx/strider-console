@@ -509,3 +509,214 @@ def test_task_source_and_batch_coordinator_always_remain_exclusive():
     assert resources.mysql_key("srv_1", "biz_db", "batch_tasks") in batch_keys
     assert resources.batch_key("srv_1", "biz_db", "batch_coord", "daily") in batch_keys
     assert resources.mysql_partition_key("srv_1", "biz_db", "results", "shard_id", 4) in batch_keys
+
+
+def test_table_lock_compatibility_escapes_underscore_in_table_and_partition_column(
+    console_engine, redis_factory, tmp_path, monkeypatch
+):
+    """合法下划线不得作为 SQL LIKE 通配符：
+    1. 表名 a_b 的分区锁不得误伤表名 aXb 的整表独占锁或并发锁（防误报 resource_busy）。
+    2. 同表不同分区列 dtX1 与 dt_1 必须严格互斥（防反向条件 ~startswith 漏拦）。
+    """
+    from sqlalchemy.dialects import mysql as mysql_dialect
+    from strider_console.models import resource_claim
+
+    # 1. 验证 MySQL 方言下显式生成 ESCAPE '/' 且下划线已转义为 /_
+    expr = resource_claim.c.resource_key.startswith(
+        '["mysql_partition","inst_1","db_1","a_b",', autoescape=True
+    )
+    compiled = expr.compile(dialect=mysql_dialect.dialect())
+    assert "ESCAPE '/'" in str(compiled)
+    assert "a/_b" in next(iter(compiled.params.values()))
+
+    pub_root = tmp_path / "pub"
+    pub_root.mkdir()
+    monkeypatch.setenv("CONSOLE_PUBLICATIONS", str(pub_root))
+    biz_redis = redis_factory("lock_biz_like_escape")
+
+    part_param = (
+        "        part_val:\n"
+        "          type: integer\n"
+        "          minimum: 1\n"
+        "          maximum: 100\n"
+        "          default: 1\n"
+    )
+    # 2. 表 a_b 持有分区锁，表 aXb 申请整表独占锁与并发写入锁必须均不被误拦；同表 a_b 独占锁必被拒。
+    p_ab = _register_project(
+        console_engine,
+        pub_root,
+        biz_redis,
+        project_id="like_ab",
+        entry="sync_ab",
+        table="a_b",
+        resources_yaml=(
+            "    resources:\n"
+            "      sink_lock: partition_mutex\n"
+            "      partition_param: part_val\n"
+            "      partition_column: dt_1\n"
+        ),
+        extra_params=part_param,
+        sink_isolation={"mode": "partition_mutex", "partition_column": "dt_1", "unique_constraint": True},
+    )
+    p_axb_excl = _register_project(
+        console_engine,
+        pub_root,
+        biz_redis,
+        project_id="like_axb_e",
+        entry="sync_axb_e",
+        table="aXb",
+    )
+    p_axb_conc = _register_project(
+        console_engine,
+        pub_root,
+        biz_redis,
+        project_id="like_axb_c",
+        entry="sync_axb_c",
+        table="aXb",
+        resources_yaml="    resources:\n      sink_lock: concurrent_write\n      write_policy: upsert\n",
+        sink_isolation={"mode": "concurrent_write", "write_policy": "upsert", "idempotent": True},
+    )
+    p_ab_excl = _register_project(
+        console_engine,
+        pub_root,
+        biz_redis,
+        project_id="like_ab_e",
+        entry="sync_ab_e",
+        table="a_b",
+    )
+    # 3. 同表 orders_tbl 上不同分区列 dtX1 与 dt_1（以及同列 dt_1 异值）的正反向兼容矩阵。
+    p_col_x = _register_project(
+        console_engine,
+        pub_root,
+        biz_redis,
+        project_id="like_col_x",
+        entry="sync_col_x",
+        table="orders_tbl",
+        resources_yaml=(
+            "    resources:\n"
+            "      sink_lock: partition_mutex\n"
+            "      partition_param: part_val\n"
+            "      partition_column: dtX1\n"
+        ),
+        extra_params=part_param,
+        sink_isolation={"mode": "partition_mutex", "partition_column": "dtX1", "unique_constraint": True},
+    )
+    p_col_u = _register_project(
+        console_engine,
+        pub_root,
+        biz_redis,
+        project_id="like_col_u",
+        entry="sync_col_u",
+        table="orders_tbl",
+        resources_yaml=(
+            "    resources:\n"
+            "      sink_lock: partition_mutex\n"
+            "      partition_param: part_val\n"
+            "      partition_column: dt_1\n"
+        ),
+        extra_params=part_param,
+        sink_isolation={"mode": "partition_mutex", "partition_column": "dt_1", "unique_constraint": True},
+    )
+    p_col_u2 = _register_project(
+        console_engine,
+        pub_root,
+        biz_redis,
+        project_id="like_col_u2",
+        entry="sync_col_u2",
+        table="orders_tbl",
+        resources_yaml=(
+            "    resources:\n"
+            "      sink_lock: partition_mutex\n"
+            "      partition_param: part_val\n"
+            "      partition_column: dt_1\n"
+        ),
+        extra_params=part_param,
+        sink_isolation={"mode": "partition_mutex", "partition_column": "dt_1", "unique_constraint": True},
+    )
+
+    with console_engine.begin() as conn:
+        j_ab = schedules.create_job(
+            conn,
+            p_ab["op_sess"],
+            {
+                "project_id": "like_ab",
+                "environment": "prod",
+                "entry": "sync_ab",
+                "expected_default_revision": 1,
+                "parameters": {"part_val": 1},
+            },
+        )[0]["job_id"]
+        j_axb_e = schedules.create_job(
+            conn, p_axb_excl["op_sess"], {"project_id": "like_axb_e", "environment": "prod", "entry": "sync_axb_e", "expected_default_revision": 1}
+        )[0]["job_id"]
+        j_axb_c = schedules.create_job(
+            conn, p_axb_conc["op_sess"], {"project_id": "like_axb_c", "environment": "prod", "entry": "sync_axb_c", "expected_default_revision": 1}
+        )[0]["job_id"]
+        j_ab_e = schedules.create_job(
+            conn, p_ab_excl["op_sess"], {"project_id": "like_ab_e", "environment": "prod", "entry": "sync_ab_e", "expected_default_revision": 1}
+        )[0]["job_id"]
+        j_col_x = schedules.create_job(
+            conn,
+            p_col_x["op_sess"],
+            {
+                "project_id": "like_col_x",
+                "environment": "prod",
+                "entry": "sync_col_x",
+                "expected_default_revision": 1,
+                "parameters": {"part_val": 1},
+            },
+        )[0]["job_id"]
+        j_col_u = schedules.create_job(
+            conn,
+            p_col_u["op_sess"],
+            {
+                "project_id": "like_col_u",
+                "environment": "prod",
+                "entry": "sync_col_u",
+                "expected_default_revision": 1,
+                "parameters": {"part_val": 1},
+            },
+        )[0]["job_id"]
+        j_col_u2 = schedules.create_job(
+            conn,
+            p_col_u2["op_sess"],
+            {
+                "project_id": "like_col_u2",
+                "environment": "prod",
+                "entry": "sync_col_u2",
+                "expected_default_revision": 1,
+                "parameters": {"part_val": 2},
+            },
+        )[0]["job_id"]
+
+    # a_b 分区锁占用后，aXb 并发写入锁应放行（不得被 a_b 通配符误拦）
+    r_ab = triggers.submit(console_engine, p_ab["op_sess"], j_ab, "like-ab-1", {})
+    assert r_ab["decision"] == "ACCEPTED"
+
+    r_axb_c = triggers.submit(console_engine, p_axb_conc["op_sess"], j_axb_c, "like-axb-c-1", {})
+    assert r_axb_c["decision"] == "ACCEPTED"
+
+    # 释放 aXb 并发锁后，aXb 独占锁也应放行（不得被 a_b 分区锁误拦）
+    with console_engine.begin() as conn:
+        conn.execute(resource_claim.update().where(resource_claim.c.crawl_run_id == r_axb_c["crawl_run_id"]).values(crawl_run_id=None))
+    r_axb_e = triggers.submit(console_engine, p_axb_excl["op_sess"], j_axb_e, "like-axb-e-1", {})
+    assert r_axb_e["decision"] == "ACCEPTED"
+
+    # 同表 a_b 的独占锁必须被 a_b 分区锁正确阻断
+    r_ab_e = triggers.submit(console_engine, p_ab_excl["op_sess"], j_ab_e, "like-ab-e-1", {})
+    assert r_ab_e["decision"] == "BLOCKED" and r_ab_e["reason"] == "resource_busy"
+
+    # 同表 orders_tbl 上 dtX1 分区锁占用后，不同分区列 dt_1 必须被阻断（不得因 _ 匹配 X 漏过反向检查）
+    r_col_x = triggers.submit(console_engine, p_col_x["op_sess"], j_col_x, "like-colx-1", {})
+    assert r_col_x["decision"] == "ACCEPTED"
+
+    r_col_u_blocked = triggers.submit(console_engine, p_col_u["op_sess"], j_col_u, "like-colu-1", {})
+    assert r_col_u_blocked["decision"] == "BLOCKED" and r_col_u_blocked["reason"] == "resource_busy"
+
+    # 释放 dtX1 后，同分区列 dt_1 的不同分区值 1 / 2 允许并发
+    with console_engine.begin() as conn:
+        conn.execute(resource_claim.update().where(resource_claim.c.crawl_run_id == r_col_x["crawl_run_id"]).values(crawl_run_id=None))
+    r_col_u1 = triggers.submit(console_engine, p_col_u["op_sess"], j_col_u, "like-colu-2", {})
+    assert r_col_u1["decision"] == "ACCEPTED"
+    r_col_u2 = triggers.submit(console_engine, p_col_u2["op_sess"], j_col_u2, "like-colu-3", {})
+    assert r_col_u2["decision"] == "ACCEPTED"

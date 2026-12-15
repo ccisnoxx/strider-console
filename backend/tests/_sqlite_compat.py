@@ -2,7 +2,8 @@
 
 import json
 import re
-from datetime import UTC, datetime
+from pathlib import Path
+from datetime import UTC, datetime, timedelta
 
 import sqlalchemy as sa
 from sqlalchemy.dialects.mysql import DATETIME as MySQLDateTime
@@ -60,6 +61,21 @@ def _utc_timestamp(*args):
     return datetime.now(UTC).replace(tzinfo=None).strftime("%Y-%m-%d %H:%M:%S.%f")
 
 
+def _timestampadd_second(seconds, ts):
+    if seconds is None or ts is None:
+        return None
+    dt = datetime.fromisoformat(str(ts))
+    return (dt + timedelta(seconds=int(seconds))).strftime("%Y-%m-%d %H:%M:%S.%f")
+
+
+def _timestampdiff_second(start_ts, end_ts):
+    if start_ts is None or end_ts is None:
+        return None
+    start_dt = datetime.fromisoformat(str(start_ts))
+    end_dt = datetime.fromisoformat(str(end_ts))
+    return int((end_dt - start_dt).total_seconds())
+
+
 def _json_overlaps(left, right):
     if not left or not right:
         return 0
@@ -78,21 +94,21 @@ def _json_array(*args):
 
 
 def _rewrite_sql(sql: str) -> str:
-    # 将 MySQL 特有时间间隔与 timestampadd/timestampdiff 语法转换为 SQLite 等价表达式，保持语句语义一致。
+    # 将 MySQL 特有时间间隔与 timestampadd/timestampdiff 语法转换为保序 SQLite UDF，严禁对调 ? 占位符顺序。
     sql = re.sub(
         r"UTC_TIMESTAMP\(6\)\s*\+\s*INTERVAL\s+(\d+)\s+SECOND",
-        r"datetime(UTC_TIMESTAMP(6), '+\1 seconds')",
+        r"TIMESTAMPADD_SECOND(\1, UTC_TIMESTAMP(6))",
         sql,
     )
     sql = re.sub(
-        r"timestampadd\(\s*SECOND\s*,\s*([^,]+?)\s*,\s*utc_timestamp\(([^)]*)\)\s*\)",
-        r"datetime(utc_timestamp(\2), '+' || (\1) || ' seconds')",
+        r"timestampadd\(\s*SECOND\s*,",
+        "TIMESTAMPADD_SECOND(",
         sql,
         flags=re.IGNORECASE,
     )
     sql = re.sub(
-        r"timestampdiff\(\s*SECOND\s*,\s*(.+?)\s*,\s*UTC_TIMESTAMP\(6\)\s*\)",
-        r"CAST((julianday(UTC_TIMESTAMP(6)) - julianday(\1)) * 86400 AS INTEGER)",
+        r"timestampdiff\(\s*SECOND\s*,",
+        "TIMESTAMPDIFF_SECOND(",
         sql,
         flags=re.IGNORECASE,
     )
@@ -100,22 +116,42 @@ def _rewrite_sql(sql: str) -> str:
     return sql
 
 
-def make_sqlite_engine() -> sa.Engine:
-    engine = sa.create_engine(
-        "sqlite:///:memory:",
-        connect_args={"check_same_thread": False},
-        poolclass=sa.pool.StaticPool,
-    )
+def make_sqlite_engine(db_path: Path | None = None) -> sa.Engine:
+    if db_path is None:
+        engine = sa.create_engine(
+            "sqlite:///:memory:",
+            connect_args={"check_same_thread": False},
+            poolclass=sa.pool.StaticPool,
+        )
+    else:
+        db_path = Path(db_path)
+        db_path.parent.mkdir(parents=True, exist_ok=True)
+        engine = sa.create_engine(
+            f"sqlite:///{db_path}",
+            connect_args={"check_same_thread": False, "timeout": 15.0, "isolation_level": None},
+            poolclass=sa.pool.NullPool,
+        )
 
     @sa.event.listens_for(engine, "connect")
     def _on_connect(dbapi_conn, _record):
         dbapi_conn.create_function("UTC_TIMESTAMP", 1, _utc_timestamp)
+        dbapi_conn.create_function("TIMESTAMPADD_SECOND", 2, _timestampadd_second)
+        dbapi_conn.create_function("TIMESTAMPDIFF_SECOND", 2, _timestampdiff_second)
         dbapi_conn.create_function("JSON_UNQUOTE", 1, _json_unquote, deterministic=True)
         dbapi_conn.create_function("JSON_OVERLAPS", 2, _json_overlaps)
         dbapi_conn.create_function("JSON_ARRAY", -1, _json_array)
         cursor = dbapi_conn.cursor()
         cursor.execute("PRAGMA foreign_keys=ON")
+        if db_path is not None:
+            cursor.execute("PRAGMA journal_mode=WAL")
+            cursor.execute("PRAGMA busy_timeout=15000")
         cursor.close()
+
+    if db_path is not None:
+
+        @sa.event.listens_for(engine, "begin")
+        def _on_begin(conn):
+            conn.exec_driver_sql("BEGIN IMMEDIATE")
 
     @sa.event.listens_for(engine, "before_cursor_execute", retval=True)
     def _before_exec(conn, cursor, statement, parameters, context, executemany):

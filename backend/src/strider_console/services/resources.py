@@ -226,8 +226,8 @@ def _check_table_lock_compatibility(conn: sa.Connection, key: str) -> None:
             .where(
                 claim.crawl_run_id.is_not(None),
                 sa.or_(
-                    claim.resource_key.startswith(part_prefix),
-                    claim.resource_key.startswith(conc_prefix),
+                    claim.resource_key.startswith(part_prefix, autoescape=True),
+                    claim.resource_key.startswith(conc_prefix, autoescape=True),
                 ),
             )
             .order_by(claim.resource_key)
@@ -259,10 +259,10 @@ def _check_table_lock_compatibility(conn: sa.Connection, key: str) -> None:
             .where(
                 claim.crawl_run_id.is_not(None),
                 sa.or_(
-                    claim.resource_key.startswith(conc_prefix),
+                    claim.resource_key.startswith(conc_prefix, autoescape=True),
                     sa.and_(
-                        claim.resource_key.startswith(part_prefix),
-                        ~claim.resource_key.startswith(same_col_prefix),
+                        claim.resource_key.startswith(part_prefix, autoescape=True),
+                        ~claim.resource_key.startswith(same_col_prefix, autoescape=True),
                     ),
                 ),
             )
@@ -278,7 +278,7 @@ def _check_table_lock_compatibility(conn: sa.Connection, key: str) -> None:
             sa.select(claim.crawl_run_id)
             .where(
                 claim.crawl_run_id.is_not(None),
-                claim.resource_key.startswith(part_prefix),
+                claim.resource_key.startswith(part_prefix, autoescape=True),
             )
             .order_by(claim.resource_key)
             .limit(1)
@@ -368,13 +368,30 @@ def reserve(conn: sa.Connection, job_id: str, keys: list[str]) -> dict[str, int]
                 if holder is not None:
                     raise Busy(holder, False)
 
-        # 3. 在持有全部涉表锚点锁的前提下核对跨模式兼容性并预占剩余资源键。
-        for key in keys:
+        # 3. 在持有全部涉表锚点锁的前提下按规范顺序核对跨模式兼容性并预占剩余资源键。
+        for key in sorted(keys, key=claim_lock_order):
             _check_table_lock_compatibility(conn, key)
             if key in generations:
                 continue
             generations[key] = _acquire_exclusive(key, overlap=(key == slot))
     return generations
+
+
+def claim_lock_order(key: str) -> tuple[int, str]:
+    """全平台统一资源行加锁顺序：job -> mysql 整表锚点 -> 分区/并发键 -> 其余资源（batch/task/redis/node）。"""
+    try:
+        kind = json.loads(key)[0]
+    except (ValueError, TypeError, IndexError):
+        kind = ""
+    if kind == "job":
+        rank = 0
+    elif kind == "mysql":
+        rank = 1
+    elif kind in ("mysql_partition", "mysql_concurrent"):
+        rank = 2
+    else:
+        rank = 3
+    return (rank, key)
 
 
 def original_claims(conn, execution_id):
@@ -399,9 +416,9 @@ def unstarted_claims(conn, worker):
 
 
 def release_claims(conn, run_id, claims):
-    """只接受首次预占留下的代次。不能拿当前持有者的代次补一张过期释放单。"""
+    """只接受首次预占留下的代次，并按与 reserve() 一致的规范顺序加锁释放，消除相反锁序死锁。"""
     released = {}
-    for key, generation in sorted(claims.items()):
+    for key, generation in sorted(claims.items(), key=lambda item: claim_lock_order(item[0])):
         changed = conn.execute(
             resource_claim.update()
             .where(
@@ -417,16 +434,18 @@ def release_claims(conn, run_id, claims):
 
 
 def locked_claims(conn, keys):
+    """按统一规范顺序逐键主键加 X 锁，避免 InnoDB IN(...) 索引扫描顺序与 reserve() 相反引发死锁。"""
     c = resource_claim.c
-    return {
-        key: (owner, generation)
-        for key, owner, generation in conn.execute(
-            sa.select(c.resource_key, c.crawl_run_id, c.generation)
-            .where(c.resource_key.in_(keys))
-            .order_by(c.resource_key)
+    result = {}
+    for key in sorted(set(keys), key=claim_lock_order):
+        row = conn.execute(
+            sa.select(c.crawl_run_id, c.generation)
+            .where(c.resource_key == key)
             .with_for_update()
-        )
-    }
+        ).one_or_none()
+        if row is not None:
+            result[key] = (row[0], row[1])
+    return result
 
 
 def owns_claims(conn, worker, snapshot):
@@ -447,9 +466,10 @@ def inherit(conn, worker, snapshot):
     if set(claims) != set(snapshot["resource_keys"]) or locked_claims(conn, claims) != expected:
         raise NotReady
     c = resource_claim.c
-    conn.execute(
-        resource_claim.update()
-        .where(c.resource_key.in_(claims))
-        .values(generation=c.generation + 1)
-    )
+    for key in sorted(claims, key=claim_lock_order):
+        conn.execute(
+            resource_claim.update()
+            .where(c.resource_key == key)
+            .values(generation=c.generation + 1)
+        )
     return {key: generation + 1 for key, generation in claims.items()}

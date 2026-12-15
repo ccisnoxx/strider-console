@@ -176,9 +176,9 @@ def verify_wheel(
     manifest: dict | None = None,
     *,
     strider_repo: Path | str | None = None,
-    verify_file_sha256: bool = False,
+    verify_file_sha256: bool = True,
 ) -> dict:
-    """按联合发布清单核验 Strider wheel 的版本、确定性源码内容摘要与可选整包摘要/Git 提交一致性。"""
+    """按联合发布清单核验 Strider wheel 的版本、确定性源码内容摘要与整包摘要（默认强制）/Git 提交一致性。"""
     spec = validate_release_manifest(manifest) if manifest is not None else load_release_manifest()
     expected = spec["strider"]
     path = Path(wheel_path)
@@ -216,6 +216,7 @@ def verify_wheel(
         "content_sha256": actual_content,
         "wheel_sha256": actual_wheel_sha,
         "wheel_sha256_matches_manifest": actual_wheel_sha == expected["wheel_sha256"],
+        "verification_mode": "full_wheel_sha256" if verify_file_sha256 else "source_tree_rebuild",
         "git_commit": expected["commit"],
         "git_verified": git_verified,
     }

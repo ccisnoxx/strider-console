@@ -133,12 +133,21 @@ def test_verify_wheel_detects_tampering_version_mismatch_and_file_sha256(tmp_pat
     assert verified["wheel_sha256_matches_manifest"] is True
     assert verified["file_count"] == 3
 
-    # 同源码重新打包（zip 注释/时间戳不同）：内容摘要校验通过，整包强校验拒绝。
+    # 同源码重新打包（zip 注释/时间戳不同）或注入 strider/ 外文件：默认整包强校验必须拒绝；仅显式源码重建模式允许跳过整包比对。
     rebuilt = _make_wheel(
         tmp_path / "rebuilt.whl", files, comment=b"rebuilt-different-timestamp"
     )
+    with pytest.raises(DeliveryError, match="整包摘要不匹配"):
+        verify_wheel(rebuilt, manifest)
+    injected = _make_wheel(
+        tmp_path / "injected.whl",
+        {**files, "malicious.pth": b"import os\n"},
+    )
+    with pytest.raises(DeliveryError, match="整包摘要不匹配"):
+        verify_wheel(injected, manifest)
     rebuilt_res = verify_wheel(rebuilt, manifest, verify_file_sha256=False)
     assert rebuilt_res["wheel_sha256_matches_manifest"] is False
+    assert rebuilt_res["verification_mode"] == "source_tree_rebuild"
     with pytest.raises(DeliveryError, match="整包摘要不匹配"):
         verify_wheel(rebuilt, manifest, verify_file_sha256=True)
 
@@ -198,6 +207,93 @@ def test_verify_wheel_matches_git_archive_commit_deterministically(tmp_path):
     bad_manifest = {**manifest, "strider": {**manifest["strider"], "commit": "b" * 40}}
     with pytest.raises(DeliveryError):
         verify_wheel(whl, bad_manifest, strider_repo=repo)
+
+    # CLI 核验：默认强制校验整包 wheel_sha256；--allow-source-rebuild 必须搭配 --strider-repo。
+    manifest_file = tmp_path / "manifest.json"
+    manifest_file.write_text(json.dumps(manifest), encoding="utf-8")
+    rebuilt_whl = _make_wheel(
+        tmp_path / "rebuilt-strider.whl",
+        {
+            "strider/VERSION": b"1.0.0a2+git.1\n",
+            "strider/__init__.py": b"VALUE = 42\n",
+        },
+        comment=b"local-rebuild",
+    )
+    cli_default = subprocess.run(
+        [
+            sys.executable,
+            str(REPO_ROOT / "scripts" / "verify-delivery"),
+            "--manifest",
+            str(manifest_file),
+            "--wheel",
+            str(rebuilt_whl),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert cli_default.returncode == 1
+    assert "整包摘要不匹配" in cli_default.stderr
+
+    cli_no_repo = subprocess.run(
+        [
+            sys.executable,
+            str(REPO_ROOT / "scripts" / "verify-delivery"),
+            "--manifest",
+            str(manifest_file),
+            "--wheel",
+            str(rebuilt_whl),
+            "--allow-source-rebuild",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert cli_no_repo.returncode == 1
+    assert "--strider-repo" in cli_no_repo.stderr
+
+    cli_rebuild_ok = subprocess.run(
+        [
+            sys.executable,
+            str(REPO_ROOT / "scripts" / "verify-delivery"),
+            "--manifest",
+            str(manifest_file),
+            "--wheel",
+            str(rebuilt_whl),
+            "--strider-repo",
+            str(repo),
+            "--allow-source-rebuild",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert cli_rebuild_ok.returncode == 0, cli_rebuild_ok.stderr
+    rebuild_report = json.loads(cli_rebuild_ok.stdout)
+    assert rebuild_report["wheel_verification"]["git_verified"] is True
+    assert rebuild_report["wheel_verification"]["verification_mode"] == "source_tree_rebuild"
+    assert rebuild_report["wheel_verification"]["wheel_sha256"] == file_sha256(rebuilt_whl)
+
+    # prepare-delivery --wheel 默认拒绝整包摘要不匹配的离线包（无需额外传 --strict-wheel-sha256）
+    prep_bad = subprocess.run(
+        [
+            str(REPO_ROOT / "scripts" / "prepare-delivery"),
+            "--wheel",
+            str(rebuilt_whl),
+            "--venv",
+            str(tmp_path / "prep-venv"),
+            "--output-dir",
+            str(tmp_path / "prep-out"),
+            "--skip-frontend",
+            "--skip-tests",
+        ],
+        env={**os.environ, "CONSOLE_RELEASE_MANIFEST": str(manifest_file)},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert prep_bad.returncode != 0
+    assert "整包摘要不匹配" in prep_bad.stderr
 
 
 def test_verify_delivery_cli_and_evidence_generation(tmp_path):
@@ -375,6 +471,7 @@ def test_production_deployment_templates_match_manifest_and_use_wsgi():
     assert "gunicorn" in dockerfile
     assert "flask --app" not in dockerfile
     assert "scripts/verify-delivery" in dockerfile
+    assert "--verify-file-sha256" in dockerfile
     assert "--require-exact-version" in dockerfile
     assert "/tmp/wheels/" in dockerfile  # 保留 PEP 427 wheel 原文件名
     assert "USER console" in dockerfile

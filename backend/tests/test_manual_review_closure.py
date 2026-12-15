@@ -19,10 +19,13 @@ from strider.core.serialization import serialize_request_v2
 from strider.queue import RedisLeaseQueue
 
 from strider_console.adapters.strider.dispatch import Control
-from strider_console.adapters.strider.redis_identity import ensure_redis_identity
+from strider_console.adapters.strider.redis_identity import (
+    REDIS_IDENTITY_KEY,
+    ensure_redis_identity,
+)
 from strider_console.api import create_app
 from strider_console.dispatcher import cycle
-from strider_console.dispatcher.manual_review import process_manual_review
+from strider_console.dispatcher.manual_review import _inventory_work_state, process_manual_review
 from strider_console.models import (
     crawl_run,
     dispatch_outbox,
@@ -722,3 +725,192 @@ def test_unverified_exit_stale_owner_and_revoked_session_are_all_rejected(
         )
     assert row.state == "REJECTED" and row.reason == "unauthenticated"
     assert held_count == 4
+
+
+def test_manual_release_rejects_unknown_inventory_and_respects_airspider_contract(
+    console_engine, redis_factory, tmp_path, monkeypatch
+):
+    # 1. 结算适配器驱动的三态库存矩阵：IDLE / BUSY / UNKNOWN
+    spider_snap = {
+        "spider_kind": "Spider",
+        "deployment": {"sink_targets": {"main_sink": "items"}},
+    }
+    air_snap = {
+        "spider_kind": "AirSpider",
+        "deployment": {"sink_targets": {"main_sink": "items"}},
+    }
+    idle_inv = {
+        "queue": {"processing": 0, "pending_acks": 0},
+        "outbox": {"leased": 0},
+    }
+    assert _inventory_work_state(spider_snap, None) == "UNKNOWN"
+    assert _inventory_work_state(spider_snap, {"inventory": None, "gaps": ["queue_unavailable"]}) == "UNKNOWN"
+    assert _inventory_work_state(
+        spider_snap, {"inventory": {"queue": {"processing": 0}, "outbox": {"leased": 0}}, "gaps": []}
+    ) == "UNKNOWN"
+    assert _inventory_work_state(
+        spider_snap,
+        {"inventory": {"queue": {"processing": True, "pending_acks": 0}, "outbox": {"leased": 0}}, "gaps": []},
+    ) == "UNKNOWN"
+    assert _inventory_work_state(
+        {**spider_snap, "settlement": {"adapter_id": "unknown.adapter", "version": "1", "config_digest": "x"}},
+        {"inventory": idle_inv, "gaps": []},
+    ) == "UNKNOWN"
+    assert _inventory_work_state(
+        spider_snap,
+        {"inventory": {"queue": {"processing": 0, "pending_acks": 1}, "outbox": {"leased": 0}}, "gaps": []},
+    ) == "BUSY"
+    assert _inventory_work_state(
+        spider_snap,
+        {"inventory": {"queue": {"processing": 0, "pending_acks": 0}, "outbox": {"leased": 2}}, "gaps": []},
+    ) == "BUSY"
+    assert _inventory_work_state(spider_snap, {"inventory": idle_inv, "gaps": []}) == "IDLE"
+    # AirSpider 明确不依赖业务 Redis，inventory=None 属于正常契约 IDLE，但缺失 facts 仍为 UNKNOWN。
+    assert _inventory_work_state(air_snap, {"inventory": None, "check": None, "gaps": []}) == "IDLE"
+    assert _inventory_work_state(air_snap, None) == "UNKNOWN"
+
+    # 2. 端到端核销测试：已核实退出，但业务 Redis 身份缺失或不可达 -> 必须拒绝并保留全部占用
+    pub_root = tmp_path / "pub"
+    pub_root.mkdir()
+    monkeypatch.setenv("CONSOLE_PUBLICATIONS", str(pub_root))
+    ctrl_redis = redis_factory("mr_ctrl_unk")
+    biz_redis = redis_factory("mr_biz_unk")
+    env = _setup_env(console_engine, pub_root, ctrl_redis, biz_redis, project_id="unkinv", entry="unk_sync")
+    client = _make_client(console_engine, pub_root, monkeypatch)
+    op_headers = {"Authorization": f"Bearer {env['op_token']}"}
+
+    run_id = client.post(
+        f"/api/v1/jobs/{env['job_id']}/runs",
+        json={},
+        headers={**op_headers, "Idempotency-Key": "unk-run-1"},
+    ).get_json()["crawl_run_id"]
+    cycle(console_engine, env["ctrl"], startup=True)
+    d = client.get(f"/api/v1/runs/{run_id}", headers=op_headers).get_json()
+    eid = d["execution_id"]
+
+    _write_control_terminal(ctrl_redis, env["namespace"], d["control_run_id"])
+    with patch(
+        "strider_console.adapters.strider.evidence.storage_observation",
+        return_value=_storage_check(d["runtime_run_id"], ["r1"], missing=True),
+    ):
+        cycle(console_engine, env["ctrl"], startup=True)
+
+    ticket = client.get(f"/api/v1/runs/{run_id}/manual-review", headers=op_headers).get_json()
+    assert len(ticket["held_claims"]) == 3
+    expected_gens = ticket["expected_generations"]
+
+    # 2a. 删除业务 Redis 持久身份（模拟身份缺失 / 绑定核验失败 -> inventory=None）
+    with biz_redis.client() as r:
+        r.delete(REDIS_IDENTITY_KEY)
+
+    op_missing_id = client.post(
+        f"/api/v1/runs/{run_id}/manual-review",
+        json={
+            "execution_id": eid,
+            "mode": "release_verified_exit",
+            "reason": "身份缺失期间尝试核销",
+            "evidence_ref": "INC-UNK-1",
+            "expected_owner_epoch": 1,
+            "expected_generations": expected_gens,
+        },
+        headers={**op_headers, "Idempotency-Key": "unk-rel-1"},
+    ).get_json()["id"]
+    with patch(
+        "strider_console.adapters.strider.evidence.storage_observation",
+        return_value=_storage_check(d["runtime_run_id"], ["r1"], missing=True),
+    ):
+        assert process_manual_review(console_engine, env["ctrl"]) is True
+    res_missing = client.get(
+        f"/api/v1/runs/{run_id}/operations/{op_missing_id}", headers=op_headers
+    ).get_json()
+    assert res_missing["state"] == "REJECTED"
+    assert res_missing["reason"] == "inventory_unverified"
+    assert res_missing["result"]["evidence_summary"]["inventory_state"] == "UNKNOWN"
+    assert len(client.get(f"/api/v1/runs/{run_id}", headers=op_headers).get_json()["held"]) == 3
+
+    # 2b. 模拟业务 Redis 不可达（inventory=None, gaps=["queue_unavailable"]）
+    dep_id = env["target_id"]
+    orig_redis_cfg = dict(env["ctrl"].routes[dep_id]["business"]["redis"])
+    env["ctrl"].routes[dep_id]["business"]["redis"] = {**orig_redis_cfg, "port": 1}
+    try:
+        op_unavail = client.post(
+            f"/api/v1/runs/{run_id}/manual-review",
+            json={
+                "execution_id": eid,
+                "mode": "release_verified_exit",
+                "reason": "Redis 不可达期间尝试核销",
+                "evidence_ref": "INC-UNK-2",
+                "expected_owner_epoch": 1,
+                "expected_generations": expected_gens,
+            },
+            headers={**op_headers, "Idempotency-Key": "unk-rel-2"},
+        ).get_json()["id"]
+        with patch(
+            "strider_console.adapters.strider.evidence.storage_observation",
+            return_value=_storage_check(d["runtime_run_id"], ["r1"], missing=True),
+        ):
+            assert process_manual_review(console_engine, env["ctrl"]) is True
+        res_unavail = client.get(
+            f"/api/v1/runs/{run_id}/operations/{op_unavail}", headers=op_headers
+        ).get_json()
+        assert res_unavail["state"] == "REJECTED"
+        assert res_unavail["reason"] == "inventory_unverified"
+        assert res_unavail["result"]["evidence_summary"]["inventory_state"] == "UNKNOWN"
+        assert len(client.get(f"/api/v1/runs/{run_id}", headers=op_headers).get_json()["held"]) == 3
+    finally:
+        env["ctrl"].routes[dep_id]["business"]["redis"] = orig_redis_cfg
+
+    # 2c. 业务 Redis 身份不匹配（queue_binding_mismatch -> inventory=None）同样必须拒绝
+    with biz_redis.client() as r:
+        ensure_redis_identity(r, "ds_wrong_binding", generation=1)
+    op_mismatch = client.post(
+        f"/api/v1/runs/{run_id}/manual-review",
+        json={
+            "execution_id": eid,
+            "mode": "release_verified_exit",
+            "reason": "身份不匹配期间尝试核销",
+            "evidence_ref": "INC-UNK-2B",
+            "expected_owner_epoch": 1,
+            "expected_generations": expected_gens,
+        },
+        headers={**op_headers, "Idempotency-Key": "unk-rel-2b"},
+    ).get_json()["id"]
+    with patch(
+        "strider_console.adapters.strider.evidence.storage_observation",
+        return_value=_storage_check(d["runtime_run_id"], ["r1"], missing=True),
+    ):
+        assert process_manual_review(console_engine, env["ctrl"]) is True
+    res_mismatch = client.get(
+        f"/api/v1/runs/{run_id}/operations/{op_mismatch}", headers=op_headers
+    ).get_json()
+    assert res_mismatch["state"] == "REJECTED"
+    assert res_mismatch["reason"] == "inventory_unverified"
+    assert res_mismatch["result"]["evidence_summary"]["inventory_state"] == "UNKNOWN"
+    assert len(client.get(f"/api/v1/runs/{run_id}", headers=op_headers).get_json()["held"]) == 3
+
+    # 2d. 恢复正确业务 Redis 身份（ds_unkinv）且确认无在途租约 -> 核销放行，验收状态仍保持 UNKNOWN
+    with biz_redis.client() as r:
+        r.delete(REDIS_IDENTITY_KEY)
+        ensure_redis_identity(r, "ds_unkinv", generation=1)
+    op_ok = client.post(
+        f"/api/v1/runs/{run_id}/manual-review",
+        json={
+            "execution_id": eid,
+            "mode": "release_verified_exit",
+            "reason": "恢复库存可读且确无在途租约后核销",
+            "evidence_ref": "INC-UNK-3",
+            "expected_owner_epoch": 1,
+            "expected_generations": expected_gens,
+        },
+        headers={**op_headers, "Idempotency-Key": "unk-rel-3"},
+    ).get_json()["id"]
+    with patch(
+        "strider_console.adapters.strider.evidence.storage_observation",
+        return_value=_storage_check(d["runtime_run_id"], ["r1"], missing=True),
+    ):
+        assert process_manual_review(console_engine, env["ctrl"]) is True
+    res_ok = client.get(f"/api/v1/runs/{run_id}/operations/{op_ok}", headers=op_headers).get_json()
+    assert res_ok["state"] == "ACCEPTED" and res_ok["reason"] == "manual_verified_release"
+    assert res_ok["result"]["evidence_summary"]["inventory_state"] == "IDLE"
+    after = client.get(f"/api/v1/runs/{run_id}", headers=op_headers).get_json()
+    assert after["held"] == [] and after["acceptance_status"] == "UNKNOWN"

@@ -10,17 +10,17 @@ VENV_DIR="$ROOT/.venv"
 OUTPUT_DIR="$ROOT/.delivery"
 SKIP_FRONTEND=0
 SKIP_TESTS=0
-STRICT_WHEEL_SHA=0
+STRICT_WHEEL_SHA=1
 EVIDENCE_PATH=""
 
 usage() {
   cat <<'EOF'
 用法: ./scripts/prepare-delivery [选项]
-  --wheel <path>           使用已下载或归档的 Strider wheel（优先于 --strider-repo）
-  --strider-repo <path>    从本地 Strider Git 仓库按清单固定提交导出并构建 wheel
+  --wheel <path>           使用已下载或归档的 Strider wheel（优先于 --strider-repo，默认强制校验整包 wheel_sha256）
+  --strider-repo <path>    从本地 Strider Git 仓库按清单固定提交导出并构建 wheel（走源码重建溯源校验）
   --venv <path>            虚拟环境目录（默认: ./.venv）
   --output-dir <path>      已校验制品输出目录（默认: ./.delivery）
-  --strict-wheel-sha256    强校验整包 wheel_sha256（用于已发布 release wheel）
+  --strict-wheel-sha256    强校验整包 wheel_sha256（现已对预制 wheel 默认开启，保留兼容）
   --skip-frontend          跳过前端依赖安装与构建
   --skip-tests             跳过后端 pytest 回归测试
   --write-evidence <path>  输出绑定当前提交与制品摘要的 JSON 核验证据
@@ -98,7 +98,7 @@ elif [ -n "$STRIDER_REPO_INPUT" ]; then
     exit 2
   fi
   cp "$BUILT_WHEEL" "$TARGET_WHEEL"
-  VERIFY_ARGS+=("--strider-repo" "$STRIDER_REPO_INPUT")
+  VERIFY_ARGS+=("--strider-repo" "$STRIDER_REPO_INPUT" "--allow-source-rebuild")
 else
   if [ "$STRIDER_PUBLISHED" != "1" ]; then
     cat >&2 <<EOF

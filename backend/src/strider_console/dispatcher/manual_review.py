@@ -22,6 +22,7 @@ from strider_console.services.evidence import (
     has_open_manual_review,
     is_manual_closed,
 )
+from strider_console.services.settlement import verify_snapshot_settlement
 from strider_console.services.snapshots import effective, member_snapshot, request_digest
 from strider_console.services.stops import TERMINAL, lock_attempt, lock_members, still_active
 
@@ -156,20 +157,49 @@ def _observe_external(control, snapshot, start_digest, members_info=None):
     }
 
 
-def _in_flight_work(facts: dict | None) -> bool:
-    inv = (facts or {}).get("inventory")
+def _non_negative_int(value) -> bool:
+    return type(value) is int and value >= 0
+
+
+def _inventory_work_state(snapshot: dict, facts: dict | None) -> str:
+    """按冻结结算适配器契约判断在途工作三态：IDLE / BUSY / UNKNOWN。"""
+    adapter = verify_snapshot_settlement(snapshot)
+    if adapter is None or not isinstance(facts, dict):
+        return "UNKNOWN"
+    gaps = facts.get("gaps") or ()
+    if "unsupported_settlement" in gaps:
+        return "UNKNOWN"
+    if not adapter.requires_redis:
+        # AirSpider 等不依赖业务 Redis 的入口按自身结算契约不要求外部队列库存。
+        return "IDLE"
+    inv = facts.get("inventory")
     if not isinstance(inv, dict):
-        return False
-    queue = inv.get("queue") or {}
-    outbox = inv.get("outbox") or {}
-    return bool(
-        queue.get("processing")
-        or queue.get("pending_acks")
-        or outbox.get("leased")
-    )
+        return "UNKNOWN"
+    queue = inv.get("queue")
+    outbox = inv.get("outbox")
+    if not isinstance(queue, dict) or not isinstance(outbox, dict):
+        return "UNKNOWN"
+    processing = queue.get("processing")
+    pending_acks = queue.get("pending_acks")
+    leased = outbox.get("leased")
+    if not (
+        _non_negative_int(processing)
+        and _non_negative_int(pending_acks)
+        and _non_negative_int(leased)
+    ):
+        return "UNKNOWN"
+    if processing > 0 or pending_acks > 0 or leased > 0:
+        return "BUSY"
+    return "IDLE"
 
 
-def _evidence_summary(worker, acceptance: str, assessment: dict, facts: dict | None) -> dict:
+def _evidence_summary(
+    worker,
+    acceptance: str,
+    assessment: dict,
+    facts: dict | None,
+    inventory_state: str = "UNKNOWN",
+) -> dict:
     return {
         "control_status": worker.control_status,
         "exit_status": worker.exit_status,
@@ -182,6 +212,7 @@ def _evidence_summary(worker, acceptance: str, assessment: dict, facts: dict | N
         "risks": assessment.get("risks", []),
         "conflicts": assessment.get("conflicts", []),
         "inventory": (facts or {}).get("inventory"),
+        "inventory_state": inventory_state,
     }
 
 
@@ -466,7 +497,10 @@ def process_manual_review(engine: sa.Engine, control) -> bool:
                 conn, updated_leader.id, updated_leader.owner_epoch, ctx["is_group"]
             )
             remaining_held = _held_claims(conn, run.id)
-            summary = _evidence_summary(updated_leader, updated_acceptance, assessment, facts)
+            inventory_state = _inventory_work_state(ctx["snapshot"], facts)
+            summary = _evidence_summary(
+                updated_leader, updated_acceptance, assessment, facts, inventory_state
+            )
 
             # 情况 1：通过实时重查，标准证据状态机已自然完成结算（或确认未启动）并释放全部占用。
             if not remaining_held and (
@@ -537,8 +571,10 @@ def process_manual_review(engine: sa.Engine, control) -> bool:
                     raise _Rejected("exit_unverified", {"evidence_summary": summary})
             elif updated_leader.exit_status != "VERIFIED":
                 raise _Rejected("exit_unverified", {"evidence_summary": summary})
-            if _in_flight_work(facts):
+            if inventory_state == "BUSY":
                 raise _Rejected("in_flight_work_remaining", {"evidence_summary": summary})
+            if inventory_state != "IDLE":
+                raise _Rejected("inventory_unverified", {"evidence_summary": summary})
 
             matched = {
                 key: orig[key]

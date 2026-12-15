@@ -34,9 +34,10 @@
 ```sh
 ./scripts/prepare-delivery \
   --wheel /path/to/strider-1.0.0a2+st402.1-py3-none-any.whl \
-  --strict-wheel-sha256 \
   --write-evidence .delivery/verification.json
 ```
+
+`--wheel` 离线预制包路径与生产 `console.Dockerfile` 现已默认强制校验整包 `wheel_sha256`（`--strict-wheel-sha256` 仍保留兼容）。
 
 ### 方式 C：从固定 Strider Git 仓库重建 wheel 并逐文件核对
 
@@ -46,13 +47,19 @@
   --write-evidence .delivery/verification.json
 ```
 
-脚本会验证指定仓库中存在 `strider.commit`（`6f96104d0bd863a8d477f34138f6746d617b8b1f`），通过 `git archive` 导出纯净源码树并用 `uv --no-cache build --wheel` 构建，再与该提交的 `git archive` 逐文件比对并核验 `content_sha256`。
+脚本会验证指定仓库中存在 `strider.commit`（`6f96104d0bd863a8d477f34138f6746d617b8b1f`），通过 `git archive` 导出纯净源码树并用 `uv --no-cache build --wheel` 构建，再以显式源码重建溯源模式（`--strider-repo ... --allow-source-rebuild`）与该提交的 `git archive` 逐文件比对、核验 `content_sha256` 并在核验证据中记录新制品的完整 `wheel_sha256`。
 
 ## 3. 单独执行交付核验（`scripts/verify-delivery`）
 
 ```sh
-# 1. 核验 wheel 文件内容摘要与版本（加 --verify-file-sha256 可同时强校验整包摘要）
+# 1. 核验预制 wheel（默认同时强校验整包 wheel_sha256 与确定性 content_sha256）
 python3 scripts/verify-delivery --wheel .delivery/strider-1.0.0a2+st402.1-py3-none-any.whl
+
+# 1b. 若为本地从固定 Git 提交重建的 wheel，必须同时指定 --strider-repo 与 --allow-source-rebuild
+python3 scripts/verify-delivery \
+  --wheel .delivery/strider-1.0.0a2+st402.1-py3-none-any.whl \
+  --strider-repo /path/to/strider \
+  --allow-source-rebuild
 
 # 2. 核验当前虚拟环境已安装的 Strider 满足全部必需协议能力与精确版本
 .venv/bin/python scripts/verify-delivery --installed --require-exact-version
