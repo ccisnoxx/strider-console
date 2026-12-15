@@ -131,16 +131,22 @@ def _extract_evidence(row: dict) -> dict:
     }
 
 
-def archived_watermarks(conn, run_id: str) -> dict[str, str]:
-    """读取平台库每 sink 下轮增量扫描游标；若最新摘要标记需补扫乱序提交，则返回补扫游标（或从头开始）。"""
-    dc = delivery_commit.c
-    rows = conn.execute(
-        sa.select(dc.sink_id, sa.func.max(dc.commit_id))
-        .where(dc.crawl_run_id == run_id)
-        .group_by(dc.sink_id)
-    ).all()
-    watermarks = {sink_id: max_cid for sink_id, max_cid in rows if max_cid}
+class ArchivedWatermarks(dict):
+    """每 sink 增量扫描游标（向后兼容 dict[str, str]），附带跨轮 sink 调度与阶段状态。"""
 
+    def __init__(
+        self,
+        cursors: dict[str, str] | None = None,
+        *,
+        sink_states: dict[str, dict] | None = None,
+        next_sink: str | None = None,
+    ):
+        super().__init__(cursors or {})
+        self.sink_states: dict[str, dict] = dict(sink_states or {})
+        self.next_sink: str | None = next_sink
+
+
+def _latest_run_summaries(conn, run_id: str) -> dict[str, tuple[int, dict, dict]]:
     ds = delivery_summary.c
     latest_rev = (
         sa.select(ds.sink_id, sa.func.max(ds.revision).label("max_rev"))
@@ -148,8 +154,8 @@ def archived_watermarks(conn, run_id: str) -> dict[str, str]:
         .group_by(ds.sink_id)
         .subquery()
     )
-    summary_rows = conn.execute(
-        sa.select(ds.sink_id, ds.summary)
+    rows = conn.execute(
+        sa.select(ds.sink_id, ds.revision, ds.summary, ds.basis)
         .join(
             latest_rev,
             sa.and_(
@@ -159,15 +165,350 @@ def archived_watermarks(conn, run_id: str) -> dict[str, str]:
         )
         .where(ds.crawl_run_id == run_id, ds.scope == "run")
     ).all()
-    for sink_id, summary in summary_rows:
+    return {
+        sink_id: (int(rev), summary if isinstance(summary, dict) else {}, basis if isinstance(basis, dict) else {})
+        for sink_id, rev, summary, basis in rows
+    }
+
+
+def archived_watermarks(conn, run_id: str) -> ArchivedWatermarks:
+    """读取平台库每 sink 下轮增量扫描游标及跨轮公平调度状态；需补扫乱序提交时返回补扫游标。"""
+    dc = delivery_commit.c
+    rows = conn.execute(
+        sa.select(dc.sink_id, sa.func.max(dc.commit_id))
+        .where(dc.crawl_run_id == run_id)
+        .group_by(dc.sink_id)
+    ).all()
+    watermarks = {sink_id: max_cid for sink_id, max_cid in rows if max_cid}
+
+    latest = _latest_run_summaries(conn, run_id)
+    sink_states: dict[str, dict] = {}
+    best_next: tuple[int, str] | None = None
+
+    for sink_id, (rev, summary, basis) in latest.items():
         wm = summary.get("watermark") if isinstance(summary, dict) else None
-        if isinstance(wm, dict) and wm.get("rescan_required"):
+        sealed = bool(wm.get("sealed")) if isinstance(wm, dict) else False
+        rescan_required = bool(wm.get("rescan_required")) if isinstance(wm, dict) else False
+        if rescan_required and isinstance(wm, dict):
             cursor = wm.get("cursor")
             if isinstance(cursor, str) and cursor:
                 watermarks[sink_id] = cursor
             else:
                 watermarks.pop(sink_id, None)
-    return watermarks
+
+        coverage = summary.get("coverage") if isinstance(summary.get("coverage"), dict) else {}
+        complete = bool(coverage.get("complete"))
+        commit_range = summary.get("commit_range") if isinstance(summary.get("commit_range"), dict) else {}
+        verified_sealed = bool(basis.get("verified_sealed") or (sealed and complete))
+        stage = basis.get("scan_stage")
+        if stage not in ("scan_commits", "verify_receipts", "sealed_recheck"):
+            if verified_sealed:
+                stage = "sealed_recheck"
+            elif sealed:
+                stage = "verify_receipts"
+            else:
+                stage = "scan_commits"
+
+        sink_states[sink_id] = {
+            "stage": stage,
+            "sealed": True if (stage == "sealed_recheck" and verified_sealed) else sealed,
+            "commits_sealed": bool(basis.get("commits_sealed") or verified_sealed or sealed),
+            "complete": True if (stage == "sealed_recheck" and verified_sealed) else complete,
+            "rescan_required": rescan_required,
+            "budget_exhausted": bool(basis.get("budget_exhausted")),
+            "commit_count": basis.get("verified_commit_count", summary.get("commit_count")),
+            "min_commit_id": basis.get(
+                "verified_min_commit_id", commit_range.get("first") if commit_range else None
+            ),
+            "max_commit_id": basis.get(
+                "verified_max_commit_id", commit_range.get("last") if commit_range else None
+            ),
+            "receipt_count": basis.get("receipt_count"),
+            "receipt_distinct_requests": basis.get("receipt_distinct_requests"),
+        }
+        cand_next = basis.get("next_sink")
+        if isinstance(cand_next, str) and cand_next:
+            if best_next is None or rev >= best_next[0]:
+                best_next = (rev, cand_next)
+
+    return ArchivedWatermarks(
+        watermarks,
+        sink_states=sink_states,
+        next_sink=best_next[1] if best_next is not None else None,
+    )
+
+
+PROJECTION_VERSION = 1
+_AGG_FIELDS = (*COUNTS, *BREAKDOWN, "affected_rows")
+
+
+def _empty_projection() -> dict:
+    return {
+        "version": PROJECTION_VERSION,
+        "commit_count": 0,
+        "min_commit_id": None,
+        "max_commit_id": None,
+        "inline_commit_ids": [],
+        "totals": {field: 0 for field in _AGG_FIELDS},
+        "null_fields": [],
+        "breakdown_ambiguous": False,
+        "write_policies": [],
+    }
+
+
+def _copy_projection(proj: dict) -> dict:
+    return {
+        "version": PROJECTION_VERSION,
+        "commit_count": int(proj["commit_count"]),
+        "min_commit_id": proj.get("min_commit_id"),
+        "max_commit_id": proj.get("max_commit_id"),
+        "inline_commit_ids": list(proj.get("inline_commit_ids") or ()),
+        "totals": dict(proj.get("totals") or {}),
+        "null_fields": list(proj.get("null_fields") or ()),
+        "breakdown_ambiguous": bool(proj.get("breakdown_ambiguous", False)),
+        "write_policies": list(proj.get("write_policies") or ()),
+    }
+
+
+def _is_valid_projection(proj) -> bool:
+    return (
+        isinstance(proj, dict)
+        and proj.get("version") == PROJECTION_VERSION
+        and type(proj.get("commit_count")) is int
+        and proj["commit_count"] >= 0
+        and isinstance(proj.get("totals"), dict)
+        and isinstance(proj.get("inline_commit_ids"), list)
+        and isinstance(proj.get("null_fields"), list)
+        and isinstance(proj.get("write_policies"), list)
+    )
+
+
+def _apply_projection_items(proj: dict, items: list[tuple[str, dict]]) -> dict:
+    """将新归档的一批 (commit_id, evidence) 增量折叠进紧凑投影，不触碰历史已归档行。"""
+    if not items:
+        return proj
+    null_set = set(proj["null_fields"])
+    policy_set = set(proj["write_policies"])
+    totals = proj["totals"]
+    min_id = proj["min_commit_id"]
+    max_id = proj["max_commit_id"]
+    ambiguous = bool(proj["breakdown_ambiguous"])
+    new_ids: list[str] = []
+
+    for cid, ev in items:
+        proj["commit_count"] += 1
+        new_ids.append(cid)
+        if min_id is None or cid < min_id:
+            min_id = cid
+        if max_id is None or cid > max_id:
+            max_id = cid
+        if ev.get("breakdown_ambiguous"):
+            ambiguous = True
+        wp = ev.get("write_policy")
+        if isinstance(wp, str) and wp:
+            policy_set.add(wp)
+        for field in _AGG_FIELDS:
+            if field in null_set:
+                totals[field] = None
+                continue
+            val = ev.get(field)
+            if val is None:
+                null_set.add(field)
+                totals[field] = None
+            else:
+                totals[field] = int(totals.get(field) or 0) + val
+
+    merged_inline = sorted(set(proj["inline_commit_ids"]).union(new_ids))[:MAX_INLINE_COMMIT_IDS]
+    proj["min_commit_id"] = min_id
+    proj["max_commit_id"] = max_id
+    proj["inline_commit_ids"] = merged_inline
+    proj["null_fields"] = sorted(null_set)
+    proj["breakdown_ambiguous"] = ambiguous
+    proj["write_policies"] = sorted(policy_set)
+    return proj
+
+
+def _rebuild_projection_streaming(conn, key: dict, extra_items: list[tuple[str, dict]] = ()) -> dict:
+    """按 commit_id 游标分块流式重建增量投影（仅在旧数据首次升级或计数失配时执行，峰值内存受控）。"""
+    dc = delivery_commit.c
+    proj = _empty_projection()
+    last_cid: str | None = None
+    seen_extra = {cid for cid, _ in extra_items}
+    while True:
+        stmt = sa.select(dc.commit_id, dc.evidence).filter_by(**key)
+        if last_cid is not None:
+            stmt = stmt.where(dc.commit_id > last_cid)
+        chunk = conn.execute(stmt.order_by(dc.commit_id).limit(LOOKUP_CHUNK)).all()
+        if not chunk:
+            break
+        _apply_projection_items(proj, [(cid, ev) for cid, ev in chunk])
+        for cid, _ in chunk:
+            seen_extra.discard(cid)
+        last_cid = chunk[-1][0]
+        if len(chunk) < LOOKUP_CHUNK:
+            break
+    if extra_items and seen_extra:
+        _apply_projection_items(proj, [(cid, ev) for cid, ev in extra_items if cid in seen_extra])
+    return proj
+
+
+def _stream_seal_digest_and_reserved(
+    conn,
+    key: dict,
+    *,
+    need_reserved: bool,
+    extra_items: dict[str, dict] | None = None,
+) -> tuple[str | None, Counter | None]:
+    """封口阶段按 commit_id 游标流式分块计算完整 digest 及（必要时）收据覆盖 Counter，避免全量驻留内存。"""
+    dc = delivery_commit.c
+    extra = dict(extra_items or {})
+    if not extra:
+        h = hashlib.sha256()
+        reserved = Counter() if need_reserved else None
+        count = 0
+        last_cid: str | None = None
+        while True:
+            stmt = (
+                sa.select(dc.commit_id, dc.evidence).filter_by(**key)
+                if need_reserved
+                else sa.select(dc.commit_id).filter_by(**key)
+            )
+            if last_cid is not None:
+                stmt = stmt.where(dc.commit_id > last_cid)
+            chunk = conn.execute(stmt.order_by(dc.commit_id).limit(LOOKUP_CHUNK)).all()
+            if not chunk:
+                break
+            for row in chunk:
+                cid = row[0]
+                count += 1
+                h.update(cid.encode("ascii"))
+                h.update(b"\n")
+                if need_reserved and reserved is not None:
+                    ev = row[1]
+                    reserved[ev["request_id"], ev["fencing_token"]] += ev["receipt_reserved_count"]
+            last_cid = chunk[-1][0]
+            if len(chunk) < LOOKUP_CHUNK:
+                break
+        return ("sha256:" + h.hexdigest() if count else None), reserved
+
+    # 非持久化预演且有未落库增量时，按序归并流式数据库块与本批有序增量
+    extra_sorted = sorted(extra.items())
+    extra_idx = 0
+    h = hashlib.sha256()
+    reserved = Counter() if need_reserved else None
+    count = 0
+    last_cid = None
+
+    def _emit_one(cid: str, ev: dict | None) -> None:
+        nonlocal count
+        count += 1
+        h.update(cid.encode("ascii"))
+        h.update(b"\n")
+        if need_reserved and reserved is not None and ev is not None:
+            reserved[ev["request_id"], ev["fencing_token"]] += ev["receipt_reserved_count"]
+
+    while True:
+        stmt = (
+            sa.select(dc.commit_id, dc.evidence).filter_by(**key)
+            if need_reserved
+            else sa.select(dc.commit_id).filter_by(**key)
+        )
+        if last_cid is not None:
+            stmt = stmt.where(dc.commit_id > last_cid)
+        chunk = conn.execute(stmt.order_by(dc.commit_id).limit(LOOKUP_CHUNK)).all()
+        if not chunk:
+            break
+        for row in chunk:
+            db_cid = row[0]
+            db_ev = row[1] if need_reserved else None
+            while extra_idx < len(extra_sorted) and extra_sorted[extra_idx][0] < db_cid:
+                _emit_one(extra_sorted[extra_idx][0], extra_sorted[extra_idx][1])
+                extra_idx += 1
+            if extra_idx < len(extra_sorted) and extra_sorted[extra_idx][0] == db_cid:
+                extra_idx += 1
+            _emit_one(db_cid, db_ev)
+        last_cid = chunk[-1][0]
+        if len(chunk) < LOOKUP_CHUNK:
+            break
+    while extra_idx < len(extra_sorted):
+        _emit_one(extra_sorted[extra_idx][0], extra_sorted[extra_idx][1])
+        extra_idx += 1
+    return ("sha256:" + h.hexdigest() if count else None), reserved
+
+
+def _summary_from_projection(
+    key: dict,
+    table: str,
+    proj: dict,
+    receipts: Counter | None,
+    minimum: int | None,
+    issues: set[str],
+    *,
+    watermark: dict | None = None,
+    commit_digest: str | None = None,
+    reserved: Counter | None = None,
+) -> dict:
+    commit_count = int(proj["commit_count"])
+    covered = count = None
+    blocking_issues = {
+        "unavailable",
+        "invalid_evidence",
+        "evidence_scan_incomplete",
+        "receipt_budget_exceeded",
+        "binding_mismatch",
+    }
+    if receipts is not None:
+        count = sum(receipts.values())
+        if not issues.intersection(blocking_issues) and reserved is not None:
+            covered = sum((reserved & receipts).values())
+            if reserved != receipts:
+                issues.add("receipt_mismatch")
+    elif not issues.intersection(blocking_issues):
+        # 绝不允许 receipts=None 在无阻断错误时静默跳过收据核验并声明 complete=True。
+        issues.add("evidence_scan_incomplete")
+    if commit_count == 0:
+        issues.add("no_evidence")
+
+    null_set = set(proj["null_fields"])
+    totals = {
+        name: (None if (commit_count == 0 or name in null_set) else proj["totals"].get(name))
+        for name in _AGG_FIELDS
+    }
+    ambiguous = bool(proj["breakdown_ambiguous"])
+    gate = None
+    if minimum is not None:
+        inserted = totals["inserted_count"]
+        if issues or ambiguous or inserted is None:
+            verdict = "UNKNOWN"
+        else:
+            verdict = "PASSED" if inserted >= minimum else "FAILED"
+        gate = {"minimum": minimum, "verdict": verdict}
+
+    min_id = proj.get("min_commit_id")
+    max_id = proj.get("max_commit_id")
+    inline_ids = list(proj.get("inline_commit_ids") or ())[:MAX_INLINE_COMMIT_IDS]
+    return {
+        "sink_id": key["sink_id"],
+        "scope": "run",
+        "target_table": table,
+        "evidence_source": "sink_commit",
+        "commit_count": commit_count,
+        "commit_range": {"first": min_id, "last": max_id} if commit_count else None,
+        "commit_digest": commit_digest,
+        "commit_ids": inline_ids,
+        "commit_ids_truncated": commit_count > MAX_INLINE_COMMIT_IDS,
+        **({"watermark": watermark} if watermark is not None else {}),
+        **totals,
+        "breakdown_ambiguous": ambiguous if commit_count else None,
+        "coverage": {
+            "receipts": count,
+            "covered": covered,
+            "ratio": covered / count if count and covered is not None else None,
+            "complete": not issues,
+            "gaps": sorted(issues),
+        },
+        "min_inserted": gate,
+    }
 
 
 def _collect(
@@ -182,6 +523,7 @@ def _collect(
     incremental=False,
     seal=None,
     after_commit_id=None,
+    prior_projection=None,
 ):
     dc = delivery_commit.c
     incoming_ids = [
@@ -206,32 +548,32 @@ def _collect(
             continue
         batch_current[cid] = evidence
 
-    if persist:
-        fresh = [
-            {**key, "commit_id": cid, "evidence": value}
-            for cid, value in batch_current.items()
-            if cid not in existing_subset
-        ]
-        if fresh:
-            for i in range(0, len(fresh), LOOKUP_CHUNK):
-                conn.execute(delivery_commit.insert(), fresh[i : i + LOOKUP_CHUNK])
+    fresh_pairs = [
+        (cid, value)
+        for cid, value in batch_current.items()
+        if cid not in existing_subset
+    ]
+    if persist and fresh_pairs:
+        fresh = [{**key, "commit_id": cid, "evidence": value} for cid, value in fresh_pairs]
+        for i in range(0, len(fresh), LOOKUP_CHUNK):
+            conn.execute(delivery_commit.insert(), fresh[i : i + LOOKUP_CHUNK])
 
     if incremental:
-        # 增量模式：通过封口证明核对总数与首尾范围，绝不把部分读取误判为全部读完。
+        # 增量模式：仅通过 O(1) 索引聚合核对总数与首尾范围，绝不全量加载历史 delivery_commit.evidence。
         archived_count, archived_min, archived_max = conn.execute(
             sa.select(sa.func.count(), sa.func.min(dc.commit_id), sa.func.max(dc.commit_id))
             .select_from(delivery_commit)
             .filter_by(**key)
         ).one()
         archived_count = int(archived_count or 0)
-        if not persist:
-            # 非持久化预演时合并内存中新批计数
-            all_known_ids = set(
-                conn.scalars(sa.select(dc.commit_id).filter_by(**key)).all()
-            ) | set(batch_current)
-            archived_count = len(all_known_ids)
-            archived_min = min(all_known_ids) if all_known_ids else None
-            archived_max = max(all_known_ids) if all_known_ids else None
+        unpersisted_extra: dict[str, dict] = {}
+        if not persist and fresh_pairs:
+            unpersisted_extra = dict(fresh_pairs)
+            archived_count += len(fresh_pairs)
+            fresh_min = min(cid for cid, _ in fresh_pairs)
+            fresh_max = max(cid for cid, _ in fresh_pairs)
+            archived_min = fresh_min if archived_min is None else min(archived_min, fresh_min)
+            archived_max = fresh_max if archived_max is None else max(archived_max, fresh_max)
 
         sealed = False
         rescan_required = False
@@ -239,7 +581,9 @@ def _collect(
         next_cursor = archived_max
         if isinstance(seal, dict):
             page_last = seal.get("page_last_commit_id")
-            if seal.get("budget_exhausted") or seal.get("source_count") is None:
+            if seal.get("source_count") is None or (
+                seal.get("budget_exhausted") and not seal.get("receipts_pending")
+            ):
                 issues.add("evidence_scan_incomplete")
                 # 预算耗尽或本轮未取得封口统计时，保留当前推进到的游标；若处于补扫中途则保持补扫标记。
                 next_cursor = page_last if page_last is not None else after_commit_id
@@ -250,6 +594,7 @@ def _collect(
                 s_min = seal.get("min_commit_id")
                 s_max = seal.get("max_commit_id")
                 has_more = bool(seal.get("has_more"))
+                receipts_pending = bool(seal.get("receipts_pending"))
                 if (
                     source_total < archived_count
                     or (archived_min is not None and s_min is not None and s_min > archived_min)
@@ -261,8 +606,17 @@ def _collect(
                     and archived_count == source_total
                     and (source_total == 0 or (archived_min == s_min and archived_max == s_max))
                 ):
-                    sealed = True
-                    next_cursor = archived_max
+                    if issues.intersection({"commit_conflict", "invalid_evidence"}):
+                        # 扫描或跨页补扫命中不可变证据冲突/非法提交时，严禁封口或跳过重检，强制下轮从头复核。
+                        next_cursor = None
+                        rescan_required = True
+                    elif receipts_pending:
+                        # 提交集合已完整归档，仅收据核验阶段顺延到下一轮；绝不放行完整态。
+                        issues.add("evidence_scan_incomplete")
+                        next_cursor = archived_max
+                    else:
+                        sealed = True
+                        next_cursor = archived_max
                 else:
                     issues.add("evidence_scan_incomplete")
                     if has_more:
@@ -279,20 +633,31 @@ def _collect(
         else:
             issues.add("evidence_scan_incomplete")
 
-        # 汇总统计从已归档集合聚合（persist=False 时并入本批内存记录）
-        archived_rows = dict(
-            conn.execute(sa.select(dc.commit_id, dc.evidence).filter_by(**key)).all()
-        )
-        if not persist:
-            for cid, ev in batch_current.items():
-                archived_rows.setdefault(cid, ev)
+        # 增量投影更新：仅折叠本批新增 fresh_pairs，并与索引 COUNT/MIN/MAX 交叉核对一致性。
+        if _is_valid_projection(prior_projection):
+            projection = _apply_projection_items(_copy_projection(prior_projection), fresh_pairs)
+        elif archived_count == len(fresh_pairs):
+            projection = _apply_projection_items(_empty_projection(), fresh_pairs)
+        else:
+            projection = None
+
+        if (
+            projection is None
+            or projection["commit_count"] != archived_count
+            or projection["min_commit_id"] != archived_min
+            or projection["max_commit_id"] != archived_max
+        ):
+            projection = _rebuild_projection_streaming(
+                conn, key, extra_items=list(unpersisted_extra.items())
+            )
+
         watermark = {
             "cursor": next_cursor,
             "sealed": sealed,
             "source_total": source_total,
             **({"rescan_required": True} if rescan_required else {}),
         }
-        return archived_rows, conflicts, watermark
+        return projection, conflicts, watermark, unpersisted_extra
 
     # 全量快照模式：仅查轻量的 commit_id 列核对是否有历史记录消失（commit_missing）
     known_ids = set(conn.scalars(sa.select(dc.commit_id).filter_by(**key)).all())
@@ -304,7 +669,7 @@ def _collect(
         "sealed": "unavailable" not in issues,
         "source_total": len(batch_current),
     }
-    return batch_current, conflicts, watermark
+    return batch_current, conflicts, watermark, {}
 
 
 def _summary(key, table, current, receipts, minimum, issues, *, watermark=None):
@@ -312,14 +677,21 @@ def _summary(key, table, current, receipts, minimum, issues, *, watermark=None):
     for item in current.values():
         reserved[item["request_id"], item["fencing_token"]] += item["receipt_reserved_count"]
     covered = count = None
+    blocking_issues = {
+        "unavailable",
+        "invalid_evidence",
+        "evidence_scan_incomplete",
+        "receipt_budget_exceeded",
+        "binding_mismatch",
+    }
     if receipts is not None:
         count = sum(receipts.values())
-        if not issues.intersection(
-            {"unavailable", "invalid_evidence", "evidence_scan_incomplete", "receipt_budget_exceeded"}
-        ):
+        if not issues.intersection(blocking_issues):
             covered = sum((reserved & receipts).values())
             if reserved != receipts:
                 issues.add("receipt_mismatch")
+    elif not issues.intersection(blocking_issues):
+        issues.add("evidence_scan_incomplete")
     if not current:
         issues.add("no_evidence")
 
@@ -392,15 +764,149 @@ def summarize(conn, snapshot, inputs, *, persist):
         else None
     )
     summaries = []
+    latest_prior = _latest_run_summaries(conn, snapshot["crawl_run_id"])
     for sink, table in sorted(snapshot["deployment"]["sink_targets"].items()):
         key = {"crawl_run_id": snapshot["crawl_run_id"], "sink_id": sink}
         source = inputs.get(sink, {"error": "unavailable"})
         issues = {source["error"]} if "error" in source else set()
         rows = source.get("commits")
+        recheck_unchanged = bool(source.get("recheck_unchanged"))
+        recheck_deferred = bool(source.get("recheck_deferred"))
+        prior_entry = latest_prior.get(sink)
+
+        # 已封口复核未变化：按精确 verified_sealed_revision 核对平台归档统计一致后直接复用，避免全量回读与收据重算。
+        recheck_fallback = False
+        if recheck_unchanged and not issues:
+            reusable_summary = None
+            reusable_rev = None
+            prior_basis = prior_entry[2] if prior_entry is not None else {}
+            if prior_entry is not None:
+                prior_rev, prior_summary, prior_basis = prior_entry
+                if (
+                    isinstance(prior_summary.get("watermark"), dict)
+                    and prior_summary["watermark"].get("sealed") is True
+                    and isinstance(prior_summary.get("coverage"), dict)
+                    and prior_summary["coverage"].get("complete") is True
+                ):
+                    reusable_summary = prior_summary
+                    reusable_rev = prior_rev
+                elif prior_basis.get("verified_sealed"):
+                    ds = delivery_summary.c
+                    exact_rev = prior_basis.get("verified_sealed_revision")
+                    if type(exact_rev) is int and exact_rev >= 1:
+                        found = conn.execute(
+                            sa.select(ds.revision, ds.summary).where(
+                                ds.crawl_run_id == key["crawl_run_id"],
+                                ds.sink_id == key["sink_id"],
+                                ds.scope == "run",
+                                ds.revision == exact_rev,
+                            )
+                        ).one_or_none()
+                        if found is not None and isinstance(found.summary, dict):
+                            reusable_summary = found.summary
+                            reusable_rev = int(found.revision)
+                    if reusable_summary is None:
+                        hist_rows = conn.execute(
+                            sa.select(ds.revision, ds.summary)
+                            .where(
+                                ds.crawl_run_id == key["crawl_run_id"],
+                                ds.sink_id == key["sink_id"],
+                                ds.scope == "run",
+                            )
+                            .order_by(ds.revision.desc())
+                        ).all()
+                        for hist_rev, hist_sum in hist_rows:
+                            if (
+                                isinstance(hist_sum, dict)
+                                and isinstance(hist_sum.get("watermark"), dict)
+                                and hist_sum["watermark"].get("sealed") is True
+                                and isinstance(hist_sum.get("coverage"), dict)
+                                and hist_sum["coverage"].get("complete") is True
+                            ):
+                                reusable_summary = hist_sum
+                                reusable_rev = int(hist_rev)
+                                break
+
+            prior_wm = reusable_summary.get("watermark") if isinstance(reusable_summary, dict) else None
+            prior_cov = reusable_summary.get("coverage") if isinstance(reusable_summary, dict) else None
+            seal = source.get("seal") if isinstance(source.get("seal"), dict) else None
+            dc = delivery_commit.c
+            arch_cnt, arch_min, arch_max = conn.execute(
+                sa.select(sa.func.count(), sa.func.min(dc.commit_id), sa.func.max(dc.commit_id))
+                .select_from(delivery_commit)
+                .filter_by(**key)
+            ).one()
+            arch_cnt = int(arch_cnt or 0)
+            if (
+                reusable_summary is not None
+                and isinstance(prior_wm, dict)
+                and prior_wm.get("sealed") is True
+                and isinstance(prior_cov, dict)
+                and prior_cov.get("complete") is True
+                and isinstance(seal, dict)
+                and arch_cnt == reusable_summary.get("commit_count")
+                and seal.get("source_count") == arch_cnt
+                and (arch_cnt == 0 or (seal.get("min_commit_id") == arch_min and seal.get("max_commit_id") == arch_max))
+                and seal.get("receipt_count") == prior_basis.get("receipt_count")
+            ):
+                reused = dict(reusable_summary)
+                if persist:
+                    updated_basis = dict(prior_basis)
+                    updated_basis["scan_stage"] = "sealed_recheck"
+                    updated_basis["commits_sealed"] = True
+                    updated_basis["watermark"] = reused["watermark"]
+                    updated_basis["verified_sealed"] = True
+                    updated_basis["verified_sealed_revision"] = reusable_rev
+                    updated_basis["budget_exhausted"] = False
+                    if isinstance(source.get("next_sink"), str) and source["next_sink"]:
+                        updated_basis["next_sink"] = source["next_sink"]
+                    reused["revision"] = _revision(conn, key, reused, updated_basis)
+                else:
+                    reused["revision"] = reusable_rev
+                summaries.append(reused)
+                continue
+            # 复核失配或缺少可复用封口修订：显式降级为未完整核验，下一轮重新核验收据，绝不以 receipts=None 放行。
+            recheck_fallback = True
+            issues.add("evidence_scan_incomplete")
+
+        is_incremental = bool(source.get("incremental"))
+        prior_proj = prior_entry[2].get("projection") if prior_entry is not None else None
+        projection_to_persist: dict | None = (
+            prior_proj if _is_valid_projection(prior_proj) else None
+        )
+        # 跨页增量扫描/补扫时延续前序页检出的冲突与非法证据，仅在从头（after_commit_id=None）启动完整复扫时清零。
+        explicit_scan_reset = "after_commit_id" in source and source.get("after_commit_id") is None
+        prior_wm = (
+            prior_entry[2].get("watermark")
+            if prior_entry is not None and isinstance(prior_entry[2].get("watermark"), dict)
+            else None
+        )
+        prior_in_progress = bool(
+            prior_wm is not None
+            and prior_wm.get("cursor") is not None
+            and not prior_wm.get("sealed")
+        )
+        carry_scan_issues = (
+            is_incremental
+            and not explicit_scan_reset
+            and (source.get("after_commit_id") is not None or prior_in_progress)
+            and prior_entry is not None
+        )
+        carried_conflicts: dict = {}
+        if carry_scan_issues:
+            raw_carried = prior_entry[2].get("scan_conflicts")
+            if isinstance(raw_carried, dict) and raw_carried:
+                carried_conflicts = dict(raw_carried)
+                issues.add("commit_conflict")
+            if prior_entry[2].get("scan_invalid_evidence"):
+                issues.add("invalid_evidence")
         if rows is None:
-            current, conflicts, watermark = {}, {}, None
-        else:
-            current, conflicts, watermark = _collect(
+            current, conflicts, watermark, unpersisted_extra = {}, dict(carried_conflicts), None, {}
+            summary = _summary(
+                key, table, current, source.get("receipts"), limits.get(sink), issues, watermark=watermark
+            )
+        elif is_incremental:
+            projection, conflicts, watermark, unpersisted_extra = _collect(
                 conn,
                 key,
                 snapshot["runtime_run_id"],
@@ -408,7 +914,66 @@ def summarize(conn, snapshot, inputs, *, persist):
                 rows,
                 issues,
                 persist,
-                incremental=bool(source.get("incremental")),
+                incremental=True,
+                seal=source.get("seal"),
+                after_commit_id=source.get("after_commit_id"),
+                prior_projection=prior_proj,
+            )
+            if carried_conflicts:
+                merged_conflicts = dict(carried_conflicts)
+                merged_conflicts.update(conflicts)
+                conflicts = merged_conflicts
+            projection_to_persist = projection
+            if expected_write_policy and any(
+                wp != expected_write_policy for wp in projection["write_policies"]
+            ):
+                issues.add("write_policy_mismatch")
+            receipts_obj = source.get("receipts")
+            sealed_now = bool(isinstance(watermark, dict) and watermark.get("sealed"))
+            need_reserved = (
+                receipts_obj is not None
+                and not issues.intersection(
+                    {
+                        "unavailable",
+                        "invalid_evidence",
+                        "evidence_scan_incomplete",
+                        "receipt_budget_exceeded",
+                        "binding_mismatch",
+                    }
+                )
+            )
+            # 封口或存在非扫描阻断收据校验（如 commit_missing）时流式分块计算 digest/reserved；中间分页零全量回读。
+            if (sealed_now or need_reserved) and projection["commit_count"] > 0:
+                streamed_digest, reserved = _stream_seal_digest_and_reserved(
+                    conn,
+                    key,
+                    need_reserved=need_reserved,
+                    extra_items=unpersisted_extra if not persist else None,
+                )
+                commit_digest = streamed_digest if sealed_now else None
+            else:
+                commit_digest, reserved = None, (Counter() if need_reserved else None)
+            summary = _summary_from_projection(
+                key,
+                table,
+                projection,
+                receipts_obj,
+                limits.get(sink),
+                issues,
+                watermark=watermark,
+                commit_digest=commit_digest,
+                reserved=reserved,
+            )
+        else:
+            current, conflicts, watermark, _ = _collect(
+                conn,
+                key,
+                snapshot["runtime_run_id"],
+                table,
+                rows,
+                issues,
+                persist,
+                incremental=False,
                 seal=source.get("seal"),
                 after_commit_id=source.get("after_commit_id"),
             )
@@ -416,24 +981,143 @@ def summarize(conn, snapshot, inputs, *, persist):
                 ev.get("write_policy") != expected_write_policy for ev in current.values()
             ):
                 issues.add("write_policy_mismatch")
-        summary = _summary(
-            key, table, current, source.get("receipts"), limits.get(sink), issues, watermark=watermark
-        )
+            summary = _summary(
+                key, table, current, source.get("receipts"), limits.get(sink), issues, watermark=watermark
+            )
+            projection_to_persist = _apply_projection_items(
+                _empty_projection(), list(current.items())
+            )
         if conflicts:
             sorted_conflicts = sorted(conflicts)
             summary["coverage"]["conflicting_ids"] = sorted_conflicts[:MAX_INLINE_CONFLICTS]
             summary["coverage"]["conflict_count"] = len(sorted_conflicts)
         if persist:
-            # 核算依据仅存紧凑计数、摘要和有限冲突索引，避免大运行将整批明细打入 JSON。
+            # 核算依据仅存紧凑计数、摘要、增量投影和有限冲突索引，避免大运行将整批明细打入 JSON。
             receipts = source.get("receipts")
+            sealed_now = bool(isinstance(watermark, dict) and watermark.get("sealed"))
+            complete_now = bool(summary["coverage"]["complete"])
+            seal_meta = source.get("seal") if isinstance(source.get("seal"), dict) else {}
+            budget_exhausted = bool(seal_meta.get("budget_exhausted"))
+            prior_commits_sealed = bool(
+                budget_exhausted
+                and seal_meta.get("source_count") is None
+                and not rows
+                and prior_entry is not None
+                and prior_entry[2].get("commits_sealed") is True
+                and prior_entry[2].get("scan_stage") == "verify_receipts"
+            )
+            has_integrity_fault = bool(
+                issues.intersection({"commit_conflict", "invalid_evidence", "commit_missing"})
+            )
+            commits_sealed_now = bool(
+                not has_integrity_fault
+                and (
+                    sealed_now
+                    or prior_commits_sealed
+                    or (
+                        seal_meta.get("receipts_pending")
+                        and seal_meta.get("source_count") is not None
+                        and summary.get("commit_count") == int(seal_meta["source_count"])
+                        and (
+                            summary.get("commit_count") == 0
+                            or (
+                                (summary.get("commit_range") or {}).get("first")
+                                == seal_meta.get("min_commit_id")
+                                and (summary.get("commit_range") or {}).get("last")
+                                == seal_meta.get("max_commit_id")
+                            )
+                        )
+                    )
+                )
+            )
+            rescan_now = bool(isinstance(watermark, dict) and watermark.get("rescan_required"))
+            if sealed_now and complete_now:
+                scan_stage = "sealed_recheck"
+            elif recheck_deferred and prior_entry is not None and prior_entry[2].get("scan_stage") == "sealed_recheck":
+                # 因本轮未完成 sink 占满预算而顺延的已封口复核，保留其已封口阶段，防止下一轮重新抢占未完成 sink。
+                scan_stage = "sealed_recheck"
+            elif recheck_fallback:
+                scan_stage = "verify_receipts" if commits_sealed_now else "scan_commits"
+            elif commits_sealed_now and not rescan_now and not has_integrity_fault:
+                scan_stage = "verify_receipts"
+            else:
+                scan_stage = "scan_commits"
+            compact_conflicts = dict(sorted(conflicts.items())[:MAX_INLINE_CONFLICTS])
+            # 只要当前扫描/补扫游标尚未归零（还有后续分页），就必须把已检出的冲突与非法证据跨页延续下去。
+            scan_has_next_page = bool(isinstance(watermark, dict) and watermark.get("cursor") is not None)
             basis = {
                 "receipt_count": None if receipts is None else sum(receipts.values()),
                 "receipt_distinct": None if receipts is None else len(receipts),
+                "receipt_distinct_requests": (
+                    None if receipts is None else len({req_id for req_id, _ in receipts})
+                ),
                 "receipt_digest": _receipt_digest(receipts),
                 "watermark": watermark,
                 "conflict_count": len(conflicts),
-                "conflicts": dict(sorted(conflicts.items())[:MAX_INLINE_CONFLICTS]),
+                "conflicts": compact_conflicts,
+                **(
+                    {"scan_conflicts": compact_conflicts}
+                    if (is_incremental and compact_conflicts and scan_has_next_page)
+                    else {}
+                ),
+                **(
+                    {"scan_invalid_evidence": True}
+                    if (is_incremental and "invalid_evidence" in issues and scan_has_next_page)
+                    else {}
+                ),
+                "scan_stage": scan_stage,
+                "commits_sealed": commits_sealed_now,
+                "budget_exhausted": budget_exhausted,
+                **({"projection": projection_to_persist} if projection_to_persist is not None else {}),
+                **(
+                    {
+                        "verified_sealed": True,
+                        "verified_commit_count": summary.get("commit_count"),
+                        "verified_min_commit_id": (summary.get("commit_range") or {}).get("first"),
+                        "verified_max_commit_id": (summary.get("commit_range") or {}).get("last"),
+                    }
+                    if (sealed_now and complete_now)
+                    else (
+                        {
+                            "verified_commit_count": summary.get("commit_count"),
+                            "verified_min_commit_id": (summary.get("commit_range") or {}).get("first"),
+                            "verified_max_commit_id": (summary.get("commit_range") or {}).get("last"),
+                        }
+                        if commits_sealed_now
+                        else {}
+                    )
+                ),
+                **(
+                    {"next_sink": source["next_sink"]}
+                    if isinstance(source.get("next_sink"), str) and source["next_sink"]
+                    else {}
+                ),
             }
+            if recheck_deferred and prior_entry is not None:
+                # 延后复核时保留上一次已验证封口修订号与收据摘要，避免超过固定历史窗口后无法精确找回。
+                prior_sealed_rev = prior_entry[2].get("verified_sealed_revision")
+                if prior_sealed_rev is None and (
+                    isinstance(prior_entry[1].get("watermark"), dict)
+                    and prior_entry[1]["watermark"].get("sealed") is True
+                    and isinstance(prior_entry[1].get("coverage"), dict)
+                    and prior_entry[1]["coverage"].get("complete") is True
+                ):
+                    prior_sealed_rev = prior_entry[0]
+                if prior_sealed_rev is not None:
+                    basis["verified_sealed_revision"] = prior_sealed_rev
+                for field in (
+                    "receipt_count",
+                    "receipt_distinct",
+                    "receipt_distinct_requests",
+                    "receipt_digest",
+                    "verified_sealed",
+                    "verified_commit_count",
+                    "verified_min_commit_id",
+                    "verified_max_commit_id",
+                    "projection",
+                ):
+                    if basis.get(field) is None and prior_entry[2].get(field) is not None:
+                        basis[field] = prior_entry[2][field]
             summary["revision"] = _revision(conn, key, summary, basis)
         summaries.append(summary)
     return summaries

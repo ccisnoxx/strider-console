@@ -99,7 +99,19 @@ def _read_storage(
                     risks.gaps.add("storage_unavailable")
                     continue
                 seal = data.get("seal") if isinstance(data.get("seal"), dict) else None
-                if seal and (seal.get("budget_exhausted") or seal.get("has_more")):
+                receipts = data.get("receipts")
+                commits_list = data.get("commits")
+                source_count = seal.get("source_count") if seal else None
+                if (
+                    bool(receipts)
+                    or bool(commits_list)
+                    or (source_count is not None and source_count > 0)
+                ):
+                    # 一旦已观测到明确写入事实，必须立即上报 batch.output_conflict，放行提交归档与水位推进，避免超批活锁。
+                    risks.gaps.add("batch.output_conflict")
+                if seal and (
+                    seal.get("budget_exhausted") or seal.get("has_more") or seal.get("receipts_pending")
+                ):
                     risks.gaps.add("evidence_scan_incomplete")
                     continue
                 if data.get("error"):
@@ -109,16 +121,7 @@ def _read_storage(
                         else f"batch.{data['error']}"
                     )
                     continue
-                receipts = data.get("receipts")
-                commits_list = data.get("commits")
-                source_count = seal.get("source_count") if seal else None
-                if (
-                    receipts is None
-                    or commits_list is None
-                    or bool(receipts)
-                    or bool(commits_list)
-                    or (source_count is not None and source_count > 0)
-                ):
+                if receipts is None or commits_list is None:
                     risks.gaps.add("batch.output_conflict")
 
 
@@ -403,6 +406,8 @@ def _check_queue_continuity(inventory, result, check, risks, *, group_succeeded=
         receipts = data.get("receipts") if isinstance(data, dict) else None
         if isinstance(receipts, dict) and receipts:
             expected = max(expected, len({req_id for req_id, _ in receipts}))
+        elif isinstance(data, dict) and type(data.get("receipt_distinct_requests")) is int:
+            expected = max(expected, data["receipt_distinct_requests"])
     if expected <= 0:
         return
     if group_succeeded is not None:

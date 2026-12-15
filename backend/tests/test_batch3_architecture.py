@@ -243,7 +243,7 @@ def test_b3_incremental_settlement_watermarks_budget_and_filtered_diagnostics(co
         with console_engine.begin() as conn:
             snap = _seed_console_run_for_sinks(conn, run_id, runtime_id, sink_targets)
 
-        # 第 1 轮（单轮预算 batch_limit=50）：sink_a 读 50/80（跳过 receipts），sink_b 预算耗尽留待下轮
+        # 第 1 轮（单轮预算 batch_limit=50）：双未完成 sink 公平分配配额，各读 25 条，互不饥饿
         with console_engine.begin() as conn:
             wm1 = commits.archived_watermarks(conn, run_id)
             assert wm1 == {}
@@ -251,11 +251,12 @@ def test_b3_incremental_settlement_watermarks_budget_and_filtered_diagnostics(co
             inp1 = read_inputs(
                 bconn, snap, "srv_b3", "biz_b3", watermarks=wm1, batch_limit=50, time_budget_sec=5.0
             )
-        assert len(inp1["sink_a"]["commits"]) == 50
+        assert len(inp1["sink_a"]["commits"]) == 25
         assert inp1["sink_a"]["receipts"] is None  # 未封口中间批次跳过全量 receipts
         assert inp1["sink_a"]["seal"]["has_more"] is True
-        assert inp1["sink_b"]["commits"] == []
-        assert inp1["sink_b"]["seal"]["budget_exhausted"] is True
+        assert len(inp1["sink_b"]["commits"]) == 25
+        assert inp1["sink_b"]["receipts"] is None
+        assert inp1["sink_b"]["seal"]["has_more"] is True
 
         with console_engine.begin() as conn:
             sums1 = commits.summarize(conn, snap, inp1, persist=True)
@@ -265,41 +266,44 @@ def test_b3_incremental_settlement_watermarks_budget_and_filtered_diagnostics(co
         assert by_sink1["sink_b"]["watermark"]["sealed"] is False
         assert "evidence_scan_incomplete" in by_sink1["sink_b"]["coverage"]["gaps"]
 
-        # 第 2 轮：自动消费持久化水位，sink_a 读剩余 30 条并封口，sink_b 读前 20 条（未封口）
+        # 第 2 轮：自动跨轮轮转至 sink_b，sink_b 读完剩余 15 条并封口，余量 35 条顺延给 sink_a
         with console_engine.begin() as conn:
             wm2 = commits.archived_watermarks(conn, run_id)
-            assert wm2 == {"sink_a": f"{50:032x}"}
+            assert wm2 == {"sink_a": f"{25:032x}", "sink_b": f"{1025:032x}"}
+            assert wm2.next_sink == "sink_b"
         with biz_engine.connect() as bconn:
             inp2 = read_inputs(
                 bconn, snap, "srv_b3", "biz_b3", watermarks=wm2, batch_limit=50, time_budget_sec=5.0
             )
-        assert len(inp2["sink_a"]["commits"]) == 30
-        assert inp2["sink_a"]["receipts"] is not None  # 封口批次精确核对收据
-        assert len(inp2["sink_b"]["commits"]) == 20
-        assert inp2["sink_b"]["receipts"] is None
+        assert len(inp2["sink_b"]["commits"]) == 15
+        assert inp2["sink_b"]["receipts"] is not None  # 封口批次精确核对收据
+        assert len(inp2["sink_a"]["commits"]) == 35
+        assert inp2["sink_a"]["receipts"] is None
 
         with console_engine.begin() as conn:
             sums2 = commits.summarize(conn, snap, inp2, persist=True)
         by_sink2 = {s["sink_id"]: s for s in sums2}
-        assert by_sink2["sink_a"]["watermark"]["sealed"] is True
-        assert by_sink2["sink_a"]["coverage"]["complete"] is True
-        assert by_sink2["sink_a"]["commit_count"] == 80
-        assert by_sink2["sink_b"]["watermark"]["sealed"] is False
+        assert by_sink2["sink_b"]["watermark"]["sealed"] is True
+        assert by_sink2["sink_b"]["coverage"]["complete"] is True
+        assert by_sink2["sink_b"]["commit_count"] == 40
+        assert by_sink2["sink_a"]["watermark"]["sealed"] is False
 
-        # 第 3 轮：sink_a 水位已到顶（0 行回读），sink_b 读剩余 20 条并完整封口
+        # 第 3 轮：未完成 sink_a 优先读完剩余 20 条并完整封口；已封口 sink_b 走轻量复核（0 行回读）
         with console_engine.begin() as conn:
             wm3 = commits.archived_watermarks(conn, run_id)
-            assert wm3 == {"sink_a": f"{80:032x}", "sink_b": f"{1020:032x}"}
+            assert wm3 == {"sink_a": f"{60:032x}", "sink_b": f"{1040:032x}"}
         with biz_engine.connect() as bconn:
             inp3 = read_inputs(
                 bconn, snap, "srv_b3", "biz_b3", watermarks=wm3, batch_limit=50, time_budget_sec=5.0
             )
-        assert len(inp3["sink_a"]["commits"]) == 0
-        assert len(inp3["sink_b"]["commits"]) == 20
+        assert len(inp3["sink_a"]["commits"]) == 20
+        assert inp3["sink_b"]["commits"] == []
+        assert inp3["sink_b"]["recheck_unchanged"] is True
         with console_engine.begin() as conn:
             sums3 = commits.summarize(conn, snap, inp3, persist=True)
         by_sink3 = {s["sink_id"]: s for s in sums3}
         assert by_sink3["sink_a"]["coverage"]["complete"] is True
+        assert by_sink3["sink_a"]["commit_count"] == 80
         assert by_sink3["sink_b"]["coverage"]["complete"] is True
         assert by_sink3["sink_b"]["commit_count"] == 40
 
