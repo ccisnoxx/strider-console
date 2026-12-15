@@ -1,0 +1,136 @@
+<script setup lang="ts">
+import { computed } from 'vue'
+import { ElButton } from 'element-plus'
+import { AlertTriangle, ArrowLeft, Square } from 'lucide-vue-next'
+import { control, delivery, evidence, exits, utc, verdicts, type Detail } from '../../api/runs'
+
+const props = defineProps<{
+  run?: Detail
+  busy?: boolean
+  error?: string
+  notice?: string
+}>()
+
+defineEmits<{
+  back: []
+  reload: []
+  stop: []
+  locate: [target: 'execution' | 'issues']
+}>()
+
+const stopReasons: Record<string, string> = {
+  already_finished: '已结束，查看依据',
+  forbidden: '无停止权限，查看依据',
+  stop_requested: '已请求停止，查看依据',
+}
+
+const stopAction = computed(() => props.run?.actions.stop)
+
+const deliverySummaryText = computed(() => {
+  const current = props.run
+  if (!current) return ''
+  if (current.batch_monitor?.origin === 'not_due') return '本次未开批'
+  if (current.delivery_summaries?.length) return `已核对 ${current.delivery_summaries.length} 个目标端`
+  if (current.run_result?.succeeded != null) return `成功请求 ${current.run_result.succeeded}`
+  return '交付读数未知'
+})
+
+const triggerLabel = computed(() => {
+  const source = props.run?.trigger.source
+  if (source === 'rerun') return '独立重跑'
+  if (source === 'manual') return '手动触发'
+  return '计划触发'
+})
+</script>
+
+<template>
+  <section class="panel run-panel run-overview" aria-label="运行详情">
+    <header class="run-row">
+      <button class="run-link back" type="button" @click="$emit('back')">
+        <ArrowLeft :size="17" />返回运行列表
+      </button>
+      <template v-if="run">
+        <h2>{{ run.entry }}</h2>
+        <code :title="run.crawl_run_id">{{ run.crawl_run_id.slice(0, 12) }}</code>
+        <span v-if="run.spider_kind" class="badge">{{ run.spider_kind }}</span>
+        <div v-if="stopAction" class="run-actions">
+          <ElButton
+            type="danger"
+            plain
+            :disabled="!stopAction.enabled || busy"
+            @click="$emit('stop')"
+          >
+            <Square :size="14" />停止运行
+          </ElButton>
+          <button
+            v-if="stopAction.disabled_reason"
+            class="run-link"
+            type="button"
+            @click="$emit('locate', 'execution')"
+          >
+            {{ stopReasons[stopAction.disabled_reason] }}
+          </button>
+        </div>
+      </template>
+    </header>
+
+    <p v-if="error" role="alert" style="margin-top: 14px">
+      {{ error }}
+      <button class="run-link" type="button" style="margin-left: 8px" @click="$emit('reload')">重新读取</button>
+    </p>
+    <p v-else-if="!run" class="empty" role="status">正在读取运行…</p>
+
+    <template v-else>
+      <div class="run-meta">
+        <span>{{ triggerLabel }}</span>
+        <span>{{ utc(run.created_at) }} UTC</span>
+        <span>部署 <code>{{ run.deployment_id }}</code></span>
+        <span v-if="run.owner_epoch !== null">Owner <code>#{{ run.owner_epoch }}</code></span>
+        <span v-if="run.manual_closed" class="badge ok">已人工结案</span>
+        <span v-else-if="run.settled" class="badge ok">已结算</span>
+      </div>
+
+      <p v-if="run.freshness === 'stale'" class="warning">
+        观测已陈旧 · {{ run.stale_reason === 'observation_failed' ? '后台核对失败' : '超过 30 秒未更新' }}。
+        上次观测：{{ utc(run.observed_at) }} UTC
+      </p>
+
+      <div class="verdicts" aria-label="三轴独立状态">
+        <div>
+          <span class="axis-label">1. 控制与物理退出</span>
+          <b class="status" :data-state="run.control_status">{{ control(run) }}</b>
+          <span class="axis-sub">
+            {{ exits[run.exit_status] }}<template v-if="run.exit_code !== null"> · 退出码 {{ run.exit_code }}</template>
+          </span>
+        </div>
+        <div>
+          <span class="axis-label">2. 框架交付</span>
+          <b class="status" :data-state="run.delivery_status">{{ delivery[run.delivery_status] }}</b>
+          <span class="axis-sub">{{ deliverySummaryText }}</span>
+        </div>
+        <div>
+          <span class="axis-label">3. 业务验收</span>
+          <b class="status" :data-state="run.acceptance_status">{{ verdicts[run.acceptance_status] }}</b>
+          <span class="axis-sub" :data-state="run.evidence_status">{{ evidence[run.evidence_status] }}</span>
+        </div>
+      </div>
+
+      <slot name="recovery" />
+
+      <p v-if="notice" class="info-banner" role="status" style="margin-top: 14px">{{ notice }}</p>
+
+      <button
+        v-if="run.risks.length || run.manual_review"
+        type="button"
+        class="issue-entry"
+        @click="$emit('locate', 'issues')"
+      >
+        <AlertTriangle :size="16" />
+        <span>
+          {{ run.manual_review ? '需人工核对' : run.acceptance_status === 'PENDING' ? '等待验收' : '发现 ' + run.risks.length + ' 项风险' }}
+          · 查看异常处置
+        </span>
+      </button>
+    </template>
+  </section>
+</template>

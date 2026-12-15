@@ -1,14 +1,15 @@
 <script setup lang="ts">
 import { ref } from 'vue'
-import { ElConfigProvider, ElDropdown, ElDropdownItem, ElDropdownMenu } from 'element-plus'
+import { ElConfigProvider } from 'element-plus'
 import zhCn from 'element-plus/es/locale/lang/zh-cn'
-import { ChevronDown, FastForward, LogOut } from 'lucide-vue-next'
+import { FastForward } from 'lucide-vue-next'
 import { session } from './stores/session'
 import { logout, message } from './api'
 import Login from './views/Login.vue'
 import Projects from './views/Projects.vue'
 
 const logoutError = ref('')
+
 async function signOut() {
   logoutError.value = ''
   try {
@@ -21,22 +22,51 @@ async function signOut() {
 
 <template>
   <ElConfigProvider :locale="zhCn">
-    <header class="topbar">
-      <div class="brand"><FastForward :size="29" fill="currentColor" :stroke-width="0.6" />Strider Console</div>
-      <ElDropdown v-if="session" trigger="click" @command="signOut">
-        <button class="account" aria-label="账号菜单">
-          <b>{{ session.name[0].toUpperCase() }}</b>
-          <span>{{ session.name }}</span><ChevronDown :size="17" />
-        </button>
-        <template #dropdown>
-          <ElDropdownMenu>
-            <ElDropdownItem command="logout"><LogOut :size="16" />退出登录</ElDropdownItem>
-          </ElDropdownMenu>
-        </template>
-      </ElDropdown>
-    </header>
-    <p v-if="logoutError && session" role="alert">{{ logoutError }}</p>
-    <Projects v-if="session" />
-    <Login v-else />
+    <Projects
+      v-if="session"
+      :user-name="session.name"
+      :logout-error="logoutError"
+      @logout="signOut"
+    />
+    <template v-else>
+      <header class="auth-topbar glass-surface">
+        <div class="auth-brand">
+          <span class="auth-brand-mark"><FastForward :size="18" fill="currentColor" :stroke-width="0.8" /></span>
+          <span>Strider Console</span>
+        </div>
+      </header>
+      <Login />
+    </template>
   </ElConfigProvider>
 </template>
+
+<style scoped>
+.auth-topbar {
+  height: 60px;
+  padding: 0 clamp(16px, 3vw, 32px);
+  display: flex;
+  align-items: center;
+  border-radius: 0;
+  border-left: 0;
+  border-right: 0;
+  border-top: 0;
+}
+.auth-brand {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  font-size: 16px;
+  font-weight: 700;
+  letter-spacing: -0.02em;
+  color: #ffffff;
+}
+.auth-brand-mark {
+  display: grid;
+  place-items: center;
+  width: 30px;
+  height: 30px;
+  border-radius: 8px;
+  background: var(--btn-primary-bg);
+  color: var(--btn-primary-text);
+}
+</style>

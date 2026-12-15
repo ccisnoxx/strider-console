@@ -69,13 +69,24 @@ const errors: Record<string, string> = {
   cold_cutover_required: '此部署与旧版本共用持久化数据。请先隔离存储并完成冷切换，默认版本未更改。',
   incompatible_job: '新版本不兼容现有作业，请核对入口、参数和交付目标。',
   default_changed: '默认版本已被其他人更改，请关闭后重新核对。',
+  not_remote_deployment: '当前部署为本地执行模式，未启用远程执行节点池。',
+  node_not_ready: '节点尚未通过就绪心跳与能力核验，暂不能登记或恢复接收。',
+  node_not_registered: '该节点尚未在当前节点池登记。',
+  inventory_unverified: '业务队列或 Outbox 库存无法核验，拒绝释放业务占用。',
+  in_flight_work_remaining: '业务队列或 Outbox 仍有在途处理中的租约，拒绝释放。',
 }
 
 export function reason(code: string) {
   return errors[code] ?? '请求未完成，请刷新后核对当前状态。'
 }
 
-export class RequestError extends Error {}
+export class RequestError extends Error {
+  readonly code?: string
+  constructor(message: string, code?: string) {
+    super(message)
+    this.code = code
+  }
+}
 
 export async function request<T>(
   path: string, body?: object, options: { method?: 'PUT'; key?: string } = {},
@@ -100,7 +111,7 @@ export async function request<T>(
     throw new RequestError(reason(''))
   }
   const data = await response.json()
-  if (!response.ok) throw new RequestError(reason(data.error))
+  if (!response.ok) throw new RequestError(reason(data.error), data.error)
   return data
 }
 

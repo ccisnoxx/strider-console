@@ -1,25 +1,71 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue'
-import { ElButton, ElInput } from 'element-plus'
-import { ChevronRight, Folder, Search } from 'lucide-vue-next'
+import { onMounted, ref } from 'vue'
+import { ElButton } from 'element-plus'
 import { list, message, type Project } from '../api'
+import { runDetail } from '../api/runs'
+import AppShell, { type WorkspaceSection } from '../components/shared/AppShell.vue'
 import ProjectDetail from '../components/ProjectDetail.vue'
+
+defineProps<{ userName: string; logoutError?: string }>()
+defineEmits<{ logout: [] }>()
+
+function parseRunPath(): string | undefined {
+  const match = window.location.pathname.match(/^\/runs\/([A-Za-z0-9_.-]{1,128})\/?$/)
+  return match ? decodeURIComponent(match[1]) : undefined
+}
 
 const projects = ref<Project[]>([])
 const selected = ref<Project>()
 const environment = ref('')
-const search = ref('')
-const section = ref<'versions' | 'jobs' | 'runs'>('versions')
+const section = ref<WorkspaceSection>('overview')
+const deepLinkRunId = ref<string | undefined>(parseRunPath())
+const deepLinkError = ref('')
 const loading = ref(false)
 const errorText = ref('')
-const filtered = computed(() => projects.value.filter(p =>
-  p.project_id.toLowerCase().includes(search.value.trim().toLowerCase()),
-))
+
+function onEnvironmentChange(env: string) {
+  environment.value = env
+  deepLinkRunId.value = undefined
+  if (window.location.pathname.startsWith('/runs/')) {
+    window.history.replaceState(null, '', '/')
+  }
+}
 
 function choose(project: Project) {
-  if (selected.value === project) return
+  if (selected.value?.project_id === project.project_id) return
+  deepLinkRunId.value = undefined
+  deepLinkError.value = ''
   selected.value = project
-  environment.value = project.environments[0]
+  environment.value = project.environments[0] ?? ''
+  if (window.location.pathname.startsWith('/runs/')) {
+    window.history.replaceState(null, '', '/')
+  }
+}
+
+async function resolveDeepLink(runId: string) {
+  deepLinkError.value = ''
+  try {
+    const detail = await runDetail(runId)
+    const targetProject = projects.value.find(
+      p => p.project_id === detail.project_id && p.environments.includes(detail.environment),
+    )
+    if (!targetProject) {
+      deepLinkError.value = `无法在当前授权项目中定位运行 ${runId}。`
+      deepLinkRunId.value = undefined
+      window.history.replaceState(null, '', '/')
+      return false
+    }
+    selected.value = targetProject
+    environment.value = detail.environment
+    section.value = 'runs'
+    deepLinkRunId.value = detail.crawl_run_id
+    return true
+  } catch (error) {
+    deepLinkError.value = `无法直达运行 ${runId}：${message(error)}`
+    deepLinkRunId.value = undefined
+    window.history.replaceState(null, '', '/')
+    return false
+  }
 }
 
 async function refresh() {
@@ -28,6 +74,11 @@ async function refresh() {
   errorText.value = ''
   try {
     projects.value = (await list()).projects
+    const pendingRun = deepLinkRunId.value
+    if (pendingRun && projects.value.length) {
+      const matched = await resolveDeepLink(pendingRun)
+      if (matched) return
+    }
     const active = projects.value.find(p => p.project_id === selected.value?.project_id)
     if (active?.environments.includes(environment.value)) selected.value = active
     else if (projects.value.length) choose(active ?? projects.value[0])
@@ -40,31 +91,40 @@ async function refresh() {
     loading.value = false
   }
 }
+
 onMounted(refresh)
 </script>
 
 <template>
-  <main class="workspace">
-    <nav class="panel sidebar" aria-label="项目列表">
-      <h2>项目列表 <span class="count">{{ projects.length }}</span></h2>
-      <ElInput v-model="search" aria-label="搜索项目" placeholder="搜索项目"
-        :prefix-icon="Search" clearable size="large" />
-      <div class="project-list">
-        <button v-for="p in filtered" :key="p.project_id" :disabled="loading"
-          :aria-current="p.project_id === selected?.project_id" @click="choose(p)">
-          <Folder :size="21" />{{ p.project_id }}
-          <ChevronRight v-if="p.project_id === selected?.project_id" :size="18" />
-        </button>
-        <p v-if="projects.length && !filtered.length" class="empty">没有匹配的项目</p>
-      </div>
-    </nav>
-    <p v-if="loading" class="empty" role="status">正在读取项目…</p>
-    <ProjectDetail v-else-if="selected" v-model:environment="environment" v-model:section="section"
-      :key="selected.project_id + ':' + environment" :project="selected" @refresh="refresh" />
+  <AppShell
+    :projects="projects"
+    :selected-project-id="selected?.project_id"
+    :environment="environment"
+    :section="section"
+    :loading="loading"
+    :user-name="userName"
+    :logout-error="logoutError"
+    @select-project="choose"
+    @update:section="section = $event"
+    @logout="$emit('logout')"
+  >
+    <p v-if="deepLinkError" role="alert" style="margin-bottom: 14px">{{ deepLinkError }}</p>
+    <p v-if="loading && !selected" class="panel empty" role="status">正在读取项目…</p>
+    <ProjectDetail
+      v-else-if="selected"
+      :environment="environment"
+      v-model:section="section"
+      :key="selected.project_id + ':' + environment"
+      :project="selected"
+      :initial-run="deepLinkRunId"
+      @update:environment="onEnvironmentChange"
+      @clear-initial-run="deepLinkRunId = undefined"
+      @refresh="refresh"
+    />
     <section v-else class="panel empty">
       <p v-if="errorText" role="alert">{{ errorText }}</p>
       <p v-else>暂无可访问的项目，请联系项目管理员授权。</p>
-      <ElButton @click="refresh">刷新项目</ElButton>
+      <ElButton type="primary" style="margin-top: 12px" @click="refresh">刷新项目</ElButton>
     </section>
-  </main>
+  </AppShell>
 </template>

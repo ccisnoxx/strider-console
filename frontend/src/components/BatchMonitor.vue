@@ -34,31 +34,41 @@ const outcome = computed(() => {
   <section aria-label="批次监控" class="batch-monitor">
     <header class="run-row">
       <h3>批次监控</h3>
-      <span v-if="batch" class="muted">协调器 {{ batch.coordinator }} / {{ batch.batch_name }}</span>
+      <span v-if="batch" class="muted mono">协调器 {{ batch.coordinator }} / {{ batch.batch_name }}</span>
     </header>
     <div class="run-note">
       <div class="batch-line">
-        <strong v-if="batch?.batch_id">批次 #{{ batch.batch_id }} · 第 {{ batch.batch_epoch }} 代</strong>
-        <span v-if="batch?.batch_id">{{ batch.origin === 'new' ? '本次新开' : '接管原批' }}</span>
-        <b class="status" :data-state="counts ? (counts.failed ? 'failed' : 'succeeded') : 'unobserved'"
-          :class="{ stale: batch?.missing }">{{ outcome }}</b>
+        <strong v-if="batch?.batch_id" class="mono">批次 #{{ batch.batch_id }} · 第 {{ batch.batch_epoch }} 代</strong>
+        <span v-if="batch?.batch_id" class="badge">{{ batch.origin === 'new' ? '本次新开' : '接管原批' }}</span>
+        <b
+          class="status"
+          :data-state="counts ? (counts.failed ? 'failed' : 'succeeded') : 'unobserved'"
+          :class="{ stale: batch?.missing }"
+        >
+          {{ outcome }}
+        </b>
       </div>
       <p v-if="batch?.missing" class="stale">{{ missing[batch.missing] }} 结算未知。</p>
-      <p v-else-if="batch?.origin === 'not_due'">协调器未开启新批次，本次不计为空批。</p>
+      <p v-else-if="batch?.origin === 'not_due'" class="muted">协调器未开启新批次，本次不计为空批。</p>
       <template v-else-if="counts">
-        <p>已结算 {{ counts.done }} / {{ counts.total }} 条任务　成功 {{ counts.succeeded }} · 失败 {{ counts.failed }}</p>
-        <span class="muted">{{ batch?.closed_by === 'peer' ? '其他执行者关批' : '本次执行关批' }} · 同批同代回执已核对</span>
+        <p class="mono">
+          已结算 {{ counts.done }} / {{ counts.total }} 条任务　成功 {{ counts.succeeded }} · 失败 {{ counts.failed }}
+        </p>
+        <span class="muted">
+          {{ batch?.closed_by === 'peer' ? '其他执行者关批' : '本次执行关批' }} · 同批同代回执已核对
+        </span>
       </template>
     </div>
   </section>
 </template>
 
 <style scoped>
-.batch-monitor .run-row { margin-bottom: 10px; gap: 4px 12px; font-size: 14px; }
+.batch-monitor { margin-bottom: 18px; }
+.batch-monitor .run-row { margin-bottom: 10px; gap: 4px 12px; font-size: 13px; }
 .batch-monitor h3 { margin: 0; }
-.batch-line { display: flex; align-items: center; flex-wrap: wrap; gap: 4px 18px; }
-.batch-line strong { font-size: 19px; overflow-wrap: anywhere; }
-.batch-line .status { font-size: 16px; }
+.batch-line { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 14px; }
+.batch-line strong { font-size: 16px; overflow-wrap: anywhere; color: var(--text-primary); }
+.batch-line .status { font-size: 14px; }
 .batch-monitor p { font-variant-numeric: tabular-nums; }
-.batch-monitor .muted { font-size: 15px; overflow-wrap: anywhere; }
+.batch-monitor .muted { font-size: 13px; overflow-wrap: anywhere; }
 </style>

@@ -1,9 +1,11 @@
 <script setup lang="ts">
 import { computed, nextTick, onMounted, onUnmounted, ref } from 'vue'
-import { ElButton, ElDialog } from 'element-plus'
-import { ArrowLeft, Layers, ScrollText, ShieldCheck, Square, SquareTerminal } from 'lucide-vue-next'
+import { ElButton } from 'element-plus'
+import { Layers, ScrollText, ShieldCheck, SquareTerminal } from 'lucide-vue-next'
 import { message, type Detail as ProjectDetail } from '../api'
-import { control, delivery, evidence, exits, runDetail, stopRun, utc, verdicts, type Detail } from '../api/runs'
+import { runDetail, stopRun, type Detail } from '../api/runs'
+import ActionDialog from '../components/shared/ActionDialog.vue'
+import RunStateSummary from '../components/shared/RunStateSummary.vue'
 import DeliveryEvidence from '../components/DeliveryEvidence.vue'
 import ExecutionEvents from '../components/ExecutionEvents.vue'
 import InstanceLogs from '../components/InstanceLogs.vue'
@@ -12,25 +14,18 @@ import RunIssues from '../components/RunIssues.vue'
 
 const props = defineProps<{ id: string; role: ProjectDetail['role'] }>()
 defineEmits<{ back: []; open: [id: string] }>()
+
 const tabs = {
-  delivery: { label: '交付证据', icon: Layers }, execution: { label: '执行与事件', icon: ScrollText },
-  logs: { label: '实例日志', icon: SquareTerminal }, issues: { label: '异常处置', icon: ShieldCheck },
+  delivery: { label: '交付证据', icon: Layers },
+  execution: { label: '执行与事件', icon: ScrollText },
+  logs: { label: '实例日志', icon: SquareTerminal },
+  issues: { label: '异常处置', icon: ShieldCheck },
 }
 type Tab = keyof typeof tabs
+
 const tab = ref<Tab>('delivery')
 const run = ref<Detail>()
 const stop = computed(() => run.value?.actions.stop)
-const deliverySummaryText = computed(() => {
-  const current = run.value
-  if (!current) return ''
-  if (current.batch_monitor?.origin === 'not_due') return '本次未开批'
-  if (current.delivery_summaries?.length) return `已核对 ${current.delivery_summaries.length} 个目标端`
-  if (current.run_result?.succeeded != null) return `成功请求 ${current.run_result.succeeded}`
-  return '交付读数未知'
-})
-const reasons = {
-  already_finished: '已结束，查看依据', forbidden: '无停止权限，查看依据', stop_requested: '已请求停止，查看依据',
-}
 const confirm = ref(false)
 const busy = ref(false)
 const error = ref('')
@@ -111,59 +106,31 @@ onUnmounted(() => {
 </script>
 
 <template>
-  <section class="panel run-panel run-overview" aria-label="运行详情">
-    <header class="run-row">
-      <button class="run-link back" @click="$emit('back')"><ArrowLeft :size="20" />返回运行列表</button>
-      <template v-if="run">
-        <h2>{{ run.entry }}</h2>
-        <code :title="run.crawl_run_id">{{ run.crawl_run_id.slice(0, 12) }}</code>
-        <div v-if="stop" class="run-actions">
-          <ElButton type="danger" plain :disabled="!stop.enabled || busy" @click="askStop">
-            <Square :size="16" />停止运行
-          </ElButton>
-          <button v-if="stop.disabled_reason" class="run-link" @click="locate('execution')">
-            {{ reasons[stop.disabled_reason] }}
-          </button>
-        </div>
-      </template>
-    </header>
-    <p v-if="error" role="alert">{{ error }} <button class="run-link" @click="load">重新读取</button></p>
-    <p v-else-if="!run" role="status">正在读取运行…</p>
-    <template v-else>
-      <p class="run-meta">{{ run.trigger.source === 'rerun' ? '独立重跑' : run.trigger.source === 'manual' ? '手动' : '计划' }} · {{ utc(run.created_at) }} UTC · 部署 {{ run.deployment_id }}</p>
-      <p v-if="run.freshness === 'stale'" class="warning">
-        观测已陈旧 · {{ run.stale_reason === 'observation_failed' ? '后台核对失败' : '超过 30 秒未更新' }}。
-        上次观测：{{ utc(run.observed_at) }} UTC
-      </p>
-      <div class="verdicts">
-        <div>
-          控制与退出
-          <b class="status" :data-state="run.control_status">{{ control(run) }}</b>
-          <span>{{ exits[run.exit_status] }}<template v-if="run.exit_code !== null"> · 退出码 {{ run.exit_code }}</template></span>
-        </div>
-        <div>
-          框架交付
-          <b class="status" :data-state="run.delivery_status">{{ delivery[run.delivery_status] }}</b>
-          <span>{{ deliverySummaryText }}</span>
-        </div>
-        <div>
-          业务验收
-          <b class="status" :data-state="run.acceptance_status">{{ verdicts[run.acceptance_status] }}</b>
-          <span :data-state="run.evidence_status">{{ evidence[run.evidence_status] }}</span>
-        </div>
-      </div>
-      <RecoveryActions v-if="run.local_operations.includes('recovery') && ['Spider', 'AirSpider'].includes(run.spider_kind ?? '')"
-        :run="run" :operator="role === 'operator'" @refresh="load" @open="$emit('open', $event)" />
-      <p v-if="notice" class="warning" role="status">{{ notice }}</p>
-      <button v-if="run.risks.length || run.manual_review" class="issue-entry" @click="locate('issues')">
-        {{ run.manual_review ? '需人工核对' : run.acceptance_status === 'PENDING' ? '等待验收' : '发现 ' + run.risks.length + ' 项风险' }} · 查看异常处置
-      </button>
+  <RunStateSummary
+    :run="run"
+    :busy="busy"
+    :error="error"
+    :notice="notice"
+    @back="$emit('back')"
+    @reload="load"
+    @stop="askStop"
+    @locate="locate"
+  >
+    <template #recovery>
+      <RecoveryActions
+        v-if="run && run.local_operations.includes('recovery') && ['Spider', 'AirSpider'].includes(run.spider_kind ?? '')"
+        :run="run"
+        :operator="role === 'operator'"
+        @refresh="load"
+        @open="$emit('open', $event)"
+      />
     </template>
-  </section>
+  </RunStateSummary>
+
   <section v-if="run" class="panel run-panel run-inspector">
     <nav class="project-tabs" aria-label="运行证据">
-      <button v-for="(item, key) in tabs" :key="key" :aria-pressed="tab === key" @click="tab = key">
-        <component :is="item.icon" :size="20" />{{ item.label }}
+      <button v-for="(item, key) in tabs" :key="key" type="button" :aria-pressed="tab === key" @click="tab = key">
+        <component :is="item.icon" :size="16" />{{ item.label }}
       </button>
     </nav>
     <div ref="panel" tabindex="-1">
@@ -172,15 +139,22 @@ onUnmounted(() => {
       <InstanceLogs v-else-if="tab === 'logs'" :run="run" :key="run.execution_id + ':' + run.owner_epoch" />
       <RunIssues v-else :run="run" :role="role" @locate="locate" @refresh="load" />
     </div>
-    <ElDialog v-if="confirm" :model-value="true" title="停止运行" width="500px" align-center
-      :show-close="!busy" :close-on-click-modal="false" :close-on-press-escape="!busy" @close="cancel">
-      <p class="scope">{{ run.project_id }} / {{ run.environment }} · {{ run.entry }}</p>
-      <code>{{ run.crawl_run_id }}</code>
-      <p class="plan-note">只请求停止这次运行，不暂停计划。已提交的数据会保留，停止是否完成以退出证据为准。</p>
+
+    <ActionDialog
+      v-if="confirm"
+      title="停止运行"
+      :scope="`${run.project_id} / ${run.environment} · ${run.entry}`"
+      :identifier="`${run.crawl_run_id} · Owner #${run.owner_epoch ?? '—'}`"
+      consequence="只请求停止这次运行，不暂停定时计划。已提交的数据会保留且不会回滚，停止是否完成以可信退出证明为准。"
+      tone="danger"
+      width="500px"
+      :busy="busy"
+      @close="cancel"
+    >
       <template #footer>
         <ElButton :disabled="busy" @click="cancel">取消</ElButton>
         <ElButton type="danger" :loading="busy" @click="submit">确认停止</ElButton>
       </template>
-    </ElDialog>
+    </ActionDialog>
   </section>
 </template>

@@ -73,7 +73,7 @@ export type RunOperation = {
 }
 export type BackendCapabilities = {
   execution_backend: 'local' | 'docker' | string
-  logs: { available: boolean; mode: 'local_journal' | 'central_journal' | 'node_proxy' | 'unconfigured'; reason: string | null }
+  logs: { available: boolean; mode: 'local_journal' | 'central_journal' | 'node_proxy' | 'loki' | 'unconfigured'; reason: string | null }
   metrics: { available: boolean; mode: string; structured: boolean; reason: string | null }
   cooperation: boolean; recovery: boolean
 }
@@ -116,7 +116,7 @@ export type LogEvent = {
   cursor: string; at?: number; stream?: string; seq?: number
 } & (
   { type: 'log'; message: string; level?: string; event?: string; component?: string; fields?: Record<string, string | number | boolean> }
-  | { type: 'gap'; reason: string; count?: number; metrics_lost?: boolean }
+  | { type: 'gap'; reason: string; count?: number; metrics_lost?: boolean; source?: string; exit_code?: number }
   | { type: 'metric'; sample: number; succeeded: number; failed: number; ready: number; processing?: number
       success_ratio: number | null; sink_pending?: number; events_pending?: number; custom?: Record<string, number> }
   | { type: 'end' }

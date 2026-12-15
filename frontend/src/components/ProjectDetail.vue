@@ -2,22 +2,36 @@
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import { ElButton } from 'element-plus'
 import {
-  Activity, BookMarked, Box, CalendarDays, ChevronDown, GitBranch, Layers, Plus, RefreshCw, Server,
+  BookMarked, Box, ChevronDown, GitBranch, Layers, Plus, RefreshCw, Server,
 } from 'lucide-vue-next'
 import { detail, message, roles, type Detail, type Project } from '../api'
+import type { WorkspaceSection } from './shared/AppShell.vue'
 import VersionDialog from './VersionDialog.vue'
+import Overview from '../views/Overview.vue'
 import Jobs from '../views/Jobs.vue'
 import Runs from '../views/Runs.vue'
+import Nodes from '../views/Nodes.vue'
 
-const props = defineProps<{ project: Project; environment: string }>()
-const emit = defineEmits<{ refresh: []; 'update:environment': [value: string] }>()
-const section = defineModel<'versions' | 'jobs' | 'runs'>('section', { required: true })
-const linkedRun = ref<string>()
+const props = defineProps<{ project: Project; environment: string; initialRun?: string }>()
+const emit = defineEmits<{
+  refresh: []
+  'update:environment': [value: string]
+  'clear-initial-run': []
+}>()
+const section = defineModel<WorkspaceSection>('section', { required: true })
+const linkedRun = ref<string | undefined>(props.initialRun)
+const linkedDeploymentId = ref<string>()
 
 function showRun(id: string) {
   linkedRun.value = id
   section.value = 'runs'
 }
+
+function openNodesFor(deploymentId?: string) {
+  linkedDeploymentId.value = deploymentId
+  section.value = 'nodes'
+}
+
 const scope = ref<Detail>()
 const current = computed(() => scope.value?.deployments.find(
   row => row.deployment_id === scope.value?.default_deployment_id,
@@ -32,11 +46,14 @@ let sequence = 0
 async function load() {
   window.clearTimeout(timer)
   const request = ++sequence
+  errorText.value = ''
   try {
     const result = await detail(props.project.project_id, props.environment)
     if (request !== sequence) return
     scope.value = result
-    if (section.value === 'versions' && result.deployments.length) timer = window.setTimeout(load, 10000)
+    if (section.value === 'versions' && result.deployments.length) {
+      timer = window.setTimeout(load, 10000)
+    }
   } catch (error) {
     if (request !== sequence) return
     scope.value = undefined
@@ -57,14 +74,34 @@ function close(result = '') {
   load()
 }
 
+watch(
+  () => props.initialRun,
+  value => {
+    if (value) {
+      linkedRun.value = value
+      section.value = 'runs'
+    }
+  },
+)
+
 watch(section, active => {
   sequence++
   window.clearTimeout(timer)
   notice.value = ''
-  if (active !== 'runs') linkedRun.value = undefined
-  if (active === 'versions') load()
+  if (active !== 'runs') {
+    linkedRun.value = undefined
+    emit('clear-initial-run')
+    if (window.location.pathname.startsWith('/runs/')) {
+      window.history.replaceState(null, '', '/')
+    }
+  }
+  if (active === 'versions' || active === 'overview') load()
 })
-onMounted(load)
+
+onMounted(() => {
+  if (props.initialRun) emit('clear-initial-run')
+  load()
+})
 onUnmounted(() => {
   sequence++
   window.clearTimeout(timer)
@@ -74,38 +111,68 @@ onUnmounted(() => {
 <template>
   <section class="detail">
     <header class="project-heading">
-      <div>
+      <div class="project-heading-main">
         <h1>{{ project.project_id }}</h1>
-        <span v-if="scope?.repository" class="repository"><BookMarked :size="19" />{{ scope.repository }}</span>
+        <span v-if="scope?.repository" class="repository">
+          <BookMarked :size="15" />{{ scope.repository }}
+        </span>
       </div>
       <div class="toolbar">
         <label class="environment">
           环境
-          <select aria-label="环境" :value="environment"
-            @change="emit('update:environment', ($event.target as HTMLSelectElement).value)">
+          <select
+            aria-label="环境"
+            :value="environment"
+            @change="emit('update:environment', ($event.target as HTMLSelectElement).value)"
+          >
             <option v-for="env in project.environments" :key="env">{{ env }}</option>
           </select>
-          <ChevronDown :size="16" />
+          <ChevronDown :size="14" />
         </label>
-        <span v-if="scope">{{ roles[scope.role] }}</span>
-        <ElButton aria-label="刷新项目" title="刷新项目" @click="emit('refresh')"><RefreshCw :size="19" /></ElButton>
+        <span v-if="scope" class="role-pill">{{ roles[scope.role] }}</span>
+        <ElButton aria-label="刷新项目" title="刷新项目" @click="emit('refresh')">
+          <RefreshCw :size="15" />
+        </ElButton>
       </div>
     </header>
+
     <p v-if="errorText" role="alert">{{ errorText }}</p>
-    <p v-else-if="!scope" role="status">正在读取部署…</p>
-    <nav v-if="scope" class="project-tabs" aria-label="项目功能">
-      <button :aria-pressed="section === 'versions'" @click="section = 'versions'"><Layers :size="20" />版本</button>
-      <button :aria-pressed="section === 'jobs'" @click="section = 'jobs'"><CalendarDays :size="20" />作业</button>
-      <button :aria-pressed="section === 'runs'" @click="section = 'runs'"><Activity :size="20" />运行</button>
-    </nav>
-    <Runs v-if="scope && section === 'runs'" :project-id="project.project_id" :environment="environment"
-      :initial="linkedRun" :role="scope.role" />
-    <Jobs v-else-if="scope && section === 'jobs'" :project-id="project.project_id" :environment="environment"
-      @role="scope.role = $event" @run="showRun" />
-    <template v-else-if="scope">
+    <p v-else-if="!scope" class="panel empty" role="status">正在读取项目环境…</p>
+
+    <Overview
+      v-else-if="section === 'overview'"
+      :scope="scope"
+      @navigate="section = $event"
+      @open-run="showRun"
+    />
+
+    <Runs
+      v-else-if="section === 'runs'"
+      :project-id="project.project_id"
+      :environment="environment"
+      :initial="linkedRun"
+      :role="scope.role"
+    />
+
+    <Jobs
+      v-else-if="section === 'jobs'"
+      :project-id="project.project_id"
+      :environment="environment"
+      @role="scope.role = $event"
+      @run="showRun"
+    />
+
+    <Nodes
+      v-else-if="section === 'nodes'"
+      :scope="scope"
+      :initial-deployment-id="linkedDeploymentId"
+      @open-run="showRun"
+    />
+
+    <template v-else>
       <section class="version" aria-label="当前默认版本">
         <div class="version-title">
-          <Layers :size="21" />当前默认版本<span>修订 {{ scope.default_revision }}</span>
+          <Layers :size="16" />当前默认版本<span>修订 #{{ scope.default_revision }}</span>
         </div>
         <div class="release">
           <strong>{{ current?.release_id ?? '尚未设置' }}</strong>
@@ -119,48 +186,74 @@ onUnmounted(() => {
           <span><Server />部署 <code>{{ current.deployment_id }}</code></span>
         </div>
       </section>
+
       <p v-if="notice" class="notice" role="status">{{ notice }}</p>
+
       <section class="panel versions">
         <header>
-          <h2>部署版本</h2>
+          <h2>部署版本 <span class="count">{{ scope.deployments.length }}</span></h2>
           <ElButton v-if="scope.can_publish" type="primary" @click="open()">
-            <Plus :size="18" />登记制品
+            <Plus :size="16" />登记制品
           </ElButton>
         </header>
         <table v-if="scope.deployments.length" aria-label="部署版本">
           <thead>
-            <tr><th>发布版</th><th>部署</th><th>就绪状态</th><th>操作</th></tr>
+            <tr>
+              <th>发布版</th>
+              <th>部署</th>
+              <th>就绪状态</th>
+              <th>操作</th>
+            </tr>
           </thead>
           <tbody>
             <tr v-for="row in scope.deployments" :key="row.deployment_id">
               <td>
                 <div class="build">
-                  <Box :size="21" />
+                  <Box :size="18" />
                   <div>
                     <b>{{ row.release_id }}</b>
                     <span v-if="row === current" class="tag">默认</span>
-                    <code :title="row.git_sha"><GitBranch :size="15" />{{ row.git_sha.slice(0, 7) }}</code>
+                    <code :title="row.git_sha"><GitBranch :size="13" />{{ row.git_sha.slice(0, 7) }}</code>
                     <code :title="row.image_digest">{{ row.image_digest.slice(0, 17) }}</code>
                   </div>
                 </div>
               </td>
-              <td><span class="mobile">部署 </span>{{ row.deployment_id }}</td>
+              <td><span class="mobile">部署 </span><code class="mono">{{ row.deployment_id }}</code></td>
               <td>
-                <span class="status" :class="{ ready: row.ready }">{{ row.ready ? '已就绪' : '未就绪' }}</span>
+                <span class="status" :class="{ ready: row.ready }">
+                  {{ row.ready ? '已就绪' : '未就绪' }}
+                </span>
               </td>
               <td>
                 <div class="actions">
-                  <button @click="open(row.deployment_id)">检查</button>
-                  <button v-if="scope.can_publish && row !== current" :disabled="!row.ready"
+                  <button type="button" @click="open(row.deployment_id)">检查</button>
+                  <button
+                    v-if="scope.can_publish && row !== current"
+                    type="button"
+                    :disabled="!row.ready"
                     :title="row.ready ? undefined : '请先检查部署就绪状态'"
-                    @click="open(row.deployment_id, true)">设为默认</button>
+                    @click="open(row.deployment_id, true)"
+                  >
+                    设为默认
+                  </button>
+                  <button
+                    v-if="scope.role === 'operator'"
+                    type="button"
+                    @click="openNodesFor(row.deployment_id)"
+                  >
+                    节点
+                  </button>
                 </div>
               </td>
             </tr>
           </tbody>
         </table>
-        <div v-else class="empty"><Box :size="30" /><p>此环境暂无部署版本</p></div>
+        <div v-else class="empty">
+          <Box :size="26" />
+          <p>此环境暂无部署版本</p>
+        </div>
       </section>
+
       <VersionDialog v-if="dialog" :scope="scope" :initial="dialog" @close="close" />
     </template>
   </section>
