@@ -1,0 +1,711 @@
+"""远程 Docker 执行节点正式启动单元。
+
+职责：
+1. 加载外部交接目录（artifacts.json / targets.json）、节点配置与控制 Redis 连接。
+2. 校验框架能力与就绪证明，初始化 WorkerSupervisor 与 DockerLoggingBackend。
+3. 周期原子上报节点心跳、容量与能力到 publications/live/<deployment_id>/nodes/<node_id>/status.json。
+4. 提供受 Bearer 鉴权保护的 /internal/logs 受控日志代理接口与 /healthz 探针。
+5. 节点重启后扫描当前节点活跃 Docker 运行并幂等重关联日志采集与 Supervisor 对账。
+"""
+
+from __future__ import annotations
+
+import hmac
+import json
+import logging
+import os
+import re
+import threading
+import time
+import urllib.parse
+from dataclasses import dataclass, field
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any
+
+from redis import Redis
+from strider.control import RedisCommandQueue, RedisRunStore, RunStatus, WorkerSupervisor
+
+from strider_console.adapters.strider.output import DockerLoggingBackend
+from strider_console.adapters.strider.readiness import Reporter, inspect as inspect_readiness
+from strider_console.release_manifest import IncompatibleStriderError, probe_installed_strider
+from strider_console.services import logs, publications
+
+LOG = logging.getLogger(__name__)
+
+_REDIS_ALLOWED_KEYS = frozenset({"host", "port", "db", "username", "password", "ssl"})
+_LOG_QUERY_KEYS = frozenset({"control_run_id", "execution_id", "owner_epoch", "cursor", "limit"})
+_CONTROL_RUN_ID_RE = re.compile(r"run_[0-9a-f]{32}")
+_EXEC_ID_RE = re.compile(r"[!-~]{1,64}")
+
+
+class NodeConfigError(ValueError):
+    """节点启动配置或部署上下文校验失败。"""
+
+
+def _touch_health(path: str | None) -> None:
+    if not path:
+        return
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp = target.with_suffix(target.suffix + ".tmp")
+    tmp.write_text(str(int(time.time())), encoding="utf-8")
+    os.replace(tmp, target)
+
+
+def _validate_redis_endpoint(raw: Any) -> dict[str, Any]:
+    if not isinstance(raw, dict) or not isinstance(raw.get("host"), str) or not raw["host"].strip():
+        raise NodeConfigError("control_redis 必须包含有效 host")
+    extra = set(raw) - _REDIS_ALLOWED_KEYS
+    if extra:
+        raise NodeConfigError(f"control_redis 包含未允许字段: {sorted(extra)}")
+    cfg = dict(raw)
+    if "port" in cfg:
+        if type(cfg["port"]) is not int or not 1 <= cfg["port"] <= 65535:
+            raise NodeConfigError("control_redis.port 必须为 1..65535 整数")
+    if "db" in cfg:
+        if type(cfg["db"]) is not int or cfg["db"] < 0:
+            raise NodeConfigError("control_redis.db 必须为非负整数")
+    if "ssl" in cfg and type(cfg["ssl"]) is not bool:
+        raise NodeConfigError("control_redis.ssl 必须为布尔值")
+    return cfg
+
+
+def _validate_token(raw: Any) -> str:
+    if not isinstance(raw, str) or not raw or not raw.isprintable() or any(ch.isspace() for ch in raw):
+        raise NodeConfigError("log_proxy_token 必须为非空且不含空白字符的可见令牌")
+    return raw
+
+
+@dataclass(frozen=True)
+class NodeConfig:
+    node_id: str
+    deployment_id: str
+    publications_root: str
+    log_root: str
+    control_redis: dict[str, Any]
+    worker_image: str
+    capacity: int
+    log_proxy_token: str
+    log_proxy_host: str = "0.0.0.0"
+    log_proxy_port: int = 9100
+    heartbeat_interval_sec: float = 5.0
+    reattach_interval_sec: float = 5.0
+    poll_interval_sec: float = 0.5
+    docker_bin: str = "docker"
+    extra_run_args: tuple[str, ...] = ()
+    worker_env: dict[str, str] = field(default_factory=dict)
+    checks: dict[str, Any] | None = None
+    checks_file: str | None = None
+    live_inspect: dict[str, Any] | None = None
+    health_file: str | None = None
+    log_segment_bytes: int = 1048576
+    log_keep: int = 5
+    log_capacity: int = 256
+    log_max_total_bytes: int | None = None
+    log_max_age_seconds: float | None = None
+    gc_interval_sec: float = 60.0
+    owner_lease_seconds: float = 30.0
+    grace_period_seconds: float = 5.0
+    reconcile_on_start: bool = True
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.node_id, str) or not logs.NODE_ID_RE.fullmatch(self.node_id):
+            raise NodeConfigError(f"无效的 node_id: {self.node_id!r}")
+        if not isinstance(self.deployment_id, str) or not publications.ID.fullmatch(self.deployment_id):
+            raise NodeConfigError(f"无效的 deployment_id: {self.deployment_id!r}")
+        if not isinstance(self.publications_root, str) or not self.publications_root.strip():
+            raise NodeConfigError("publications_root 不能为空")
+        if not isinstance(self.log_root, str) or not self.log_root.strip():
+            raise NodeConfigError("log_root 不能为空")
+        _validate_redis_endpoint(self.control_redis)
+        if not isinstance(self.worker_image, str) or not self.worker_image.strip():
+            raise NodeConfigError("worker_image 不能为空")
+        if type(self.capacity) is not int or not 1 <= self.capacity <= 256:
+            raise NodeConfigError("capacity 必须为 1..256 的整数")
+        _validate_token(self.log_proxy_token)
+        if type(self.log_proxy_port) is not int or not 0 <= self.log_proxy_port <= 65535:
+            raise NodeConfigError("log_proxy_port 必须为 0..65535 的整数")
+        if not 0.1 <= float(self.heartbeat_interval_sec) < publications.TTL:
+            raise NodeConfigError(f"heartbeat_interval_sec 必须小于心跳 TTL({publications.TTL}s)")
+        if float(self.reattach_interval_sec) < 0.1:
+            raise NodeConfigError("reattach_interval_sec 必须 >= 0.1s")
+        if float(self.poll_interval_sec) < 0.05:
+            raise NodeConfigError("poll_interval_sec 必须 >= 0.05s")
+        if self.log_segment_bytes < 512 or self.log_keep < 1 or self.log_capacity < 1:
+            raise NodeConfigError("日志分段、保留数或队列容量无效")
+        if self.checks is None and self.checks_file is None and self.live_inspect is None:
+            raise NodeConfigError("必须提供 checks、checks_file 或 live_inspect 之一以签发节点就绪能力")
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> "NodeConfig":
+        if not isinstance(data, dict):
+            raise NodeConfigError("节点配置必须为 JSON 对象")
+        proxy = data.get("log_proxy") or {}
+        if not isinstance(proxy, dict):
+            raise NodeConfigError("log_proxy 必须为对象")
+        log_cfg = data.get("logs") or {}
+        if not isinstance(log_cfg, dict):
+            raise NodeConfigError("logs 必须为对象")
+        extra_args = data.get("extra_run_args") or ()
+        if not isinstance(extra_args, (list, tuple)) or not all(isinstance(x, str) for x in extra_args):
+            raise NodeConfigError("extra_run_args 必须为字符串列表")
+        worker_env = data.get("worker_env") or {}
+        if not isinstance(worker_env, dict) or not all(
+            isinstance(k, str) and isinstance(v, str) for k, v in worker_env.items()
+        ):
+            raise NodeConfigError("worker_env 必须为字符串键值映射")
+        return cls(
+            node_id=data.get("node_id"),
+            deployment_id=data.get("deployment_id"),
+            publications_root=data.get("publications_root") or os.environ.get("CONSOLE_PUBLICATIONS", ""),
+            log_root=data.get("log_root") or os.environ.get("CONSOLE_LOG_ROOT", ""),
+            control_redis=_validate_redis_endpoint(data.get("control_redis")),
+            worker_image=data.get("worker_image"),
+            capacity=data.get("capacity"),
+            log_proxy_token=proxy.get("token", data.get("log_proxy_token")),
+            log_proxy_host=proxy.get("host", data.get("log_proxy_host", "0.0.0.0")),
+            log_proxy_port=proxy.get("port", data.get("log_proxy_port", 9100)),
+            heartbeat_interval_sec=float(data.get("heartbeat_interval_sec", 5.0)),
+            reattach_interval_sec=float(data.get("reattach_interval_sec", 5.0)),
+            poll_interval_sec=float(data.get("poll_interval_sec", 0.5)),
+            docker_bin=str(data.get("docker_bin", "docker")),
+            extra_run_args=tuple(extra_args),
+            worker_env=dict(worker_env),
+            checks=data.get("checks"),
+            checks_file=data.get("checks_file"),
+            live_inspect=data.get("live_inspect"),
+            health_file=data.get("health_file") or os.environ.get("CONSOLE_NODE_HEALTH_FILE"),
+            log_segment_bytes=int(log_cfg.get("segment_bytes", 1048576)),
+            log_keep=int(log_cfg.get("keep", 5)),
+            log_capacity=int(log_cfg.get("capacity", 256)),
+            log_max_total_bytes=(
+                int(log_cfg["max_total_bytes"]) if log_cfg.get("max_total_bytes") is not None else None
+            ),
+            log_max_age_seconds=(
+                float(log_cfg["max_age_seconds"]) if log_cfg.get("max_age_seconds") is not None else None
+            ),
+            gc_interval_sec=float(log_cfg.get("gc_interval_sec", 60.0)),
+            owner_lease_seconds=float(data.get("owner_lease_seconds", 30.0)),
+            grace_period_seconds=float(data.get("grace_period_seconds", 5.0)),
+            reconcile_on_start=bool(data.get("reconcile_on_start", True)),
+        )
+
+    @classmethod
+    def from_file(cls, path: str | Path) -> "NodeConfig":
+        raw = json.loads(Path(path).read_text(encoding="utf-8"))
+        if not isinstance(raw, dict):
+            raise NodeConfigError("节点配置文件必须为 JSON 对象")
+        merged = dict(raw)
+        if os.environ.get("CONSOLE_NODE_ID"):
+            merged["node_id"] = os.environ["CONSOLE_NODE_ID"]
+        if os.environ.get("CONSOLE_PUBLICATIONS"):
+            merged["publications_root"] = os.environ["CONSOLE_PUBLICATIONS"]
+        if os.environ.get("CONSOLE_LOG_ROOT"):
+            merged["log_root"] = os.environ["CONSOLE_LOG_ROOT"]
+        if os.environ.get("CONSOLE_NODE_HEALTH_FILE"):
+            merged["health_file"] = os.environ["CONSOLE_NODE_HEALTH_FILE"]
+        if os.environ.get("CONSOLE_NODE_LOG_PROXY_TOKEN"):
+            proxy = dict(merged.get("log_proxy") or {})
+            proxy["token"] = os.environ["CONSOLE_NODE_LOG_PROXY_TOKEN"]
+            merged["log_proxy"] = proxy
+        if os.environ.get("CONSOLE_NODE_CONTROL_REDIS_PASSWORD"):
+            redis_cfg = dict(merged.get("control_redis") or {})
+            redis_cfg["password"] = os.environ["CONSOLE_NODE_CONTROL_REDIS_PASSWORD"]
+            merged["control_redis"] = redis_cfg
+        return cls.from_dict(merged)
+
+
+@dataclass(frozen=True)
+class DeploymentContext:
+    plan: dict[str, Any]
+    build: dict[str, Any]
+    identity: str
+    node_namespace: str
+    registry: dict[str, str]
+
+
+def load_deployment_context(
+    publications_root: str | Path,
+    deployment_id: str,
+    node_id: str,
+) -> DeploymentContext:
+    """从外部只读交接目录加载并核验远程部署上下文，同时验证已安装 Strider 协议能力。"""
+    try:
+        probe_installed_strider()
+    except IncompatibleStriderError as exc:
+        raise NodeConfigError(str(exc)) from exc
+
+    root = Path(publications_root)
+    try:
+        targets = json.loads((root / "targets.json").read_text(encoding="utf-8"))
+        artifacts = json.loads((root / "artifacts.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise NodeConfigError(f"无法读取交接目录 {root}: {exc}") from exc
+
+    raw_plan = targets.get(deployment_id) if isinstance(targets, dict) else None
+    if not isinstance(raw_plan, dict):
+        raise NodeConfigError(f"targets.json 中不存在部署目标 {deployment_id}")
+    release_id = raw_plan.get("release_id")
+    project_id = raw_plan.get("project_id")
+    environment = raw_plan.get("environment")
+    raw_build = artifacts.get(release_id) if isinstance(artifacts, dict) and isinstance(release_id, str) else None
+    if not isinstance(raw_build, dict):
+        raise NodeConfigError(f"artifacts.json 中不存在发布物 {release_id}")
+
+    try:
+        build = publications._artifact(release_id, raw_build, project_id, raw_build.get("repository"))
+        plan = publications._target(deployment_id, raw_plan, build, environment)
+        if plan.get("backend") != "docker":
+            raise NodeConfigError(f"部署 {deployment_id} 不是 docker 远程节点部署")
+        node_ns = publications.node_namespace(plan["namespace"], node_id)
+        proof = publications.identity(plan, build)
+    except publications.Rejected as exc:
+        raise NodeConfigError(f"部署上下文校验失败: {exc.reason}") from exc
+
+    return DeploymentContext(
+        plan=plan,
+        build=build,
+        identity=proof,
+        node_namespace=node_ns,
+        registry=dict(build["registry"]),
+    )
+
+
+class NodeLogProxyServer:
+    """节点侧受控日志代理 HTTP 服务：严格 Bearer 鉴权 + 复用 logs.serve_node_logs 游标协议。"""
+
+    def __init__(
+        self,
+        *,
+        host: str,
+        port: int,
+        token: str,
+        log_root: str | Path,
+        node_id: str,
+        health_provider=None,
+        metrics_provider=None,
+    ):
+        self._token = _validate_token(token)
+        self._log_root = Path(log_root)
+        self._node_id = node_id
+        self._health_provider = health_provider
+        self._metrics_provider = metrics_provider
+        self._server = self._build_server(host, port)
+        self._thread: threading.Thread | None = None
+
+    @property
+    def port(self) -> int:
+        return int(self._server.server_address[1])
+
+    @property
+    def base_url(self) -> str:
+        host = self._server.server_address[0]
+        if host in ("0.0.0.0", ""):
+            host = "127.0.0.1"
+        return f"http://{host}:{self.port}"
+
+    def _build_server(self, host: str, port: int) -> ThreadingHTTPServer:
+        expected_auth = f"Bearer {self._token}"
+        log_root = self._log_root
+        node_id = self._node_id
+        health_provider = self._health_provider
+        metrics_provider = self._metrics_provider
+
+        class _ProxyServer(ThreadingHTTPServer):
+            allow_reuse_address = True
+            daemon_threads = True
+
+        class _Handler(BaseHTTPRequestHandler):
+            def _write_json(self, status: int, payload: dict[str, Any]) -> None:
+                body = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.send_header("Cache-Control", "private, no-store")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_GET(self) -> None:
+                parsed = urllib.parse.urlsplit(self.path)
+                if parsed.path == "/healthz":
+                    data = health_provider() if callable(health_provider) else {"status": "ok", "node_id": node_id}
+                    self._write_json(200, data)
+                    return
+                if parsed.path == "/metrics":
+                    auth = self.headers.get("Authorization") or ""
+                    if not hmac.compare_digest(auth, expected_auth):
+                        self._write_json(401, {"error": "unauthorized"})
+                        return
+                    if not callable(metrics_provider):
+                        self._write_json(404, {"error": "not_found"})
+                        return
+                    body = metrics_provider().encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
+                    self.send_header("Cache-Control", "no-store")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+                if parsed.path != "/internal/logs":
+                    self._write_json(404, {"error": "not_found"})
+                    return
+
+                auth = self.headers.get("Authorization") or ""
+                if not hmac.compare_digest(auth, expected_auth):
+                    self._write_json(401, {"error": "unauthorized"})
+                    return
+
+                qs = urllib.parse.parse_qs(parsed.query, keep_blank_values=True)
+                if set(qs) - _LOG_QUERY_KEYS or any(len(vals) != 1 for vals in qs.values()):
+                    self._write_json(400, {"error": "invalid_query"})
+                    return
+
+                control_run_id = (qs.get("control_run_id") or [""])[0]
+                execution_id = (qs.get("execution_id") or [""])[0]
+                raw_epoch = (qs.get("owner_epoch") or [""])[0]
+                raw_limit = (qs.get("limit") or ["100"])[0]
+                cursor = qs["cursor"][0] if "cursor" in qs else None
+
+                if (
+                    not _CONTROL_RUN_ID_RE.fullmatch(control_run_id)
+                    or not _EXEC_ID_RE.fullmatch(execution_id)
+                    or not raw_epoch.isdecimal()
+                    or not raw_limit.isdecimal()
+                ):
+                    self._write_json(400, {"error": "invalid_query"})
+                    return
+                owner_epoch = int(raw_epoch)
+                limit = int(raw_limit)
+                if owner_epoch < 1 or not 1 <= limit <= 500:
+                    self._write_json(400, {"error": "invalid_query"})
+                    return
+
+                try:
+                    page = logs.serve_node_logs(
+                        log_root,
+                        control_run_id=control_run_id,
+                        execution_id=execution_id,
+                        owner_epoch=owner_epoch,
+                        cursor=cursor,
+                        limit=limit,
+                        node_id=node_id,
+                    )
+                except (logs.InvalidCursor, ValueError):
+                    self._write_json(400, {"error": "invalid_cursor"})
+                    return
+                self._write_json(200, page)
+
+            def do_POST(self) -> None:
+                self._write_json(405, {"error": "method_not_allowed"})
+
+            def do_PUT(self) -> None:
+                self._write_json(405, {"error": "method_not_allowed"})
+
+            def do_DELETE(self) -> None:
+                self._write_json(405, {"error": "method_not_allowed"})
+
+            def log_message(self, fmt: str, *args: Any) -> None:
+                LOG.debug("node-log-proxy %s " + fmt, self.address_string(), *args)
+
+        return _ProxyServer((host, port), _Handler)
+
+    def start(self) -> None:
+        if self._thread is not None and self._thread.is_alive():
+            return
+        self._thread = threading.Thread(
+            target=self._server.serve_forever,
+            kwargs={"poll_interval": 0.2},
+            name=f"node-log-proxy-{self._node_id}",
+            daemon=True,
+        )
+        self._thread.start()
+
+    def stop(self) -> None:
+        self._server.shutdown()
+        self._server.server_close()
+        if self._thread is not None:
+            self._thread.join(timeout=3.0)
+            self._thread = None
+
+
+class NodeAgent:
+    """可启动、可运维的远程执行节点代理：集成部署加载、Supervisor、日志采集、心跳上报与重启续采。"""
+
+    def __init__(
+        self,
+        config: NodeConfig,
+        *,
+        log_stream_factory=None,
+        command_runner=None,
+    ):
+        self.config = config
+        self.context = load_deployment_context(
+            config.publications_root, config.deployment_id, config.node_id
+        )
+        self._log_stream_factory = log_stream_factory
+        self._command_runner = command_runner
+        self._stop = threading.Event()
+        self._loop_thread: threading.Thread | None = None
+        self._redis: Redis | None = None
+        self.store: RedisRunStore | None = None
+        self.command_queue: RedisCommandQueue | None = None
+        self.backend: DockerLoggingBackend | None = None
+        self.supervisor: WorkerSupervisor | None = None
+        self.proxy: NodeLogProxyServer | None = None
+        self.reporter = Reporter(
+            Path(config.publications_root) / "live" / config.deployment_id / "nodes" / config.node_id,
+            self.context.plan,
+            self.context.build,
+        )
+        self._checks: dict[str, Any] | None = None
+        self._reattached_runs = 0
+        self._last_heartbeat_at: float = 0.0
+        self._last_reattach_at: float = 0.0
+        self._last_gc_at: float = 0.0
+
+    def _resolve_checks(self) -> dict[str, Any]:
+        if self.config.live_inspect is not None:
+            spec = self.config.live_inspect
+            try:
+                return inspect_readiness(
+                    self.context.plan,
+                    self.context.build,
+                    image_id=spec["image_id"],
+                    baked=spec["baked"],
+                    registry=spec.get("registry", self.context.registry),
+                    env=spec.get("env", os.environ),
+                )
+            except publications.Rejected as exc:
+                self.reporter.publish(
+                    {},
+                    capacity=self.config.capacity,
+                    error=exc.reason,
+                    node_id=self.config.node_id,
+                    namespace=self.context.node_namespace,
+                )
+                raise NodeConfigError(f"节点就绪预检失败: {exc.reason}") from exc
+
+        checks = self.config.checks
+        if checks is None and self.config.checks_file is not None:
+            checks = json.loads(Path(self.config.checks_file).read_text(encoding="utf-8"))
+        if not isinstance(checks, dict):
+            raise NodeConfigError("节点就绪 checks 必须为 JSON 对象")
+        expected_image = self.context.build["validation"]["image_id"]
+        if checks.get("image_id") != expected_image or checks.get("strict") is not True:
+            raise NodeConfigError("节点 checks 与发布物 image_id 或 strict 约束不符")
+        if not isinstance(checks.get("strider"), str):
+            raise NodeConfigError("节点 checks 缺少 strider 版本")
+        return checks
+
+    def health_status(self) -> dict[str, Any]:
+        return {
+            "status": "ok",
+            "node_id": self.config.node_id,
+            "deployment_id": self.config.deployment_id,
+            "namespace": self.context.node_namespace,
+            "backend": "docker",
+            "capacity": self.config.capacity,
+            "active_collectors": self.backend.active_collectors if self.backend else 0,
+            "reattached_runs": self._reattached_runs,
+        }
+
+    def publish_heartbeat(self) -> None:
+        if self._checks is None:
+            raise RuntimeError("节点尚未初始化就绪检查")
+        self.reporter.publish(
+            self._checks,
+            capacity=self.config.capacity,
+            error=None,
+            node_id=self.config.node_id,
+            namespace=self.context.node_namespace,
+        )
+        _touch_health(self.config.health_file)
+        self._last_heartbeat_at = time.monotonic()
+
+    def reattach_existing_runs(self) -> list[str]:
+        """扫描控制端本节点活跃 Docker 运行并重新关联日志采集，实现节点重启后无缝续采。"""
+        if self.store is None or self.backend is None:
+            return []
+        attached: list[str] = []
+        page_size = 200
+        for status in (RunStatus.RUNNING, RunStatus.STOPPING):
+            offset = 0
+            while True:
+                records = self.store.list_runs(limit=page_size, offset=offset, status=status)
+                for rec in records:
+                    if (
+                        rec.execution_backend == "docker"
+                        and rec.host_id == self.config.node_id
+                        and rec.execution_ref
+                        and (rec.owner_epoch or 0) >= 1
+                    ):
+                        if self.backend.reattach(
+                            run_id=rec.run_id,
+                            owner_epoch=int(rec.owner_epoch),
+                            execution_ref=rec.execution_ref,
+                        ):
+                            attached.append(rec.run_id)
+                if len(records) < page_size:
+                    break
+                offset += page_size
+        self._reattached_runs += len(attached)
+        self._last_reattach_at = time.monotonic()
+        return attached
+
+    def _init_runtime(self) -> None:
+        self._checks = self._resolve_checks()
+        self._redis = Redis(
+            **self.config.control_redis,
+            decode_responses=False,
+            socket_timeout=5,
+            socket_connect_timeout=5,
+        )
+        self.store = RedisRunStore(self._redis, self.context.node_namespace)
+        self.command_queue = RedisCommandQueue(self._redis, self.context.node_namespace)
+        self.backend = DockerLoggingBackend(
+            self.config.worker_image,
+            self.config.log_root,
+            node_id=self.config.node_id,
+            docker_bin=self.config.docker_bin,
+            extra_run_args=self.config.extra_run_args,
+            segment_bytes=self.config.log_segment_bytes,
+            keep=self.config.log_keep,
+            capacity=self.config.log_capacity,
+            log_stream_factory=self._log_stream_factory,
+            command_runner=self._command_runner,
+        )
+        self.supervisor = WorkerSupervisor(
+            self.store,
+            self.command_queue,
+            self.context.registry,
+            host_id=self.config.node_id,
+            max_concurrent_runs=self.config.capacity,
+            owner_lease_seconds=self.config.owner_lease_seconds,
+            grace_period_seconds=self.config.grace_period_seconds,
+            env=self.config.worker_env or None,
+            execution_backend=self.backend,
+        )
+        from strider_console.metrics import collect_node_metrics
+
+        self.proxy = NodeLogProxyServer(
+            host=self.config.log_proxy_host,
+            port=self.config.log_proxy_port,
+            token=self.config.log_proxy_token,
+            log_root=self.config.log_root,
+            node_id=self.config.node_id,
+            health_provider=self.health_status,
+            metrics_provider=lambda: collect_node_metrics(self),
+        )
+
+    def prune_journals(self) -> dict[str, int]:
+        if self.config.log_max_total_bytes is None and self.config.log_max_age_seconds is None:
+            return {
+                "removed_dirs": 0,
+                "freed_bytes": 0,
+                "remaining_dirs": 0,
+                "remaining_bytes": 0,
+                "skipped_active": 0,
+            }
+        result = logs.prune_node_journals(
+            self.config.log_root,
+            max_total_bytes=self.config.log_max_total_bytes,
+            max_age_seconds=self.config.log_max_age_seconds,
+        )
+        self._last_gc_at = time.monotonic()
+        return result
+
+    def _maintenance_loop(self) -> None:
+        while not self._stop.wait(self.config.poll_interval_sec):
+            now_t = time.monotonic()
+            if now_t - self._last_heartbeat_at >= self.config.heartbeat_interval_sec:
+                try:
+                    self.publish_heartbeat()
+                except Exception:
+                    LOG.exception("节点心跳上报失败 node_id=%s", self.config.node_id)
+            if now_t - self._last_reattach_at >= self.config.reattach_interval_sec:
+                try:
+                    self.reattach_existing_runs()
+                except Exception:
+                    LOG.exception("节点日志续采扫描失败 node_id=%s", self.config.node_id)
+            if (
+                (self.config.log_max_total_bytes is not None or self.config.log_max_age_seconds is not None)
+                and now_t - self._last_gc_at >= self.config.gc_interval_sec
+            ):
+                try:
+                    self.prune_journals()
+                except Exception:
+                    LOG.exception("节点历史日志清理失败 node_id=%s", self.config.node_id)
+
+    def run_once(self) -> dict[str, Any]:
+        """执行一次初始化、心跳上报、重启续采、Supervisor 单轮处理后安全退出。"""
+        self._init_runtime()
+        try:
+            self.publish_heartbeat()
+            reattached = self.reattach_existing_runs()
+            reconciled = 0
+            if self.config.reconcile_on_start and self.supervisor is not None:
+                reconciled = self.supervisor.reconcile_runs()
+            if self.supervisor is not None:
+                self.supervisor.process_once()
+            return {
+                "node_id": self.config.node_id,
+                "deployment_id": self.config.deployment_id,
+                "namespace": self.context.node_namespace,
+                "reattached": reattached,
+                "reconciled": reconciled,
+            }
+        finally:
+            self.stop()
+
+    def start(self, *, start_supervisor: bool = True) -> None:
+        self._stop.clear()
+        self._init_runtime()
+        try:
+            self.publish_heartbeat()
+            self.proxy.start()
+            self.reattach_existing_runs()
+            if self.config.reconcile_on_start and self.supervisor is not None:
+                self.supervisor.reconcile_runs()
+            if start_supervisor and self.supervisor is not None:
+                self.supervisor.start()
+            self._loop_thread = threading.Thread(
+                target=self._maintenance_loop,
+                name=f"node-agent-loop-{self.config.node_id}",
+                daemon=True,
+            )
+            self._loop_thread.start()
+        except Exception:
+            self.stop()
+            raise
+
+    def stop(self) -> None:
+        self._stop.set()
+        if self._loop_thread is not None:
+            self._loop_thread.join(timeout=3.0)
+            self._loop_thread = None
+        if self.supervisor is not None:
+            try:
+                self.supervisor.stop()
+            except Exception:
+                LOG.exception("停止 WorkerSupervisor 异常 node_id=%s", self.config.node_id)
+            self.supervisor = None
+        if self.backend is not None:
+            try:
+                self.backend.flush(timeout=3.0)
+            except Exception:
+                LOG.exception("刷新 Docker 日志采集缓冲异常 node_id=%s", self.config.node_id)
+            self.backend = None
+        if self.proxy is not None:
+            try:
+                self.proxy.stop()
+            except Exception:
+                LOG.exception("停止节点日志代理服务异常 node_id=%s", self.config.node_id)
+            self.proxy = None
+        if self._redis is not None:
+            try:
+                self._redis.close()
+            except Exception:
+                pass
+            self._redis = None

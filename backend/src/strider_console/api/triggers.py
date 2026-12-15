@@ -141,6 +141,11 @@ def _read_instance(run_id, *, metrics):
     epoch = int(epoch_text)
     root = current_app.config.get("CONSOLE_LOG_ROOT")
     proxies = logs.parse_node_proxies(current_app.config.get("CONSOLE_NODE_LOG_PROXIES"))
+    loki_cfg = logs.parse_loki_config(
+        current_app.config.get("CONSOLE_LOKI_URL"),
+        token=current_app.config.get("CONSOLE_LOKI_TOKEN"),
+        tenant_id=current_app.config.get("CONSOLE_LOKI_TENANT"),
+    )
     snapshot = row.snapshot
     dep = snapshot.get("deployment") or {}
     backend = dep.get("backend", "docker" if dep.get("node") else "local")
@@ -148,14 +153,32 @@ def _read_instance(run_id, *, metrics):
     node = roster[row.execution_id]["node"] if row.execution_id in roster else dep.get("node")
     node_id = (node or {}).get("id")
 
+    limit = int(args.get("limit", "100"))
+    cursor = request.headers.get("Last-Event-ID", args.get("cursor"))
+    loki_cursor = bool(cursor and cursor.startswith(f"{row.execution_id}:{epoch}:loki:"))
+
     reader = None
+    fallback_loki = None
     if backend == "docker":
-        if root:
+        if loki_cfg is not None:
+            fallback_loki = logs.LokiReader(
+                loki_cfg,
+                row.control_run_id,
+                row.execution_id,
+                epoch,
+                node_id=node_id,
+                run_created_at=row.run_created_at,
+            )
+        if loki_cursor and fallback_loki is not None:
+            reader = fallback_loki
+        if reader is None and root:
             candidate = logs.resolve_directory(root, row.control_run_id, epoch, node_id=node_id)
             if candidate.is_dir():
                 reader = logs.Reader(candidate, row.execution_id, epoch)
         if reader is None and node_id and node_id in proxies:
             reader = logs.ProxyReader(proxies[node_id], row.control_run_id, row.execution_id, epoch)
+        if reader is None and fallback_loki is not None:
+            reader = fallback_loki
         if reader is None:
             if not root and not (node_id and node_id in proxies):
                 return {"error": "remote_logs_unconfigured"}, 503
@@ -164,23 +187,51 @@ def _read_instance(run_id, *, metrics):
                 "execution_id": row.execution_id,
                 "owner_epoch": epoch,
                 "events": [],
-                "next_cursor": request.headers.get("Last-Event-ID", args.get("cursor")),
+                "next_cursor": cursor,
                 "closed": False,
                 "gap": "remote_logs_unavailable",
             }, 200, {"Cache-Control": "private, no-store"}
     else:
-        if not root:
+        if loki_cursor and loki_cfg is not None:
+            reader = logs.LokiReader(
+                loki_cfg,
+                row.control_run_id,
+                row.execution_id,
+                epoch,
+                run_created_at=row.run_created_at,
+            )
+        if reader is None and root:
+            candidate = logs.directory(root, row.control_run_id, epoch)
+            if candidate.is_dir() or loki_cfg is None:
+                reader = logs.Reader(candidate, row.execution_id, epoch)
+        if reader is None and loki_cfg is not None:
+            reader = logs.LokiReader(
+                loki_cfg,
+                row.control_run_id,
+                row.execution_id,
+                epoch,
+                run_created_at=row.run_created_at,
+            )
+        if reader is None:
             return {"error": "logs_unconfigured"}, 503
-        reader = logs.Reader(
-            logs.directory(root, row.control_run_id, epoch), row.execution_id, epoch
-        )
 
-    limit = int(args.get("limit", "100"))
-    cursor = request.headers.get("Last-Event-ID", args.get("cursor"))
     try:
         page = reader.page(cursor, limit)
     except logs.InvalidCursor:
         return {"error": "invalid_cursor"}, 400
+    # Docker 节点本地 Journal 已被 GC 清理或代理暂时不可达时，首页自动回落到受控 LokiReader 读取历史日志。
+    if (
+        backend == "docker"
+        and fallback_loki is not None
+        and reader is not fallback_loki
+        and cursor is None
+        and not page["events"]
+        and page.get("gap") in ("unavailable", "remote_proxy_unavailable")
+    ):
+        loki_page = fallback_loki.page(None, limit)
+        if loki_page["events"] or loki_page["closed"]:
+            reader = fallback_loki
+            page = loki_page
     headers = {"Cache-Control": "private, no-store"}
     if metrics:
         # 与日志共用物理游标；即使整页只有日志也要向前推进。

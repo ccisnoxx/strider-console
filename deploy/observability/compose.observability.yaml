@@ -1,0 +1,61 @@
+# 可选可观测性叠加栈：Prometheus + Loki + Grafana Alloy + Grafana。
+# 叠加用法：
+#   docker compose -f deploy/production/compose.yaml -f deploy/observability/compose.observability.yaml --env-file deploy/production/.env up -d
+
+services:
+  prometheus:
+    image: prom/prometheus:v3.2.1
+    restart: unless-stopped
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.path=/prometheus
+      - --storage.tsdb.retention.time=15d
+    volumes:
+      - ./prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ./prometheus-alerts.yaml:/etc/prometheus/prometheus-alerts.yaml:ro
+      - prometheus_data:/prometheus
+    ports:
+      - "${PROMETHEUS_BIND:-127.0.0.1:9090}:9090"
+
+  loki:
+    image: grafana/loki:3.4.2
+    restart: unless-stopped
+    command: ["-config.file=/etc/loki/local-config.yaml"]
+    volumes:
+      - loki_data:/loki
+    ports:
+      - "${LOKI_BIND:-127.0.0.1:3100}:3100"
+
+  alloy:
+    image: grafana/alloy:v1.7.5
+    restart: unless-stopped
+    depends_on:
+      - loki
+    environment:
+      STRIDER_ENV: ${STRIDER_ENV:-prod}
+      LOKI_PUSH_URL: http://loki:3100/loki/api/v1/push
+    command:
+      - run
+      - --storage.path=/var/lib/alloy/data
+      - /etc/alloy/config.alloy
+    volumes:
+      - ./alloy.river:/etc/alloy/config.alloy:ro
+      - ${CONSOLE_LOGS_HOST_DIR:-console_logs}:/var/lib/strider-console/logs:ro
+      - alloy_data:/var/lib/alloy/data
+
+  grafana:
+    image: grafana/grafana:11.5.2
+    restart: unless-stopped
+    depends_on:
+      - prometheus
+      - loki
+    volumes:
+      - grafana_data:/var/lib/grafana
+    ports:
+      - "${GRAFANA_BIND:-127.0.0.1:3000}:3000"
+
+volumes:
+  prometheus_data:
+  loki_data:
+  alloy_data:
+  grafana_data:

@@ -27,7 +27,7 @@
 | `CONSOLE_CONTROL_ROUTES` | 仅 `dispatcher` | 按 `deployment_id` 映射控制 Redis 与业务存储只读连接的 JSON |
 | `CONSOLE_DISPATCHER_HEALTH_FILE` | 仅 `dispatcher` | 每轮主循环完成后原子刷新的心跳文件路径（用于容器健康检查） |
 | `CONSOLE_ALERT_WEBHOOK` | 仅 `dispatcher` | 可选告警 Webhook 地址 |
-| `CONSOLE_SCHEDULER_INTERVAL_SEC` / `CONSOLE_DISPATCH_*` | 仅 `dispatcher`（可选） | 独立计划推进间隔与各通道批次/耗时预算、路由并发及指数退避参数（详见 `dispatcher/isolation.py`） |
+| `CONSOLE_SCHEDULER_INTERVAL_SEC` / `CONSOLE_DISPATCH_*` | 仅 `dispatcher`（可选） | 独立计划推进间隔与各通道批次/耗时预算、路由并发、独立 `STOP` 执行池（`CONSOLE_DISPATCH_STOP_WORKERS`）、全局有界提交队列（`CONSOLE_DISPATCH_MAX_QUEUED_TASKS`）、总 I/O 截止时间（`CONSOLE_DISPATCH_IO_DEADLINE_SEC`）及指数退避参数（详见 `dispatcher/isolation.py`） |
 
 ## 3. 首次生产部署步骤
 
@@ -109,7 +109,27 @@ curl -fsS http://127.0.0.1:8080/healthz
    - `concurrent_write`：仅允许幂等 `write_policy`（`upsert` 或 `ignore_duplicate`，禁止 `strict`）。自动探测要求 `MysqlPipeline.insert_policy` 与清单声明一致，且目标表除单列 `AUTO_INCREMENT PRIMARY KEY` 外至少存在一个业务唯一索引；结算期同时逐条核对实际提交的 `write_policy`，不符即以 `write_policy_mismatch` 拒绝结算。
    - 无论输出表采用何种策略，`TaskSpider` 的任务源表与 `BatchSpider` 的任务源表/批次协调器始终保持独占锁，不降级。
 
-## 5. 备份、重启与灾难恢复
+## 5. 远程 Docker 执行节点部署与运维（`node_agent`）
+
+对于 `backend: docker` 的远程执行部署，仓库提供正式可启动的节点单元 `python -m strider_console.node_agent`（模板见 `deploy/production/node-agent.compose.yaml`，配置示例见 `deploy/production/node-agent.example.json`），负责：
+
+1. **部署与能力校验**：从共享交接目录（`CONSOLE_PUBLICATIONS`）读取 `artifacts.json` 与 `targets.json`，核验 `backend == "docker"` 与已安装 Strider 协议能力，计算节点隔离命名空间 `<base_namespace>:node:<node_id>`。
+2. **Supervisor 与日志采集初始化**：按节点容量初始化 `WorkerSupervisor` 与 `DockerLoggingBackend`。
+3. **周期心跳上报**：每隔 `heartbeat_interval_sec`（默认 5s，严格小于 15s TTL）原子写入 `<CONSOLE_PUBLICATIONS>/live/<deployment_id>/nodes/<node_id>/status.json` 与健康检查文件 `/tmp/node-agent.healthy`。
+4. **受控日志代理接口**：在 `log_proxy.port`（默认 `9100`）提供 `GET /internal/logs`（强制恒定时间 Bearer Token 鉴权、严格参数校验、复用 `logs.serve_node_logs` 分段与游标协议）以及 `GET /healthz` 探针。平台侧在 `web` 服务的 `CONSOLE_NODE_LOG_PROXIES` 中登记对应 `base_url` 与同款 `token` 即可接入。
+5. **重启重关联**：节点代理重启后，启动阶段与周期维护会扫描控制 Redis 中属于本节点（`host_id == node_id`）的活跃 `RUNNING`/`STOPPING` Docker 实例，幂等调用 `DockerLoggingBackend.reattach()`（保留既有分段与游标、单调延续事件序号、写入 `collector_reattached` 边界缺口并用 `docker logs --since` 续采），同时触发 `supervisor.reconcile_runs()` 接管遗留容器对账。
+
+启动与验收步骤：
+
+```sh
+cp deploy/production/node-agent.example.json deploy/production/node-agent.json
+# 填写 node_id、deployment_id、control_redis、log_proxy.token 与 checks_file
+docker compose -f deploy/production/node-agent.compose.yaml up -d
+curl -fsS http://127.0.0.1:9100/healthz
+# 登记节点进入部署池后即可承接派发
+```
+
+## 6. 备份、重启与灾难恢复
 
 ### 平台 MySQL 备份与恢复
 
@@ -146,7 +166,7 @@ python -m strider_console.adapters.strider.redis_identity \
 - **提交明细分页**：`delivery_summary` 仅保留前 50 条提交编号预览及 `commit_range` / `commit_digest` / `watermark`；全量明细通过 `GET /api/v1/runs/<run_id>/commits` 按 `(sink_id, commit_id)` 游标分页读取（传入 `sink_id` 过滤时会校验游标归属，跨 `sink_id` 游标返回 HTTP 400）。
 - **已结算明细清理**：定期维护可调用 `strider_console.services.commits.prune_settled_evidence(conn, older_than_days=30, batch_limit=200)` 分批清理过期原始 `delivery_commit` 行并完整保留 `delivery_summary` 审计摘要。清理严格要求目标运行同时满足 5 项前置条件：无存活 `resource_claim`、所有非替代执行均为终态、无未结案 `manual` 事件、无 `PENDING` 运维工单、且不存在仍持锁的子运行（`parent_run_id`）。
 
-## 6. 版本升级与回滚
+## 7. 版本升级与回滚
 
 1. 按 `docs/delivery.md` 准备并核验新版本 `release-manifest.json` 对应的 Strider wheel。
 2. 备份平台 MySQL，构建新镜像并运行一次性 `migrate`。

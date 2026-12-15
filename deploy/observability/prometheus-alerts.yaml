@@ -1,0 +1,125 @@
+# Prometheus 指标告警规则（仅负责基础设施、推进滞后、容量与采集健康；
+# 业务事实告警 run_failed / exit_unverified / delivery_abnormal / start_overdue 由平台 MySQL Outbox 唯一触发，避免重复通知）。
+groups:
+  - name: strider_console_progression
+    rules:
+      - alert: StriderSchedulerStalled
+        expr: (time() - strider_scheduler_last_tick_timestamp_seconds) > 60
+        for: 1m
+        labels:
+          service: strider-console
+          source: metrics
+          severity: critical
+        annotations:
+          summary: "Strider 计划推进循环超过 60s 未刷新"
+          next_step: "检查 dispatcher 容器健康状态、数据库锁与独立 scheduler 线程日志。"
+
+      - alert: StriderDispatchPendingBacklog
+        expr: strider_dispatch_pending_oldest_age_seconds > 120
+        for: 2m
+        labels:
+          service: strider-console
+          source: metrics
+          severity: warning
+        annotations:
+          summary: "存在待派发 START 意图超过 120s 未进入发送"
+          next_step: "检查目标控制路由退避状态、normal 隔离池队列积压与节点槽位容量。"
+
+      - alert: StriderNormalPoolQueueBackpressure
+        expr: increase(strider_dispatch_pool_rejected_queue_full_total{pool="normal"}[5m]) > 0
+        for: 2m
+        labels:
+          service: strider-console
+          source: metrics
+          severity: warning
+        annotations:
+          summary: "派发器 normal 池触发有界队列背压拒绝"
+          next_step: "检查慢路由与控制端延迟，确认独立 stop 池未受影响并评估扩容 CONSOLE_DISPATCH_MAX_WORKERS。"
+
+      - alert: StriderRouteProlongedBackoff
+        expr: strider_route_backed_off_count > 0 and strider_route_consecutive_failures_max >= 5
+        for: 5m
+        labels:
+          service: strider-console
+          source: metrics
+          severity: critical
+        annotations:
+          summary: "控制路由 {{ $labels.control_ref }} 持续退避且连续失败 >= 5 次"
+          next_step: "检查对应控制 Redis 连通性与宿主机网络；退避期间平台不会释放未知占用。"
+
+      - alert: StriderStopPendingTooLong
+        expr: strider_stop_pending_oldest_age_seconds > 60
+        for: 1m
+        labels:
+          service: strider-console
+          source: metrics
+          severity: critical
+        annotations:
+          summary: "存在 STOP 指令超过 60s 未获控制端确认"
+          next_step: "检查 stop 池运行态与目标控制端连通性，必要时在宿主机核实容器状态。"
+
+      - alert: StriderExitedUnsettledBacklog
+        expr: strider_runs_exited_unsettled_oldest_age_seconds > 600
+        for: 5m
+        labels:
+          service: strider-console
+          source: metrics
+          severity: warning
+        annotations:
+          summary: "存在已核实退出但超过 10 分钟仍未结算释放占用的运行"
+          next_step: "打开运行详情核查业务存储/队列提交证据缺口，或核对人工核对工单。"
+
+      - alert: StriderNodeHeartbeatExpired
+        expr: strider_node_heartbeat_max_age_seconds > 15
+        for: 1m
+        labels:
+          service: strider-console
+          source: metrics
+          severity: critical
+        annotations:
+          summary: "部署 {{ $labels.deployment }} 存在节点心跳过期（>15s）"
+          next_step: "检查 node-agent 进程、宿主机网络及 publications 共享卷挂载状态。"
+
+      - alert: StriderTelemetryCollectorInterrupted
+        expr: increase(strider_telemetry_collector_interrupted_total[5m]) > 0
+        for: 1m
+        labels:
+          service: strider-console
+          source: metrics
+          severity: warning
+        annotations:
+          summary: "节点 {{ $labels.node }} 发生 Docker 日志采集中断"
+          next_step: "核对节点 Docker 日志驱动配置、daemon 连通性与 node-agent 日志（不影响 Worker 运行）。"
+
+      - alert: StriderTelemetryDroppedLines
+        expr: increase(strider_telemetry_dropped_total[5m]) > 0
+        for: 2m
+        labels:
+          service: strider-console
+          source: metrics
+          severity: warning
+        annotations:
+          summary: "节点 {{ $labels.node }} {{ $labels.stream }} 发生采集背压丢弃"
+          next_step: "评估提高节点 logs.capacity 或降低单实例高频调试日志输出。"
+
+      - alert: StriderTelemetryJournalDiskPressure
+        expr: strider_telemetry_journal_bytes > 5368709120
+        for: 5m
+        labels:
+          service: strider-console
+          source: metrics
+          severity: warning
+        annotations:
+          summary: "节点 {{ $labels.node }} 本地 Journal 缓冲超过 5 GiB"
+          next_step: "确认 Alloy 转发是否积压，并核对 node-agent 的 logs.max_total_bytes 与 logs.max_age_seconds 清理策略。"
+
+      - alert: StriderAlertOutboxBacklog
+        expr: strider_alert_outbox_pending > 0 and strider_alert_outbox_oldest_age_seconds > 180
+        for: 2m
+        labels:
+          service: strider-console
+          source: metrics
+          severity: critical
+        annotations:
+          summary: "平台告警 Outbox 自身积压超过 3 分钟未送达"
+          next_step: "检查 CONSOLE_ALERT_WEBHOOK 下游可达性、TLS 证书与 CONSOLE_ALERT_FORMAT 协议配置。"

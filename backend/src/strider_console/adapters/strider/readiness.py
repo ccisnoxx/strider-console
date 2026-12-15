@@ -167,6 +167,7 @@ class Reporter:
         }
         if node_id is not None:
             report.update(node_id=node_id, namespace=namespace, backend="docker")
+        self.path.parent.mkdir(parents=True, exist_ok=True)
         tmp = self.path.with_suffix(".new")
         tmp.write_text(json.dumps(report), encoding="utf-8")
         os.replace(tmp, self.path)

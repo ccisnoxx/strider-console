@@ -1,0 +1,40 @@
+# 远程 Docker 执行节点独立部署模板（运行于各 Worker 宿主机）。
+# 使用前请复制 node-agent.example.json 为 node-agent.json 并填写真实凭据与部署标识；
+# 同时在平台侧 .env 的 CONSOLE_NODE_LOG_PROXIES 中登记本节点的 base_url 与同款 Bearer token。
+
+services:
+  node-agent:
+    image: ${CONSOLE_IMAGE:-strider-console:prod}
+    restart: unless-stopped
+    # 访问宿主机 Docker Engine 时按宿主机 docker 组 GID 配置（如 DOCKER_GID=999）。
+    group_add:
+      - "${DOCKER_GID:-999}"
+    environment:
+      CONSOLE_NODE_CONFIG: /etc/strider-node/node-agent.json
+      CONSOLE_PUBLICATIONS: /var/lib/strider-console/publications
+      CONSOLE_LOG_ROOT: /var/lib/strider-console/logs
+      CONSOLE_NODE_HEALTH_FILE: /tmp/node-agent.healthy
+      CONSOLE_NODE_LOG_PROXY_TOKEN: ${CONSOLE_NODE_LOG_PROXY_TOKEN:-}
+      CONSOLE_NODE_CONTROL_REDIS_PASSWORD: ${CONSOLE_NODE_CONTROL_REDIS_PASSWORD:-}
+    ports:
+      - "${NODE_LOG_PROXY_BIND:-127.0.0.1:9100}:9100"
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      - ${NODE_AGENT_CONFIG_FILE:-./node-agent.json}:/etc/strider-node/node-agent.json:ro
+      - ${CONSOLE_PUBLICATIONS_HOST_DIR:-console_publications}:/var/lib/strider-console/publications
+      - ${NODE_LOGS_HOST_DIR:-node_logs}:/var/lib/strider-console/logs
+    command: ["python", "-m", "strider_console.node_agent", "--config", "/etc/strider-node/node-agent.json"]
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          "python -c \"import pathlib, time, urllib.request; p = pathlib.Path('/tmp/node-agent.healthy'); assert p.is_file() and time.time() - int(p.read_text().strip()) < 20; r = urllib.request.urlopen('http://127.0.0.1:9100/healthz', timeout=3); assert r.status == 200\"",
+        ]
+      interval: 15s
+      timeout: 5s
+      retries: 4
+      start_period: 15s
+
+volumes:
+  console_publications:
+  node_logs:

@@ -16,6 +16,7 @@ from strider_console.dispatcher.diagnostics import process_one
 from strider_console.dispatcher.isolation import DispatchPolicy, RouteTracker, engine_db_lock
 from strider_console.dispatcher.manual_review import process_manual_review
 from strider_console.dispatcher.recovery import process_recovery
+from strider_console.metrics import MetricsServer, RuntimeMetrics, collect_platform_metrics
 from strider_console.scheduler import tick as scheduler_tick
 from strider_console.services import alerts
 
@@ -31,14 +32,31 @@ def _touch_health(path: str | None) -> None:
     os.replace(tmp, target)
 
 
-def _scheduler_loop(engine, stop: threading.Event, interval: float) -> None:
+def _scheduler_loop(
+    engine,
+    stop: threading.Event,
+    interval: float,
+    runtime_metrics: RuntimeMetrics | None = None,
+) -> None:
     """独立计划推进循环：只访问平台数据库，不被任何故障控制路由阻塞。"""
     while not stop.wait(interval):
         try:
             with engine_db_lock(engine):
-                scheduler_tick(engine)
+                scheduler_tick(engine, runtime_metrics=runtime_metrics)
+            if runtime_metrics is not None:
+                runtime_metrics.record_scheduler_tick()
         except Exception:
             log.exception("独立计划推进周期异常")
+
+
+def _parse_bind(raw: str) -> tuple[str, int]:
+    host, sep, port_str = raw.rpartition(":")
+    if not sep or not port_str.isdecimal():
+        raise ValueError(f"无效的指标监听地址: {raw!r}（格式应为 host:port）")
+    port = int(port_str)
+    if not 0 <= port <= 65535:
+        raise ValueError(f"无效的指标监听端口: {port}")
+    return host or "127.0.0.1", port
 
 
 def main():
@@ -51,8 +69,16 @@ def main():
     policy = DispatchPolicy.from_env()
     control = Control(routes)
     url = os.environ.get("CONSOLE_ALERT_WEBHOOK")
-    hook = alerts.Webhook(url) if url else None
+    alert_format = os.environ.get("CONSOLE_ALERT_FORMAT", "custom").strip() or "custom"
+    console_public_url = os.environ.get("CONSOLE_PUBLIC_URL")
+    hook = (
+        alerts.Webhook(url, format=alert_format, console_base_url=console_public_url)
+        if url
+        else None
+    )
     health_file = os.environ.get("CONSOLE_DISPATCHER_HEALTH_FILE")
+    metrics_bind = os.environ.get("CONSOLE_METRICS_BIND")
+    publications_root = os.environ.get("CONSOLE_PUBLICATIONS")
     stop = threading.Event()
 
     def _request_stop(_signum, _frame):
@@ -62,10 +88,34 @@ def main():
     signal.signal(signal.SIGINT, _request_stop)
     monitor = None
     scheduler_thread = None
+    metrics_server = None
     engine = platform_engine()
     tracker = RouteTracker(policy)
+    runtime_metrics = RuntimeMetrics()
     try:
-        cycle(engine, control, startup=True, tracker=tracker, policy=policy, run_scheduler=True)
+        if metrics_bind and not args.once:
+            m_host, m_port = _parse_bind(metrics_bind)
+            metrics_server = MetricsServer(
+                host=m_host,
+                port=m_port,
+                collector=lambda: collect_platform_metrics(
+                    engine,
+                    tracker=tracker,
+                    publications_root=publications_root,
+                    runtime_metrics=runtime_metrics,
+                ),
+            )
+            metrics_server.start()
+        cycle(
+            engine,
+            control,
+            startup=True,
+            tracker=tracker,
+            policy=policy,
+            run_scheduler=True,
+            runtime_metrics=runtime_metrics,
+        )
+        runtime_metrics.record_scheduler_tick()
         process_one(engine, control)
         process_recovery(engine, control)
         process_manual_review(engine, control)
@@ -73,7 +123,7 @@ def main():
         if not args.once:
             scheduler_thread = threading.Thread(
                 target=_scheduler_loop,
-                args=(engine, stop, policy.scheduler_interval_sec),
+                args=(engine, stop, policy.scheduler_interval_sec, runtime_metrics),
                 name="scheduler",
                 daemon=True,
             )
@@ -95,6 +145,7 @@ def main():
                 tracker=tracker,
                 policy=policy,
                 run_scheduler=False,
+                runtime_metrics=runtime_metrics,
             )
             process_one(engine, control)
             process_recovery(engine, control)
@@ -106,6 +157,8 @@ def main():
             scheduler_thread.join(timeout=3)
         if monitor:
             monitor.join(timeout=3)
+        if metrics_server:
+            metrics_server.stop()
         tracker.close(wait=True)
         engine.dispose()
 

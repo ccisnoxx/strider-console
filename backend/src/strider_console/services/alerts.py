@@ -173,8 +173,66 @@ def _claim(engine):
         return row
 
 
+_ALERT_NEXT_STEPS = {
+    "start_overdue": "核对目标部署控制路由、节点心跳与执行槽位，确认未卡在启动前。",
+    "run_failed": "打开运行详情核对退出证明、实例日志与目标端交付覆盖。",
+    "exit_unverified": "严禁直接释放资源；先到宿主机或控制端核实原进程是否物理退出。",
+    "delivery_abnormal": "核对目标端提交证据、收据覆盖缺口与业务队列库存，必要时走人工核对工单。",
+}
+_ALERT_SEVERITY = {
+    "start_overdue": "warning",
+    "run_failed": "critical",
+    "exit_unverified": "critical",
+    "delivery_abnormal": "warning",
+}
+
+
+def format_alertmanager_payload(
+    payload: dict,
+    *,
+    console_base_url: str | None = None,
+) -> list[dict]:
+    """将平台业务事实告警转换为 Alertmanager /api/v2/alerts 协议数组。
+
+    labels 保持低基数且以 (job_id, environment, reason) 为唯一指纹，
+    高基数定位信息（crawl_run_id、execution_id、owner_epoch、下一步入口）写入 annotations。
+    """
+    reason = str(payload.get("reason", "unknown"))
+    transition = payload.get("transition", "firing")
+    checked_at = str(payload.get("checked_at", ""))
+    labels = {
+        "alertname": f"Strider_{reason}",
+        "service": "strider-console",
+        "source": "business_fact",
+        "severity": _ALERT_SEVERITY.get(reason, "warning"),
+        "project_id": str(payload.get("project_id", "")),
+        "environment": str(payload.get("environment", "")),
+        "job_id": str(payload.get("job_id", "")),
+        "reason": reason,
+    }
+    annotations = {
+        "summary": f"[{labels['project_id']}/{labels['environment']}] 作业 {labels['job_id']} 触发 {reason}（{transition}）",
+        "crawl_run_id": str(payload.get("crawl_run_id", "")),
+        "execution_id": str(payload.get("execution_id", "")),
+        "owner_epoch": str(payload.get("owner_epoch", "")),
+        "control_status": str(payload.get("control_status", "")),
+        "exit_status": str(payload.get("exit_status", "")),
+        "acceptance_status": str(payload.get("acceptance_status", "")),
+        "next_step": _ALERT_NEXT_STEPS.get(reason, "在 Strider Console 运行详情中核对退出与交付证据。"),
+        "event_id": str(payload.get("event_id", "")),
+    }
+    alert: dict = {"labels": labels, "annotations": annotations}
+    if checked_at:
+        alert["startsAt"] = checked_at
+        if transition == "resolved":
+            alert["endsAt"] = checked_at
+    if console_base_url and payload.get("crawl_run_id"):
+        alert["generatorURL"] = f"{console_base_url.rstrip('/')}/runs/{payload['crawl_run_id']}"
+    return [alert]
+
+
 class Webhook:
-    def __init__(self, url):
+    def __init__(self, url, *, format: str = "custom", console_base_url: str | None = None):
         target = urlsplit(url)
         if target.scheme == "https" and target.hostname:
             self.connection = http.client.HTTPSConnection
@@ -184,18 +242,28 @@ class Webhook:
             raise ValueError("告警 Webhook 需要 HTTPS（本机回环可用 HTTP）")
         if target.username is not None or target.fragment:
             raise ValueError("告警 Webhook 不接受用户信息或片段")
+        if format not in ("custom", "alertmanager"):
+            raise ValueError("告警 Webhook 格式仅支持 custom 或 alertmanager")
         self.host, self.port = target.hostname, target.port
         self.path = target.path or "/"
         if target.query:
             self.path += "?" + target.query
+        self.format = format
+        self.console_base_url = console_base_url
+
+    def encode_payload(self, payload):
+        if self.format == "alertmanager":
+            return format_alertmanager_payload(payload, console_base_url=self.console_base_url)
+        return payload
 
     def send(self, payload):
         client = self.connection(self.host, self.port, timeout=2)
         try:
+            body = json.dumps(self.encode_payload(payload), ensure_ascii=False).encode("utf-8")
             client.request(
                 "POST",
                 self.path,
-                json.dumps(payload).encode(),
+                body,
                 {"Content-Type": "application/json", "Idempotency-Key": payload["event_id"]},
             )
             with client.getresponse() as response:

@@ -1,0 +1,35 @@
+{
+  "node_id": "node-1",
+  "deployment_id": "dep_example_prod",
+  "publications_root": "/var/lib/strider-console/publications",
+  "log_root": "/var/lib/strider-console/logs",
+  "worker_image": "registry.example.com/strider/books:prod",
+  "capacity": 4,
+  "heartbeat_interval_sec": 5.0,
+  "reattach_interval_sec": 5.0,
+  "control_redis": {
+    "host": "ctrl-redis.internal",
+    "port": 6379,
+    "db": 0,
+    "password": "CHANGE_ME_CONTROL_REDIS_PASSWORD"
+  },
+  "log_proxy": {
+    "host": "0.0.0.0",
+    "port": 9100,
+    "token": "CHANGE_ME_STRONG_NODE_PROXY_TOKEN"
+  },
+  "logs": {
+    "segment_bytes": 1048576,
+    "keep": 5,
+    "capacity": 256,
+    "max_total_bytes": 5368709120,
+    "max_age_seconds": 259200,
+    "gc_interval_sec": 300
+  },
+  "extra_run_args": [
+    "--network",
+    "strider-business-net"
+  ],
+  "checks_file": "/etc/strider-node/readiness-checks.json",
+  "health_file": "/tmp/node-agent.healthy"
+}

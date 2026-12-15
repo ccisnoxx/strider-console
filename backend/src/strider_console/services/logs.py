@@ -4,11 +4,13 @@ import fcntl
 import json
 import os
 import re
+import shutil
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
 from contextlib import contextmanager
+from datetime import UTC, datetime
 from pathlib import Path
 
 import sqlalchemy as sa
@@ -47,11 +49,32 @@ def parse_node_proxies(raw: str | dict | None) -> dict[str, dict]:
     return parsed
 
 
+def parse_loki_config(
+    raw_url: str | None,
+    *,
+    token: str | None = None,
+    tenant_id: str | None = None,
+) -> dict | None:
+    """解析受信任的 Loki 历史日志读端配置（仅平台配置提供，不接受外部请求输入）。"""
+    if not isinstance(raw_url, str) or not raw_url.strip():
+        return None
+    url = raw_url.strip()
+    if not url.startswith(("http://", "https://")):
+        return None
+    cfg: dict[str, str] = {"base_url": url.rstrip("/")}
+    if isinstance(token, str) and token.strip():
+        cfg["token"] = token.strip()
+    if isinstance(tenant_id, str) and tenant_id.strip():
+        cfg["tenant_id"] = tenant_id.strip()
+    return cfg
+
+
 def capabilities_for(
     snapshot: dict,
     *,
     log_root: str | None = None,
     node_proxies: dict[str, dict] | None = None,
+    loki_url: str | None = None,
 ) -> dict:
     """明确返回运行实例的后端与遥测采集能力，避免前端把未配置误判为目录权限故障。"""
     dep = snapshot.get("deployment") or {}
@@ -63,10 +86,13 @@ def capabilities_for(
         if node_proxies is None
         else node_proxies
     )
+    loki_cfg = parse_loki_config(os.environ.get("CONSOLE_LOKI_URL") if loki_url is None else loki_url)
 
     if backend == "local":
         if root:
             log_cap = {"available": True, "mode": "local_journal", "reason": None}
+        elif loki_cfg:
+            log_cap = {"available": True, "mode": "loki", "reason": None}
         else:
             log_cap = {"available": False, "mode": "unconfigured", "reason": "logs_unconfigured"}
     else:
@@ -74,6 +100,8 @@ def capabilities_for(
             log_cap = {"available": True, "mode": "node_proxy", "reason": None}
         elif root:
             log_cap = {"available": True, "mode": "central_journal", "reason": None}
+        elif loki_cfg:
+            log_cap = {"available": True, "mode": "loki", "reason": None}
         else:
             log_cap = {
                 "available": False,
@@ -100,6 +128,7 @@ def instance(conn, operator, run_id, execution_id, *, subscribe=False, metrics=F
             crawl_run.c.id,
             crawl_run.c.trigger_id,
             crawl_run.c.snapshot,
+            crawl_run.c.created_at.label("run_created_at"),
             execution.c.id.label("execution_id"),
             execution.c.control_run_id,
             execution.c.owner_epoch,
@@ -256,6 +285,261 @@ def serve_node_logs(root, *, control_run_id: str, execution_id: str, owner_epoch
     return Reader(path, execution_id, owner_epoch).page(cursor, limit)
 
 
+class LokiReader:
+    """受 Console 授权收敛的只读 Loki 历史日志读者。
+
+    只接受后端从已授权运行记录解析出的 control_run_id、owner_epoch 与时间窗，
+    绝不接受前端传入任意 LogQL 或高基数标签查询。
+    """
+
+    def __init__(
+        self,
+        loki_cfg: dict,
+        control_id: str,
+        execution_id: str,
+        epoch: int,
+        *,
+        node_id: str | None = None,
+        run_created_at: datetime | None = None,
+    ):
+        if not re.fullmatch(r"run_[0-9a-f]{32}", control_id) or epoch < 1:
+            raise ValueError("无效的日志实例")
+        if node_id is not None and not NODE_ID_RE.fullmatch(node_id):
+            raise ValueError("无效的节点标识")
+        self.base_url = loki_cfg["base_url"]
+        self.token = loki_cfg.get("token")
+        self.tenant_id = loki_cfg.get("tenant_id")
+        self.control_id = control_id
+        self.execution_id = execution_id
+        self.epoch = epoch
+        self.node_id = node_id
+        self.run_created_at = run_created_at
+        self.prefix = f"{execution_id}:{epoch}:loki:"
+
+    def _build_query(self) -> str:
+        selectors = ['service="strider-console"']
+        if self.node_id:
+            selectors.append(f'node="{self.node_id}"')
+        return (
+            "{"
+            + ", ".join(selectors)
+            + f'}} | json | control_run_id="{self.control_id}" | owner_epoch="{self.epoch}"'
+        )
+
+    def _parse_cursor(self, cursor: str | None) -> tuple[int, int] | None:
+        if cursor is None:
+            return None
+        if not cursor.startswith(self.prefix):
+            raise InvalidCursor
+        match = re.fullmatch(r"([0-9]{1,22}):([0-9]{1,9})", cursor[len(self.prefix) :])
+        if not match:
+            raise InvalidCursor
+        return int(match[1]), int(match[2])
+
+    def _default_start_ns(self, now_ts: float) -> int:
+        if self.run_created_at is not None:
+            dt = self.run_created_at
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=UTC)
+            return max(0, int((dt.timestamp() - 60.0) * 1_000_000_000))
+        return max(0, int((now_ts - 7 * 86400) * 1_000_000_000))
+
+    def page(self, cursor, limit):
+        parsed_cursor = self._parse_cursor(cursor)
+        now_ts = time.time()
+        start_ns = parsed_cursor[0] if parsed_cursor is not None else self._default_start_ns(now_ts)
+        end_ns = int((now_ts + 60.0) * 1_000_000_000)
+        fetch_limit = min(500, limit + (parsed_cursor[1] + 2 if parsed_cursor is not None else 0))
+        params = {
+            "query": self._build_query(),
+            "start": str(start_ns),
+            "end": str(end_ns),
+            "limit": str(fetch_limit),
+            "direction": "FORWARD",
+        }
+        url = f"{self.base_url}/loki/api/v1/query_range?{urllib.parse.urlencode(params)}"
+        headers = {"Accept": "application/json"}
+        if self.token:
+            headers["Authorization"] = f"Bearer {self.token}"
+        if self.tenant_id:
+            headers["X-Scope-OrgID"] = self.tenant_id
+        req = urllib.request.Request(url, headers=headers, method="GET")
+        try:
+            with urllib.request.urlopen(req, timeout=3.0) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+        except (urllib.error.HTTPError, OSError, ValueError):
+            return {
+                "execution_id": self.execution_id,
+                "owner_epoch": self.epoch,
+                "events": [],
+                "next_cursor": cursor,
+                "closed": False,
+                "gap": "loki_unavailable",
+            }
+        streams = ((data.get("data") or {}).get("result") or []) if isinstance(data, dict) else []
+        raw_rows: list[tuple[int, str]] = []
+        for stream in streams:
+            for item in stream.get("values") or ():
+                if isinstance(item, list) and len(item) == 2 and str(item[0]).isdecimal():
+                    raw_rows.append((int(item[0]), str(item[1])))
+        raw_rows.sort(key=lambda pair: pair[0])
+
+        events = []
+        next_cursor = cursor
+        closed = False
+        same_ts_index: dict[int, int] = {}
+        for ts_ns, raw_line in raw_rows:
+            idx = same_ts_index.get(ts_ns, 0)
+            same_ts_index[ts_ns] = idx + 1
+            if parsed_cursor is not None and (ts_ns, idx) <= parsed_cursor:
+                continue
+            try:
+                parsed = json.loads(raw_line)
+            except ValueError:
+                parsed = {"type": "log", "message": raw_line}
+            if not isinstance(parsed, dict):
+                parsed = {"type": "log", "message": str(parsed)}
+            parsed.setdefault("type", "log")
+            parsed.setdefault("at", ts_ns / 1_000_000_000)
+            cur = f"{self.prefix}{ts_ns}:{idx}"
+            events.append({**parsed, "cursor": cur})
+            next_cursor = cur
+            if parsed["type"] == "end":
+                closed = True
+                break
+            if len(events) >= limit:
+                break
+        return {
+            "execution_id": self.execution_id,
+            "owner_epoch": self.epoch,
+            "events": events,
+            "next_cursor": next_cursor,
+            "closed": closed,
+        }
+
+    def stream(self, page, limit, *, authorized=None):
+        return ProxyReader.stream(self, page, limit, authorized=authorized)
+
+
+def _iter_journal_dirs(root: str | Path):
+    base = Path(root)
+    if not base.is_dir():
+        return
+    # 支持 <root>/<run_id>/<epoch> 与 <root>/nodes/<node_id>/<run_id>/<epoch> 两种布局
+    run_re = re.compile(r"run_[0-9a-f]{32}")
+    for candidate in base.iterdir():
+        if not candidate.is_dir():
+            continue
+        if candidate.name == "nodes":
+            for node_dir in candidate.iterdir():
+                if not node_dir.is_dir() or not NODE_ID_RE.fullmatch(node_dir.name):
+                    continue
+                for run_dir in node_dir.iterdir():
+                    if not run_dir.is_dir() or not run_re.fullmatch(run_dir.name):
+                        continue
+                    for epoch_dir in run_dir.iterdir():
+                        if epoch_dir.is_dir() and epoch_dir.name.isdecimal():
+                            yield epoch_dir
+        elif run_re.fullmatch(candidate.name):
+            for epoch_dir in candidate.iterdir():
+                if epoch_dir.is_dir() and epoch_dir.name.isdecimal():
+                    yield epoch_dir
+
+
+def journal_disk_usage(root: str | Path) -> tuple[int, int]:
+    """统计日志根目录下所有实例 Journal 目录数量与总占用字节数。"""
+    dir_count = 0
+    total_bytes = 0
+    for epoch_dir in _iter_journal_dirs(root):
+        dir_count += 1
+        try:
+            for item in epoch_dir.iterdir():
+                if item.is_file():
+                    total_bytes += item.stat().st_size
+        except OSError:
+            continue
+    return dir_count, total_bytes
+
+
+def prune_node_journals(
+    root: str | Path,
+    *,
+    max_total_bytes: int | None = None,
+    max_age_seconds: float | None = None,
+    now: float | None = None,
+) -> dict[str, int]:
+    """按时间与节点总容量上限安全清理非活跃历史 Journal 目录，绝不删除正在写入中的实例目录。"""
+    now_ts = time.time() if now is None else float(now)
+    removed_dirs = 0
+    freed_bytes = 0
+    skipped_active = 0
+    inactive_entries: list[tuple[float, Path, int]] = []
+    active_bytes = 0
+    active_dirs = 0
+
+    for epoch_dir in _iter_journal_dirs(root):
+        try:
+            with _lease(epoch_dir, write=False) as inactive:
+                size = 0
+                latest_mtime = epoch_dir.stat().st_mtime
+                for item in epoch_dir.iterdir():
+                    if item.is_file():
+                        st = item.stat()
+                        size += st.st_size
+                        if st.st_mtime > latest_mtime:
+                            latest_mtime = st.st_mtime
+                if not inactive:
+                    skipped_active += 1
+                    active_dirs += 1
+                    active_bytes += size
+                    continue
+                inactive_entries.append((latest_mtime, epoch_dir, size))
+        except OSError:
+            continue
+
+    def _delete_dir(target: Path) -> bool:
+        try:
+            shutil.rmtree(target)
+            try:
+                target.parent.rmdir()
+            except OSError:
+                pass
+            return True
+        except OSError:
+            return False
+
+    survivors: list[tuple[float, Path, int]] = []
+    # 阶段 1：先按最大保留时长清理过期历史目录
+    for mtime, target, size in sorted(inactive_entries, key=lambda item: (item[0], str(item[1]))):
+        if max_age_seconds is not None and (now_ts - mtime) > max_age_seconds:
+            if _delete_dir(target):
+                removed_dirs += 1
+                freed_bytes += size
+                continue
+        survivors.append((mtime, target, size))
+
+    remaining_bytes = active_bytes + sum(size for _, _, size in survivors)
+    # 阶段 2：若总字节数仍超出节点预算，按最老 mtime 逐目录淘汰非活跃历史目录
+    if max_total_bytes is not None and remaining_bytes > max_total_bytes:
+        kept: list[tuple[float, Path, int]] = []
+        for mtime, target, size in survivors:
+            if remaining_bytes > max_total_bytes and _delete_dir(target):
+                removed_dirs += 1
+                freed_bytes += size
+                remaining_bytes -= size
+            else:
+                kept.append((mtime, target, size))
+        survivors = kept
+
+    return {
+        "removed_dirs": removed_dirs,
+        "freed_bytes": freed_bytes,
+        "remaining_dirs": active_dirs + len(survivors),
+        "remaining_bytes": remaining_bytes,
+        "skipped_active": skipped_active,
+    }
+
+
 @contextmanager
 def _lease(path, *, write=False):
     # 读者不等写者。Supervisor 意外退出释放锁，读者可据此识别未封口的末段。
@@ -271,13 +555,84 @@ def _lease(path, *, write=False):
         os.close(fd)
 
 
+def inspect_journal_state(path: Path) -> dict:
+    """只读检查实例日志目录的现有分段、封口状态与最后事件序号/时间戳，用于节点重启后安全续采。"""
+    state = {
+        "exists": False,
+        "sealed": False,
+        "last_generation": 0,
+        "last_seq": 0,
+        "last_metric_sample": 0,
+        "last_at": None,
+    }
+    if not path.is_dir():
+        return state
+    files = sorted(int(p.stem) for p in path.glob("*.jsonl") if p.stem.isdecimal())
+    if not files:
+        return state
+    last_gen = files[-1]
+    state["exists"] = True
+    state["last_generation"] = last_gen
+    last_seq = 0
+    last_metric_sample = 0
+    last_at = None
+    last_type = None
+    try:
+        with (path / f"{last_gen}.jsonl").open("rb") as stream:
+            while line := stream.readline():
+                if not line.endswith(b"\n"):
+                    break
+                event = json.loads(line)
+                if isinstance(event, dict):
+                    last_type = event.get("type")
+                    seq = event.get("seq")
+                    if type(seq) is int and seq > last_seq:
+                        last_seq = seq
+                    if last_type == "metric":
+                        sample = event.get("sample")
+                        if type(sample) is int and sample > last_metric_sample:
+                            last_metric_sample = sample
+                    at = event.get("at")
+                    if type(at) in (int, float):
+                        last_at = float(at)
+    except (OSError, json.JSONDecodeError, UnicodeDecodeError):
+        pass
+    state["sealed"] = last_type == "end"
+    state["last_seq"] = last_seq
+    state["last_metric_sample"] = last_metric_sample
+    state["last_at"] = last_at
+    return state
+
+
+def _tail_event_is_end(file_path: Path) -> bool:
+    """兼容裸 {"type":"end"} 与带控制身份字段的 {"type":"end","control_run_id":...} 封口标记。"""
+    with file_path.open("rb") as last:
+        end_pos = last.seek(0, os.SEEK_END)
+        if end_pos == 0:
+            return False
+        chunk_size = min(end_pos, 4096)
+        last.seek(end_pos - chunk_size)
+        raw = last.read(chunk_size)
+    if not raw.endswith(b"\n"):
+        return False
+    lines = raw.splitlines()
+    if not lines:
+        return False
+    try:
+        event = json.loads(lines[-1])
+    except (ValueError, UnicodeDecodeError):
+        return False
+    return isinstance(event, dict) and event.get("type") == "end"
+
+
 class Journal:
     """只接收已脱敏的单行事件。失败后换代，不能在半行后面续写。"""
 
-    def __init__(self, path, segment_bytes, keep):
+    def __init__(self, path, segment_bytes, keep, *, resume: bool = False):
         self.path = path
         self.segment_bytes = segment_bytes
         self.keep = keep
+        self.resume = bool(resume)
         self.generation = 0
         self.file = None
         self.failed = 0
@@ -316,8 +671,12 @@ class Journal:
 
     @contextmanager
     def writing(self):
-        self.path.mkdir(mode=0o700, parents=True)
+        self.path.mkdir(mode=0o700, parents=True, exist_ok=self.resume)
         with _lease(self.path, write=True):
+            if self.resume:
+                existing = [int(p.stem) for p in self.path.glob("*.jsonl") if p.stem.isdecimal()]
+                if existing:
+                    self.generation = max(self.generation, max(existing))
             try:
                 yield
             finally:
@@ -389,13 +748,10 @@ class Reader:
                     generation, offset = number + 1, 0
                 if inactive:
                     # 已读完最后一条后的重连，或未能写出结束标记的异常退出。
-                    with (self.path / f"{files[-1]}.jsonl").open("rb") as last:
-                        marker = b'{"type":"end"}\n'
-                        last.seek(max(0, last.seek(0, os.SEEK_END) - len(marker)))
-                        if last.read() == marker:
-                            result["closed"] = True
-                        else:
-                            result["gap"] = "collector_interrupted"
+                    if _tail_event_is_end(self.path / f"{files[-1]}.jsonl"):
+                        result["closed"] = True
+                    else:
+                        result["gap"] = "collector_interrupted"
         except (OSError, json.JSONDecodeError, UnicodeDecodeError):
             result["gap"] = "unavailable"
         return result

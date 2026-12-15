@@ -12,13 +12,14 @@ from threading import Event, Lock, Thread
 
 from strider.control import DockerExecutionBackend, LocalProcessExecutionBackend
 
-from strider_console.services.logs import Journal, directory
+from strider_console.services.logs import Journal, directory, inspect_journal_state
 
 LOG = logging.getLogger(__name__)
 MAX_LINE = 8192
 STRUCTURED_EVENT_PREFIX = "strider.event "
 STRUCTURED_METRIC_PREFIX = "strider.metric.json "
 SAFE_KEY_RE = re.compile(r"[a-zA-Z][a-zA-Z0-9_.-]{0,47}")
+SAFE_REF_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}")
 SENSITIVE_KEY_RE = re.compile(
     r"(?:pass|pwd|secret|token|key|auth|cookie|cred|dsn|uri|url|bearer|private|cert|signature)",
     re.IGNORECASE,
@@ -109,6 +110,23 @@ def _parse_structured_event(text: str) -> dict | None:
         result["component"] = component
     if fields:
         result["fields"] = fields
+    # 安全透传统一归属、排障追踪与证据关联引用（仅接受白名单安全标识，不替代权威证据）。
+    for ref_key in (
+        "project",
+        "environment",
+        "deployment",
+        "node",
+        "crawl_run_id",
+        "execution_id",
+        "control_run_id",
+        "trace_id",
+        "commit_id",
+        "ticket_id",
+        "evidence_ref",
+    ):
+        val = raw.get(ref_key)
+        if isinstance(val, str) and SAFE_REF_RE.fullmatch(val):
+            result[ref_key] = val
     return result
 
 
@@ -166,25 +184,131 @@ def _safe_log(text):
     return "[redacted]"
 
 
+_DOCKER_CLI_DIAGNOSTICS = (
+    ("configured logging driver does not support reading", "docker_logs: logging driver does not support reading"),
+    ("Error: No such container", "docker_logs: container not found"),
+    ("Cannot connect to the Docker daemon", "docker_logs: docker daemon unreachable"),
+    ("permission denied while trying to connect to the Docker daemon", "docker_logs: docker daemon permission denied"),
+    ("failed to connect to the docker API", "docker_logs: docker API unreachable"),
+    ("Error response from daemon:", "docker_logs: daemon error"),
+)
+
+
+def _docker_cli_diagnostic(text: str) -> str | None:
+    """将已知 Docker CLI 诊断文本安全投影，与容器业务 stderr 区分开且绝不泄露敏感正文。"""
+    for marker, projected in _DOCKER_CLI_DIAGNOSTICS:
+        if marker in text:
+            return projected
+    return None
+
+
+class TelemetryStats:
+    """长生命周期节点采集统计：追踪丢弃、写入失败、采集中断、新鲜度与按执行身份去重的增量累计。"""
+
+    def __init__(self, *, max_tracked_runs: int = 2048):
+        self._lock = Lock()
+        self._max_tracked = max(16, int(max_tracked_runs))
+        self.dropped_by_stream: dict[str, int] = {"stdout": 0, "stderr": 0}
+        self.write_failed_total: int = 0
+        self.collector_interrupted_total: int = 0
+        self.last_sample_timestamp: float | None = None
+        self.worker_requests_succeeded_total: int = 0
+        self.worker_requests_failed_total: int = 0
+        self._last_worker_counts: dict[tuple[str, int], tuple[int, int]] = {}
+
+    def record_dropped(self, stream: str, count: int) -> None:
+        if count <= 0:
+            return
+        with self._lock:
+            self.dropped_by_stream[stream] = self.dropped_by_stream.get(stream, 0) + int(count)
+
+    def record_write_failed(self, count: int = 1) -> None:
+        if count <= 0:
+            return
+        with self._lock:
+            self.write_failed_total += int(count)
+
+    def record_interrupted(self) -> None:
+        with self._lock:
+            self.collector_interrupted_total += 1
+
+    def record_metric_sample(
+        self,
+        run_key: tuple[str, int],
+        *,
+        succeeded: int,
+        failed: int,
+        observed_at: float,
+    ) -> None:
+        """按 (control_run_id, owner_epoch) 计算非负增量，避免短生命周期 Worker 重置或重复采样造成重复叠加。"""
+        with self._lock:
+            if self.last_sample_timestamp is None or observed_at > self.last_sample_timestamp:
+                self.last_sample_timestamp = float(observed_at)
+            prev_s, prev_f = self._last_worker_counts.get(run_key, (0, 0))
+            if succeeded > prev_s:
+                self.worker_requests_succeeded_total += succeeded - prev_s
+                prev_s = succeeded
+            if failed > prev_f:
+                self.worker_requests_failed_total += failed - prev_f
+                prev_f = failed
+            self._last_worker_counts[run_key] = (prev_s, prev_f)
+            if len(self._last_worker_counts) > self._max_tracked:
+                oldest = next(iter(self._last_worker_counts))
+                if oldest != run_key:
+                    self._last_worker_counts.pop(oldest, None)
+
+    def snapshot(self) -> dict:
+        with self._lock:
+            return {
+                "dropped_by_stream": dict(self.dropped_by_stream),
+                "write_failed_total": self.write_failed_total,
+                "collector_interrupted_total": self.collector_interrupted_total,
+                "last_sample_timestamp": self.last_sample_timestamp,
+                "worker_requests_succeeded_total": self.worker_requests_succeeded_total,
+                "worker_requests_failed_total": self.worker_requests_failed_total,
+            }
+
+
 class Capture:
-    def __init__(self, journal, capacity, *, execution_id=None, owner_epoch=None):
+    def __init__(
+        self,
+        journal,
+        capacity,
+        *,
+        execution_id=None,
+        owner_epoch=None,
+        control_run_id: str | None = None,
+        collector_source: str | None = None,
+        initial_event_seq: int = 0,
+        initial_metric_sequence: int = 0,
+        stats: TelemetryStats | None = None,
+    ):
         self.journal = journal
         self.queue = Queue(maxsize=capacity)
         self.done = Event()
-        self.sequence = 0
-        self.event_seq = 0
+        self.sequence = max(0, int(initial_metric_sequence))
+        self.event_seq = max(0, int(initial_event_seq))
         self.metrics_active = False
         self.execution_id = execution_id
         self.owner_epoch = owner_epoch
+        self.control_run_id = control_run_id
+        self.collector_source = collector_source
+        self.stats = stats
 
     def _emit(self, payload: dict) -> None:
         self.event_seq += 1
         enriched = {**payload, "seq": self.event_seq}
+        # 采集边界必须强制覆盖运行身份，严禁允许 Worker stdout 伪造控制 ID/代次跨运行注入 Loki。
+        if self.control_run_id is not None:
+            enriched["control_run_id"] = self.control_run_id
         if self.execution_id is not None:
-            enriched.setdefault("execution_id", self.execution_id)
+            enriched["execution_id"] = self.execution_id
         if self.owner_epoch is not None:
-            enriched.setdefault("owner_epoch", self.owner_epoch)
+            enriched["owner_epoch"] = self.owner_epoch
+        failed_before = self.journal.failed
         self.journal.emit(enriched)
+        if self.stats is not None and self.journal.failed > failed_before:
+            self.stats.record_write_failed(self.journal.failed - failed_before)
 
     def drain(self, channel, pipe):
         # 限制未换行的长度。只在整条边界丢弃，不能把被截断的凭据后缀当成新日志。
@@ -238,6 +362,14 @@ class Capture:
                     "success_ratio": counts["succeeded"] / total if total else None,
                 }
             )
+            if self.stats is not None:
+                run_key = (self.control_run_id or self.execution_id or "unknown", int(self.owner_epoch or 0))
+                self.stats.record_metric_sample(
+                    run_key,
+                    succeeded=counts["succeeded"],
+                    failed=counts["failed"],
+                    observed_at=base.get("at", time.time()),
+                )
 
     def record(self, channel, line, observed):
         base = {"stream": channel, "at": observed}
@@ -298,6 +430,30 @@ class Capture:
                             "success_ratio": counts["succeeded"] / total if total else None,
                         }
                     )
+                    if self.stats is not None:
+                        run_key = (
+                            self.control_run_id or self.execution_id or "unknown",
+                            int(self.owner_epoch or 0),
+                        )
+                        self.stats.record_metric_sample(
+                            run_key,
+                            succeeded=counts["succeeded"],
+                            failed=counts["failed"],
+                            observed_at=base.get("at", time.time()),
+                        )
+                return
+        if channel == "stderr" and self.collector_source == "docker_logs":
+            cli_diag = _docker_cli_diagnostic(text)
+            if cli_diag is not None:
+                self._emit(
+                    {
+                        **base,
+                        "stream": "collector",
+                        "source": "docker_cli",
+                        "type": "log",
+                        "message": cli_diag,
+                    }
+                )
                 return
         structured = _parse_structured_event(text)
         if structured is not None:
@@ -305,12 +461,16 @@ class Capture:
             return
         self._emit({**base, "type": "log", "message": _safe_log(text)})
 
-    def persist(self):
+    def persist(self, *, on_open=None, finalize=None):
         with self.journal.writing():
+            if on_open is not None:
+                on_open(self)
             active = 2
             while active:
                 channel, line, dropped, metrics_lost, observed = self.queue.get()
                 if dropped:
+                    if self.stats is not None:
+                        self.stats.record_dropped(channel, dropped)
                     self._emit(
                         {
                             "type": "gap",
@@ -327,7 +487,10 @@ class Capture:
                     self.record(channel, line, observed)
             if self.metrics_active:
                 self._emit({"type": "gap", "reason": "metrics_interrupted"})
-            self.journal.emit({"type": "end"})
+            if finalize is None:
+                self._emit({"type": "end"})
+            else:
+                finalize(self)
 
 
 class LoggingBackend(LocalProcessExecutionBackend):
@@ -368,6 +531,7 @@ class LoggingBackend(LocalProcessExecutionBackend):
             Journal(path, self.segment_bytes, self.keep),
             self.capacity,
             owner_epoch=owner_epoch,
+            control_run_id=run_id,
         )
         with ExitStack() as handles:
             sinks = {}
@@ -427,22 +591,49 @@ class DockerLoggingBackend(DockerExecutionBackend):
         self._log_stream_factory = log_stream_factory
         self._lock = Lock()
         self._writers: set[Capture] = set()
+        self._attached: set[tuple[str, int]] = set()
+        self.telemetry_stats = TelemetryStats()
 
-    def _open_container_streams(self, container_ref: str):
+    def telemetry_snapshot(self) -> dict:
+        return self.telemetry_stats.snapshot()
+
+    @property
+    def active_collectors(self) -> int:
+        with self._lock:
+            return len(self._writers)
+
+    def _open_container_streams(self, container_ref: str, *, since: int | None = None):
         if self._log_stream_factory is not None:
+            if since is not None:
+                try:
+                    return self._log_stream_factory(container_ref, since=since)
+                except TypeError:
+                    return self._log_stream_factory(container_ref)
             return self._log_stream_factory(container_ref)
         container = container_ref.removeprefix("docker:")
+        cmd = [self.docker_bin, "logs", "--follow"]
+        if since is not None:
+            cmd.extend(["--since", str(int(since))])
+        cmd.append(container)
         proc = subprocess.Popen(
-            [self.docker_bin, "logs", "--follow", container],
+            cmd,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
         )
         return proc, proc.stdout, proc.stderr
 
-    def _collect(self, capture: Capture, container_ref: str) -> None:
+    def _collect(
+        self,
+        capture: Capture,
+        container_ref: str,
+        *,
+        attach_key: tuple[str, int] | None = None,
+        since: int | None = None,
+        reattached: bool = False,
+    ) -> None:
         proc = None
         try:
-            opened = self._open_container_streams(container_ref)
+            opened = self._open_container_streams(container_ref, since=since)
             if len(opened) == 3:
                 proc, stdout_pipe, stderr_pipe = opened
             else:
@@ -451,11 +642,69 @@ class DockerLoggingBackend(DockerExecutionBackend):
             t_err = Thread(target=capture.drain, args=("stderr", stderr_pipe), daemon=True)
             t_out.start()
             t_err.start()
-            capture.persist()
-            t_out.join(timeout=1.0)
-            t_err.join(timeout=1.0)
+
+            def _on_open(cap: Capture) -> None:
+                if not reattached:
+                    return
+                marker = {
+                    "type": "gap",
+                    "reason": "collector_reattached",
+                    "source": "docker_logs",
+                    "at": time.time(),
+                }
+                if since is not None:
+                    marker["since"] = int(since)
+                cap._emit(marker)
+
+            def _finalize_docker_capture(cap: Capture) -> None:
+                t_out.join(timeout=1.0)
+                t_err.join(timeout=1.0)
+                if proc is None:
+                    cap._emit({"type": "end"})
+                    return
+                try:
+                    rc = proc.wait(timeout=5.0)
+                except subprocess.TimeoutExpired:
+                    try:
+                        proc.terminate()
+                        rc = proc.wait(timeout=1.0)
+                    except Exception:
+                        rc = proc.poll()
+                    gap = {
+                        "type": "gap",
+                        "reason": "collector_interrupted",
+                        "source": "docker_logs",
+                        "at": time.time(),
+                    }
+                    if rc is not None:
+                        gap["exit_code"] = rc
+                    cap._emit(gap)
+                    self.telemetry_stats.record_interrupted()
+                    LOG.warning("Docker 日志采集进程退出超时（不影响 Worker 运行）%s", container_ref)
+                    return
+                if rc == 0:
+                    cap._emit({"type": "end"})
+                    return
+                cap._emit(
+                    {
+                        "type": "gap",
+                        "reason": "collector_interrupted",
+                        "source": "docker_logs",
+                        "exit_code": rc,
+                        "at": time.time(),
+                    }
+                )
+                self.telemetry_stats.record_interrupted()
+                LOG.warning(
+                    "Docker 日志采集进程异常退出（不影响 Worker 运行）%s: exit_code=%s",
+                    container_ref,
+                    rc,
+                )
+
+            capture.persist(on_open=_on_open, finalize=_finalize_docker_capture)
         except Exception as exc:
             # 采集故障不得影响容器 Worker 生命周期；尽可能写入中断缺口标记后静默结束。
+            self.telemetry_stats.record_interrupted()
             LOG.warning("Docker 日志采集异常（不影响 Worker 运行）%s: %s", container_ref, type(exc).__name__)
             try:
                 with capture.journal.writing():
@@ -472,27 +721,93 @@ class DockerLoggingBackend(DockerExecutionBackend):
             capture.done.set()
             with self._lock:
                 self._writers.discard(capture)
+                if attach_key is not None:
+                    self._attached.discard(attach_key)
 
     def spawn(self, *, run_id, owner_epoch, **kwargs):
         spawned = super().spawn(run_id=run_id, owner_epoch=owner_epoch, **kwargs)
         ref = getattr(spawned, "execution_ref", None)
         if ref:
             try:
+                key = (run_id, int(owner_epoch))
                 path = directory(self.log_root, run_id, owner_epoch, node_id=self.node_id)
                 capture = Capture(
                     Journal(path, self.segment_bytes, self.keep),
                     self.capacity,
                     owner_epoch=owner_epoch,
+                    control_run_id=run_id,
+                    collector_source="docker_logs",
+                    stats=self.telemetry_stats,
                 )
                 capture.thread = Thread(
-                    target=self._collect, args=(capture, ref), daemon=True
+                    target=self._collect,
+                    args=(capture, ref),
+                    kwargs={"attach_key": key},
+                    daemon=True,
                 )
                 with self._lock:
+                    self._attached.add(key)
                     self._writers.add(capture)
                     capture.thread.start()
             except Exception as exc:
                 LOG.warning("启动 Docker 日志采集器失败（Worker 已正常创建）: %s", type(exc).__name__)
         return spawned
+
+    def reattach(
+        self,
+        *,
+        run_id: str,
+        owner_epoch: int,
+        execution_ref: str,
+        since: int | None = None,
+    ) -> bool:
+        """节点重启后重新关联已有容器的日志采集；已封口或已在采集中则幂等跳过。"""
+        if not execution_ref or type(owner_epoch) is not int or owner_epoch < 1:
+            return False
+        key = (run_id, owner_epoch)
+        path = directory(self.log_root, run_id, owner_epoch, node_id=self.node_id)
+        state = inspect_journal_state(path)
+        if state["sealed"]:
+            return False
+        with self._lock:
+            if key in self._attached:
+                return False
+            self._attached.add(key)
+        effective_since = (
+            int(since)
+            if since is not None
+            else (int(state["last_at"]) if state["last_at"] is not None else None)
+        )
+        try:
+            capture = Capture(
+                Journal(path, self.segment_bytes, self.keep, resume=True),
+                self.capacity,
+                owner_epoch=owner_epoch,
+                control_run_id=run_id,
+                collector_source="docker_logs",
+                initial_event_seq=state["last_seq"],
+                initial_metric_sequence=state.get("last_metric_sample", 0),
+                stats=self.telemetry_stats,
+            )
+            capture.thread = Thread(
+                target=self._collect,
+                args=(capture, execution_ref),
+                kwargs={
+                    "attach_key": key,
+                    "since": effective_since,
+                    "reattached": state["exists"],
+                },
+                daemon=True,
+            )
+            with self._lock:
+                self._writers.add(capture)
+                capture.thread.start()
+            return True
+        except Exception as exc:
+            with self._lock:
+                self._attached.discard(key)
+            LOG.warning("重启重关联 Docker 日志采集失败 %s: %s", execution_ref, type(exc).__name__)
+            return False
 
     def flush(self, timeout: float = 3.0) -> bool:
         deadline = time.monotonic() + timeout

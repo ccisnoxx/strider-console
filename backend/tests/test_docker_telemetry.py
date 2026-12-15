@@ -153,6 +153,109 @@ def test_docker_logging_collector_failure_never_blocks_worker_spawn(tmp_path):
     assert any(e["type"] == "gap" and e["reason"] == "collector_interrupted" for e in page["events"])
 
 
+def test_docker_logging_nonzero_exit_records_interrupted_gap_not_sealed_end(tmp_path):
+    """docker logs 非零退出时绝不能写入正常封口 end，必须记录 collector_interrupted 缺口、保留游标并区分 CLI 诊断。"""
+    log_root = tmp_path / "logs"
+
+    class _FakeProc:
+        def __init__(self, rc: int):
+            self.returncode = rc
+
+        def wait(self, timeout=None):
+            return self.returncode
+
+        def poll(self):
+            return self.returncode
+
+        def terminate(self):
+            pass
+
+    # 1. 非零退出（日志驱动不支持读取 / daemon 错误）-> closed=False、有 collector_interrupted 缺口、保留游标且分离 CLI 诊断
+    run_fail = "run_" + "e" * 32
+    exec_fail = "exec_" + "f" * 32
+    out_r, out_w = os.pipe()
+    err_r, err_w = os.pipe()
+
+    backend_fail = DockerLoggingBackend(
+        "strider-worker:test",
+        log_root,
+        node_id="node_fail",
+        log_stream_factory=lambda _ref: (_FakeProc(1), os.fdopen(out_r, "rb"), os.fdopen(err_r, "rb")),
+    )
+    with patch("strider.control.DockerExecutionBackend.spawn", return_value=SimpleNamespace(execution_ref="docker:cid_fail")):
+        backend_fail.spawn(
+            run_id=run_fail,
+            owner_epoch=1,
+            target="demo:build",
+            bootstrap_envelope={},
+            activation_token="t",
+            activation_timeout_seconds=10.0,
+            env={},
+        )
+    with os.fdopen(out_w, "wb") as ow, os.fdopen(err_w, "wb") as ew:
+        ow.write(b'strider.event {"level":"INFO","event":"boot","message":"worker booted"}\n')
+        ew.write(b"Error response from daemon: configured logging driver does not support reading\n")
+    assert backend_fail.flush(timeout=3.0) is True
+
+    page_fail = logs.serve_node_logs(
+        log_root,
+        control_run_id=run_fail,
+        execution_id=exec_fail,
+        owner_epoch=1,
+        cursor=None,
+        limit=50,
+        node_id="node_fail",
+    )
+    assert page_fail["closed"] is False
+    assert page_fail["gap"] == "collector_interrupted"
+    assert page_fail["next_cursor"] is not None
+    assert not any(e["type"] == "end" for e in page_fail["events"])
+    gap_ev = next(e for e in page_fail["events"] if e["type"] == "gap" and e["reason"] == "collector_interrupted")
+    assert gap_ev["source"] == "docker_logs"
+    assert gap_ev["exit_code"] == 1
+    diag_ev = next(e for e in page_fail["events"] if e["type"] == "log" and e.get("stream") == "collector")
+    assert diag_ev["source"] == "docker_cli"
+    assert "logging driver" in diag_ev["message"]
+
+    # 2. 退出码为 0 时仍正常封口（closed=True，无 gap，含 end）
+    run_ok = "run_" + "9" * 32
+    exec_ok = "exec_" + "8" * 32
+    ok_out_r, ok_out_w = os.pipe()
+    ok_err_r, ok_err_w = os.pipe()
+    backend_ok = DockerLoggingBackend(
+        "strider-worker:test",
+        log_root,
+        node_id="node_ok",
+        log_stream_factory=lambda _ref: (_FakeProc(0), os.fdopen(ok_out_r, "rb"), os.fdopen(ok_err_r, "rb")),
+    )
+    with patch("strider.control.DockerExecutionBackend.spawn", return_value=SimpleNamespace(execution_ref="docker:cid_ok")):
+        backend_ok.spawn(
+            run_id=run_ok,
+            owner_epoch=1,
+            target="demo:build",
+            bootstrap_envelope={},
+            activation_token="t",
+            activation_timeout_seconds=10.0,
+            env={},
+        )
+    with os.fdopen(ok_out_w, "wb") as ow, os.fdopen(ok_err_w, "wb") as ew:
+        ow.write(b'strider.event {"level":"INFO","event":"done","message":"clean exit"}\n')
+    assert backend_ok.flush(timeout=3.0) is True
+
+    page_ok = logs.serve_node_logs(
+        log_root,
+        control_run_id=run_ok,
+        execution_id=exec_ok,
+        owner_epoch=1,
+        cursor=None,
+        limit=50,
+        node_id="node_ok",
+    )
+    assert page_ok["closed"] is True
+    assert "gap" not in page_ok
+    assert page_ok["events"][-1]["type"] == "end"
+
+
 def test_docker_node_proxy_routing_capabilities_and_revocation(console_engine, tmp_path, monkeypatch):
     node_root = tmp_path / "node_logs"
     run_id = "cr_" + "1" * 32
