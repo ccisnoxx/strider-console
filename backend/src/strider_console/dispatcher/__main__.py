@@ -13,7 +13,13 @@ from strider_console.adapters.strider.dispatch import Control
 from strider_console.db import platform_engine
 from strider_console.dispatcher import cycle
 from strider_console.dispatcher.diagnostics import process_one
-from strider_console.dispatcher.isolation import DispatchPolicy, RouteTracker, engine_db_lock
+from strider_console.dispatcher.isolation import (
+    DispatchPolicy,
+    IoDeadlineExceeded,
+    RouteTracker,
+    engine_db_lock,
+    operation_deadline,
+)
 from strider_console.dispatcher.manual_review import process_manual_review
 from strider_console.dispatcher.recovery import process_recovery
 from strider_console.metrics import MetricsServer, RuntimeMetrics, collect_platform_metrics
@@ -59,6 +65,39 @@ def _parse_bind(raw: str) -> tuple[str, int]:
     return host or "127.0.0.1", port
 
 
+def dispatch_maintenance(
+    engine,
+    control,
+    tracker: RouteTracker,
+    *,
+    sync: bool = False,
+) -> dict[str, str]:
+    """将诊断、恢复与人工核对提交到独立有界维护通道；常驻循环绝不同步等待慢维护。"""
+    tasks = (
+        ("maint:diagnostics", lambda: process_one(engine, control)),
+        ("maint:recovery", lambda: process_recovery(engine, control)),
+        ("maint:manual_review", lambda: process_manual_review(engine, control)),
+    )
+    results: dict[str, str] = {}
+    if sync or tracker.executor_for("maintenance") is None:
+        for item_id, fn in tasks:
+            try:
+                with operation_deadline(
+                    tracker.policy.maintenance_io_deadline_sec, clock=tracker.now
+                ):
+                    fn()
+                results[item_id] = "sync_done"
+            except IoDeadlineExceeded:
+                log.warning("维护任务 %s 达到总 I/O 截止时间", item_id)
+                results[item_id] = "deadline_exceeded"
+        return results
+
+    for item_id, fn in tasks:
+        _, reason = tracker.submit_maintenance(item_id, fn)
+        results[item_id] = "submitted" if reason is None else reason
+    return results
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--once", action="store_true", help="执行一次启动核对及派发批次后退出")
@@ -71,8 +110,27 @@ def main():
     url = os.environ.get("CONSOLE_ALERT_WEBHOOK")
     alert_format = os.environ.get("CONSOLE_ALERT_FORMAT", "custom").strip() or "custom"
     console_public_url = os.environ.get("CONSOLE_PUBLIC_URL")
+    am_resync_sec = float(
+        os.environ.get("CONSOLE_ALERTMANAGER_RESYNC_SEC", str(alerts.DEFAULT_AM_RESYNC_INTERVAL_SEC))
+    )
+    am_ttl_sec = float(
+        os.environ.get("CONSOLE_ALERTMANAGER_TTL_SEC", str(alerts.DEFAULT_AM_ALERT_TTL_SEC))
+    )
+    am_resolved_window_sec = float(
+        os.environ.get(
+            "CONSOLE_ALERTMANAGER_RESOLVED_WINDOW_SEC",
+            str(alerts.DEFAULT_AM_RESOLVED_WINDOW_SEC),
+        )
+    )
     hook = (
-        alerts.Webhook(url, format=alert_format, console_base_url=console_public_url)
+        alerts.Webhook(
+            url,
+            format=alert_format,
+            console_base_url=console_public_url,
+            resync_interval_sec=am_resync_sec,
+            alert_ttl_sec=am_ttl_sec,
+            resolved_resend_window_sec=am_resolved_window_sec,
+        )
         if url
         else None
     )
@@ -116,9 +174,7 @@ def main():
             runtime_metrics=runtime_metrics,
         )
         runtime_metrics.record_scheduler_tick()
-        process_one(engine, control)
-        process_recovery(engine, control)
-        process_manual_review(engine, control)
+        dispatch_maintenance(engine, control, tracker, sync=args.once)
         _touch_health(health_file)
         if not args.once:
             scheduler_thread = threading.Thread(
@@ -132,6 +188,7 @@ def main():
             if args.once:
                 alerts.scan(engine)
                 hook.deliver(engine)
+                hook.sync_alertmanager(engine)
             else:
                 monitor = threading.Thread(
                     target=alerts.monitor, args=(engine, hook, stop), name="alerts", daemon=True
@@ -147,9 +204,7 @@ def main():
                 run_scheduler=False,
                 runtime_metrics=runtime_metrics,
             )
-            process_one(engine, control)
-            process_recovery(engine, control)
-            process_manual_review(engine, control)
+            dispatch_maintenance(engine, control, tracker, sync=False)
             _touch_health(health_file)
     finally:
         stop.set()

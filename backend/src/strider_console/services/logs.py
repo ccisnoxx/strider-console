@@ -556,14 +556,25 @@ def _lease(path, *, write=False):
 
 
 def inspect_journal_state(path: Path) -> dict:
-    """只读检查实例日志目录的现有分段、封口状态与最后事件序号/时间戳，用于节点重启后安全续采。"""
+    """只读检查实例日志目录的现有分段、封口状态与源日志水位，用于节点重启后安全续采。
+
+    关键约束：
+    - 仅业务日志/指标事件（非采集器健康 gap、非 docker_cli 诊断）推进源日志水位；
+    - 扫描所有保留分段，防止末段仅含 collector_interrupted 时丢失上游源水位；
+    - 同时收集恢复窗口边界的 source_fp 多重集，用于续采重叠段去重。
+    """
     state = {
         "exists": False,
         "sealed": False,
         "last_generation": 0,
         "last_seq": 0,
         "last_metric_sample": 0,
+        "last_metric_counts": None,
         "last_at": None,
+        "durable_source_ts": None,
+        "durable_source_ts_ns": None,
+        "resume_since": None,
+        "boundary_fingerprints": {},
     }
     if not path.is_dir():
         return state
@@ -573,34 +584,107 @@ def inspect_journal_state(path: Path) -> dict:
     last_gen = files[-1]
     state["exists"] = True
     state["last_generation"] = last_gen
+    state["sealed"] = _tail_event_is_end(path / f"{last_gen}.jsonl")
+
     last_seq = 0
     last_metric_sample = 0
-    last_at = None
-    last_type = None
-    try:
-        with (path / f"{last_gen}.jsonl").open("rb") as stream:
-            while line := stream.readline():
-                if not line.endswith(b"\n"):
-                    break
-                event = json.loads(line)
-                if isinstance(event, dict):
-                    last_type = event.get("type")
+    last_metric_counts: tuple[int, int] | None = None
+    last_business_at: float | None = None
+    stream_watermarks: dict[str, tuple[int, str, float]] = {}
+    recent_business_events: list[tuple[str, int | None, float | None, str | None]] = []
+
+    for gen in files:
+        try:
+            with (path / f"{gen}.jsonl").open("rb") as stream:
+                while line := stream.readline():
+                    if not line.endswith(b"\n"):
+                        break
+                    event = json.loads(line)
+                    if not isinstance(event, dict):
+                        continue
+                    ev_type = event.get("type")
                     seq = event.get("seq")
                     if type(seq) is int and seq > last_seq:
                         last_seq = seq
-                    if last_type == "metric":
+                    if ev_type == "metric":
                         sample = event.get("sample")
                         if type(sample) is int and sample > last_metric_sample:
                             last_metric_sample = sample
+                            succ = event.get("succeeded")
+                            fail = event.get("failed")
+                            if type(succ) is int and type(fail) is int:
+                                last_metric_counts = (succ, fail)
+
+                    # 采集器健康事件（gap/end/docker_cli）绝不推进业务源日志水位。
+                    is_business = ev_type in ("log", "metric") and event.get("source") != "docker_cli"
+                    if not is_business:
+                        continue
+
+                    stream_name = event.get("stream") if isinstance(event.get("stream"), str) else "stdout"
                     at = event.get("at")
-                    if type(at) in (int, float):
-                        last_at = float(at)
-    except (OSError, json.JSONDecodeError, UnicodeDecodeError):
-        pass
-    state["sealed"] = last_type == "end"
+                    obs = event.get("observed_at")
+                    obs_val = (
+                        float(obs)
+                        if type(obs) in (int, float)
+                        else (float(at) if type(at) in (int, float) else 0.0)
+                    )
+                    at_val = float(at) if type(at) in (int, float) else None
+                    if at_val is not None and (last_business_at is None or at_val > last_business_at):
+                        last_business_at = at_val
+
+                    src_ts = event.get("source_ts")
+                    src_ns = event.get("source_ts_ns")
+                    if isinstance(src_ts, str) and type(src_ns) is int and src_ns >= 0:
+                        prev = stream_watermarks.get(stream_name)
+                        if prev is None or src_ns >= prev[0]:
+                            stream_watermarks[stream_name] = (src_ns, src_ts, obs_val)
+
+                    src_fp = event.get("source_fp")
+                    recent_business_events.append(
+                        (
+                            stream_name,
+                            src_ns if type(src_ns) is int else None,
+                            at_val,
+                            src_fp if isinstance(src_fp, str) else None,
+                        )
+                    )
+        except (OSError, json.JSONDecodeError, UnicodeDecodeError):
+            continue
+
+    durable_ns: int | None = None
+    durable_ts: str | None = None
+    if stream_watermarks:
+        if len(stream_watermarks) == 1:
+            durable_ns, durable_ts, _ = next(iter(stream_watermarks.values()))
+        else:
+            latest_obs = max(v[2] for v in stream_watermarks.values())
+            active_streams = [v for v in stream_watermarks.values() if latest_obs - v[2] <= 60.0]
+            chosen = min(active_streams or list(stream_watermarks.values()), key=lambda item: item[0])
+            durable_ns, durable_ts, _ = chosen
+
+    boundary_fps: dict[str, int] = {}
+    if durable_ns is not None:
+        for _sname, src_ns, _at_val, src_fp in recent_business_events:
+            if src_fp and src_ns is not None and src_ns >= durable_ns:
+                boundary_fps[src_fp] = boundary_fps.get(src_fp, 0) + 1
+        resume_since: str | int | None = durable_ts
+    elif last_business_at is not None:
+        floor_sec = int(last_business_at)
+        for _sname, _src_ns, at_val, src_fp in recent_business_events:
+            if src_fp and at_val is not None and int(at_val) >= floor_sec:
+                boundary_fps[src_fp] = boundary_fps.get(src_fp, 0) + 1
+        resume_since = floor_sec
+    else:
+        resume_since = None
+
     state["last_seq"] = last_seq
     state["last_metric_sample"] = last_metric_sample
-    state["last_at"] = last_at
+    state["last_metric_counts"] = last_metric_counts
+    state["last_at"] = last_business_at
+    state["durable_source_ts"] = durable_ts
+    state["durable_source_ts_ns"] = durable_ns
+    state["resume_since"] = resume_since
+    state["boundary_fingerprints"] = boundary_fps
     return state
 
 

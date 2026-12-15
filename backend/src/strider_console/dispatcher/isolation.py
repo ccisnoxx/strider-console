@@ -76,8 +76,11 @@ class DispatchPolicy:
     group_time_budget_sec: float = 2.0
     max_workers: int = 6
     stop_workers: int = 2
+    maintenance_workers: int = 2
     max_queued_tasks: int = 32
+    maintenance_max_queued: int = 16
     io_deadline_sec: float = 6.0
+    maintenance_io_deadline_sec: float = 6.0
     per_route_concurrency: int = 2
     route_failure_threshold: int = 2
     route_backoff_base_sec: float = 2.0
@@ -107,11 +110,22 @@ class DispatchPolicy:
             ),
             max_workers=_env_int("CONSOLE_DISPATCH_MAX_WORKERS", cls.max_workers, maximum=64),
             stop_workers=_env_int("CONSOLE_DISPATCH_STOP_WORKERS", cls.stop_workers, maximum=32),
+            maintenance_workers=_env_int(
+                "CONSOLE_DISPATCH_MAINTENANCE_WORKERS", cls.maintenance_workers, maximum=16
+            ),
             max_queued_tasks=_env_int(
                 "CONSOLE_DISPATCH_MAX_QUEUED_TASKS", cls.max_queued_tasks, maximum=1000
             ),
+            maintenance_max_queued=_env_int(
+                "CONSOLE_DISPATCH_MAINTENANCE_MAX_QUEUED", cls.maintenance_max_queued, maximum=256
+            ),
             io_deadline_sec=_env_float(
                 "CONSOLE_DISPATCH_IO_DEADLINE_SEC", cls.io_deadline_sec, minimum=0.1
+            ),
+            maintenance_io_deadline_sec=_env_float(
+                "CONSOLE_DISPATCH_MAINTENANCE_IO_DEADLINE_SEC",
+                cls.maintenance_io_deadline_sec,
+                minimum=0.1,
             ),
             per_route_concurrency=_env_int(
                 "CONSOLE_DISPATCH_PER_ROUTE_CONCURRENCY", cls.per_route_concurrency, maximum=32
@@ -185,6 +199,10 @@ class RouteTracker:
                 max_workers=self.policy.stop_workers,
                 max_queued=self.policy.max_queued_tasks,
             ),
+            "maintenance": _PoolState(
+                max_workers=self.policy.maintenance_workers,
+                max_queued=self.policy.maintenance_max_queued,
+            ),
         }
         self._executor: ThreadPoolExecutor | None = (
             ThreadPoolExecutor(
@@ -202,6 +220,14 @@ class RouteTracker:
             if self.policy.max_workers > 1
             else None
         )
+        self._maintenance_executor: ThreadPoolExecutor | None = (
+            ThreadPoolExecutor(
+                max_workers=self.policy.maintenance_workers,
+                thread_name_prefix="dispatch-maint-io",
+            )
+            if self.policy.max_workers > 1
+            else None
+        )
 
     @property
     def executor(self) -> ThreadPoolExecutor | None:
@@ -211,9 +237,15 @@ class RouteTracker:
     def stop_executor(self) -> ThreadPoolExecutor | None:
         return self._stop_executor
 
+    @property
+    def maintenance_executor(self) -> ThreadPoolExecutor | None:
+        return self._maintenance_executor
+
     def executor_for(self, pool: str = "normal") -> ThreadPoolExecutor | None:
         if pool == "stop":
             return self._stop_executor
+        if pool == "maintenance":
+            return self._maintenance_executor
         return self._executor
 
     def now(self) -> float:
@@ -226,6 +258,9 @@ class RouteTracker:
         if self._stop_executor is not None:
             self._stop_executor.shutdown(wait=wait)
             self._stop_executor = None
+        if self._maintenance_executor is not None:
+            self._maintenance_executor.shutdown(wait=wait)
+            self._maintenance_executor = None
 
     def _state(self, route: RouteKey) -> _RouteState:
         state = self._routes.get(route)
@@ -337,7 +372,8 @@ class RouteTracker:
         self,
         route: RouteKey,
         *,
-        transport_failed: bool,
+        transport_failed: bool = False,
+        outcome: str | None = None,
         item_id: str | None = None,
         now: float | None = None,
     ) -> None:
@@ -439,6 +475,51 @@ class RouteTracker:
                 state.in_flight = max(0, state.in_flight - 1)
                 if probed:
                     state.probing = False
+            raise
+
+    def submit_maintenance(
+        self,
+        item_id: str,
+        fn,
+    ) -> tuple[Future | None, str | None]:
+        """在独立有界 maintenance 池中提交维护任务（诊断/恢复/人工核对），不阻塞主循环与 STOP 池。"""
+        executor = self._maintenance_executor
+        if executor is None:
+            return None, "sync_mode"
+        with self._lock:
+            acct = self._pools["maintenance"]
+            if item_id in self._active_items:
+                return None, "item_active"
+            if acct.running + acct.queued >= acct.max_workers + acct.max_queued:
+                acct.rejected_queue_full += 1
+                return None, "queue_full"
+            self._active_items.add(item_id)
+            acct.queued += 1
+
+        def _run_maint() -> None:
+            with self._lock:
+                acct.queued = max(0, acct.queued - 1)
+                acct.running += 1
+            try:
+                with operation_deadline(
+                    self.policy.maintenance_io_deadline_sec, clock=self._clock
+                ):
+                    fn()
+            except IoDeadlineExceeded:
+                log.warning("维护任务 %s 达到总 I/O 截止时间", item_id)
+            except Exception:
+                log.exception("维护任务 %s 未捕获异常", item_id)
+            finally:
+                with self._lock:
+                    acct.running = max(0, acct.running - 1)
+                    self._active_items.discard(item_id)
+
+        try:
+            return executor.submit(_run_maint), None
+        except Exception:
+            with self._lock:
+                acct.queued = max(0, acct.queued - 1)
+                self._active_items.discard(item_id)
             raise
 
     def pool_snapshot(self) -> dict[str, dict]:

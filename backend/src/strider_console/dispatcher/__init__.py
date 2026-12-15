@@ -161,6 +161,18 @@ def _manual(row):
 
 def send(engine: sa.Engine, control: Control, ticket: Claim, *, runtime_metrics=None) -> bool:
     """返回 True 表示遇到路由/控制传输故障（供路由退避统计），False 表示正常或业务拒绝。"""
+    from strider_console.dispatcher.recovery import (
+        Blocked,
+        _fetch_business_facts,
+        _read_previous_control,
+        _validate_business_facts,
+        _validate_previous_control,
+    )
+    from strider_console.services import resources as resource_service
+    from strider_console.services.snapshots import effective
+
+    # 阶段 1：短事务校验本地状态、节点就绪与资源归属，收集发送前外部核对参数后释放行锁。
+    prev_info = None
     with engine_db_lock(engine):
         with engine.begin() as conn:
             row = _intent(conn, ticket)
@@ -174,35 +186,132 @@ def send(engine: sa.Engine, control: Control, ticket: Claim, *, runtime_metrics=
                 or start.claim_epoch != ticket.epoch
             ):
                 return False
-            try:
-                if "node" in row.snapshot["deployment"]:
-                    from strider_console.services.nodes import may_send
+            if "node" in row.snapshot["deployment"]:
+                from strider_console.services.nodes import may_send
 
-                    if not may_send(conn, row.snapshot):
-                        _write(conn, row, "PENDING", {"reason": "node_not_ready"})
-                        return False
-                service = _bind(control, row, sending=True)
-                if "cooperation" in row.snapshot:
-                    try:
-                        control.prepare_group(row.snapshot)
-                    except (Unavailable, Conflict):
-                        service.store.redis_client.close()
-                        raise
-                if row.recovery or row.snapshot.get("parent_run_id"):
-                    from strider_console.dispatcher.recovery import Blocked, check_send
+                if not may_send(conn, row.snapshot):
+                    _write(conn, row, "PENDING", {"reason": "node_not_ready"})
+                    return False
+            needs_check = bool(row.recovery or row.snapshot.get("parent_run_id"))
+            if needs_check:
+                if not resource_service.owns_claims(conn, worker, row.snapshot):
+                    cancel_unstarted(conn, worker, start, rejected=True, reason="resource_changed")
+                    return False
+                if worker.recovery:
+                    previous, prev_start = lock_attempt(
+                        conn, worker.recovery["previous_execution_id"]
+                    )
+                    base = conn.scalar(
+                        sa.select(crawl_run.c.snapshot).where(
+                            crawl_run.c.id == worker.crawl_run_id
+                        )
+                    )
+                    source = effective(
+                        base, previous.id, previous.control_run_id, previous.recovery
+                    )
+                    prev_info = (
+                        previous.id,
+                        previous.control_run_id,
+                        prev_start.request_digest,
+                        source,
+                    )
 
-                    try:
-                        check_send(conn, control, worker, row.snapshot)
-                    except Blocked as exc:
-                        service.store.redis_client.close()
-                        cancel_unstarted(conn, worker, start, rejected=True, reason=str(exc))
-                        return False
-            except (Unavailable, IoDeadlineExceeded):
-                _write(conn, row, "PENDING", {"reason": "route_not_ready"})
-                return True
-            except Conflict:
-                _write(conn, row, "UNKNOWN", {"reason": "identity_conflict"})
+    # 阶段 2：事务外完成控制端绑定、协作组准备与恢复/重跑只读核对（不持有平台行锁）。
+    service = None
+    ext_error = None
+    ext_payload = None
+    try:
+        service = _bind(control, row, sending=True)
+        if "cooperation" in row.snapshot:
+            control.prepare_group(row.snapshot)
+        if needs_check:
+            route = control.routes.get(row.snapshot["deployment"]["id"])
+            if route is None:
+                raise Unavailable("route_unavailable")
+            if prev_info is not None:
+                _, prev_ctrl_id, prev_digest, source = prev_info
+                prev_record, prev_current = _read_previous_control(
+                    control, source, prev_ctrl_id, prev_digest
+                )
+                facts = _fetch_business_facts(route, source)
+                ext_payload = ("recovery", prev_record, prev_current, facts)
+            else:
+                facts = _fetch_business_facts(route, row.snapshot)
+                ext_payload = ("fresh", facts)
+    except (Unavailable, IoDeadlineExceeded) as exc:
+        if service is not None:
+            service.store.redis_client.close()
+            service = None
+        ext_error = ("unavailable", exc)
+    except Conflict as exc:
+        if service is not None:
+            service.store.redis_client.close()
+            service = None
+        ext_error = ("conflict", exc)
+    except Blocked as exc:
+        if service is not None:
+            service.store.redis_client.close()
+            service = None
+        ext_error = ("blocked", exc)
+
+    # 阶段 3：短事务重新锁定 execution 与 START，核验状态/代次未漂移后置为 SENDING。
+    with engine_db_lock(engine):
+        with engine.begin() as conn:
+            worker, start = lock_attempt(conn, row.execution_id)
+            if (
+                worker.superseded
+                or worker.desired_state != "RUN"
+                or start.phase != "CLAIMED"
+                or start.claim_epoch != ticket.epoch
+            ):
+                if service is not None:
+                    service.store.redis_client.close()
                 return False
+            if ext_error is not None:
+                kind, exc = ext_error
+                if kind == "unavailable":
+                    _write(conn, row, "PENDING", {"reason": "route_not_ready"})
+                    return True
+                if kind == "conflict":
+                    _write(conn, row, "UNKNOWN", {"reason": "identity_conflict"})
+                    return False
+                cancel_unstarted(conn, worker, start, rejected=True, reason=str(exc))
+                return False
+            if "node" in row.snapshot["deployment"]:
+                from strider_console.services.nodes import may_send
+
+                if not may_send(conn, row.snapshot):
+                    service.store.redis_client.close()
+                    _write(conn, row, "PENDING", {"reason": "node_not_ready"})
+                    return False
+            if needs_check:
+                try:
+                    if not resource_service.owns_claims(conn, worker, row.snapshot):
+                        raise Blocked("resource_changed")
+                    if ext_payload is not None and ext_payload[0] == "recovery":
+                        _, prev_record, prev_current, facts = ext_payload
+                        prev_id, prev_ctrl_id, prev_digest, source = prev_info
+                        previous, prev_start = lock_attempt(
+                            conn, worker.recovery["previous_execution_id"]
+                        )
+                        if (
+                            previous.id != prev_id
+                            or previous.control_run_id != prev_ctrl_id
+                            or prev_start.request_digest != prev_digest
+                        ):
+                            raise Blocked("previous_unverified")
+                        cursor = _validate_previous_control(
+                            conn, source, previous, prev_record, prev_current
+                        )
+                        evidence = _validate_business_facts(conn, source, facts, cursor=cursor)
+                        if any(worker.recovery[k] != v for k, v in evidence.items()):
+                            raise Blocked("target_unverified")
+                    elif ext_payload is not None and ext_payload[0] == "fresh":
+                        _validate_business_facts(conn, row.snapshot, ext_payload[1], fresh=True)
+                except Blocked as exc:
+                    service.store.redis_client.close()
+                    cancel_unstarted(conn, worker, start, rejected=True, reason=str(exc))
+                    return False
             # UTC_TIMESTAMP 取语句开始时间。锁定执行和意图后，在写入边界的语句再判租约。
             changed = conn.execute(
                 dispatch_outbox.update()

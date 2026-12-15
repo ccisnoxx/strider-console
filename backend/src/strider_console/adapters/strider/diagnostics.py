@@ -1,9 +1,11 @@
 """单对象核对与补偿适配器。原文仅在适配器内用于身份校验，不复制到平台。"""
 
+import errno
 import fcntl
 import json
 import os
 import re
+import time
 from collections import Counter
 from contextlib import ExitStack
 from dataclasses import dataclass
@@ -26,6 +28,7 @@ from strider_console.adapters.strider.redis_identity import (
     matches_redis_binding,
     read_redis_identity,
 )
+from strider_console.io_deadline import IoDeadlineExceeded, remaining_io_timeout
 from strider_console.manifest import valid_targets
 from strider_console.services.commits import valid_commit
 from strider_console.services.snapshots import request_digest
@@ -121,13 +124,15 @@ def _targets(config, snapshot, keys):
     sink_targets = snapshot["deployment"].get("sink_targets")
     if not valid_targets(sink_targets):
         raise Conflict
+    connect_timeout = remaining_io_timeout(2.0)
+    read_timeout = remaining_io_timeout(3.0)
     engine = sa.create_engine(
         sa.URL.create("mysql+pymysql", **config),
         hide_parameters=True,
         connect_args={
             "init_command": "SET SESSION TRANSACTION READ ONLY",
-            "connect_timeout": 2,
-            "read_timeout": 3,
+            "connect_timeout": connect_timeout,
+            "read_timeout": read_timeout,
         },
     )
     try:
@@ -217,6 +222,23 @@ def _requests(queue, context, snapshot, config):
         )
 
 
+def _acquire_drain_lock(fd, *, timeout: float = 2.0) -> bool:
+    """非阻塞有界获取排空独占锁，受当前线程 operation_deadline 约束，杜绝无限阻塞。"""
+    local_deadline = time.monotonic() + max(0.05, float(timeout))
+    while True:
+        budget = remaining_io_timeout(timeout)
+        rem = min(budget, local_deadline - time.monotonic())
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return True
+        except OSError as exc:
+            if exc.errno not in (errno.EAGAIN, errno.EACCES):
+                raise
+            if rem <= 0.0:
+                return False
+            time.sleep(min(0.02, rem))
+
+
 def _can_publish(stack, service, snapshot, worker, record, queue, *, sending):
     if worker.desired_state != "RUN" or record.status.value != "running" or not record.pid:
         return False
@@ -233,7 +255,8 @@ def _can_publish(stack, service, snapshot, worker, record, queue, *, sending):
     if sending:
         try:
             fd = stack.enter_context(gate.open("rb"))
-            fcntl.flock(fd, fcntl.LOCK_EX)
+            if not _acquire_drain_lock(fd, timeout=2.0):
+                return False
         except OSError:
             return False
         current = service.get_run(worker.control_run_id)
@@ -283,7 +306,17 @@ def _apply(kind, backend, key):
     raise ValueError("不支持的诊断类型")
 
 
-def inspect_object(control, snapshot, worker, kind, generations, held, ticket):
+def inspect_object(
+    control,
+    snapshot,
+    worker,
+    kind,
+    generations,
+    held,
+    ticket,
+    *,
+    pre_apply_check=None,
+):
     """同一条核对路径用于预览和执行。执行仅在命中原票、依据仍成立时调用一次原生接口。"""
     with ExitStack() as stack:
         service = control.bind(snapshot, sending=bool(ticket))
@@ -304,13 +337,14 @@ def inspect_object(control, snapshot, worker, kind, generations, held, ticket):
         else:
             config = control.routes[snapshot["deployment"]["id"]]["business"]
             endpoint = config["redis"]
+            io_timeout = remaining_io_timeout(2.0)
             client = stack.enter_context(
                 Redis(
                     **endpoint,
                     decode_responses=True,
                     retry=Retry(NoBackoff(), 0),
-                    socket_connect_timeout=2,
-                    socket_timeout=2,
+                    socket_connect_timeout=io_timeout,
+                    socket_timeout=io_timeout,
                 )
             )
             namespace = snapshot["entry"] + ":" + snapshot["runtime_run_id"]
@@ -355,6 +389,10 @@ def inspect_object(control, snapshot, worker, kind, generations, held, ticket):
         report["items"] = [found.item] if found else []
         if not found or found.item["blocked"]:
             return "REJECTED", found.item["blocked"] if found else "missing_or_changed", report
+        if pre_apply_check is not None:
+            deny_reason = pre_apply_check(record.owner_epoch)
+            if deny_reason:
+                return "REJECTED", deny_reason, report
         if not _apply(kind, backend, found.original_id):
             return "REJECTED", "missing_or_changed", report
         return "DONE", None, report

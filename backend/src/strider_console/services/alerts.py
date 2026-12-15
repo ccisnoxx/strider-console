@@ -4,13 +4,15 @@ import http.client
 import json
 import logging
 import threading
-from datetime import timedelta
+import time
+from datetime import UTC, datetime, timedelta
 from urllib.parse import urlsplit
 from uuid import uuid4
 
 import sqlalchemy as sa
 from sqlalchemy.dialects.mysql import insert
 
+from strider_console.dispatcher.isolation import engine_db_lock
 from strider_console.models import alert_notification, alert_state, crawl_run, execution, run_event
 from strider_console.services.resources import job_slot, original_claims
 from strider_console.services.stops import TERMINAL
@@ -18,6 +20,27 @@ from strider_console.services.stops import TERMINAL
 log = logging.getLogger(__name__)
 NOW = sa.func.utc_timestamp(6)
 START_TIMEOUT = timedelta(seconds=60)
+DEFAULT_AM_RESYNC_INTERVAL_SEC = 60.0
+DEFAULT_AM_ALERT_TTL_SEC = 240.0
+DEFAULT_AM_RESOLVED_WINDOW_SEC = 180.0
+
+
+def _iso_utc(dt: datetime) -> str:
+    if dt.tzinfo is not None:
+        dt = dt.astimezone(UTC).replace(tzinfo=None)
+    return dt.isoformat() + "Z"
+
+
+def _parse_iso_utc(raw: str | None) -> datetime | None:
+    if not isinstance(raw, str) or not raw:
+        return None
+    try:
+        parsed = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if parsed.tzinfo is not None:
+        return parsed.astimezone(UTC).replace(tzinfo=None)
+    return parsed
 
 
 def _verdicts(conn, worker, acceptance):
@@ -78,10 +101,26 @@ def _record(conn, worker, run, verdicts):
             continue
         if generation == previous["generation"] and active == previous["active"]:
             continue
-        conditions[reason] = {"generation": generation, "active": active}
-        changed = True
-        if previous["active"] == active:
-            continue
+        checked_at = worker.checked_at.isoformat() + "Z"
+        was_active = bool(previous.get("active", False))
+        if active:
+            starts_at = (
+                previous.get("starts_at")
+                if was_active and isinstance(previous.get("starts_at"), str)
+                else checked_at
+            )
+            resolved_at = None
+        else:
+            starts_at = (
+                previous.get("starts_at")
+                if isinstance(previous.get("starts_at"), str)
+                else checked_at
+            )
+            resolved_at = (
+                checked_at
+                if was_active
+                else (previous.get("resolved_at") if isinstance(previous.get("resolved_at"), str) else None)
+            )
         payload = {
             **key,
             "project_id": run.project_id,
@@ -95,8 +134,21 @@ def _record(conn, worker, run, verdicts):
             "control_status": worker.control_status,
             "exit_status": worker.exit_status,
             "acceptance_status": run.acceptance_status,
-            "checked_at": worker.checked_at.isoformat() + "Z",
+            "checked_at": checked_at,
+            "starts_at": starts_at,
+            **({"resolved_at": resolved_at} if resolved_at is not None else {}),
         }
+        entry = {
+            "generation": generation,
+            "active": active,
+            "starts_at": starts_at,
+            "resolved_at": resolved_at,
+            "payload": payload,
+        }
+        conditions[reason] = entry
+        changed = True
+        if was_active == active:
+            continue
         conn.execute(alert_notification.insert().values(**key, reason=reason, payload=payload))
     if changed:
         conn.execute(alert_state.update().filter_by(**key).values(conditions=conditions))
@@ -105,7 +157,7 @@ def _record(conn, worker, run, verdicts):
 def scan(engine, limit=32):
     ex = execution.c
     for _ in range(limit):
-        with engine.begin() as conn:
+        with engine_db_lock(engine), engine.begin() as conn:
             worker = conn.execute(
                 sa.select(execution, NOW.label("checked_at"))
                 .where(ex.alert_due_at <= NOW)
@@ -156,7 +208,7 @@ def _claim(engine):
         )
         .exists()
     )
-    with engine.begin() as conn:
+    with engine_db_lock(engine), engine.begin() as conn:
         row = conn.execute(
             sa.select(alert_notification)
             .where(notice.sent_at.is_(None), notice.retry_at <= NOW, ~pending)
@@ -191,6 +243,7 @@ def format_alertmanager_payload(
     payload: dict,
     *,
     console_base_url: str | None = None,
+    ends_at: str | None = None,
 ) -> list[dict]:
     """将平台业务事实告警转换为 Alertmanager /api/v2/alerts 协议数组。
 
@@ -200,6 +253,8 @@ def format_alertmanager_payload(
     reason = str(payload.get("reason", "unknown"))
     transition = payload.get("transition", "firing")
     checked_at = str(payload.get("checked_at", ""))
+    starts_at = str(payload.get("starts_at") or checked_at)
+    resolved_at = str(payload.get("resolved_at") or checked_at)
     labels = {
         "alertname": f"Strider_{reason}",
         "service": "strider-console",
@@ -222,17 +277,28 @@ def format_alertmanager_payload(
         "event_id": str(payload.get("event_id", "")),
     }
     alert: dict = {"labels": labels, "annotations": annotations}
-    if checked_at:
-        alert["startsAt"] = checked_at
-        if transition == "resolved":
-            alert["endsAt"] = checked_at
+    if starts_at:
+        alert["startsAt"] = starts_at
+    if ends_at is not None:
+        alert["endsAt"] = ends_at
+    elif transition == "resolved" and resolved_at:
+        alert["endsAt"] = resolved_at
     if console_base_url and payload.get("crawl_run_id"):
         alert["generatorURL"] = f"{console_base_url.rstrip('/')}/runs/{payload['crawl_run_id']}"
     return [alert]
 
 
 class Webhook:
-    def __init__(self, url, *, format: str = "custom", console_base_url: str | None = None):
+    def __init__(
+        self,
+        url,
+        *,
+        format: str = "custom",
+        console_base_url: str | None = None,
+        resync_interval_sec: float = DEFAULT_AM_RESYNC_INTERVAL_SEC,
+        alert_ttl_sec: float = DEFAULT_AM_ALERT_TTL_SEC,
+        resolved_resend_window_sec: float = DEFAULT_AM_RESOLVED_WINDOW_SEC,
+    ):
         target = urlsplit(url)
         if target.scheme == "https" and target.hostname:
             self.connection = http.client.HTTPSConnection
@@ -244,27 +310,37 @@ class Webhook:
             raise ValueError("告警 Webhook 不接受用户信息或片段")
         if format not in ("custom", "alertmanager"):
             raise ValueError("告警 Webhook 格式仅支持 custom 或 alertmanager")
+        if resync_interval_sec <= 0 or alert_ttl_sec <= 0 or resolved_resend_window_sec < 0:
+            raise ValueError("Alertmanager 续报周期与有效期必须为正数")
         self.host, self.port = target.hostname, target.port
         self.path = target.path or "/"
         if target.query:
             self.path += "?" + target.query
         self.format = format
         self.console_base_url = console_base_url
+        self.resync_interval_sec = float(resync_interval_sec)
+        self.alert_ttl_sec = float(alert_ttl_sec)
+        self.resolved_resend_window_sec = float(resolved_resend_window_sec)
+        self._last_synced: dict[tuple[str, str, str], tuple[bool, str | None, float]] = {}
 
-    def encode_payload(self, payload):
+    def encode_payload(self, payload, *, ends_at: str | None = None):
         if self.format == "alertmanager":
-            return format_alertmanager_payload(payload, console_base_url=self.console_base_url)
+            return format_alertmanager_payload(
+                payload,
+                console_base_url=self.console_base_url,
+                ends_at=ends_at,
+            )
         return payload
 
-    def send(self, payload):
+    def _post_json(self, body_obj, *, idempotency_key: str) -> bool:
         client = self.connection(self.host, self.port, timeout=2)
         try:
-            body = json.dumps(self.encode_payload(payload), ensure_ascii=False).encode("utf-8")
+            body = json.dumps(body_obj, ensure_ascii=False).encode("utf-8")
             client.request(
                 "POST",
                 self.path,
                 body,
-                {"Content-Type": "application/json", "Idempotency-Key": payload["event_id"]},
+                {"Content-Type": "application/json", "Idempotency-Key": idempotency_key},
             )
             with client.getresponse() as response:
                 return 200 <= response.status < 300
@@ -272,6 +348,12 @@ class Webhook:
             return False
         finally:
             client.close()
+
+    def send(self, payload, *, ends_at: str | None = None):
+        return self._post_json(
+            self.encode_payload(payload, ends_at=ends_at),
+            idempotency_key=payload["event_id"],
+        )
 
     def deliver(self, engine, limit=8):
         for _ in range(limit):
@@ -281,12 +363,126 @@ class Webhook:
             if not self.send(row.payload):
                 log.warning("告警通知等待重试：%s", row.payload["event_id"])
                 continue
-            with engine.begin() as conn:
+            with engine_db_lock(engine), engine.begin() as conn:
                 conn.execute(
                     alert_notification.update()
                     .filter_by(id=row.id, attempts=row.attempts + 1)
                     .values(sent_at=NOW)
                 )
+
+    def sync_alertmanager(
+        self,
+        engine,
+        *,
+        now_utc: datetime | None = None,
+        monotonic_now: float | None = None,
+        batch_size: int = 64,
+    ) -> int:
+        """基于持久化 alert_state 周期向 Alertmanager 续报活跃告警，并在恢复后短窗口重报 resolved。
+
+        返回本轮成功同步的告警条目数。仅在 format=='alertmanager' 时生效；
+        重启后内存同步表清空，首轮即全量重建当前 active 状态并覆盖 Alertmanager 重启场景。
+        """
+        if self.format != "alertmanager":
+            return 0
+        utc_now = (
+            datetime.now(UTC).replace(tzinfo=None)
+            if now_utc is None
+            else (now_utc.astimezone(UTC).replace(tzinfo=None) if now_utc.tzinfo else now_utc)
+        )
+        mono_now = time.monotonic() if monotonic_now is None else float(monotonic_now)
+
+        with engine_db_lock(engine), engine.connect() as conn:
+            rows = conn.execute(
+                sa.select(
+                    alert_state.c.job_id,
+                    alert_state.c.environment,
+                    alert_state.c.conditions,
+                )
+            ).all()
+
+        due_items: list[tuple[tuple[str, str, str], bool, str | None, dict]] = []
+        active_keys: set[tuple[str, str, str]] = set()
+        for job_id, environment, conditions in rows:
+            if not isinstance(conditions, dict):
+                continue
+            for reason, entry in conditions.items():
+                if not isinstance(entry, dict):
+                    continue
+                key = (str(job_id), str(environment), str(reason))
+                is_active = bool(entry.get("active", False))
+                raw_payload = entry.get("payload")
+                payload = dict(raw_payload) if isinstance(raw_payload, dict) else {}
+                payload.setdefault("job_id", job_id)
+                payload.setdefault("environment", environment)
+                payload.setdefault("reason", reason)
+                payload.setdefault("event_id", f"resync-{job_id}-{environment}-{reason}")
+
+                if is_active:
+                    active_keys.add(key)
+                    starts_at = entry.get("starts_at") or payload.get("starts_at") or payload.get("checked_at") or _iso_utc(utc_now)
+                    payload["transition"] = "firing"
+                    payload["starts_at"] = starts_at
+                    prev_sync = self._last_synced.get(key)
+                    if (
+                        prev_sync is not None
+                        and prev_sync[0] is True
+                        and prev_sync[1] == starts_at
+                        and (mono_now - prev_sync[2]) < self.resync_interval_sec
+                    ):
+                        continue
+                    ends_at = _iso_utc(utc_now + timedelta(seconds=self.alert_ttl_sec))
+                    alert_obj = format_alertmanager_payload(
+                        payload,
+                        console_base_url=self.console_base_url,
+                        ends_at=ends_at,
+                    )[0]
+                    due_items.append((key, True, starts_at, alert_obj))
+                else:
+                    resolved_at = entry.get("resolved_at") or payload.get("resolved_at")
+                    resolved_dt = _parse_iso_utc(resolved_at)
+                    if resolved_dt is None:
+                        continue
+                    age_sec = (utc_now - resolved_dt).total_seconds()
+                    if age_sec < 0 or age_sec > self.resolved_resend_window_sec:
+                        continue
+                    active_keys.add(key)
+                    starts_at = entry.get("starts_at") or payload.get("starts_at") or resolved_at
+                    payload["transition"] = "resolved"
+                    payload["starts_at"] = starts_at
+                    payload["resolved_at"] = resolved_at
+                    prev_sync = self._last_synced.get(key)
+                    if (
+                        prev_sync is not None
+                        and prev_sync[0] is False
+                        and prev_sync[1] == resolved_at
+                        and (mono_now - prev_sync[2]) < self.resync_interval_sec
+                    ):
+                        continue
+                    alert_obj = format_alertmanager_payload(
+                        payload,
+                        console_base_url=self.console_base_url,
+                        ends_at=resolved_at,
+                    )[0]
+                    due_items.append((key, False, resolved_at, alert_obj))
+
+        # 清理已脱离活跃与恢复重报窗口的旧键，防止内存无限增长
+        for stale_key in list(self._last_synced):
+            if stale_key not in active_keys:
+                self._last_synced.pop(stale_key, None)
+
+        synced = 0
+        chunk_size = max(1, int(batch_size))
+        for idx in range(0, len(due_items), chunk_size):
+            chunk = due_items[idx : idx + chunk_size]
+            batch_alerts = [item[3] for item in chunk]
+            if not self._post_json(batch_alerts, idempotency_key=f"resync-{uuid4().hex}"):
+                log.warning("Alertmanager 周期状态同步失败，将在下一轮重试（%d 条）", len(chunk))
+                break
+            for key, is_active, marker, _ in chunk:
+                self._last_synced[key] = (is_active, marker, mono_now)
+            synced += len(chunk)
+        return synced
 
 
 def monitor(engine, hook: Webhook, stop: threading.Event):
@@ -294,6 +490,7 @@ def monitor(engine, hook: Webhook, stop: threading.Event):
         try:
             scan(engine)
             hook.deliver(engine)
+            hook.sync_alertmanager(engine)
         except sa.exc.SQLAlchemyError as exc:
             log.error("告警存储暂不可用：%s", type(exc).__name__)
         stop.wait(1)

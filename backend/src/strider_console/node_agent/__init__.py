@@ -15,6 +15,8 @@ import json
 import logging
 import os
 import re
+import shutil
+import subprocess
 import threading
 import time
 import urllib.parse
@@ -108,6 +110,7 @@ class NodeConfig:
     owner_lease_seconds: float = 30.0
     grace_period_seconds: float = 5.0
     reconcile_on_start: bool = True
+    verify_docker: bool = False
 
     def __post_init__(self) -> None:
         if not isinstance(self.node_id, str) or not logs.NODE_ID_RE.fullmatch(self.node_id):
@@ -189,6 +192,7 @@ class NodeConfig:
             owner_lease_seconds=float(data.get("owner_lease_seconds", 30.0)),
             grace_period_seconds=float(data.get("grace_period_seconds", 5.0)),
             reconcile_on_start=bool(data.get("reconcile_on_start", True)),
+            verify_docker=bool(data.get("verify_docker", False)),
         )
 
     @classmethod
@@ -213,6 +217,9 @@ class NodeConfig:
             redis_cfg = dict(merged.get("control_redis") or {})
             redis_cfg["password"] = os.environ["CONSOLE_NODE_CONTROL_REDIS_PASSWORD"]
             merged["control_redis"] = redis_cfg
+        raw_verify_docker = os.environ.get("CONSOLE_NODE_VERIFY_DOCKER")
+        if raw_verify_docker is not None and raw_verify_docker.strip() != "":
+            merged["verify_docker"] = raw_verify_docker.strip().lower() in ("1", "true", "yes", "on")
         return cls.from_dict(merged)
 
 
@@ -270,6 +277,40 @@ def load_deployment_context(
         node_namespace=node_ns,
         registry=dict(build["registry"]),
     )
+
+
+def verify_docker_engine(docker_bin: str = "docker", *, command_runner=None) -> str:
+    """校验 Docker CLI 可执行且宿主机 Docker Engine 可达，返回 Engine 版本号。"""
+    cmd = [docker_bin, "version", "--format", "{{.Server.Version}}"]
+    if command_runner is not None:
+        try:
+            proc = command_runner(cmd)
+        except Exception as exc:
+            raise NodeConfigError(f"Docker Engine 探测异常: {exc}") from exc
+        rc = getattr(proc, "returncode", 1)
+        out = str(getattr(proc, "stdout", "") or "").strip()
+        err = str(getattr(proc, "stderr", "") or "").strip()
+        if rc != 0 or not out:
+            raise NodeConfigError(f"Docker Engine 不可用: {err or f'exit_code={rc}'}")
+        return out
+    resolved = shutil.which(docker_bin)
+    if not resolved:
+        raise NodeConfigError(f"未找到 Docker CLI 可执行文件: {docker_bin!r}（请使用 node-agent.Dockerfile 构建节点镜像）")
+    try:
+        proc = subprocess.run(
+            [resolved, "version", "--format", "{{.Server.Version}}"],
+            capture_output=True,
+            text=True,
+            timeout=5.0,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise NodeConfigError(f"Docker Engine 连通性探测失败: {exc}") from exc
+    version_text = (proc.stdout or "").strip()
+    if proc.returncode != 0 or not version_text:
+        err = (proc.stderr or "").strip()
+        raise NodeConfigError(f"Docker Engine 不可用: {err or f'exit_code={proc.returncode}'}")
+    return version_text
 
 
 class NodeLogProxyServer:
@@ -555,6 +596,8 @@ class NodeAgent:
         return attached
 
     def _init_runtime(self) -> None:
+        if self.config.verify_docker:
+            verify_docker_engine(self.config.docker_bin, command_runner=self._command_runner)
         self._checks = self._resolve_checks()
         self._redis = Redis(
             **self.config.control_redis,

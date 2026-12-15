@@ -1,0 +1,10 @@
+{
+  "image_id": "sha256:REPLACE_WITH_VERIFIED_WORKER_IMAGE_ID_FROM_ARTIFACTS_JSON",
+  "strict": true,
+  "strider": "1.0.0a2+st402.1",
+  "python_version": "3.12.11",
+  "lock_digest": "sha256:REPLACE_WITH_VERIFIED_LOCK_DIGEST",
+  "bindings": {},
+  "sink_targets": {},
+  "sink_isolation": {}
+}

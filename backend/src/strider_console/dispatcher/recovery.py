@@ -1,4 +1,4 @@
-"""仅执行只读外部核对；运行、占用、操作结果和 START 在同一平台事务中落库。"""
+"""仅执行只读外部核对；外部控制端/业务存储读取不持有平台行锁，运行、占用、操作结果和 START 在短事务中原子提交。"""
 
 from collections import Counter
 from uuid import uuid4
@@ -8,6 +8,7 @@ from redis import RedisError
 
 from strider_console.adapters.strider.dispatch import Conflict, Unavailable, Unconfirmed
 from strider_console.adapters.strider.evidence import settlement
+from strider_console.dispatcher.isolation import IoDeadlineExceeded, engine_db_lock
 from strider_console.manifest import valid_recovery_plan, valid_targets
 from strider_console.models import (
     crawl_run,
@@ -36,15 +37,20 @@ class Blocked(Exception):
     """可向操作者展示的拒绝原因。"""
 
 
-def _previous(conn, control, snapshot, worker, start):
+def _read_previous_control(control, snapshot, control_run_id, start_digest):
+    """在平台事务外只读查询前序执行的控制端记录并校验身份摘要。"""
     service = control.bind(snapshot, sending=True)
     try:
-        record = service.get_run(worker.control_run_id)
-        current = control._checked(record, snapshot, start.request_digest, "lookup")
+        record = service.get_run(control_run_id)
+        current = control._checked(record, snapshot, start_digest, "lookup")
     except (RedisError, KeyError, ValueError, TypeError, Unconfirmed, Conflict) as exc:
         raise Blocked("previous_unverified") from exc
     finally:
         service.store.redis_client.close()
+    return record, current
+
+
+def _validate_previous_control(conn, snapshot, worker, record, current):
     obs = current["observation"]
     proof = obs["exit_proof"]
     event = run_event.c
@@ -87,8 +93,19 @@ def _previous(conn, control, snapshot, worker, start):
     return cursor
 
 
-def _business(conn, route, snapshot, *, fresh=False, cursor=0):
-    facts = settlement(route, snapshot, admission=True)
+def _previous(conn, control, snapshot, worker, start):
+    record, current = _read_previous_control(
+        control, snapshot, worker.control_run_id, start.request_digest
+    )
+    return _validate_previous_control(conn, snapshot, worker, record, current)
+
+
+def _fetch_business_facts(route, snapshot):
+    """在平台事务外只读采集业务 Redis 与业务 MySQL 结算事实。"""
+    return settlement(route, snapshot, admission=True)
+
+
+def _validate_business_facts(conn, snapshot, facts, *, fresh=False, cursor=0):
     check = facts["check"]
     sink_targets = snapshot["deployment"].get("sink_targets")
     if (
@@ -164,6 +181,11 @@ def _business(conn, route, snapshot, *, fresh=False, cursor=0):
     mode = snapshot["recovery_mode"]
     repeatable = keys & pending if mode == "consume_only" else keys
     return {"prior_keys": sorted(keys), "repeatable_keys": sorted(repeatable)}
+
+
+def _business(conn, route, snapshot, *, fresh=False, cursor=0):
+    facts = _fetch_business_facts(route, snapshot)
+    return _validate_business_facts(conn, snapshot, facts, fresh=fresh, cursor=cursor)
 
 
 def _recover(conn, control, run, worker, start, entry):
@@ -355,9 +377,405 @@ def _decide(conn, control, run, operation):
     }
 
 
+def _validate_recovery_platform(conn, run, operation):
+    """校验平台侧前置条件（无外部网络调用），返回供外部读取与提交阶段复用的上下文。"""
+    conn.scalar(sa.select(job.c.id).where(job.c.id == run.snapshot["job_id"]).with_for_update())
+    worker, start = lock_attempt(conn, operation.execution_id)
+    if worker.superseded or worker.crawl_run_id != run.id:
+        raise Blocked("stale_execution")
+    snapshot = effective(run.snapshot, worker.id, worker.control_run_id, worker.recovery)
+    dep = snapshot["deployment"]
+    if (
+        snapshot.get("spider_kind") not in ("Spider", "AirSpider")
+        or "recovery" not in local_operations(snapshot)
+        or not dep.get("identity")
+        or worker.control_run_id != snapshot["control_run_id"]
+        or worker.id != snapshot["execution_id"]
+        or worker.namespace != dep["namespace"]
+        or worker.control_ref != dep["control_ref"]
+        or run.runtime_run_id != snapshot["runtime_run_id"]
+        or run.id != snapshot["crawl_run_id"]
+        or run.trigger_id != snapshot["trigger_id"]
+        or request_digest(snapshot) != start.request_digest
+    ):
+        raise Blocked("unsupported_release")
+    cancelled = (
+        operation.kind == "recover"
+        and worker.recovery
+        and worker.exit_status == "NOT_STARTED"
+        and start.phase in ("CANCELLED", "REJECTED")
+    )
+    if not cancelled and (
+        start.phase != "CONFIRMED"
+        or worker.exit_status != "VERIFIED"
+        or worker.evidence_status == "CONFLICT"
+    ):
+        raise Blocked("exit_unverified")
+    target = conn.execute(sa.select(deployment).where(deployment.c.id == dep["id"])).one()
+    entry = verified_entry(conn, target, snapshot["entry"])
+    try:
+        resolve_settlement(entry, target.bindings, target.readiness, snapshot["acceptance_rules"])
+    except UnsupportedSettlement as exc:
+        raise Blocked(exc.reason) from exc
+    if (
+        target.release_id != snapshot["release"]["id"]
+        or resources.resource_keys(
+            snapshot["job_id"],
+            entry.name,
+            entry.connections,
+            target.bindings,
+            target.readiness,
+            run.runtime_run_id,
+            kind=entry.kind,
+            resource_policy=entry.resource_policy,
+            parameters=snapshot["parameters"],
+        )
+        != snapshot["resource_keys"]
+    ):
+        raise Blocked("resource_changed")
+
+    ctx = {
+        "worker": worker,
+        "start": start,
+        "snapshot": snapshot,
+        "target": target,
+        "entry": entry,
+    }
+    if operation.kind == "recover":
+        previous = worker
+        prev_start = start
+        if worker.exit_status == "NOT_STARTED":
+            previous, prev_start = lock_attempt(conn, worker.recovery["previous_execution_id"])
+            if (
+                previous.crawl_run_id != run.id
+                or previous.exit_status != "VERIFIED"
+                or previous.control_run_id != worker.recovery["previous_control_run_id"]
+                or prev_start.phase != "CONFIRMED"
+                or previous.evidence_status == "CONFLICT"
+            ):
+                raise Blocked("previous_unverified")
+        prev_snapshot = effective(
+            run.snapshot, previous.id, previous.control_run_id, previous.recovery
+        )
+        if request_digest(prev_snapshot) != prev_start.request_digest:
+            raise Blocked("previous_unverified")
+        mode = prev_snapshot["recovery_mode"]
+        plan = prev_snapshot.get("recovery_plan")
+        if mode not in entry.recovery_modes or not valid_recovery_plan(plan) or plan["mode"] != mode:
+            raise Blocked("unsupported_recovery")
+        ctx.update(
+            previous=previous,
+            prev_start=prev_start,
+            prev_snapshot=prev_snapshot,
+        )
+    return ctx
+
+
+def _build_rerun_snapshot(run, target, entry, runtime_id: str):
+    snapshot = run.snapshot.copy()
+    snapshot.pop("schedule", None)
+    keys = resources.resource_keys(
+        snapshot["job_id"],
+        entry.name,
+        entry.connections,
+        target.bindings,
+        target.readiness,
+        runtime_id,
+        kind=entry.kind,
+        resource_policy=entry.resource_policy,
+        parameters=snapshot["parameters"],
+    )
+    snapshot.update(
+        parent_run_id=run.id,
+        trigger_id="tr_" + uuid4().hex,
+        crawl_run_id="cr_" + uuid4().hex,
+        runtime_run_id=runtime_id,
+        control_run_id=runtime_id,
+        execution_id="exec_" + uuid4().hex,
+        resource_keys=keys,
+    )
+    return snapshot, keys
+
+
+def _reject_recovery_op(conn, row, grant, run, reason: str):
+    access.audit(
+        conn,
+        grant.action,
+        row.account_id,
+        project_id=run.project_id,
+        environment=run.environment,
+        role=grant.role,
+        object_id=run.id,
+        reason=reason,
+        decision="DENY",
+        result="rejected",
+    )
+    conn.execute(
+        run_operation.update()
+        .where(run_operation.c.id == row.id)
+        .values(session_ref=None, state="REJECTED", reason=reason)
+    )
+
+
 def process_recovery(engine, control):
-    with engine.execution_options(isolation_level="READ COMMITTED").begin() as conn:
-        process_pending(conn, control)
+    """三阶段短事务恢复/重跑执行器：外部控制端与业务存储读取不持有平台行锁。"""
+    op = run_operation.c
+
+    # 阶段 1：短事务预检授权与平台侧前置条件，提取只读外部核对上下文后释放行锁。
+    with engine_db_lock(engine), engine.execution_options(isolation_level="READ COMMITTED").begin() as conn:
+        candidate = conn.execute(
+            sa.select(run_operation)
+            .where(op.state == "PENDING", op.kind.in_(("recover", "rerun")))
+            .order_by(op.created_at, op.id)
+            .limit(1)
+        ).first()
+        if not candidate:
+            return
+        run = conn.execute(sa.select(crawl_run).where(crawl_run.c.id == candidate.crawl_run_id)).one()
+        denied = None
+        try:
+            actor = access.Session(candidate.account_id, candidate.session_ref)
+            grant = access.authorize(
+                conn, actor, "run." + candidate.kind, run.project_id, run.environment, run.id
+            )
+        except access.Denied as exc:
+            denied = exc
+
+        if denied:
+            row = conn.execute(
+                sa.select(run_operation)
+                .where(op.id == candidate.id, op.state == "PENDING")
+                .with_for_update(skip_locked=True)
+            ).first()
+            if row:
+                access.audit(
+                    conn, decision="DENY", reason=denied.reason, result="rejected", **denied.event
+                )
+                conn.execute(
+                    run_operation.update()
+                    .where(op.id == row.id)
+                    .values(session_ref=None, state="REJECTED", reason=denied.reason)
+                )
+            return
+
+        precheck_error = None
+        try:
+            ctx = _validate_recovery_platform(conn, run, candidate)
+        except Blocked as exc:
+            precheck_error = str(exc)
+        except resources.NotReady:
+            precheck_error = "deployment_not_ready"
+
+        if precheck_error is not None:
+            row = conn.execute(
+                sa.select(run_operation)
+                .where(op.id == candidate.id, op.state == "PENDING")
+                .with_for_update(skip_locked=True)
+            ).first()
+            if row:
+                _reject_recovery_op(conn, row, grant, run, precheck_error)
+            return
+
+        plan = {
+            "kind": candidate.kind,
+            "initial_claim_epoch": ctx["start"].claim_epoch,
+            "target_id": ctx["target"].id,
+        }
+        if candidate.kind == "recover":
+            plan.update(
+                previous_id=ctx["previous"].id,
+                previous_control_run_id=ctx["previous"].control_run_id,
+                previous_start_digest=ctx["prev_start"].request_digest,
+                prev_snapshot=ctx["prev_snapshot"],
+            )
+        else:
+            runtime_id = "run_" + uuid4().hex
+            rerun_snapshot, _ = _build_rerun_snapshot(run, ctx["target"], ctx["entry"], runtime_id)
+            plan.update(
+                rerun_runtime_id=runtime_id,
+                rerun_snapshot=rerun_snapshot,
+            )
+
+    # 阶段 2：事务外只读核验控制 Redis 与业务存储/队列（不持平台数据库锁）。
+    external_error = None
+    external_data = {}
+    try:
+        route = control.routes.get(plan["target_id"])
+        if route is None:
+            raise Unavailable("route_unavailable")
+        if plan["kind"] == "recover":
+            prev_record, prev_current = _read_previous_control(
+                control,
+                plan["prev_snapshot"],
+                plan["previous_control_run_id"],
+                plan["previous_start_digest"],
+            )
+            facts = _fetch_business_facts(route, plan["prev_snapshot"])
+            external_data = {
+                "prev_record": prev_record,
+                "prev_current": prev_current,
+                "facts": facts,
+            }
+        else:
+            control.bind(plan["rerun_snapshot"], sending=True).store.redis_client.close()
+            facts = _fetch_business_facts(route, plan["rerun_snapshot"])
+            external_data = {"facts": facts}
+    except Blocked as exc:
+        external_error = str(exc)
+    except (Unavailable, IoDeadlineExceeded, RedisError):
+        external_error = "deployment_not_ready"
+
+    # 阶段 3：短事务重新授权、锁定工单与资源、核对代次不变后原子提交恢复/重跑。
+    with engine_db_lock(engine), engine.execution_options(isolation_level="READ COMMITTED").begin() as conn:
+        run = conn.execute(sa.select(crawl_run).where(crawl_run.c.id == candidate.crawl_run_id)).one()
+        denied = None
+        try:
+            actor = access.Session(candidate.account_id, candidate.session_ref)
+            grant = access.authorize(
+                conn, actor, "run." + candidate.kind, run.project_id, run.environment, run.id
+            )
+        except access.Denied as exc:
+            denied = exc
+        row = conn.execute(
+            sa.select(run_operation)
+            .where(op.id == candidate.id, op.state == "PENDING")
+            .with_for_update(skip_locked=True)
+        ).first()
+        if not row:
+            return
+        update = run_operation.update().where(op.id == row.id).values(session_ref=None)
+        if denied:
+            access.audit(
+                conn, decision="DENY", reason=denied.reason, result="rejected", **denied.event
+            )
+            conn.execute(update.values(state="REJECTED", reason=denied.reason))
+            return
+        if row != candidate:
+            grant.record(conn, "rejected", reason="operation_changed")
+            conn.execute(update.values(state="REJECTED", reason="operation_changed"))
+            return
+        if external_error is not None:
+            _reject_recovery_op(conn, row, grant, run, external_error)
+            return
+
+        try:
+            with conn.begin_nested():
+                ctx = _validate_recovery_platform(conn, run, row)
+                if ctx["start"].claim_epoch != plan["initial_claim_epoch"]:
+                    raise Blocked("stale_execution")
+                worker = ctx["worker"]
+                if row.kind == "recover":
+                    previous = ctx["previous"]
+                    prev_start = ctx["prev_start"]
+                    prev_snapshot = ctx["prev_snapshot"]
+                    if (
+                        previous.id != plan["previous_id"]
+                        or previous.control_run_id != plan["previous_control_run_id"]
+                        or prev_start.request_digest != plan["previous_start_digest"]
+                    ):
+                        raise Blocked("stale_execution")
+                    cursor = _validate_previous_control(
+                        conn,
+                        prev_snapshot,
+                        previous,
+                        external_data["prev_record"],
+                        external_data["prev_current"],
+                    )
+                    try:
+                        generations = resources.inherit(conn, worker, prev_snapshot)
+                    except resources.NotReady as exc:
+                        raise Blocked("resource_changed") from exc
+                    prior = _validate_business_facts(
+                        conn, prev_snapshot, external_data["facts"], cursor=cursor
+                    )
+                    mode = prev_snapshot["recovery_mode"]
+                    recovery = {
+                        "previous_control_run_id": previous.control_run_id,
+                        "previous_execution_id": previous.id,
+                        "resume_from": cursor if mode == "checkpoint" else 0,
+                        **prior,
+                    }
+                    conn.execute(
+                        execution.update()
+                        .where(execution.c.id == worker.id)
+                        .values(superseded=True, alert_due_at=None)
+                    )
+                    conn.execute(
+                        crawl_run.update()
+                        .where(crawl_run.c.id == worker.crawl_run_id)
+                        .values(acceptance_status="PENDING")
+                    )
+                    new = effective(
+                        prev_snapshot, "exec_" + uuid4().hex, "run_" + uuid4().hex, recovery
+                    )
+                    attempt = worker.attempt + 1
+                else:
+                    rerun_snapshot = plan["rerun_snapshot"]
+                    fresh_keys = resources.resource_keys(
+                        rerun_snapshot["job_id"],
+                        ctx["entry"].name,
+                        ctx["entry"].connections,
+                        ctx["target"].bindings,
+                        ctx["target"].readiness,
+                        plan["rerun_runtime_id"],
+                        kind=ctx["entry"].kind,
+                        resource_policy=ctx["entry"].resource_policy,
+                        parameters=rerun_snapshot["parameters"],
+                    )
+                    if fresh_keys != rerun_snapshot["resource_keys"]:
+                        raise Blocked("resource_changed")
+                    generations = resources.reserve(conn, rerun_snapshot["job_id"], fresh_keys)
+                    _validate_business_facts(
+                        conn, rerun_snapshot, external_data["facts"], fresh=True
+                    )
+                    response = {
+                        "decision": "ACCEPTED",
+                        "source": "rerun",
+                        "parent_run_id": run.id,
+                        "project_id": run.project_id,
+                        "environment": run.environment,
+                        "job_id": rerun_snapshot["job_id"],
+                        "crawl_run_id": rerun_snapshot["crawl_run_id"],
+                        "trigger_id": rerun_snapshot["trigger_id"],
+                    }
+                    conn.execute(
+                        trigger_record.insert().values(
+                            id=response["trigger_id"],
+                            job_id=rerun_snapshot["job_id"],
+                            trigger_key="rerun:" + row.id,
+                            source="rerun",
+                            caller=row.account_id,
+                            decision="ACCEPTED",
+                            request_digest=row.request_key,
+                            response=response,
+                        )
+                    )
+                    new = rerun_snapshot
+                    attempt = 1
+
+                persist_start(conn, new, "start_" + uuid4().hex, attempt=attempt)
+                attach_claims(conn, new["crawl_run_id"], new["execution_id"], generations, attempt)
+                result = {
+                    key: new[key]
+                    for key in (
+                        "trigger_id",
+                        "crawl_run_id",
+                        "runtime_run_id",
+                        "execution_id",
+                        "control_run_id",
+                    )
+                }
+        except Blocked as exc:
+            reason = str(exc)
+        except resources.Busy:
+            reason = "resource_busy"
+        except (resources.NotReady, Unavailable):
+            reason = "deployment_not_ready"
+        else:
+            grant.record(conn, "accepted", trigger_id=result["trigger_id"])
+            conn.execute(update.values(state="ACCEPTED", response=result))
+            return
+        _reject_recovery_op(conn, row, grant, run, reason)
 
 
 def process_pending(conn, control):

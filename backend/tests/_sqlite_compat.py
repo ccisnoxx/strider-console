@@ -39,7 +39,8 @@ def _compile_on_duplicate(clause, compiler, **kw):
     assignments = []
     for key, val in clause.update.items():
         col_name = compiler.preparer.quote(key.name if hasattr(key, "name") else str(key))
-        val_sql = compiler.process(val, **kw)
+        val_expr = val if hasattr(val, "_compiler_dispatch") else sa.literal(val)
+        val_sql = compiler.process(val_expr, **kw)
         assignments.append(f"{col_name} = {val_sql}")
     return f"ON CONFLICT ({conflict_target}) DO UPDATE SET {', '.join(assignments)}"
 
@@ -96,9 +97,10 @@ def _json_array(*args):
 def _rewrite_sql(sql: str) -> str:
     # 将 MySQL 特有时间间隔与 timestampadd/timestampdiff 语法转换为保序 SQLite UDF，严禁对调 ? 占位符顺序。
     sql = re.sub(
-        r"UTC_TIMESTAMP\(6\)\s*\+\s*INTERVAL\s+(\d+)\s+SECOND",
-        r"TIMESTAMPADD_SECOND(\1, UTC_TIMESTAMP(6))",
+        r"utc_timestamp\(([^)]+)\)\s*\+\s*INTERVAL\s+(\d+)\s+SECOND",
+        r"TIMESTAMPADD_SECOND(\2, utc_timestamp(\1))",
         sql,
+        flags=re.IGNORECASE,
     )
     sql = re.sub(
         r"timestampadd\(\s*SECOND\s*,",

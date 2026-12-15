@@ -1,10 +1,18 @@
 # 远程 Docker 执行节点独立部署模板（运行于各 Worker 宿主机）。
-# 使用前请复制 node-agent.example.json 为 node-agent.json 并填写真实凭据与部署标识；
-# 同时在平台侧 .env 的 CONSOLE_NODE_LOG_PROXIES 中登记本节点的 base_url 与同款 Bearer token。
+# 使用前请：
+#   1. 复制 node-agent.example.json 为 node-agent.json 并填写真实凭据与部署标识；
+#   2. 复制并生成真实 readiness-checks.json（由 worker 镜像内 readiness.inspect() 产出，与 artifacts.json 匹配）；
+#   3. 在平台侧 .env 的 CONSOLE_NODE_LOG_PROXIES 中登记本节点的 base_url 与同款 Bearer token；
+#   4. 配置 LOKI_PUSH_URL 指向中央 Loki，由同机 node-alloy 边车将节点 Journal 推送至中央 Loki。
 
 services:
   node-agent:
-    image: ${CONSOLE_IMAGE:-strider-console:prod}
+    build:
+      context: ../..
+      dockerfile: deploy/compose/node-agent.Dockerfile
+      args:
+        STRIDER_WHEEL: ${STRIDER_WHEEL:-.delivery/strider-1.0.0a2+st402.1-py3-none-any.whl}
+    image: ${NODE_AGENT_IMAGE:-strider-node-agent:prod}
     restart: unless-stopped
     # 访问宿主机 Docker Engine 时按宿主机 docker 组 GID 配置（如 DOCKER_GID=999）。
     group_add:
@@ -14,6 +22,7 @@ services:
       CONSOLE_PUBLICATIONS: /var/lib/strider-console/publications
       CONSOLE_LOG_ROOT: /var/lib/strider-console/logs
       CONSOLE_NODE_HEALTH_FILE: /tmp/node-agent.healthy
+      CONSOLE_NODE_VERIFY_DOCKER: ${CONSOLE_NODE_VERIFY_DOCKER:-1}
       CONSOLE_NODE_LOG_PROXY_TOKEN: ${CONSOLE_NODE_LOG_PROXY_TOKEN:-}
       CONSOLE_NODE_CONTROL_REDIS_PASSWORD: ${CONSOLE_NODE_CONTROL_REDIS_PASSWORD:-}
     ports:
@@ -21,6 +30,7 @@ services:
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock
       - ${NODE_AGENT_CONFIG_FILE:-./node-agent.json}:/etc/strider-node/node-agent.json:ro
+      - ${NODE_READINESS_CHECKS_FILE:-./readiness-checks.json}:/etc/strider-node/readiness-checks.json:ro
       - ${CONSOLE_PUBLICATIONS_HOST_DIR:-console_publications}:/var/lib/strider-console/publications
       - ${NODE_LOGS_HOST_DIR:-node_logs}:/var/lib/strider-console/logs
     command: ["python", "-m", "strider_console.node_agent", "--config", "/etc/strider-node/node-agent.json"]
@@ -35,6 +45,22 @@ services:
       retries: 4
       start_period: 15s
 
+  node-alloy:
+    image: grafana/alloy:v1.7.5
+    restart: unless-stopped
+    environment:
+      STRIDER_ENV: ${STRIDER_ENV:-prod}
+      LOKI_PUSH_URL: ${LOKI_PUSH_URL:-http://loki:3100/loki/api/v1/push}
+    command:
+      - run
+      - --storage.path=/var/lib/alloy/data
+      - /etc/alloy/config.alloy
+    volumes:
+      - ../observability/alloy.river:/etc/alloy/config.alloy:ro
+      - ${NODE_LOGS_HOST_DIR:-node_logs}:/var/lib/strider-console/logs:ro
+      - node_alloy_data:/var/lib/alloy/data
+
 volumes:
   console_publications:
   node_logs:
+  node_alloy_data:

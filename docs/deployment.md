@@ -111,19 +111,21 @@ curl -fsS http://127.0.0.1:8080/healthz
 
 ## 5. 远程 Docker 执行节点部署与运维（`node_agent`）
 
-对于 `backend: docker` 的远程执行部署，仓库提供正式可启动的节点单元 `python -m strider_console.node_agent`（模板见 `deploy/production/node-agent.compose.yaml`，配置示例见 `deploy/production/node-agent.example.json`），负责：
+对于 `backend: docker` 的远程执行部署，仓库提供正式可启动的节点单元 `python -m strider_console.node_agent`（独立节点镜像 `deploy/compose/node-agent.Dockerfile` 内置固定版本 Docker CLI，模板见 `deploy/production/node-agent.compose.yaml`，配置示例见 `deploy/production/node-agent.example.json` 与 `deploy/production/readiness-checks.example.json`），负责：
 
-1. **部署与能力校验**：从共享交接目录（`CONSOLE_PUBLICATIONS`）读取 `artifacts.json` 与 `targets.json`，核验 `backend == "docker"` 与已安装 Strider 协议能力，计算节点隔离命名空间 `<base_namespace>:node:<node_id>`。
-2. **Supervisor 与日志采集初始化**：按节点容量初始化 `WorkerSupervisor` 与 `DockerLoggingBackend`。
+1. **部署与能力校验**：从共享交接目录（`CONSOLE_PUBLICATIONS`）读取 `artifacts.json` 与 `targets.json`，核验 `backend == "docker"` 与已安装 Strider 协议能力，启动时按 `verify_docker` 校验宿主机 Docker CLI 与 Engine 连通性，计算节点隔离命名空间 `<base_namespace>:node:<node_id>`。
+2. **Supervisor 与日志采集初始化**：按节点容量初始化 `WorkerSupervisor` 与 `DockerLoggingBackend`（默认挂载 `/etc/strider-node/readiness-checks.json` 读取由 Worker 镜像 `readiness.inspect()` 产出的就绪证明）。
 3. **周期心跳上报**：每隔 `heartbeat_interval_sec`（默认 5s，严格小于 15s TTL）原子写入 `<CONSOLE_PUBLICATIONS>/live/<deployment_id>/nodes/<node_id>/status.json` 与健康检查文件 `/tmp/node-agent.healthy`。
-4. **受控日志代理接口**：在 `log_proxy.port`（默认 `9100`）提供 `GET /internal/logs`（强制恒定时间 Bearer Token 鉴权、严格参数校验、复用 `logs.serve_node_logs` 分段与游标协议）以及 `GET /healthz` 探针。平台侧在 `web` 服务的 `CONSOLE_NODE_LOG_PROXIES` 中登记对应 `base_url` 与同款 `token` 即可接入。
-5. **重启重关联**：节点代理重启后，启动阶段与周期维护会扫描控制 Redis 中属于本节点（`host_id == node_id`）的活跃 `RUNNING`/`STOPPING` Docker 实例，幂等调用 `DockerLoggingBackend.reattach()`（保留既有分段与游标、单调延续事件序号、写入 `collector_reattached` 边界缺口并用 `docker logs --since` 续采），同时触发 `supervisor.reconcile_runs()` 接管遗留容器对账。
+4. **受控日志代理与跨主机 Loki 转发**：在 `log_proxy.port`（默认 `9100`）提供 `GET /internal/logs`（强制恒定时间 Bearer Token 鉴权、严格参数校验、复用 `logs.serve_node_logs` 分段与游标协议）、`GET /metrics` 以及 `GET /healthz` 探针；同时在节点模板内配套 `node-alloy` 边车同挂 `node_logs` 卷，将脱敏后的节点 Journal 分段推送至中央 Loki（通过 `LOKI_PUSH_URL` 指定）。
+5. **重启重关联**：节点代理重启后，启动阶段与周期维护会扫描控制 Redis 中属于本节点（`host_id == node_id`）的活跃 `RUNNING`/`STOPPING` Docker 实例，幂等调用 `DockerLoggingBackend.reattach()`（保留既有分段与游标、单调延续事件序号、写入 `collector_reattached` 边界缺口，以已落盘的容器原生 `source_ts` 源时间水位经 `docker logs --follow --timestamps --since` 续采并对边界重叠行去重），同时触发 `supervisor.reconcile_runs()` 接管遗留容器对账。
 
 启动与验收步骤：
 
 ```sh
 cp deploy/production/node-agent.example.json deploy/production/node-agent.json
-# 填写 node_id、deployment_id、control_redis、log_proxy.token 与 checks_file
+cp deploy/production/readiness-checks.example.json deploy/production/readiness-checks.json
+# 填写 node_id、deployment_id、control_redis、log_proxy.token 与真实 readiness-checks.json，并设置 LOKI_PUSH_URL 指向中央 Loki
+docker compose -f deploy/production/node-agent.compose.yaml build
 docker compose -f deploy/production/node-agent.compose.yaml up -d
 curl -fsS http://127.0.0.1:9100/healthz
 # 登记节点进入部署池后即可承接派发

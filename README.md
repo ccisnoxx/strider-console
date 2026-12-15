@@ -9,6 +9,7 @@
 - `frontend/`：Vue 3 + TypeScript + Element Plus 管理端界面
 - `scripts/`：独立交付准备（`prepare-delivery`）与制品/能力校验（`verify-delivery`）脚本
 - `deploy/compose/console.Dockerfile`：多阶段生产镜像（Gunicorn WSGI + 静态前端 + 构建期制品强校验）
+- `deploy/compose/node-agent.Dockerfile`：远程执行节点专用镜像（固定版本 Docker CLI + 制品强校验，不含前端产物）
 - `deploy/production/`：长期生产部署模板（MySQL + 迁移作业 + Web + Dispatcher + Nginx）
 - `docs/`：独立交付复验手册（[delivery.md](docs/delivery.md)）与生产部署运维手册（[deployment.md](docs/deployment.md)）
 

@@ -12,6 +12,7 @@ from redis import RedisError
 
 from strider_console.adapters.strider.dispatch import Conflict, Unavailable, Unconfirmed
 from strider_console.adapters.strider.evidence import settlement as read_settlement
+from strider_console.dispatcher.isolation import IoDeadlineExceeded, engine_db_lock
 from strider_console.models import crawl_run, execution, resource_claim, run_event, run_operation
 from strider_console.services import access, resources
 from strider_console.services.evidence import (
@@ -110,7 +111,7 @@ def _observe_external(control, snapshot, start_digest, members_info=None):
             raise _Rejected(str(exc) or "control_unavailable") from exc
         except Conflict as exc:
             raise _Rejected("identity_conflict") from exc
-        except RedisError as exc:
+        except (RedisError, IoDeadlineExceeded) as exc:
             raise _Rejected("control_unavailable") from exc
         facts = control.inspect_settlement(snapshot, result)
         return {"single": (result, facts)}
@@ -134,7 +135,7 @@ def _observe_external(control, snapshot, start_digest, members_info=None):
         raise _Rejected(str(exc) or "control_unavailable") from exc
     except Conflict as exc:
         raise _Rejected("identity_conflict") from exc
-    except (RedisError, KeyError, TypeError, ValueError) as exc:
+    except (RedisError, IoDeadlineExceeded, KeyError, TypeError, ValueError) as exc:
         raise _Rejected("control_unavailable") from exc
 
     group_decision = None
@@ -305,7 +306,7 @@ def _validate_target_identity(conn, run, execution_id: str, req: dict):
 
 def process_manual_review(engine: sa.Engine, control) -> bool:
     """处理一条待执行的 manual_review 运维工单。返回 True 表示已消费一条工单。"""
-    with engine.execution_options(isolation_level="READ COMMITTED").begin() as conn:
+    with engine_db_lock(engine), engine.execution_options(isolation_level="READ COMMITTED").begin() as conn:
         candidate = conn.execute(
             sa.select(run_operation)
             .where(op.state == "PENDING", op.kind == "manual_review")
@@ -379,7 +380,7 @@ def process_manual_review(engine: sa.Engine, control) -> bool:
         external_error = exc
 
     # 第二阶段：重新鉴权、重新加锁、核验代次、应用新鲜证据并条件结案
-    with engine.execution_options(isolation_level="READ COMMITTED").begin() as conn:
+    with engine_db_lock(engine), engine.execution_options(isolation_level="READ COMMITTED").begin() as conn:
         run = conn.execute(sa.select(crawl_run).where(crawl_run.c.id == candidate.crawl_run_id)).one()
         try:
             actor = access.Session(candidate.account_id, candidate.session_ref)

@@ -11,8 +11,8 @@ services:
       - --storage.tsdb.path=/prometheus
       - --storage.tsdb.retention.time=15d
     volumes:
-      - ./prometheus.yml:/etc/prometheus/prometheus.yml:ro
-      - ./prometheus-alerts.yaml:/etc/prometheus/prometheus-alerts.yaml:ro
+      - ../observability/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ../observability/prometheus-alerts.yaml:/etc/prometheus/prometheus-alerts.yaml:ro
       - prometheus_data:/prometheus
     ports:
       - "${PROMETHEUS_BIND:-127.0.0.1:9090}:9090"
@@ -39,7 +39,7 @@ services:
       - --storage.path=/var/lib/alloy/data
       - /etc/alloy/config.alloy
     volumes:
-      - ./alloy.river:/etc/alloy/config.alloy:ro
+      - ../observability/alloy.river:/etc/alloy/config.alloy:ro
       - ${CONSOLE_LOGS_HOST_DIR:-console_logs}:/var/lib/strider-console/logs:ro
       - alloy_data:/var/lib/alloy/data
 
