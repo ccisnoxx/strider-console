@@ -45,8 +45,8 @@ def main(argv: list[str] | None = None) -> int:
     signal.signal(signal.SIGTERM, _request_stop)
     signal.signal(signal.SIGINT, _request_stop)
 
-    agent.start()
     try:
+        agent.start()
         while not stop_event.wait(0.5):
             pass
     finally:

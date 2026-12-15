@@ -380,6 +380,10 @@ def verify_worker_image(
 class NodeLogProxyServer:
     """节点侧受控日志代理 HTTP 服务：严格 Bearer 鉴权 + 复用 logs.serve_node_logs 游标协议。"""
 
+    STATE_NEW = "NEW"
+    STATE_RUNNING = "RUNNING"
+    STATE_CLOSED = "CLOSED"
+
     def __init__(
         self,
         *,
@@ -397,7 +401,15 @@ class NodeLogProxyServer:
         self._health_provider = health_provider
         self._metrics_provider = metrics_provider
         self._server = self._build_server(host, port)
+        self._state_lock = threading.Lock()
+        self._state = self.STATE_NEW
         self._thread: threading.Thread | None = None
+        self._closed_event = threading.Event()
+
+    @property
+    def state(self) -> str:
+        with self._state_lock:
+            return self._state
 
     @property
     def port(self) -> int:
@@ -517,22 +529,46 @@ class NodeLogProxyServer:
         return _ProxyServer((host, port), _Handler)
 
     def start(self) -> None:
-        if self._thread is not None and self._thread.is_alive():
-            return
-        self._thread = threading.Thread(
-            target=self._server.serve_forever,
-            kwargs={"poll_interval": 0.2},
-            name=f"node-log-proxy-{self._node_id}",
-            daemon=True,
-        )
-        self._thread.start()
+        with self._state_lock:
+            if self._state == self.STATE_RUNNING:
+                return
+            if self._state == self.STATE_CLOSED:
+                raise RuntimeError("NodeLogProxyServer 已关闭，不可重新启动")
+            thread = threading.Thread(
+                target=self._server.serve_forever,
+                kwargs={"poll_interval": 0.2},
+                name=f"node-log-proxy-{self._node_id}",
+                daemon=True,
+            )
+            thread.start()
+            self._thread = thread
+            self._state = self.STATE_RUNNING
 
     def stop(self) -> None:
-        self._server.shutdown()
-        self._server.server_close()
-        if self._thread is not None:
-            self._thread.join(timeout=3.0)
-            self._thread = None
+        with self._state_lock:
+            if self._state == self.STATE_CLOSED:
+                already_closed = True
+                prev_state = self.STATE_CLOSED
+                thread = None
+            else:
+                already_closed = False
+                prev_state = self._state
+                thread = self._thread
+                self._state = self.STATE_CLOSED
+                self._thread = None
+        if already_closed:
+            self._closed_event.wait(timeout=3.0)
+            return
+        try:
+            if prev_state == self.STATE_RUNNING:
+                self._server.shutdown()
+        finally:
+            try:
+                self._server.server_close()
+                if thread is not None:
+                    thread.join(timeout=3.0)
+            finally:
+                self._closed_event.set()
 
 
 class NodeAgent:
@@ -551,6 +587,8 @@ class NodeAgent:
         )
         self._log_stream_factory = log_stream_factory
         self._command_runner = command_runner
+        self._lifecycle_lock = threading.RLock()
+        self._running = False
         self._stop = threading.Event()
         self._loop_thread: threading.Thread | None = None
         self._redis: Redis | None = None
@@ -607,6 +645,7 @@ class NodeAgent:
         return checks
 
     def health_status(self) -> dict[str, Any]:
+        backend = self.backend
         return {
             "status": "ok",
             "node_id": self.config.node_id,
@@ -614,7 +653,7 @@ class NodeAgent:
             "namespace": self.context.node_namespace,
             "backend": "docker",
             "capacity": self.config.capacity,
-            "active_collectors": self.backend.active_collectors if self.backend else 0,
+            "active_collectors": backend.active_collectors if backend is not None else 0,
             "reattached_runs": self._reattached_runs,
             "expected_image_id": self.context.build["validation"]["image_id"],
             "verified_worker_image_id": self._verified_worker_image_id,
@@ -663,7 +702,7 @@ class NodeAgent:
         self._last_reattach_at = time.monotonic()
         return attached
 
-    def _init_runtime(self) -> None:
+    def _init_runtime(self, *, with_proxy: bool = True) -> None:
         expected_image_id = self.context.build["validation"]["image_id"]
         configured_image = (self.config.worker_image or "").strip()
         effective_image = (
@@ -742,26 +781,31 @@ class NodeAgent:
             env=self.config.worker_env or None,
             execution_backend=self.backend,
         )
-        from strider_console.metrics import MetricsSnapshotCache, collect_node_metrics
+        if with_proxy:
+            from strider_console.metrics import MetricsSnapshotCache, collect_node_metrics
 
-        metrics_provider = lambda: collect_node_metrics(self)
-        if self.config.metrics_refresh_interval_sec > 0:
-            self._metrics_cache = MetricsSnapshotCache(
-                metrics_provider,
-                scope=f"node:{self.config.node_id}",
-                refresh_interval_sec=self.config.metrics_refresh_interval_sec,
+            metrics_provider = lambda: collect_node_metrics(self)
+            if self.config.metrics_refresh_interval_sec > 0:
+                self._metrics_cache = MetricsSnapshotCache(
+                    metrics_provider,
+                    scope=f"node:{self.config.node_id}",
+                    refresh_interval_sec=self.config.metrics_refresh_interval_sec,
+                )
+                metrics_provider = self._metrics_cache.render
+            else:
+                self._metrics_cache = None
+            self.proxy = NodeLogProxyServer(
+                host=self.config.log_proxy_host,
+                port=self.config.log_proxy_port,
+                token=self.config.log_proxy_token,
+                log_root=self.config.log_root,
+                node_id=self.config.node_id,
+                health_provider=self.health_status,
+                metrics_provider=metrics_provider,
             )
-            metrics_provider = self._metrics_cache.render
-
-        self.proxy = NodeLogProxyServer(
-            host=self.config.log_proxy_host,
-            port=self.config.log_proxy_port,
-            token=self.config.log_proxy_token,
-            log_root=self.config.log_root,
-            node_id=self.config.node_id,
-            health_provider=self.health_status,
-            metrics_provider=metrics_provider,
-        )
+        else:
+            self._metrics_cache = None
+            self.proxy = None
 
     def prune_journals(self) -> dict[str, int]:
         if self.config.log_max_total_bytes is None and self.config.log_max_age_seconds is None:
@@ -804,80 +848,96 @@ class NodeAgent:
 
     def run_once(self) -> dict[str, Any]:
         """执行一次初始化、心跳上报、重启续采、Supervisor 单轮处理后安全退出。"""
-        self._init_runtime()
-        try:
-            self.publish_heartbeat()
-            reattached = self.reattach_existing_runs()
-            reconciled = 0
-            if self.config.reconcile_on_start and self.supervisor is not None:
-                reconciled = self.supervisor.reconcile_runs()
-            if self.supervisor is not None:
-                self.supervisor.process_once()
-            return {
-                "node_id": self.config.node_id,
-                "deployment_id": self.config.deployment_id,
-                "namespace": self.context.node_namespace,
-                "reattached": reattached,
-                "reconciled": reconciled,
-            }
-        finally:
-            self.stop()
+        with self._lifecycle_lock:
+            try:
+                self._init_runtime(with_proxy=False)
+                self.publish_heartbeat()
+                reattached = self.reattach_existing_runs()
+                reconciled = 0
+                if self.config.reconcile_on_start and self.supervisor is not None:
+                    reconciled = self.supervisor.reconcile_runs()
+                if self.supervisor is not None:
+                    self.supervisor.process_once()
+                return {
+                    "node_id": self.config.node_id,
+                    "deployment_id": self.config.deployment_id,
+                    "namespace": self.context.node_namespace,
+                    "reattached": reattached,
+                    "reconciled": reconciled,
+                }
+            finally:
+                self.stop()
 
     def start(self, *, start_supervisor: bool = True) -> None:
-        self._stop.clear()
-        self._init_runtime()
-        try:
-            self.publish_heartbeat()
-            if self._metrics_cache is not None:
-                self._metrics_cache.start()
-            self.proxy.start()
-            self.reattach_existing_runs()
-            if self.config.reconcile_on_start and self.supervisor is not None:
-                self.supervisor.reconcile_runs()
-            if start_supervisor and self.supervisor is not None:
-                self.supervisor.start()
-            self._loop_thread = threading.Thread(
-                target=self._maintenance_loop,
-                name=f"node-agent-loop-{self.config.node_id}",
-                daemon=True,
-            )
-            self._loop_thread.start()
-        except Exception:
-            self.stop()
-            raise
+        with self._lifecycle_lock:
+            if self._running and self._loop_thread is not None and self._loop_thread.is_alive():
+                return
+            if any(
+                res is not None
+                for res in (self._redis, self.supervisor, self.backend, self.proxy, self._metrics_cache)
+            ):
+                self.stop()
+            self._stop.clear()
+            try:
+                self._init_runtime(with_proxy=True)
+                self.publish_heartbeat()
+                if self._metrics_cache is not None:
+                    self._metrics_cache.start()
+                if self.proxy is not None:
+                    self.proxy.start()
+                self.reattach_existing_runs()
+                if self.config.reconcile_on_start and self.supervisor is not None:
+                    self.supervisor.reconcile_runs()
+                if start_supervisor and self.supervisor is not None:
+                    self.supervisor.start()
+                self._loop_thread = threading.Thread(
+                    target=self._maintenance_loop,
+                    name=f"node-agent-loop-{self.config.node_id}",
+                    daemon=True,
+                )
+                self._loop_thread.start()
+                self._running = True
+            except BaseException:
+                self.stop()
+                raise
 
     def stop(self) -> None:
-        self._stop.set()
-        if self._loop_thread is not None:
-            self._loop_thread.join(timeout=3.0)
-            self._loop_thread = None
-        if self.supervisor is not None:
+        with self._lifecycle_lock:
+            self._running = False
+            self._stop.set()
+            # 先停外部读取入口与后台维护循环，再停 Supervisor、刷新采集缓冲、关闭 Redis，
+            # 防止停机窗口 /metrics、/healthz 或缓存线程读取已置空的 backend，且确保 BaseException 不跳过剩余清理。
+            proxy, self.proxy = self.proxy, None
+            metrics_cache, self._metrics_cache = self._metrics_cache, None
+            loop_thread, self._loop_thread = self._loop_thread, None
+            supervisor, self.supervisor = self.supervisor, None
+            backend, self.backend = self.backend, None
+            redis_client, self._redis = self._redis, None
+            self.store = None
+            self.command_queue = None
+
+        steps: list[tuple[str, Any]] = []
+        if proxy is not None:
+            steps.append(("停止节点日志代理服务", proxy.stop))
+        if metrics_cache is not None:
+            steps.append(("停止节点指标快照缓存", metrics_cache.stop))
+        if loop_thread is not None:
+            steps.append(("等待节点维护线程退出", lambda t=loop_thread: t.join(timeout=3.0)))
+        if supervisor is not None:
+            steps.append(("停止 WorkerSupervisor", supervisor.stop))
+        if backend is not None:
+            steps.append(("刷新 Docker 日志采集缓冲", lambda b=backend: b.flush(timeout=3.0)))
+        if redis_client is not None:
+            steps.append(("关闭节点控制 Redis 连接", redis_client.close))
+
+        fatal: BaseException | None = None
+        for desc, fn in steps:
             try:
-                self.supervisor.stop()
+                fn()
             except Exception:
-                LOG.exception("停止 WorkerSupervisor 异常 node_id=%s", self.config.node_id)
-            self.supervisor = None
-        if self.backend is not None:
-            try:
-                self.backend.flush(timeout=3.0)
-            except Exception:
-                LOG.exception("刷新 Docker 日志采集缓冲异常 node_id=%s", self.config.node_id)
-            self.backend = None
-        if self.proxy is not None:
-            try:
-                self.proxy.stop()
-            except Exception:
-                LOG.exception("停止节点日志代理服务异常 node_id=%s", self.config.node_id)
-            self.proxy = None
-        if self._metrics_cache is not None:
-            try:
-                self._metrics_cache.stop()
-            except Exception:
-                LOG.exception("停止节点指标快照缓存异常 node_id=%s", self.config.node_id)
-            self._metrics_cache = None
-        if self._redis is not None:
-            try:
-                self._redis.close()
-            except Exception:
-                pass
-            self._redis = None
+                LOG.exception("%s异常 node_id=%s", desc, self.config.node_id)
+            except BaseException as exc:
+                if fatal is None:
+                    fatal = exc
+        if fatal is not None:
+            raise fatal

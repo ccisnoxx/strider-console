@@ -630,7 +630,8 @@ def collect_node_metrics(agent) -> str:
     """采集远程执行节点侧的容量、采集器健康、Journal 磁盘占用与按执行去重的 Worker 增量吞吐。"""
     builder = PrometheusTextBuilder()
     node_label = {"node": agent.config.node_id}
-    stats = agent.backend.telemetry_snapshot() if agent.backend is not None else {}
+    backend = agent.backend
+    stats = backend.telemetry_snapshot() if backend is not None else {}
     dir_count, total_bytes = logs.journal_disk_usage(agent.config.log_root)
 
     builder.add_metric(
@@ -643,7 +644,7 @@ def collect_node_metrics(agent) -> str:
         "strider_node_agent_active_collectors",
         "gauge",
         "Number of currently active Docker log collector threads on this node.",
-        [(node_label, agent.backend.active_collectors if agent.backend else 0)],
+        [(node_label, backend.active_collectors if backend is not None else 0)],
     )
     builder.add_metric(
         "strider_node_agent_reattached_runs_total",
@@ -735,8 +736,10 @@ class MetricsSnapshotCache:
         self._monotonic = monotonic
         self._state_lock = threading.Lock()
         self._refresh_lock = threading.Lock()
+        self._lifecycle_lock = threading.Lock()
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
+        self._generation: int = 0
         self._cached_body: str | None = None
         self._last_success_ts: float | None = None
         self._last_success_mono: float | None = None
@@ -781,27 +784,37 @@ class MetricsSnapshotCache:
             return True
 
     def start(self) -> None:
-        if self._thread is not None and self._thread.is_alive():
-            return
-        self._stop.clear()
+        with self._lifecycle_lock:
+            if self._thread is not None and self._thread.is_alive():
+                return
+            self._stop.clear()
+            gen = self._generation
         self.refresh()
+        with self._lifecycle_lock:
+            if self._stop.is_set() or self._generation != gen:
+                return
+            if self._thread is not None and self._thread.is_alive():
+                return
 
-        def _loop() -> None:
-            while not self._stop.wait(self._refresh_interval):
-                self.refresh()
+            def _loop() -> None:
+                while not self._stop.wait(self._refresh_interval):
+                    self.refresh()
 
-        self._thread = threading.Thread(
-            target=_loop,
-            name=f"strider-metrics-cache-{self._scope}",
-            daemon=True,
-        )
-        self._thread.start()
+            thread = threading.Thread(
+                target=_loop,
+                name=f"strider-metrics-cache-{self._scope}",
+                daemon=True,
+            )
+            thread.start()
+            self._thread = thread
 
     def stop(self) -> None:
-        self._stop.set()
-        if self._thread is not None:
-            self._thread.join(timeout=3.0)
-            self._thread = None
+        with self._lifecycle_lock:
+            self._generation += 1
+            self._stop.set()
+            thread, self._thread = self._thread, None
+        if thread is not None:
+            thread.join(timeout=3.0)
 
     def render(self) -> str:
         """返回最新缓存快照并附带快照新鲜度、采集耗时与错误自监控指标。"""
@@ -866,6 +879,11 @@ class MetricsSnapshotCache:
 class MetricsServer:
     """轻量独立 Prometheus /metrics HTTP 暴露服务（支持可选后台快照缓存，绝不承载业务 API）。"""
 
+    STATE_NEW = "NEW"
+    STATE_STARTING = "STARTING"
+    STATE_RUNNING = "RUNNING"
+    STATE_CLOSED = "CLOSED"
+
     def __init__(
         self,
         *,
@@ -888,7 +906,15 @@ class MetricsServer:
         self._collector = self._cache.render if self._cache is not None else collector
         self._token = token
         self._server = self._build_server(host, port)
+        self._state_lock = threading.Lock()
+        self._state = self.STATE_NEW
         self._thread: threading.Thread | None = None
+        self._closed_event = threading.Event()
+
+    @property
+    def state(self) -> str:
+        with self._state_lock:
+            return self._state
 
     @property
     def port(self) -> int:
@@ -941,23 +967,85 @@ class MetricsServer:
         return _Server((host, port), _Handler)
 
     def start(self) -> None:
-        if self._cache is not None:
-            self._cache.start()
-        if self._thread is not None and self._thread.is_alive():
-            return
-        self._thread = threading.Thread(
-            target=self._server.serve_forever,
-            kwargs={"poll_interval": 0.2},
-            name="strider-metrics-server",
-            daemon=True,
-        )
-        self._thread.start()
+        with self._state_lock:
+            if self._state in (self.STATE_STARTING, self.STATE_RUNNING):
+                return
+            if self._state == self.STATE_CLOSED:
+                raise RuntimeError("MetricsServer 已关闭，不可重新启动")
+            self._state = self.STATE_STARTING
+        cache_started = False
+        try:
+            # 锁外启动快照缓存（可能触发首次同步指标采集），避免阻塞并发 stop() 或自死锁。
+            if self._cache is not None:
+                self._cache.start()
+                cache_started = True
+            with self._state_lock:
+                if self._state != self.STATE_STARTING:
+                    if cache_started and self._cache is not None:
+                        self._cache.stop()
+                    return
+                thread = threading.Thread(
+                    target=self._server.serve_forever,
+                    kwargs={"poll_interval": 0.2},
+                    name="strider-metrics-server",
+                    daemon=True,
+                )
+                thread.start()
+                self._thread = thread
+                self._state = self.STATE_RUNNING
+        except BaseException:
+            if cache_started and self._cache is not None:
+                try:
+                    self._cache.stop()
+                except Exception:
+                    pass
+            with self._state_lock:
+                if self._state == self.STATE_STARTING:
+                    self._state = self.STATE_NEW
+            raise
 
     def stop(self) -> None:
-        if self._cache is not None:
-            self._cache.stop()
-        self._server.shutdown()
-        self._server.server_close()
-        if self._thread is not None:
-            self._thread.join(timeout=3.0)
-            self._thread = None
+        with self._state_lock:
+            if self._state == self.STATE_CLOSED:
+                already_closed = True
+                prev_state = self.STATE_CLOSED
+                thread = None
+            else:
+                already_closed = False
+                prev_state = self._state
+                thread = self._thread
+                self._state = self.STATE_CLOSED
+                self._thread = None
+        if already_closed:
+            self._closed_event.wait(timeout=3.0)
+            return
+        fatal: BaseException | None = None
+        try:
+            if prev_state == self.STATE_RUNNING:
+                try:
+                    self._server.shutdown()
+                except BaseException as exc:
+                    fatal = exc
+            if self._cache is not None:
+                try:
+                    self._cache.stop()
+                except BaseException as exc:
+                    if fatal is None:
+                        fatal = exc
+        finally:
+            try:
+                try:
+                    self._server.server_close()
+                except BaseException as exc:
+                    if fatal is None:
+                        fatal = exc
+                if thread is not None:
+                    try:
+                        thread.join(timeout=3.0)
+                    except BaseException as exc:
+                        if fatal is None:
+                            fatal = exc
+            finally:
+                self._closed_event.set()
+        if fatal is not None:
+            raise fatal
