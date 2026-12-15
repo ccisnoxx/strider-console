@@ -1,6 +1,7 @@
 """仅由本地 Supervisor 加载。管道排空不等待磁盘、Web 客户端或遥测处理。"""
 
 import hashlib
+import inspect
 import json
 import logging
 import os
@@ -735,6 +736,41 @@ class LoggingBackend(LocalProcessExecutionBackend):
         return not any(c.thread.is_alive() for c in pending)
 
 
+def _accepts_three_positional(fn) -> bool:
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return True
+    positional = 0
+    for param in sig.parameters.values():
+        if param.kind == inspect.Parameter.VAR_POSITIONAL:
+            return True
+        if param.kind in (
+            inspect.Parameter.POSITIONAL_ONLY,
+            inspect.Parameter.POSITIONAL_OR_KEYWORD,
+        ):
+            positional += 1
+    return positional >= 3
+
+
+def adapt_strider_command_runner(runner):
+    """将自定义 1 参数测试桩或 Strider 标准 3 参数 CommandRunner 统一为 (argv, input_bytes, timeout) 契约。"""
+    if runner is None or _accepts_three_positional(runner):
+        return runner
+
+    def _adapted(argv, _input_bytes=None, _timeout=None):
+        return runner(argv)
+
+    return _adapted
+
+
+def invoke_docker_command_runner(runner, cmd: list[str], *, input_bytes: bytes | None = None, timeout: float = 5.0):
+    """按 Strider 标准 3 参数契约调用 command_runner，同时兼容 1 参数测试桩。"""
+    if _accepts_three_positional(runner):
+        return runner(cmd, input_bytes, timeout)
+    return runner(cmd)
+
+
 class DockerLoggingBackend(DockerExecutionBackend):
     """Docker 节点输出采集后端：spawn 后异步拉流落盘，采集异常绝不阻塞 Worker 启动或执行。"""
 
@@ -748,8 +784,14 @@ class DockerLoggingBackend(DockerExecutionBackend):
         keep: int = 5,
         capacity: int = 256,
         log_stream_factory=None,
+        expected_image_id: str | None = None,
+        verify_container_image: bool = False,
         **kwargs,
     ):
+        raw_runner = kwargs.get("command_runner")
+        adapted_runner = adapt_strider_command_runner(raw_runner)
+        if raw_runner is not None:
+            kwargs = {**kwargs, "command_runner": adapted_runner}
         super().__init__(image, **kwargs)
         if segment_bytes < 512 or keep < 1 or capacity < 1:
             raise ValueError("日志分段、保留数或队列容量无效")
@@ -759,10 +801,35 @@ class DockerLoggingBackend(DockerExecutionBackend):
         self.keep = keep
         self.capacity = capacity
         self._log_stream_factory = log_stream_factory
+        self._audit_command_runner = adapted_runner
+        self.expected_image_id = expected_image_id
+        self.verify_container_image = bool(verify_container_image)
         self._lock = Lock()
         self._writers: set[Capture] = set()
         self._attached: set[tuple[str, int]] = set()
         self.telemetry_stats = TelemetryStats()
+
+    def _inspect_container_image(self, container_ref: str) -> str | None:
+        container = container_ref.removeprefix("docker:")
+        cmd = [self.docker_bin, "inspect", "--format", "{{.Image}}", container]
+        try:
+            if callable(self._audit_command_runner):
+                proc = self._audit_command_runner(cmd, None, 3.0)
+            else:
+                proc = subprocess.run(
+                    cmd,
+                    capture_output=True,
+                    text=True,
+                    timeout=3.0,
+                    check=False,
+                )
+            if getattr(proc, "returncode", 1) == 0:
+                out = str(getattr(proc, "stdout", "") or "").strip()
+                if out:
+                    return out.splitlines()[0].strip()
+        except Exception as exc:
+            LOG.warning("核验容器实际镜像 ID 失败 %s: %s", container_ref, type(exc).__name__)
+        return None
 
     def telemetry_snapshot(self) -> dict:
         return self.telemetry_stats.snapshot()
@@ -800,6 +867,7 @@ class DockerLoggingBackend(DockerExecutionBackend):
         attach_key: tuple[str, int] | None = None,
         since: str | int | None = None,
         reattached: bool = False,
+        verify_image_id: str | None = None,
     ) -> None:
         proc = None
         try:
@@ -812,8 +880,44 @@ class DockerLoggingBackend(DockerExecutionBackend):
             t_err = Thread(target=capture.drain, args=("stderr", stderr_pipe), daemon=True)
             t_out.start()
             t_err.start()
+            container_image_audit: tuple[str | None, str] | None = None
+            if verify_image_id is not None:
+                actual_img = self._inspect_container_image(container_ref)
+                container_image_audit = (actual_img, verify_image_id)
 
             def _on_open(cap: Capture) -> None:
+                if container_image_audit is not None:
+                    actual_img, expected_img = container_image_audit
+                    now_ts = time.time()
+                    matched = actual_img == expected_img
+                    cap._emit(
+                        {
+                            "type": "log" if matched else "gap",
+                            "stream": "collector",
+                            "source": "docker_cli",
+                            "reason": "worker_image_mismatch" if not matched else "image_verified",
+                            "event": "container.image_verified" if matched else "container.image_mismatch",
+                            "message": (
+                                f"容器实际镜像已核验: {actual_img}"
+                                if matched
+                                else f"容器实际镜像与发布物不符: actual={actual_img} expected={expected_img}"
+                            ),
+                            "fields": {
+                                "actual_image_id": actual_img or "unknown",
+                                "expected_image_id": expected_img,
+                                "matched": matched,
+                            },
+                            "at": now_ts,
+                            "observed_at": now_ts,
+                        }
+                    )
+                    if not matched:
+                        LOG.error(
+                            "容器 %s 实际镜像与发布物不符: actual=%s expected=%s",
+                            container_ref,
+                            actual_img,
+                            expected_img,
+                        )
                 if not reattached:
                     return
                 now_ts = time.time()
@@ -913,6 +1017,11 @@ class DockerLoggingBackend(DockerExecutionBackend):
         ref = getattr(spawned, "execution_ref", None)
         if ref:
             try:
+                verify_img = (
+                    self.expected_image_id
+                    if (self.verify_container_image and self.expected_image_id)
+                    else None
+                )
                 key = (run_id, int(owner_epoch))
                 path = directory(self.log_root, run_id, owner_epoch, node_id=self.node_id)
                 capture = Capture(
@@ -927,7 +1036,7 @@ class DockerLoggingBackend(DockerExecutionBackend):
                 capture.thread = Thread(
                     target=self._collect,
                     args=(capture, ref),
-                    kwargs={"attach_key": key},
+                    kwargs={"attach_key": key, "verify_image_id": verify_img},
                     daemon=True,
                 )
                 with self._lock:

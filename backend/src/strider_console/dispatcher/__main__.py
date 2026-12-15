@@ -136,6 +136,7 @@ def main():
     )
     health_file = os.environ.get("CONSOLE_DISPATCHER_HEALTH_FILE")
     metrics_bind = os.environ.get("CONSOLE_METRICS_BIND")
+    metrics_refresh_sec = float(os.environ.get("CONSOLE_METRICS_REFRESH_SEC", "10"))
     publications_root = os.environ.get("CONSOLE_PUBLICATIONS")
     stop = threading.Event()
 
@@ -162,6 +163,8 @@ def main():
                     publications_root=publications_root,
                     runtime_metrics=runtime_metrics,
                 ),
+                refresh_interval_sec=max(0.0, metrics_refresh_sec),
+                scope="platform",
             )
             metrics_server.start()
         cycle(

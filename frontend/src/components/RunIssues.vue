@@ -51,6 +51,8 @@ const risks: Record<string, string> = {
   storage_unobserved: '尚未读取业务存储证据',
   storage_unavailable: '业务存储暂不可读',
   storage_binding_mismatch: '业务存储与冻结部署不符',
+  evidence_scan_incomplete: '提交证据仍在分批增量扫描中，暂未封口',
+  receipt_budget_exceeded: '目标端收据量超过单轮预算上限，需人工核对或调大预算',
   unsupported_settlement: '该运行缺少匹配的结算适配器，业务占用保持锁定',
   unsupported_rule: '验收规则不受当前版本支持',
   queue_binding_mismatch: '业务队列数据集身份或世代与冻结部署不符',

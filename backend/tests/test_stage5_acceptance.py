@@ -29,7 +29,17 @@ from strider_console.adapters.strider.redis_identity import ensure_redis_identit
 from strider_console.api import create_app
 from strider_console.dispatcher.isolation import DispatchPolicy, RouteTracker
 from strider_console.metrics import FORBIDDEN_LABELS, MetricsServer, collect_platform_metrics
-from strider_console.models import crawl_run, execution, project, resource_claim
+from strider_console.models import (
+    crawl_run,
+    deployment,
+    execution,
+    job,
+    project,
+    release,
+    resource_claim,
+    run_event,
+    trigger_record,
+)
 from strider_console.node_agent import NodeAgent, NodeConfig
 from strider_console.services import (
     access,
@@ -650,9 +660,10 @@ def test_stage5_node_agent_log_proxy_metrics_and_alertmanager_closed_loop(
     reason="需要真实 MySQL 8.4 实例：设置 CONSOLE_TEST_USE_MYSQL=1 与 CONSOLE_MYSQL_* 后执行 InnoDB 集成门槛。",
 )
 def test_stage5_mysql_innodb_migration_and_concurrent_locks_gate():
-    """生产 MySQL 8.4 InnoDB 集成门槛：Alembic 全量迁移 + /healthz + 真实 InnoDB 并发锁与下划线转义。"""
+    """生产 MySQL 8.4 InnoDB 集成门槛：Alembic 全量迁移 + /healthz + 多连接 Barrier 并发申请/释放/继承竞争与下划线转义。"""
     from alembic import command
     from alembic.config import Config
+    from sqlalchemy.exc import OperationalError
     from strider_console.db import platform_engine
 
     alembic_cfg = Config(str(REPO_ROOT / "backend" / "alembic.ini"))
@@ -665,15 +676,125 @@ def test_stage5_mysql_innodb_migration_and_concurrent_locks_gate():
         assert health.status_code == 200
         assert health.get_json() == {"database": "ok", "revision": "0011"}
 
+        # 准备满足 MySQL 8.4 外键与触发器约束的隔离测试父记录（仅在 finally 释放 resource_claim，不删除只追加表）
+        from datetime import UTC, datetime
+
         suffix = uuid4().hex[:8]
+        proj_id = f"p_s5m_{suffix}"
+        rel_id = f"rel_s5m_{suffix}"
+        dep_id = f"dep_s5m_{suffix}"
+        base_job_id = f"job_s5m_{suffix}"
+        with engine.begin() as conn:
+            conn.execute(project.insert().values(id=proj_id, repository="https://example.com/s5m.git"))
+            conn.execute(
+                release.insert().values(
+                    id=rel_id,
+                    project_id=proj_id,
+                    git_sha="a" * 40,
+                    image_digest="sha256:" + "a" * 64,
+                    lock_digest="sha256:" + "a" * 64,
+                    manifest="apiVersion: strider.console/v1",
+                    registry={"s": "m:f"},
+                    framework_version="1.0.0a2+st402.1",
+                    validation={"verified": True},
+                )
+            )
+            conn.execute(
+                deployment.insert().values(
+                    id=dep_id,
+                    project_id=proj_id,
+                    release_id=rel_id,
+                    environment="prod",
+                    pool="default",
+                    control_ref="ctrl_s5m",
+                    namespace=f"ns_s5m_{suffix}",
+                    config_revision="c1",
+                    binding_revision="b1",
+                    bindings={},
+                    readiness={"strict": True},
+                )
+            )
+            conn.execute(
+                job.insert().values(
+                    id=base_job_id,
+                    project_id=proj_id,
+                    deployment_id=dep_id,
+                    revision=1,
+                    entry="s",
+                    parameters={},
+                    mutex_rules={},
+                    acceptance_rules={},
+                    recovery_mode="none",
+                )
+            )
+
+        def _seed_fk_run(conn, run_id: str, *, exec_id: str | None = None, claims: dict[str, int] | None = None):
+            trig_id = f"tr_{run_id}"
+            snap = {
+                "project_id": proj_id,
+                "job_id": base_job_id,
+                "crawl_run_id": run_id,
+                "deployment": {"id": dep_id, "environment": "prod"},
+                "resource_keys": sorted(claims) if claims else [],
+            }
+            conn.execute(
+                trigger_record.insert().values(
+                    id=trig_id,
+                    job_id=base_job_id,
+                    trigger_key=f"tk_{run_id}",
+                    source="manual",
+                    caller="innodb_gate",
+                    request_digest="d" * 32,
+                    decision="ACCEPTED",
+                    response={"decision": "ACCEPTED"},
+                )
+            )
+            conn.execute(
+                crawl_run.insert().values(
+                    id=run_id,
+                    trigger_id=trig_id,
+                    runtime_run_id=f"rt_{run_id}",
+                    snapshot=snap,
+                )
+            )
+            if exec_id is not None:
+                conn.execute(
+                    execution.insert().values(
+                        id=exec_id,
+                        crawl_run_id=run_id,
+                        control_run_id=f"ctrl_{run_id}",
+                        role="solo",
+                        slot=0,
+                        attempt=1,
+                        control_ref="ctrl_s5m",
+                        namespace=f"ns_s5m_{suffix}",
+                    )
+                )
+                if claims is not None:
+                    conn.execute(
+                        run_event.insert().values(
+                            id=f"ev_{uuid4().hex}",
+                            crawl_run_id=run_id,
+                            execution_id=exec_id,
+                            source="console",
+                            owner_epoch=0,
+                            event_key="0:intent:START",
+                            occurred_at=datetime.now(UTC).replace(tzinfo=None),
+                            payload={"claims": claims},
+                        )
+                    )
+
+        # 1. 下划线转义与基础互斥验证
+        run_a = f"run_a_{suffix}"
         key_a = resources.mysql_key("s5_mysql", f"db_{suffix}", "orders_v2")
         key_x = resources.mysql_key("s5_mysql", f"db_{suffix}", "ordersXv2")
         with engine.begin() as conn:
+            _seed_fk_run(conn, run_a)
             gens = resources.reserve(conn, f"job_a_{suffix}", [key_a])
             conn.execute(
                 resource_claim.update()
                 .where(resource_claim.c.resource_key == key_a)
-                .values(crawl_run_id=f"run_a_{suffix}", reason="innodb_gate")
+                .values(crawl_run_id=run_a, reason="innodb_gate")
             )
         try:
             with engine.begin() as conn:
@@ -683,7 +804,268 @@ def test_stage5_mysql_innodb_migration_and_concurrent_locks_gate():
                 assert key_x in gens_x
         finally:
             with engine.begin() as conn:
-                resources.release_claims(conn, f"run_a_{suffix}", {key_a: gens[key_a]})
+                resources.release_claims(conn, run_a, {key_a: gens[key_a]})
+
+        # 2. 多连接 Barrier 并发竞争：6 条独立 InnoDB 连接反序申请共享双表资源，仅允许 1 位合法持有者且零未捕获死锁
+        k_t1 = resources.mysql_key("s5_race", f"db_{suffix}", "shared_alpha")
+        k_t2 = resources.mysql_key("s5_race", f"db_{suffix}", "shared_beta")
+        workers_n = 6
+        with engine.begin() as conn:
+            for idx in range(workers_n):
+                _seed_fk_run(conn, f"run_race_{suffix}_{idx}")
+            for idx in range(3):
+                _seed_fk_run(conn, f"run_next_{suffix}_{idx}")
+        barrier = threading.Barrier(workers_n)
+        winners: list[tuple[str, dict[str, int]]] = []
+        busies: list[str] = []
+        errors: list[BaseException] = []
+        guard = threading.Lock()
+
+        def _reserve_worker(idx: int):
+            run_tag = f"run_race_{suffix}_{idx}"
+            job_tag = f"job_race_{suffix}_{idx}"
+            keys = [k_t1, k_t2] if idx % 2 == 0 else [k_t2, k_t1]
+            barrier.wait(timeout=10.0)
+            for attempt in range(4):
+                try:
+                    with engine.begin() as conn:
+                        claimed = resources.reserve(conn, job_tag, keys)
+                        conn.execute(
+                            resource_claim.update()
+                            .where(resource_claim.c.resource_key.in_(claimed))
+                            .values(crawl_run_id=run_tag, reason="innodb_concurrent_gate")
+                        )
+                    with guard:
+                        winners.append((run_tag, claimed))
+                    return
+                except resources.Busy:
+                    with guard:
+                        busies.append(run_tag)
+                    return
+                except OperationalError as exc:
+                    code = getattr(getattr(exc, "orig", None), "args", (None,))[0]
+                    if code in (1213, 1205) and attempt < 3:
+                        time.sleep(0.02 * (attempt + 1))
+                        continue
+                    with guard:
+                        errors.append(exc)
+                    return
+                except BaseException as exc:
+                    with guard:
+                        errors.append(exc)
+                    return
+
+        threads = [threading.Thread(target=_reserve_worker, args=(i,)) for i in range(workers_n)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=15.0)
+            assert not t.is_alive()
+
+        assert not errors, f"InnoDB concurrent reserve raised unexpected errors: {errors!r}"
+        assert len(winners) == 1, f"expected exactly 1 winner, got {winners!r}"
+        assert len(busies) == workers_n - 1
+        win_run, win_gens = winners[0]
+
+        k_inh_job = resources.job_slot(f"job_inh_{suffix}")
+        k_inh_tbl = resources.mysql_key("s5_inh", f"db_{suffix}", "inherit_target")
+        try:
+            with engine.connect() as conn:
+                owners = dict(
+                    conn.execute(
+                        sa.select(resource_claim.c.resource_key, resource_claim.c.crawl_run_id)
+                        .where(resource_claim.c.resource_key.in_([k_t1, k_t2]))
+                    ).all()
+                )
+            assert owners == {k_t1: win_run, k_t2: win_run}
+
+            # 3. 并发释放与再抢占竞争 + 旧代次释放守卫：旧代释放绝不能释放新持有者占用
+            b2 = threading.Barrier(4)
+            next_winners: list[tuple[str, dict[str, int]]] = []
+            next_errors: list[BaseException] = []
+
+            def _releaser():
+                b2.wait(timeout=10.0)
+                with engine.begin() as conn:
+                    resources.release_claims(conn, win_run, win_gens)
+
+            def _contender(idx: int):
+                r_id = f"run_next_{suffix}_{idx}"
+                j_id = f"job_next_{suffix}_{idx}"
+                b2.wait(timeout=10.0)
+                deadline = time.monotonic() + 2.0
+                attempt = 0
+                while time.monotonic() < deadline:
+                    attempt += 1
+                    try:
+                        with engine.begin() as conn:
+                            claimed = resources.reserve(conn, j_id, [k_t1, k_t2])
+                            conn.execute(
+                                resource_claim.update()
+                                .where(resource_claim.c.resource_key.in_(claimed))
+                                .values(crawl_run_id=r_id, reason="innodb_next_gate")
+                            )
+                        with guard:
+                            next_winners.append((r_id, claimed))
+                        return
+                    except resources.Busy:
+                        time.sleep(0.02)
+                    except OperationalError as exc:
+                        code = getattr(getattr(exc, "orig", None), "args", (None,))[0]
+                        if code in (1213, 1205):
+                            time.sleep(min(0.05, 0.01 * attempt))
+                            continue
+                        with guard:
+                            next_errors.append(exc)
+                        return
+                    except BaseException as exc:
+                        with guard:
+                            next_errors.append(exc)
+                        return
+
+            t_rel = threading.Thread(target=_releaser)
+            t_cont = [threading.Thread(target=_contender, args=(i,)) for i in range(3)]
+            t_rel.start()
+            for t in t_cont:
+                t.start()
+            t_rel.join(timeout=10.0)
+            for t in t_cont:
+                t.join(timeout=10.0)
+
+            assert not next_errors, f"concurrent release/reserve errors: {next_errors!r}"
+            assert len(next_winners) == 1
+            new_run, new_gens = next_winners[0]
+            assert new_gens[k_t1] == win_gens[k_t1] + 1
+            assert new_gens[k_t2] == win_gens[k_t2] + 1
+
+            # 迟到的旧代释放必须被拒绝，且新持有者占用完好无损
+            with engine.begin() as conn:
+                stale_released = resources.release_claims(conn, win_run, win_gens)
+                assert stale_released == {}
+                owners_after = dict(
+                    conn.execute(
+                        sa.select(resource_claim.c.resource_key, resource_claim.c.crawl_run_id)
+                        .where(resource_claim.c.resource_key.in_([k_t1, k_t2]))
+                    ).all()
+                )
+            assert owners_after == {k_t1: new_run, k_t2: new_run}
+
+            # 4. 多连接继承（inherit）与并发新抢占（reserve）竞争：仅允许其一胜出，绝不破坏归属
+            inh_run = f"run_inh_{suffix}"
+            inh_exec = f"ex_inh_{suffix}"
+            inh_rival = f"run_inh_rival_{suffix}"
+            inh_job_id = f"job_inh_{suffix}"
+            with engine.begin() as conn:
+                inh_gens = resources.reserve(conn, inh_job_id, [k_inh_job, k_inh_tbl])
+                _seed_fk_run(conn, inh_run, exec_id=inh_exec, claims=inh_gens)
+                _seed_fk_run(conn, inh_rival)
+                conn.execute(
+                    resource_claim.update()
+                    .where(resource_claim.c.resource_key.in_(inh_gens))
+                    .values(crawl_run_id=inh_run, reason="innodb_inherit_seed")
+                )
+                # 模拟核实退出后先释放计算槽，保留业务表占用以待恢复继承
+                resources.release_claims(conn, inh_run, {k_inh_job: inh_gens[k_inh_job]})
+                inh_worker = conn.execute(sa.select(execution).where(execution.c.id == inh_exec)).one()
+
+            inh_snap = {"job_id": inh_job_id, "resource_keys": sorted([k_inh_job, k_inh_tbl])}
+            b3 = threading.Barrier(2)
+            inh_outcome: list[str] = []
+            inh_errors: list[BaseException] = []
+
+            def _inheritor():
+                b3.wait(timeout=10.0)
+                for attempt in range(4):
+                    try:
+                        with engine.begin() as conn:
+                            new_inh = resources.inherit(conn, inh_worker, inh_snap)
+                            conn.execute(
+                                resource_claim.update()
+                                .where(resource_claim.c.resource_key == k_inh_job)
+                                .values(crawl_run_id=inh_run, reason="innodb_inherited")
+                            )
+                        with guard:
+                            inh_outcome.append(f"inherited:{new_inh[k_inh_tbl]}")
+                        return
+                    except resources.NotReady:
+                        with guard:
+                            inh_outcome.append("inherit_blocked")
+                        return
+                    except OperationalError as exc:
+                        code = getattr(getattr(exc, "orig", None), "args", (None,))[0]
+                        if code in (1213, 1205) and attempt < 3:
+                            time.sleep(0.02 * (attempt + 1))
+                            continue
+                        with guard:
+                            inh_errors.append(exc)
+                        return
+                    except BaseException as exc:
+                        with guard:
+                            inh_errors.append(exc)
+                        return
+
+            def _rival_reserver():
+                b3.wait(timeout=10.0)
+                for attempt in range(4):
+                    try:
+                        with engine.begin() as conn:
+                            claimed = resources.reserve(conn, inh_job_id, [k_inh_job])
+                            conn.execute(
+                                resource_claim.update()
+                                .where(resource_claim.c.resource_key == k_inh_job)
+                                .values(crawl_run_id=inh_rival, reason="innodb_rival")
+                            )
+                        with guard:
+                            inh_outcome.append(f"rival:{claimed[k_inh_job]}")
+                        return
+                    except resources.Busy:
+                        with guard:
+                            inh_outcome.append("rival_busy")
+                        return
+                    except OperationalError as exc:
+                        code = getattr(getattr(exc, "orig", None), "args", (None,))[0]
+                        if code in (1213, 1205) and attempt < 3:
+                            time.sleep(0.02 * (attempt + 1))
+                            continue
+                        with guard:
+                            inh_errors.append(exc)
+                        return
+                    except BaseException as exc:
+                        with guard:
+                            inh_errors.append(exc)
+                        return
+
+            t_inh = threading.Thread(target=_inheritor)
+            t_riv = threading.Thread(target=_rival_reserver)
+            t_inh.start()
+            t_riv.start()
+            t_inh.join(timeout=10.0)
+            t_riv.join(timeout=10.0)
+
+            assert not inh_errors, f"concurrent inherit/reserve errors: {inh_errors!r}"
+            assert len(inh_outcome) == 2
+            # 严格互斥：要么继承成功且对手 Busy，要么对手抢占计算槽成功且继承 NotReady
+            with engine.connect() as conn:
+                final_inh_owners = dict(
+                    conn.execute(
+                        sa.select(resource_claim.c.resource_key, resource_claim.c.crawl_run_id)
+                        .where(resource_claim.c.resource_key.in_([k_inh_job, k_inh_tbl]))
+                    ).all()
+                )
+            if any(o.startswith("inherited:") for o in inh_outcome):
+                assert "rival_busy" in inh_outcome
+                assert final_inh_owners == {k_inh_job: inh_run, k_inh_tbl: inh_run}
+            else:
+                assert "inherit_blocked" in inh_outcome
+                assert any(o.startswith("rival:") for o in inh_outcome)
+                assert final_inh_owners == {k_inh_job: inh_rival, k_inh_tbl: inh_run}
+        finally:
+            with engine.begin() as conn:
+                conn.execute(
+                    resource_claim.update()
+                    .where(resource_claim.c.resource_key.in_([k_t1, k_t2, k_inh_job, k_inh_tbl]))
+                    .values(crawl_run_id=None, reason=None)
+                )
     finally:
         engine.dispose()
 

@@ -22,6 +22,7 @@ from strider_console.dispatcher.isolation import (
     operation_deadline,
 )
 from strider_console.models import crawl_run, execution, resource_claim
+from strider_console.services.commits import archived_watermarks
 from strider_console.services.delivery import aborted_group
 from strider_console.services.evidence import Archive, _assess_and_release, _claims
 from strider_console.services.resources import owns_claims
@@ -31,7 +32,7 @@ from strider_console.services.stops import lock_members, request_stop, still_act
 log = logging.getLogger(__name__)
 
 
-def _read_group(control, snapshot):
+def _read_group(control, snapshot, *, watermarks=None):
     """按冻结的各自路由读同一批控制记录，绝不重发 START。"""
     records, observations = [], {}
     for member in snapshot["members"]:
@@ -50,7 +51,7 @@ def _read_group(control, snapshot):
     if decision is None:
         return None
     route = control.routes[snapshot["deployment"]["id"]]
-    return decision.succeeded, observations, settlement(route, snapshot)
+    return decision.succeeded, observations, settlement(route, snapshot, watermarks=watermarks)
 
 
 def _cancel(conn, workers, leader, snapshot):
@@ -106,9 +107,14 @@ def _finalize(engine, control, snapshot) -> str:
                 for w in workers
             ):
                 return OUTCOME_NOOP
+            watermarks = (
+                archived_watermarks(conn, run_id)
+                if snapshot.get("deployment", {}).get("sink_targets")
+                else None
+            )
 
     # 外部读写不持有平台锁；Redis 已结算但 SQL 未提交时，下次从同一份证据继续。
-    decision = _read_group(control, snapshot)
+    decision = _read_group(control, snapshot, watermarks=watermarks)
     if decision is None:
         return OUTCOME_REMOTE_SUCCESS
     succeeded, observations, facts = decision

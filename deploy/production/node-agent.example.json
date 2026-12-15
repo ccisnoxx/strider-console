@@ -32,5 +32,6 @@
   ],
   "checks_file": "/etc/strider-node/readiness-checks.json",
   "health_file": "/tmp/node-agent.healthy",
-  "verify_docker": true
+  "verify_docker": true,
+  "metrics_refresh_interval_sec": 10.0
 }

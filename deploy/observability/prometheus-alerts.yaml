@@ -123,3 +123,14 @@ groups:
         annotations:
           summary: "平台告警 Outbox 自身积压超过 3 分钟未送达"
           next_step: "检查 CONSOLE_ALERT_WEBHOOK 下游可达性、TLS 证书与 CONSOLE_ALERT_FORMAT 协议配置。"
+
+      - alert: StriderMetricsSnapshotStale
+        expr: strider_metrics_snapshot_stale == 1
+        for: 2m
+        labels:
+          service: strider-console
+          source: metrics
+          severity: warning
+        annotations:
+          summary: "指标快照 {{ $labels.scope }} 过期或后台采集持续失败"
+          next_step: "检查平台 MySQL / 节点日志目录负载及 strider_metrics_collection_errors_total 增长原因。"

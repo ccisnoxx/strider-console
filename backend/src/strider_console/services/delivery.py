@@ -37,7 +37,18 @@ def _matches_mysql_binding(snapshot, server, database):
     return matches_mysql_binding(snapshot.get("resource_keys"), server, database)
 
 
-def _read_storage(storage, snapshot, risks, inputs, *, tasks_only):
+def _read_storage(
+    storage,
+    snapshot,
+    risks,
+    inputs,
+    *,
+    tasks_only,
+    watermarks=None,
+    batch_limit: int | None = None,
+    time_budget_sec: float | None = None,
+    max_receipt_rows: int | None = None,
+):
     """一次一致性只读；未知的库、查不到表和已确认的空集是不同的结果。"""
     rules = snapshot.get("acceptance_rules")
     if not valid_acceptance_rules(rules, snapshot["deployment"].get("sink_targets") or {}):
@@ -62,7 +73,18 @@ def _read_storage(storage, snapshot, risks, inputs, *, tasks_only):
             if "sink_targets" in snapshot["deployment"]:
                 from strider_console.adapters.strider.commits import read_inputs
 
-                inputs.update(read_inputs(conn, snapshot, server, database))
+                inputs.update(
+                    read_inputs(
+                        conn,
+                        snapshot,
+                        server,
+                        database,
+                        watermarks=watermarks,
+                        batch_limit=batch_limit,
+                        time_budget_sec=time_budget_sec,
+                        max_receipt_rows=max_receipt_rows,
+                    )
+                )
     except sa.exc.SQLAlchemyError:
         risks.gaps.add("storage_unavailable")
         return
@@ -70,14 +92,34 @@ def _read_storage(storage, snapshot, risks, inputs, *, tasks_only):
     if snapshot.get("spider_kind") == "BatchSpider":
         origin = (inputs.get("tasks") or {}).get("origin")
         if origin == "not_due" and "sink_targets" in snapshot["deployment"]:
-            # 未开批时核实各目标端均无提交或收据，避免掩盖实际写入。
-            if any(
-                sink not in inputs
-                or inputs[sink].get("receipts") != {}
-                or inputs[sink].get("commits") != []
-                for sink in snapshot["deployment"]["sink_targets"]
-            ):
-                risks.gaps.add("batch.output_conflict")
+            # 未开批时核实各目标端均无提交或收据，避免掩盖实际写入；区分预算未扫完、读取异常与真实写入冲突。
+            for sink in snapshot["deployment"]["sink_targets"]:
+                data = inputs.get(sink)
+                if not isinstance(data, dict):
+                    risks.gaps.add("storage_unavailable")
+                    continue
+                seal = data.get("seal") if isinstance(data.get("seal"), dict) else None
+                if seal and (seal.get("budget_exhausted") or seal.get("has_more")):
+                    risks.gaps.add("evidence_scan_incomplete")
+                    continue
+                if data.get("error"):
+                    risks.gaps.add(
+                        "storage_unavailable"
+                        if data["error"] == "unavailable"
+                        else f"batch.{data['error']}"
+                    )
+                    continue
+                receipts = data.get("receipts")
+                commits_list = data.get("commits")
+                source_count = seal.get("source_count") if seal else None
+                if (
+                    receipts is None
+                    or commits_list is None
+                    or bool(receipts)
+                    or bool(commits_list)
+                    or (source_count is not None and source_count > 0)
+                ):
+                    risks.gaps.add("batch.output_conflict")
 
 
 def _runtime(worker, receipt, risks):
@@ -191,11 +233,30 @@ def aborted_group(members):
     }
 
 
-def storage_observation(storage, snapshot, *, tasks_only=False):
+def storage_observation(
+    storage,
+    snapshot,
+    *,
+    tasks_only=False,
+    watermarks=None,
+    batch_limit: int | None = None,
+    time_budget_sec: float | None = None,
+    max_receipt_rows: int | None = None,
+):
     """在平台写事务外读取业务存储证据；只将核对结果带入归档事务。"""
     risks = _Risks()
     inputs = {}
-    _read_storage(storage, snapshot, risks, inputs, tasks_only=tasks_only)
+    _read_storage(
+        storage,
+        snapshot,
+        risks,
+        inputs,
+        tasks_only=tasks_only,
+        watermarks=watermarks,
+        batch_limit=batch_limit,
+        time_budget_sec=time_budget_sec,
+        max_receipt_rows=max_receipt_rows,
+    )
     return {
         "tasks": inputs.pop("tasks", None),
         "inputs": inputs,

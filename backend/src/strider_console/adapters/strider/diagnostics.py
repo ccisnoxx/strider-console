@@ -140,7 +140,9 @@ def _targets(config, snapshot, keys):
         result = {key: {} for key in keys}
         with engine.connect() as conn:
             database, server = conn.exec_driver_sql("SELECT DATABASE(), @@server_uuid").one()
-            for sink, data in read_inputs(conn, snapshot, server, database).items():
+            for sink, data in read_inputs(
+                conn, snapshot, server, database, request_ids=keys
+            ).items():
                 if data.get("error"):
                     raise Conflict
                 table = sink_targets[sink]

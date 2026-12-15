@@ -17,8 +17,12 @@ const jobPage = ref<JobPage>()
 const runs = ref<Run[]>([])
 const loading = ref(false)
 const error = ref('')
+const lastUpdatedAt = ref<string | null>(null)
 let requestSeq = 0
 let disposed = false
+let pollTimer: number
+
+const OVERVIEW_POLL_MS = 15000
 
 const defaultDeployment = computed(() =>
   props.scope.deployments.find(d => d.deployment_id === props.scope.default_deployment_id),
@@ -59,8 +63,29 @@ function formatNext(plan: Schedule) {
   })
 }
 
+function clearPoll() {
+  window.clearTimeout(pollTimer)
+}
+
+function schedulePoll() {
+  clearPoll()
+  if (disposed || document.visibilityState === 'hidden') return
+  pollTimer = window.setTimeout(() => {
+    if (!disposed && document.visibilityState !== 'hidden') load()
+  }, OVERVIEW_POLL_MS)
+}
+
+function onVisibilityChange() {
+  if (document.visibilityState === 'hidden') {
+    clearPoll()
+  } else if (!disposed && !loading.value) {
+    load()
+  }
+}
+
 async function load() {
   if (disposed) return
+  clearPoll()
   const seq = ++requestSeq
   loading.value = true
   error.value = ''
@@ -73,18 +98,26 @@ async function load() {
     if (disposed || seq !== requestSeq) return
     jobPage.value = jobsRes
     runs.value = runsRes.items
+    lastUpdatedAt.value = new Date().toISOString().slice(11, 19) + ' UTC'
+    schedulePoll()
   } catch (e) {
     if (disposed || seq !== requestSeq) return
     error.value = message(e)
+    schedulePoll()
   } finally {
     if (!disposed && seq === requestSeq) loading.value = false
   }
 }
 
-onMounted(load)
+onMounted(() => {
+  document.addEventListener('visibilitychange', onVisibilityChange)
+  load()
+})
 onUnmounted(() => {
   disposed = true
   requestSeq++
+  clearPoll()
+  document.removeEventListener('visibilitychange', onVisibilityChange)
 })
 </script>
 
@@ -149,6 +182,7 @@ onUnmounted(() => {
         <header class="overview-card-head">
           <h2>最近运行 <span class="count">{{ runs.length }}</span></h2>
           <div class="overview-head-actions">
+            <span v-if="lastUpdatedAt" class="muted mono" style="font-size: 12px">更新于 {{ lastUpdatedAt }}</span>
             <ElButton size="small" :loading="loading" @click="load"><RefreshCw :size="13" />刷新</ElButton>
             <button type="button" class="run-link" @click="emit('navigate', 'runs')">全部运行</button>
           </div>

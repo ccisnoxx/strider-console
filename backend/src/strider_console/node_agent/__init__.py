@@ -28,7 +28,10 @@ from typing import Any
 from redis import Redis
 from strider.control import RedisCommandQueue, RedisRunStore, RunStatus, WorkerSupervisor
 
-from strider_console.adapters.strider.output import DockerLoggingBackend
+from strider_console.adapters.strider.output import (
+    DockerLoggingBackend,
+    invoke_docker_command_runner,
+)
 from strider_console.adapters.strider.readiness import Reporter, inspect as inspect_readiness
 from strider_console.release_manifest import IncompatibleStriderError, probe_installed_strider
 from strider_console.services import logs, publications
@@ -86,9 +89,9 @@ class NodeConfig:
     publications_root: str
     log_root: str
     control_redis: dict[str, Any]
-    worker_image: str
-    capacity: int
-    log_proxy_token: str
+    worker_image: str = ""
+    capacity: int = 1
+    log_proxy_token: str = ""
     log_proxy_host: str = "0.0.0.0"
     log_proxy_port: int = 9100
     heartbeat_interval_sec: float = 5.0
@@ -111,6 +114,7 @@ class NodeConfig:
     grace_period_seconds: float = 5.0
     reconcile_on_start: bool = True
     verify_docker: bool = False
+    metrics_refresh_interval_sec: float = 0.0
 
     def __post_init__(self) -> None:
         if not isinstance(self.node_id, str) or not logs.NODE_ID_RE.fullmatch(self.node_id):
@@ -122,8 +126,8 @@ class NodeConfig:
         if not isinstance(self.log_root, str) or not self.log_root.strip():
             raise NodeConfigError("log_root 不能为空")
         _validate_redis_endpoint(self.control_redis)
-        if not isinstance(self.worker_image, str) or not self.worker_image.strip():
-            raise NodeConfigError("worker_image 不能为空")
+        if not isinstance(self.worker_image, str):
+            raise NodeConfigError("worker_image 必须为字符串（留空或 auto 表示直接采用发布物不可变 image_id）")
         if type(self.capacity) is not int or not 1 <= self.capacity <= 256:
             raise NodeConfigError("capacity 必须为 1..256 的整数")
         _validate_token(self.log_proxy_token)
@@ -158,13 +162,16 @@ class NodeConfig:
             isinstance(k, str) and isinstance(v, str) for k, v in worker_env.items()
         ):
             raise NodeConfigError("worker_env 必须为字符串键值映射")
+        raw_worker_image = data.get("worker_image")
+        if raw_worker_image is not None and not isinstance(raw_worker_image, str):
+            raise NodeConfigError("worker_image 必须为字符串")
         return cls(
             node_id=data.get("node_id"),
             deployment_id=data.get("deployment_id"),
             publications_root=data.get("publications_root") or os.environ.get("CONSOLE_PUBLICATIONS", ""),
             log_root=data.get("log_root") or os.environ.get("CONSOLE_LOG_ROOT", ""),
             control_redis=_validate_redis_endpoint(data.get("control_redis")),
-            worker_image=data.get("worker_image"),
+            worker_image=raw_worker_image or "",
             capacity=data.get("capacity"),
             log_proxy_token=proxy.get("token", data.get("log_proxy_token")),
             log_proxy_host=proxy.get("host", data.get("log_proxy_host", "0.0.0.0")),
@@ -193,6 +200,9 @@ class NodeConfig:
             grace_period_seconds=float(data.get("grace_period_seconds", 5.0)),
             reconcile_on_start=bool(data.get("reconcile_on_start", True)),
             verify_docker=bool(data.get("verify_docker", False)),
+            metrics_refresh_interval_sec=max(
+                0.0, float(data.get("metrics_refresh_interval_sec", 0.0))
+            ),
         )
 
     @classmethod
@@ -220,6 +230,9 @@ class NodeConfig:
         raw_verify_docker = os.environ.get("CONSOLE_NODE_VERIFY_DOCKER")
         if raw_verify_docker is not None and raw_verify_docker.strip() != "":
             merged["verify_docker"] = raw_verify_docker.strip().lower() in ("1", "true", "yes", "on")
+        raw_metrics_refresh = os.environ.get("CONSOLE_NODE_METRICS_REFRESH_SEC")
+        if raw_metrics_refresh is not None and raw_metrics_refresh.strip() != "":
+            merged["metrics_refresh_interval_sec"] = float(raw_metrics_refresh.strip())
         return cls.from_dict(merged)
 
 
@@ -284,7 +297,7 @@ def verify_docker_engine(docker_bin: str = "docker", *, command_runner=None) -> 
     cmd = [docker_bin, "version", "--format", "{{.Server.Version}}"]
     if command_runner is not None:
         try:
-            proc = command_runner(cmd)
+            proc = invoke_docker_command_runner(command_runner, cmd, timeout=5.0)
         except Exception as exc:
             raise NodeConfigError(f"Docker Engine 探测异常: {exc}") from exc
         rc = getattr(proc, "returncode", 1)
@@ -311,6 +324,57 @@ def verify_docker_engine(docker_bin: str = "docker", *, command_runner=None) -> 
         err = (proc.stderr or "").strip()
         raise NodeConfigError(f"Docker Engine 不可用: {err or f'exit_code={proc.returncode}'}")
     return version_text
+
+
+def verify_worker_image(
+    docker_bin: str,
+    worker_image: str,
+    *,
+    expected_image_id: str,
+    command_runner=None,
+) -> str:
+    """校验宿主机本地 worker_image 实际解析出的不可变镜像 ID 与发布物 validation.image_id 严格一致。"""
+    cmd = [docker_bin, "image", "inspect", "--format", "{{.Id}}", worker_image]
+    if command_runner is not None:
+        try:
+            proc = invoke_docker_command_runner(command_runner, cmd, timeout=5.0)
+        except Exception as exc:
+            raise NodeConfigError(f"worker_image 镜像探测异常: {exc}") from exc
+        rc = getattr(proc, "returncode", 1)
+        out = str(getattr(proc, "stdout", "") or "").strip()
+        err = str(getattr(proc, "stderr", "") or "").strip()
+        if rc != 0 or not out:
+            raise NodeConfigError(
+                f"无法解析 worker_image {worker_image!r}: {err or f'exit_code={rc}'}"
+            )
+        actual_id = out.splitlines()[0].strip()
+    else:
+        resolved = shutil.which(docker_bin)
+        if not resolved:
+            raise NodeConfigError(f"未找到 Docker CLI 可执行文件: {docker_bin!r}")
+        try:
+            proc = subprocess.run(
+                [resolved, "image", "inspect", "--format", "{{.Id}}", worker_image],
+                capture_output=True,
+                text=True,
+                timeout=5.0,
+                check=False,
+            )
+        except (OSError, subprocess.SubprocessError) as exc:
+            raise NodeConfigError(f"worker_image 镜像探测失败: {exc}") from exc
+        if proc.returncode != 0 or not (proc.stdout or "").strip():
+            err = (proc.stderr or "").strip()
+            raise NodeConfigError(
+                f"无法解析 worker_image {worker_image!r}: {err or f'exit_code={proc.returncode}'}"
+            )
+        actual_id = proc.stdout.strip().splitlines()[0].strip()
+
+    if actual_id != expected_image_id:
+        raise NodeConfigError(
+            f"worker_image_mismatch: 配置镜像 {worker_image!r} 实际 image_id={actual_id} "
+            f"与发布物已校验 image_id={expected_image_id} 不符"
+        )
+    return actual_id
 
 
 class NodeLogProxyServer:
@@ -495,12 +559,14 @@ class NodeAgent:
         self.backend: DockerLoggingBackend | None = None
         self.supervisor: WorkerSupervisor | None = None
         self.proxy: NodeLogProxyServer | None = None
+        self._metrics_cache = None
         self.reporter = Reporter(
             Path(config.publications_root) / "live" / config.deployment_id / "nodes" / config.node_id,
             self.context.plan,
             self.context.build,
         )
         self._checks: dict[str, Any] | None = None
+        self._verified_worker_image_id: str | None = None
         self._reattached_runs = 0
         self._last_heartbeat_at: float = 0.0
         self._last_reattach_at: float = 0.0
@@ -550,6 +616,8 @@ class NodeAgent:
             "capacity": self.config.capacity,
             "active_collectors": self.backend.active_collectors if self.backend else 0,
             "reattached_runs": self._reattached_runs,
+            "expected_image_id": self.context.build["validation"]["image_id"],
+            "verified_worker_image_id": self._verified_worker_image_id,
         }
 
     def publish_heartbeat(self) -> None:
@@ -596,8 +664,50 @@ class NodeAgent:
         return attached
 
     def _init_runtime(self) -> None:
+        expected_image_id = self.context.build["validation"]["image_id"]
+        configured_image = (self.config.worker_image or "").strip()
+        effective_image = (
+            expected_image_id
+            if (not configured_image or configured_image == "auto")
+            else configured_image
+        )
         if self.config.verify_docker:
-            verify_docker_engine(self.config.docker_bin, command_runner=self._command_runner)
+            try:
+                verify_docker_engine(self.config.docker_bin, command_runner=self._command_runner)
+            except NodeConfigError:
+                self.reporter.publish(
+                    {},
+                    capacity=self.config.capacity,
+                    error="docker_unavailable",
+                    node_id=self.config.node_id,
+                    namespace=self.context.node_namespace,
+                )
+                raise
+            try:
+                self._verified_worker_image_id = verify_worker_image(
+                    self.config.docker_bin,
+                    effective_image,
+                    expected_image_id=expected_image_id,
+                    command_runner=self._command_runner,
+                )
+            except NodeConfigError as exc:
+                err_code = (
+                    "worker_image_mismatch"
+                    if "worker_image_mismatch" in str(exc)
+                    else "worker_image_unavailable"
+                )
+                self.reporter.publish(
+                    {},
+                    capacity=self.config.capacity,
+                    error=err_code,
+                    node_id=self.config.node_id,
+                    namespace=self.context.node_namespace,
+                )
+                raise
+            # 绑定至已校验的不可变镜像 ID，防止可变 tag 漂移导致后续启动与 readiness 不一致的镜像。
+            runtime_image = self._verified_worker_image_id
+        else:
+            runtime_image = effective_image
         self._checks = self._resolve_checks()
         self._redis = Redis(
             **self.config.control_redis,
@@ -608,7 +718,7 @@ class NodeAgent:
         self.store = RedisRunStore(self._redis, self.context.node_namespace)
         self.command_queue = RedisCommandQueue(self._redis, self.context.node_namespace)
         self.backend = DockerLoggingBackend(
-            self.config.worker_image,
+            runtime_image,
             self.config.log_root,
             node_id=self.config.node_id,
             docker_bin=self.config.docker_bin,
@@ -618,6 +728,8 @@ class NodeAgent:
             capacity=self.config.log_capacity,
             log_stream_factory=self._log_stream_factory,
             command_runner=self._command_runner,
+            expected_image_id=expected_image_id,
+            verify_container_image=self.config.verify_docker,
         )
         self.supervisor = WorkerSupervisor(
             self.store,
@@ -630,7 +742,16 @@ class NodeAgent:
             env=self.config.worker_env or None,
             execution_backend=self.backend,
         )
-        from strider_console.metrics import collect_node_metrics
+        from strider_console.metrics import MetricsSnapshotCache, collect_node_metrics
+
+        metrics_provider = lambda: collect_node_metrics(self)
+        if self.config.metrics_refresh_interval_sec > 0:
+            self._metrics_cache = MetricsSnapshotCache(
+                metrics_provider,
+                scope=f"node:{self.config.node_id}",
+                refresh_interval_sec=self.config.metrics_refresh_interval_sec,
+            )
+            metrics_provider = self._metrics_cache.render
 
         self.proxy = NodeLogProxyServer(
             host=self.config.log_proxy_host,
@@ -639,7 +760,7 @@ class NodeAgent:
             log_root=self.config.log_root,
             node_id=self.config.node_id,
             health_provider=self.health_status,
-            metrics_provider=lambda: collect_node_metrics(self),
+            metrics_provider=metrics_provider,
         )
 
     def prune_journals(self) -> dict[str, int]:
@@ -707,6 +828,8 @@ class NodeAgent:
         self._init_runtime()
         try:
             self.publish_heartbeat()
+            if self._metrics_cache is not None:
+                self._metrics_cache.start()
             self.proxy.start()
             self.reattach_existing_runs()
             if self.config.reconcile_on_start and self.supervisor is not None:
@@ -746,6 +869,12 @@ class NodeAgent:
             except Exception:
                 LOG.exception("停止节点日志代理服务异常 node_id=%s", self.config.node_id)
             self.proxy = None
+        if self._metrics_cache is not None:
+            try:
+                self._metrics_cache.stop()
+            except Exception:
+                LOG.exception("停止节点指标快照缓存异常 node_id=%s", self.config.node_id)
+            self._metrics_cache = None
         if self._redis is not None:
             try:
                 self._redis.close()

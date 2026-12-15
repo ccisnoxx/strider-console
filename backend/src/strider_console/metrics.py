@@ -708,8 +708,163 @@ def collect_node_metrics(agent) -> str:
     return builder.render()
 
 
+class MetricsSnapshotCache:
+    """有时间界限的后台指标快照缓存：隔离 /metrics 抓取成本，同时暴露快照新鲜度、采集耗时与错误状态。"""
+
+    def __init__(
+        self,
+        collector: Callable[[], str],
+        *,
+        scope: str = "platform",
+        refresh_interval_sec: float = 10.0,
+        stale_after_sec: float | None = None,
+        clock: Callable[[], float] = time.time,
+        monotonic: Callable[[], float] = time.monotonic,
+    ) -> None:
+        if refresh_interval_sec <= 0:
+            raise ValueError("refresh_interval_sec 必须大于 0")
+        self._collector = collector
+        self._scope = str(scope)
+        self._refresh_interval = float(refresh_interval_sec)
+        self._stale_after = (
+            float(stale_after_sec)
+            if stale_after_sec is not None
+            else max(self._refresh_interval * 2.5, self._refresh_interval + 5.0)
+        )
+        self._clock = clock
+        self._monotonic = monotonic
+        self._state_lock = threading.Lock()
+        self._refresh_lock = threading.Lock()
+        self._stop = threading.Event()
+        self._thread: threading.Thread | None = None
+        self._cached_body: str | None = None
+        self._last_success_ts: float | None = None
+        self._last_success_mono: float | None = None
+        self._last_attempt_mono: float | None = None
+        self._last_duration_sec: float = 0.0
+        self._collection_errors_total: int = 0
+        self._last_failed: bool = False
+
+    def refresh(self, *, force: bool = True) -> bool:
+        """执行单飞（singleflight）指标采集并更新缓存；非强制调用在锁内复核冷却窗口，防止惊群与故障风暴。"""
+        with self._refresh_lock:
+            if not force:
+                with self._state_lock:
+                    if (
+                        self._last_attempt_mono is not None
+                        and (self._monotonic() - self._last_attempt_mono) < self._refresh_interval
+                    ):
+                        return not self._last_failed
+            t0 = self._monotonic()
+            try:
+                body = self._collector()
+            except Exception:
+                now_mono = self._monotonic()
+                dur = max(0.0, now_mono - t0)
+                with self._state_lock:
+                    self._last_attempt_mono = now_mono
+                    self._last_duration_sec = dur
+                    self._collection_errors_total += 1
+                    self._last_failed = True
+                LOG.exception("后台指标快照采集失败 (scope=%s)", self._scope)
+                return False
+            now_mono = self._monotonic()
+            dur = max(0.0, now_mono - t0)
+            now_wall = self._clock()
+            with self._state_lock:
+                self._cached_body = body
+                self._last_success_ts = now_wall
+                self._last_success_mono = now_mono
+                self._last_attempt_mono = now_mono
+                self._last_duration_sec = dur
+                self._last_failed = False
+            return True
+
+    def start(self) -> None:
+        if self._thread is not None and self._thread.is_alive():
+            return
+        self._stop.clear()
+        self.refresh()
+
+        def _loop() -> None:
+            while not self._stop.wait(self._refresh_interval):
+                self.refresh()
+
+        self._thread = threading.Thread(
+            target=_loop,
+            name=f"strider-metrics-cache-{self._scope}",
+            daemon=True,
+        )
+        self._thread.start()
+
+    def stop(self) -> None:
+        self._stop.set()
+        if self._thread is not None:
+            self._thread.join(timeout=3.0)
+            self._thread = None
+
+    def render(self) -> str:
+        """返回最新缓存快照并附带快照新鲜度、采集耗时与错误自监控指标。"""
+        with self._state_lock:
+            due = (
+                self._last_attempt_mono is None
+                or (self._monotonic() - self._last_attempt_mono) >= self._refresh_interval
+            )
+            has_cache = self._cached_body is not None
+        if due and (self._thread is None or not self._thread.is_alive() or not has_cache):
+            self.refresh(force=False)
+
+        with self._state_lock:
+            body = self._cached_body
+            last_ts = self._last_success_ts
+            last_mono = self._last_success_mono
+            last_dur = self._last_duration_sec
+            err_total = self._collection_errors_total
+            last_failed = self._last_failed
+
+        if body is None or last_ts is None or last_mono is None:
+            raise RuntimeError(f"指标快照尚不可用 (scope={self._scope})")
+
+        age = max(0.0, self._monotonic() - last_mono)
+        stale = 1 if (last_failed or age > self._stale_after) else 0
+        meta = PrometheusTextBuilder()
+        lbl = {"scope": self._scope}
+        meta.add_metric(
+            "strider_metrics_snapshot_timestamp_seconds",
+            "gauge",
+            "Unix timestamp of the last successful metrics snapshot.",
+            [(lbl, last_ts)],
+        )
+        meta.add_metric(
+            "strider_metrics_snapshot_age_seconds",
+            "gauge",
+            "Age in seconds of the currently served metrics snapshot.",
+            [(lbl, age)],
+        )
+        meta.add_metric(
+            "strider_metrics_collection_duration_seconds",
+            "gauge",
+            "Duration in seconds of the most recent metrics snapshot collection.",
+            [(lbl, last_dur)],
+        )
+        meta.add_metric(
+            "strider_metrics_collection_errors_total",
+            "counter",
+            "Cumulative count of failed metrics snapshot collections.",
+            [(lbl, err_total)],
+        )
+        meta.add_metric(
+            "strider_metrics_snapshot_stale",
+            "gauge",
+            "Whether the served metrics snapshot is stale or the latest refresh failed (1=stale, 0=fresh).",
+            [(lbl, stale)],
+        )
+        prefix = body if (not body or body.endswith("\n")) else body + "\n"
+        return prefix + meta.render()
+
+
 class MetricsServer:
-    """轻量独立 Prometheus /metrics HTTP 暴露服务（仅服务抓取，不承载业务 API）。"""
+    """轻量独立 Prometheus /metrics HTTP 暴露服务（支持可选后台快照缓存，绝不承载业务 API）。"""
 
     def __init__(
         self,
@@ -718,8 +873,19 @@ class MetricsServer:
         port: int,
         collector: Callable[[], str],
         token: str | None = None,
+        refresh_interval_sec: float = 0.0,
+        scope: str = "platform",
     ):
-        self._collector = collector
+        self._cache: MetricsSnapshotCache | None = (
+            MetricsSnapshotCache(
+                collector,
+                scope=scope,
+                refresh_interval_sec=refresh_interval_sec,
+            )
+            if refresh_interval_sec > 0
+            else None
+        )
+        self._collector = self._cache.render if self._cache is not None else collector
         self._token = token
         self._server = self._build_server(host, port)
         self._thread: threading.Thread | None = None
@@ -775,6 +941,8 @@ class MetricsServer:
         return _Server((host, port), _Handler)
 
     def start(self) -> None:
+        if self._cache is not None:
+            self._cache.start()
         if self._thread is not None and self._thread.is_alive():
             return
         self._thread = threading.Thread(
@@ -786,6 +954,8 @@ class MetricsServer:
         self._thread.start()
 
     def stop(self) -> None:
+        if self._cache is not None:
+            self._cache.stop()
         self._server.shutdown()
         self._server.server_close()
         if self._thread is not None:

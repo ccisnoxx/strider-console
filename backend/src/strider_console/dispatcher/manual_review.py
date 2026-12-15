@@ -15,6 +15,7 @@ from strider_console.adapters.strider.evidence import settlement as read_settlem
 from strider_console.dispatcher.isolation import IoDeadlineExceeded, engine_db_lock
 from strider_console.models import crawl_run, execution, resource_claim, run_event, run_operation
 from strider_console.services import access, resources
+from strider_console.services.commits import archived_watermarks
 from strider_console.services.evidence import (
     Archive,
     NOW,
@@ -99,7 +100,7 @@ def _check_expected_generations(
     return {key: orig[key] for key in sorted(expected)}
 
 
-def _observe_external(control, snapshot, start_digest, members_info=None):
+def _observe_external(control, snapshot, start_digest, members_info=None, *, watermarks=None):
     """在平台数据库事务外重新查询可信控制端与业务存储/队列现场。"""
     if members_info is None:
         try:
@@ -113,7 +114,9 @@ def _observe_external(control, snapshot, start_digest, members_info=None):
             raise _Rejected("identity_conflict") from exc
         except (RedisError, IoDeadlineExceeded) as exc:
             raise _Rejected("control_unavailable") from exc
-        facts = control.inspect_settlement(snapshot, result)
+        from strider_console.dispatcher import call_inspect_settlement
+
+        facts = call_inspect_settlement(control, snapshot, result, watermarks=watermarks)
         return {"single": (result, facts)}
 
     member_results = {}
@@ -148,7 +151,7 @@ def _observe_external(control, snapshot, start_digest, members_info=None):
         group_decision = None
 
     route = control.routes.get(snapshot["deployment"]["id"])
-    facts = read_settlement(route, snapshot) if isinstance(route, dict) else None
+    facts = read_settlement(route, snapshot, watermarks=watermarks) if isinstance(route, dict) else None
     return {
         "group": {
             "members": member_results,
@@ -370,12 +373,19 @@ def process_manual_review(engine: sa.Engine, control) -> bool:
         start_digest = ctx["start"].request_digest
         members_info = ctx["members_info"]
         initial_claim_epoch = ctx["start"].claim_epoch
+        watermarks = (
+            archived_watermarks(conn, run.id)
+            if snapshot.get("deployment", {}).get("sink_targets")
+            else None
+        )
 
     # 外部只读核验（不持有平台数据库锁）
     external_error = None
     observed = None
     try:
-        observed = _observe_external(control, snapshot, start_digest, members_info)
+        observed = _observe_external(
+            control, snapshot, start_digest, members_info, watermarks=watermarks
+        )
     except _Rejected as exc:
         external_error = exc
 

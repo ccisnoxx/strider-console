@@ -24,19 +24,19 @@
 
 `/runs/<id>/metrics` 保留为单次运行的 Journal 过滤 JSON API；Prometheus 抓取使用独立文本格式（0.0.4）exporter：
 
-- **平台侧（Dispatcher）**：设置 `CONSOLE_METRICS_BIND=0.0.0.0:9108` 启动 `MetricsServer`（`GET /metrics`），暴露计划、派发、停止、隔离池、路由退避、已退出未结算、合作组等待、资源占用、节点槽位/心跳与告警 Outbox 指标。
-- **节点侧（Node Agent）**：复用 `NodeLogProxyServer` 的 `GET /metrics`（强制 Bearer Token 鉴权），暴露节点容量、活跃采集器、重启续采数、背压丢弃、写入失败、采集中断、最新采样时间戳、本地 Journal 磁盘占用，以及按 `(control_run_id, owner_epoch)` 去重累计的 `strider_worker_requests_succeeded_total` / `failed_total`（避免短生命周期 Worker 归零重置造成重复叠加）。
+- **平台侧（Dispatcher）**：设置 `CONSOLE_METRICS_BIND=0.0.0.0:9108` 启动 `MetricsServer`（`GET /metrics`），默认通过 `MetricsSnapshotCache`（`CONSOLE_METRICS_REFRESH_SEC=10`）在后台定时生成快照，避免高频抓取冲击平台 MySQL，并同步暴露 `strider_metrics_snapshot_timestamp_seconds`、`strider_metrics_snapshot_age_seconds`、`strider_metrics_collection_duration_seconds`、`strider_metrics_collection_errors_total` 与 `strider_metrics_snapshot_stale` 自监控指标。
+- **节点侧（Node Agent）**：复用 `NodeLogProxyServer` 的 `GET /metrics`（强制 Bearer Token 鉴权，配置 `metrics_refresh_interval_sec` 启用快照缓存隔离目录扫描），暴露节点容量、活跃采集器、重启续采数、背压丢弃、写入失败、采集中断、最新采样时间戳、本地 Journal 磁盘占用，以及活跃/历史双层去重累计的 `strider_worker_requests_succeeded_total` / `failed_total`。
 - **低基数护栏**：`metrics.py` 显式禁止将 `crawl_run_id`、`execution_id`、`control_run_id`、`request_id`、`container_id`、`trace_id`、`url`、`error_message` 写入指标标签；缺失数据仅暴露新鲜度时间戳与缺口，不填零掩盖。
 
 ## 4. 日志采集、全局清理与授权 Loki 检索
 
-- **采集器选型**：使用 **Grafana Alloy**（`deploy/observability/alloy.river`，替代已于 2026-03-02 结束生命周期的 Promtail），持久化 `/var/lib/alloy/data` 保存读取位置。采集已脱敏 Journal JSONL 与直采 Docker 原始流二选一，避免重复入库。
+- **采集器选型**：使用 **Grafana Alloy**（`deploy/observability/alloy.river`，替代已于 2026-03-02 结束生命周期的 Promtail），持久化 `/var/lib/alloy/data` 保存读取位置。提取低基数 `node`/`level` 后显式删除 `filename` 标签并启用 `stage.label_keep` 允许列表，防止运行路径进入 Loki 索引；同时通过 `stage.timestamp` 优先按容器原生 `source_ts`（回退 `ts_ns`）定标，各 Worker 宿主机通过 `node-agent.compose.yaml` 中的 `node-alloy` 推送至中央 Loki。
 - **节点总容量清理**：在 `node-agent.json` 中配置 `logs.max_total_bytes` 与 `logs.max_age_seconds`，由 `prune_node_journals()` 周期清理历史目录；清理前通过非阻塞目录文件锁跳过活跃写入中的实例。
 - **本地缓冲容量估算**：`缓冲容量 = 峰值日志字节率 × 可容忍下游中断时长 × 安全余量`（例如 100 条/秒 × 800 字节/条 × 3600 秒 ≈ 288 MB/小时原始增量，实测后按需调整 `max_total_bytes`）。
-- **授权检索**：在 `web` 容器配置 `CONSOLE_LOKI_URL`（可选 `CONSOLE_LOKI_TOKEN`/`CONSOLE_LOKI_TENANT`）后，`GET /api/v1/runs/<id>/logs` 仍先经过 `logs.instance()` 项目/环境权限与审计校验，再由后端按已授权运行的 `control_run_id`、`owner_epoch` 与 `run_created_at` 构造受限 LogQL，绝不向前端暴露裸 Loki 查询入口。
-- **前端五态语义**：`InstanceLogs.vue` 显式区分 `未配置采集`、`已连接，等待首条日志`、`正常采集`、`采集中断（有缺口）` 与 `正常封口`。
+- **授权检索**：在 `web` 容器配置 `CONSOLE_LOKI_URL`（可选 `CONSOLE_LOKI_TOKEN`/`CONSOLE_LOKI_TENANT`）后，`GET /api/v1/runs/<id>/logs` 仍先经过 `logs.instance()` 项目/环境权限与审计校验，再由后端按已授权运行的 `control_run_id`、`owner_epoch` 与 `run_created_at` 构造受限 LogQL，绝不向前端暴露裸 Loki 查询入口。`LokiReader` 基于单调 `seq` 校验多段乱序补采完整性，缺段时返回 `closed=false`、`source_ended=true`、`ingestion_complete=false`，绝不过早封口。
+- **前端三维状态语义**：`LogViewport.vue` 显式拆分传输状态（未配置/等待/跟随/暂停/不可达/已封口）、数据完整性（完整/日志缺口/指标缺样，即使封口或超 500 条窗口裁剪仍持久保留缺口事实）与指标新鲜度（最后采样时间与过期提示）。
 
 ## 5. 告警分级与 Alertmanager 适配
 
-- **业务事实告警（MySQL Outbox）**：在 `dispatcher` 中设置 `CONSOLE_ALERT_WEBHOOK`；若对接 Alertmanager `/api/v2/alerts`，同时设置 `CONSOLE_ALERT_FORMAT=alertmanager` 与 `CONSOLE_PUBLIC_URL=https://console.example.com`，系统会自动转换协议数组（低基数 `labels` 去重、`annotations` 附带 `crawl_run_id` 与下一步排障指引，`resolved` 同步写入 `endsAt`）。
+- **业务事实告警（MySQL Outbox + 周期状态同步）**：在 `dispatcher` 中设置 `CONSOLE_ALERT_WEBHOOK`；若对接 Alertmanager `/api/v2/alerts`，同时设置 `CONSOLE_ALERT_FORMAT=alertmanager` 与 `CONSOLE_PUBLIC_URL=https://console.example.com`。系统保留 Outbox 状态跃迁审计，同时由持久化 `alert_state` 驱动周期续报（默认每 60s 续报活跃告警并续期 `endsAt`，保持首次 `startsAt` 不变；恢复后在默认 180s 窗口内重报 `resolved` 以覆盖 Alertmanager 重启与瞬时网络抖动）。
 - **基础设施与推进告警（Prometheus）**：加载 `deploy/observability/prometheus-alerts.yaml`，所有规则携带 `source: metrics`，与业务事实告警（`source: business_fact`）职责分离、互不重复。

@@ -324,6 +324,35 @@ def send(engine: sa.Engine, control: Control, ticket: Claim, *, runtime_metrics=
     return _observe(engine, control, row, service, sending=True, runtime_metrics=runtime_metrics)
 
 
+def call_inspect_settlement(control, snapshot, result, *, watermarks=None):
+    """兼容接收 watermarks 关键字参数或 **kwargs 的控制适配器与测试替身。"""
+    import inspect
+
+    sig = inspect.signature(control.inspect_settlement)
+    accepts_watermarks = "watermarks" in sig.parameters or any(
+        p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+    )
+    if accepts_watermarks:
+        return control.inspect_settlement(snapshot, result, watermarks=watermarks)
+    return control.inspect_settlement(snapshot, result)
+
+
+def _inspect_settlement_with_watermarks(engine, control, snapshot, result, *, phase: str):
+    """在需要读取提交证据时先从平台库加载已归档每 sink 水位，再执行增量结算读取。"""
+    watermarks = None
+    if (
+        phase == "CONFIRMED"
+        and "cooperation" not in snapshot
+        and snapshot.get("deployment", {}).get("sink_targets")
+        and result.get("status") in TERMINAL
+    ):
+        from strider_console.services.commits import archived_watermarks
+
+        with engine_db_lock(engine), engine.connect() as conn:
+            watermarks = archived_watermarks(conn, snapshot["crawl_run_id"])
+    return call_inspect_settlement(control, snapshot, result, watermarks=watermarks)
+
+
 def _observe(engine, control, row, service, *, sending, runtime_metrics=None) -> bool:
     """执行单次观测并在锁内应用；返回是否发生控制传输故障。"""
     transport_failed = False
@@ -349,7 +378,9 @@ def _observe(engine, control, row, service, *, sending, runtime_metrics=None) ->
     except Conflict:
         phase, result = "UNKNOWN", {"reason": "identity_conflict"}
 
-    settlement = control.inspect_settlement(row.snapshot, result)
+    settlement = _inspect_settlement_with_watermarks(
+        engine, control, row.snapshot, result, phase=phase
+    )
     ticket = None
     metric_events: list[tuple] = []
     with engine_db_lock(engine):
@@ -511,7 +542,9 @@ def _deliver_stop(engine, control, row, ticket, *, runtime_metrics=None) -> bool
     except Conflict:
         phase, result = "UNKNOWN", {"reason": "identity_conflict"}
 
-    settlement = control.inspect_settlement(row.snapshot, result)
+    settlement = _inspect_settlement_with_watermarks(
+        engine, control, row.snapshot, result, phase=phase
+    )
     metric_events: list[tuple] = []
     with engine_db_lock(engine):
         with engine.begin() as conn:

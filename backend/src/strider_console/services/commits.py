@@ -131,7 +131,58 @@ def _extract_evidence(row: dict) -> dict:
     }
 
 
-def _collect(conn, key, run, table, rows, issues, persist, *, incremental=False, seal=None):
+def archived_watermarks(conn, run_id: str) -> dict[str, str]:
+    """读取平台库每 sink 下轮增量扫描游标；若最新摘要标记需补扫乱序提交，则返回补扫游标（或从头开始）。"""
+    dc = delivery_commit.c
+    rows = conn.execute(
+        sa.select(dc.sink_id, sa.func.max(dc.commit_id))
+        .where(dc.crawl_run_id == run_id)
+        .group_by(dc.sink_id)
+    ).all()
+    watermarks = {sink_id: max_cid for sink_id, max_cid in rows if max_cid}
+
+    ds = delivery_summary.c
+    latest_rev = (
+        sa.select(ds.sink_id, sa.func.max(ds.revision).label("max_rev"))
+        .where(ds.crawl_run_id == run_id, ds.scope == "run")
+        .group_by(ds.sink_id)
+        .subquery()
+    )
+    summary_rows = conn.execute(
+        sa.select(ds.sink_id, ds.summary)
+        .join(
+            latest_rev,
+            sa.and_(
+                ds.sink_id == latest_rev.c.sink_id,
+                ds.revision == latest_rev.c.max_rev,
+            ),
+        )
+        .where(ds.crawl_run_id == run_id, ds.scope == "run")
+    ).all()
+    for sink_id, summary in summary_rows:
+        wm = summary.get("watermark") if isinstance(summary, dict) else None
+        if isinstance(wm, dict) and wm.get("rescan_required"):
+            cursor = wm.get("cursor")
+            if isinstance(cursor, str) and cursor:
+                watermarks[sink_id] = cursor
+            else:
+                watermarks.pop(sink_id, None)
+    return watermarks
+
+
+def _collect(
+    conn,
+    key,
+    run,
+    table,
+    rows,
+    issues,
+    persist,
+    *,
+    incremental=False,
+    seal=None,
+    after_commit_id=None,
+):
     dc = delivery_commit.c
     incoming_ids = [
         row["commit_id"]
@@ -183,26 +234,48 @@ def _collect(conn, key, run, table, rows, issues, persist, *, incremental=False,
             archived_max = max(all_known_ids) if all_known_ids else None
 
         sealed = False
+        rescan_required = False
         source_total = None
+        next_cursor = archived_max
         if isinstance(seal, dict):
-            source_total = int(seal.get("source_count", 0))
-            s_min = seal.get("min_commit_id")
-            s_max = seal.get("max_commit_id")
-            has_more = bool(seal.get("has_more"))
-            if source_total < archived_count or (
-                archived_min is not None and s_min is not None and s_min > archived_min
-            ) or (
-                archived_max is not None and s_max is not None and s_max < archived_max
-            ):
-                issues.add("commit_missing")
-            elif (
-                not has_more
-                and archived_count == source_total
-                and (source_total == 0 or (archived_min == s_min and archived_max == s_max))
-            ):
-                sealed = True
-            else:
+            page_last = seal.get("page_last_commit_id")
+            if seal.get("budget_exhausted") or seal.get("source_count") is None:
                 issues.add("evidence_scan_incomplete")
+                # 预算耗尽或本轮未取得封口统计时，保留当前推进到的游标；若处于补扫中途则保持补扫标记。
+                next_cursor = page_last if page_last is not None else after_commit_id
+                if archived_max is not None and (next_cursor is None or next_cursor < archived_max):
+                    rescan_required = True
+            else:
+                source_total = int(seal["source_count"])
+                s_min = seal.get("min_commit_id")
+                s_max = seal.get("max_commit_id")
+                has_more = bool(seal.get("has_more"))
+                if (
+                    source_total < archived_count
+                    or (archived_min is not None and s_min is not None and s_min > archived_min)
+                    or (archived_max is not None and s_max is not None and s_max < archived_max)
+                ):
+                    issues.add("commit_missing")
+                elif (
+                    not has_more
+                    and archived_count == source_total
+                    and (source_total == 0 or (archived_min == s_min and archived_max == s_max))
+                ):
+                    sealed = True
+                    next_cursor = archived_max
+                else:
+                    issues.add("evidence_scan_incomplete")
+                    if has_more:
+                        next_cursor = page_last if page_last is not None else archived_max
+                        if archived_max is not None and (
+                            next_cursor is None or next_cursor < archived_max
+                        ):
+                            rescan_required = True
+                    elif not issues.intersection({"invalid_evidence", "commit_conflict"}):
+                        # commit_id 为随机 uuid4().hex，恢复或乱序批次可能出现 <= after_commit_id 的新提交；
+                        # 已扫至尾部但归档数/边界落后时重置游标从头有界补扫，消除永久活锁。
+                        next_cursor = None
+                        rescan_required = True
         else:
             issues.add("evidence_scan_incomplete")
 
@@ -214,9 +287,10 @@ def _collect(conn, key, run, table, rows, issues, persist, *, incremental=False,
             for cid, ev in batch_current.items():
                 archived_rows.setdefault(cid, ev)
         watermark = {
-            "cursor": archived_max,
+            "cursor": next_cursor,
             "sealed": sealed,
             "source_total": source_total,
+            **({"rescan_required": True} if rescan_required else {}),
         }
         return archived_rows, conflicts, watermark
 
@@ -240,7 +314,9 @@ def _summary(key, table, current, receipts, minimum, issues, *, watermark=None):
     covered = count = None
     if receipts is not None:
         count = sum(receipts.values())
-        if not issues.intersection({"unavailable", "invalid_evidence", "evidence_scan_incomplete"}):
+        if not issues.intersection(
+            {"unavailable", "invalid_evidence", "evidence_scan_incomplete", "receipt_budget_exceeded"}
+        ):
             covered = sum((reserved & receipts).values())
             if reserved != receipts:
                 issues.add("receipt_mismatch")
@@ -334,6 +410,7 @@ def summarize(conn, snapshot, inputs, *, persist):
                 persist,
                 incremental=bool(source.get("incremental")),
                 seal=source.get("seal"),
+                after_commit_id=source.get("after_commit_id"),
             )
             if expected_write_policy and any(
                 ev.get("write_policy") != expected_write_policy for ev in current.values()

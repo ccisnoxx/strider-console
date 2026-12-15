@@ -263,7 +263,15 @@ class Control:
             "observation": execution_observation(record),
         }
 
-    def inspect_settlement(self, snapshot, result):
+    def inspect_settlement(
+        self,
+        snapshot,
+        result,
+        *,
+        watermarks=None,
+        batch_limit: int | None = None,
+        time_budget_sec: float | None = None,
+    ):
         if "cooperation" in snapshot:
             return None  # 必须由全组对账读取一次共享库存，不能按单个回执裁决。
         try:
@@ -276,7 +284,13 @@ class Control:
             and observation["exit_proof"]
             and control.RunStatus(result["status"]).is_terminal
         ):
-            return settlement(self.routes[snapshot["deployment"]["id"]], snapshot)
+            return settlement(
+                self.routes[snapshot["deployment"]["id"]],
+                snapshot,
+                watermarks=watermarks,
+                batch_limit=batch_limit,
+                time_budget_sec=time_budget_sec,
+            )
         if (
             observation
             and snapshot.get("spider_kind") in ("TaskSpider", "BatchSpider")

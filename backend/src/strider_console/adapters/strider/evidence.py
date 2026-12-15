@@ -7,6 +7,10 @@ from strider.control import AdminRunView
 from strider.diagnostics import event_inventory, queue_inventory
 from strider.queue import QueueConnectionError, RedisLeaseQueue
 
+from strider_console.adapters.strider.commits import (
+    default_evidence_batch_limit,
+    default_evidence_time_budget_sec,
+)
 from strider_console.adapters.strider.redis_identity import (
     RedisIdentityInvalid,
     RedisIdentityMissing,
@@ -200,8 +204,17 @@ def _inventory(endpoint, snapshot, *, admission=False):
     }, pending
 
 
-def settlement(route, snapshot, *, tasks_only=False, admission=False):
-    """按冻结部署只读观察队列、事件与业务存储结算；无业务连接仍可单独核实退出。"""
+def settlement(
+    route,
+    snapshot,
+    *,
+    tasks_only=False,
+    admission=False,
+    watermarks=None,
+    batch_limit: int | None = None,
+    time_budget_sec: float | None = None,
+):
+    """按冻结部署只读观察队列、事件与业务存储结算；后台非准入路径默认启用每轮有界增量扫描。"""
     config = route.get("business") or {}
     adapter = verify_snapshot_settlement(snapshot)
     if adapter is None:
@@ -229,7 +242,24 @@ def settlement(route, snapshot, *, tasks_only=False, admission=False):
             },
         )
         try:
-            check = storage_observation(engine, snapshot, tasks_only=tasks_only)
+            eff_batch_limit = batch_limit
+            eff_time_budget = time_budget_sec
+            if not admission and not tasks_only:
+                if eff_batch_limit is None:
+                    eff_batch_limit = default_evidence_batch_limit()
+                if eff_time_budget is None:
+                    eff_time_budget = default_evidence_time_budget_sec()
+            if eff_batch_limit is not None or watermarks is not None or eff_time_budget is not None:
+                check = storage_observation(
+                    engine,
+                    snapshot,
+                    tasks_only=tasks_only,
+                    watermarks=watermarks,
+                    batch_limit=eff_batch_limit,
+                    time_budget_sec=eff_time_budget,
+                )
+            else:
+                check = storage_observation(engine, snapshot, tasks_only=tasks_only)
             if kind in ("TaskSpider", "BatchSpider") and inventory is not None:
                 inventory["task_dispatch"] = (
                     (check.get("tasks") or {}).get("dispatch", {}).get("counts")

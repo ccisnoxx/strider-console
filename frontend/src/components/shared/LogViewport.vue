@@ -47,6 +47,7 @@ const gaps: Record<string, string> = {
   remote_proxy_unavailable: '受控节点日志代理暂不可达',
   loki_unavailable: 'Loki 历史日志服务暂不可达',
   loki_ingestion_incomplete: '历史日志仍在异步补采入库，暂未封口',
+  worker_image_mismatch: '容器实际镜像与发布物不符',
   logs_unconfigured: '平台未配置日志目录',
 }
 
