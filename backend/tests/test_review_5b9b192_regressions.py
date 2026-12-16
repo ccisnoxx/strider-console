@@ -869,10 +869,13 @@ def test_r6_diagnostics_claim_locks_session_before_operation_and_retries_deadloc
         ctrl_id=ctrl_id,
     )
     with console_engine.begin() as conn:
-        uid = access.create_account(conn, "r6_op", "StrongPass_12345678!", [("r6p", "prod")])
+        access.create_account(conn, "r6_adm", "AdminPass_12345678!", [("r6p", "prod")])
+        adm_tok = access.login(conn, "r6_adm", "AdminPass_12345678!")["access_token"]
+        adm_sess = access.authenticate(conn, f"Bearer {adm_tok}", "member.grant")
+        uid = access.create_account(conn, "r6_op", "StrongPass_12345678!")
+        access.set_role(conn, adm_sess, "r6p", "prod", uid, "operator")
         tok = access.login(conn, "r6_op", "StrongPass_12345678!")["access_token"]
         sess = access.authenticate(conn, f"Bearer {tok}", "diagnosis.read")
-        access.set_role(conn, sess, "r6p", "prod", uid, "operator")
         op_id = "diag_" + uuid4().hex[:16]
         conn.execute(
             diagnostic_operation.insert().values(
@@ -2033,10 +2036,13 @@ def test_r6_p2_diagnostics_skips_locked_head_op_and_claims_second_op(console_eng
     op1_id = "diag_hol_1_" + uuid4().hex[:8]
     op2_id = "diag_hol_2_" + uuid4().hex[:8]
     with console_engine.begin() as conn:
-        uid = access.create_account(conn, "r6_hol_op", "StrongPass_12345678!", [("r6p_hol", "prod")])
+        access.create_account(conn, "r6_hol_adm", "AdminPass_12345678!", [("r6p_hol", "prod")])
+        adm_tok = access.login(conn, "r6_hol_adm", "AdminPass_12345678!")["access_token"]
+        adm_sess = access.authenticate(conn, f"Bearer {adm_tok}", "member.grant")
+        uid = access.create_account(conn, "r6_hol_op", "StrongPass_12345678!")
+        access.set_role(conn, adm_sess, "r6p_hol", "prod", uid, "operator")
         tok = access.login(conn, "r6_hol_op", "StrongPass_12345678!")["access_token"]
         sess = access.authenticate(conn, f"Bearer {tok}", "diagnosis.read")
-        access.set_role(conn, sess, "r6p_hol", "prod", uid, "operator")
         conn.execute(
             diagnostic_operation.insert().values(
                 [
@@ -2705,10 +2711,13 @@ def test_round3_p2_manual_review_retries_on_concurrent_advance_without_corruptin
             .where(execution.c.id == exec_id)
             .values(evidence_status="CONFIRMED")
         )
-        uid = access.create_account(conn, "r3_mr_op", "StrongPass_12345678!", [("p_mr3", "prod")])
+        access.create_account(conn, "r3_mr_adm", "AdminPass_12345678!", [("p_mr3", "prod")])
+        adm_tok = access.login(conn, "r3_mr_adm", "AdminPass_12345678!")["access_token"]
+        adm_sess = access.authenticate(conn, f"Bearer {adm_tok}", "member.grant")
+        uid = access.create_account(conn, "r3_mr_op", "StrongPass_12345678!")
+        access.set_role(conn, adm_sess, "p_mr3", "prod", uid, "operator")
         tok = access.login(conn, "r3_mr_op", "StrongPass_12345678!")["access_token"]
         sess = access.authenticate(conn, f"Bearer {tok}", "run.manual_review")
-        access.set_role(conn, sess, "p_mr3", "prod", uid, "operator")
         op_id = "op_mr_" + uuid4().hex[:10]
         conn.execute(
             run_operation.insert().values(

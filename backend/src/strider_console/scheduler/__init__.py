@@ -14,15 +14,23 @@ s = schedule.c
 
 
 def _trigger(conn, current, target, plan, moment, skip):
+    kind = getattr(plan, "kind", None) or "cron"
     info = {
         "id": plan.id,
         "revision": plan.revision,
         "environment": plan.environment,
-        "cron": plan.cron,
+        "kind": kind,
         "timezone": plan.timezone,
         "catch_up_minutes": plan.catch_up_minutes,
         "scheduled_at": utc_text(moment),
     }
+    if kind == "cron":
+        info["cron"] = plan.cron
+    elif kind == "interval":
+        info["interval_seconds"] = plan.interval_seconds
+        info["interval_mode"] = plan.interval_mode or "fixed_rate"
+    elif kind == "date":
+        info["run_at"] = utc_text(plan.run_at) if plan.run_at else utc_text(moment)
     key = f"schedule:{plan.id}:{info['scheduled_at']}"
     digest = request_digest(info)
     # 保存点连同本次占用一起撤销，不回滚同一批中更早的跳过记录。
@@ -67,9 +75,36 @@ def _advance(conn, job_id):
     target = conn.execute(
         sa.select(deployment).where(deployment.c.id == current.deployment_id)
     ).one()
+    kind = getattr(plan, "kind", None) or "cron"
     window = timedelta(minutes=plan.catch_up_minutes)
     moment = plan.next_at
-    upcoming = Calendar(plan.cron, plan.timezone).after(moment)
+
+    if kind == "date":
+        # catch_up_minutes=0 表示错过即跳过，保留 60 秒调度轮询抖动宽限避免正常到期被误判过期。
+        effective_window = timedelta(seconds=60) if plan.catch_up_minutes == 0 else window
+        skip = "misfire_expired" if now - moment > effective_window else None
+        result = _trigger(conn, current, target, plan, moment, skip)
+        # 指定时间单次计划到期推进一次后同事务自动关闭，满足 ck_schedule_cursor 且绝不重复触发。
+        conn.execute(
+            schedule.update()
+            .where(s.id == plan.id)
+            .values(enabled=False, next_at=None, last_trigger_id=result["trigger_id"])
+        )
+        return [result], ([(now, moment)] if skip is None else [])
+
+    if kind == "interval":
+        step = timedelta(seconds=plan.interval_seconds)
+
+        def _interval_after(start):
+            cur = start
+            while True:
+                cur = cur + step
+                yield cur
+
+        upcoming = _interval_after(moment)
+    else:
+        upcoming = Calendar(plan.cron, plan.timezone).after(moment)
+
     results = []
     due_lags = []
     # 长时间停机按批保留每个错过的决定；不能把批末误认为最近一次。

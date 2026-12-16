@@ -3,6 +3,7 @@
 import http.client
 import json
 import logging
+import re
 import threading
 import time
 from datetime import UTC, datetime, timedelta
@@ -14,8 +15,10 @@ from sqlalchemy.dialects.mysql import insert
 
 from strider_console.dispatcher.isolation import engine_db_lock
 from strider_console.models import (
+    account,
     alert_notification,
     alert_state,
+    auto_recovery_attempt,
     crawl_run,
     execution,
     job,
@@ -436,10 +439,239 @@ def migrate_legacy_alert_states(
     return stats
 
 
-def _record(conn, worker, run, verdicts):
+def _sanitize_runbook_excerpt(note: str | None) -> str | None:
+    if not isinstance(note, str):
+        return None
+    cleaned = " ".join(note.replace("\r", " ").replace("\n", " ").split())
+    if not cleaned:
+        return None
+    cleaned = _RUNBOOK_SECRET_RE.sub("[REDACTED]", cleaned)
+    if len(cleaned) > 256:
+        cleaned = cleaned[:255].rstrip() + "…"
+    return cleaned
+
+
+def _coop_member_stats(conn, worker, run, members=None) -> dict | None:
+    if not isinstance(run.snapshot, dict) or "members" not in run.snapshot:
+        return None
+    rows = list(members) if members is not None else conn.execute(
+        sa.select(execution.c.control_status, execution.c.exit_status).where(
+            execution.c.crawl_run_id == run.id, ~execution.c.superseded
+        )
+    ).all()
+    if not rows:
+        return None
+    return {
+        "total": len(rows),
+        "failed": sum(1 for r in rows if r.control_status == "failed"),
+        "unverified": sum(1 for r in rows if r.exit_status == "UNVERIFIED"),
+        "succeeded": sum(1 for r in rows if r.control_status == "succeeded"),
+    }
+
+
+def _build_confirmed_facts(worker, run, coop_stats: dict | None) -> str:
+    exit_part = f"退出 {worker.exit_status}"
+    if worker.exit_code is not None:
+        exit_part += f" (退出码 {worker.exit_code})"
+    parts = [
+        f"控制态 {worker.control_status or 'unobserved'}",
+        exit_part,
+        f"验收 {run.acceptance_status}",
+    ]
+    if getattr(worker, "evidence_status", None) and worker.evidence_status != "PENDING":
+        parts.append(f"证据 {worker.evidence_status}")
+    if coop_stats:
+        parts.append(
+            f"协作组 {coop_stats['total']} 实例（失败 {coop_stats['failed']} / "
+            f"未核验 {coop_stats['unverified']} / 成功 {coop_stats['succeeded']}）"
+        )
+    return " · ".join(parts)
+
+
+def _enrich_job_context(conn, worker, run, members=None) -> dict:
+    snap = run.snapshot if isinstance(run.snapshot, dict) else {}
+    job_id = snap.get("job_id")
+    entry_name = str(snap.get("entry") or "").strip()
+    jrow = (
+        conn.execute(
+            sa.select(
+                job.c.display_name,
+                job.c.owner_account_id,
+                job.c.tags,
+                job.c.runbook_note,
+            ).where(job.c.id == job_id)
+        ).one_or_none()
+        if job_id
+        else None
+    )
+    owner_username = None
+    if jrow is not None and jrow.owner_account_id:
+        owner_username = conn.scalar(
+            sa.select(account.c.username).where(account.c.id == jrow.owner_account_id)
+        )
+    display_name = (
+        (jrow.display_name.strip() if jrow and isinstance(jrow.display_name, str) and jrow.display_name.strip() else None)
+        or entry_name
+        or str(job_id or "")
+    )
+    tags = (
+        [t for t in jrow.tags if isinstance(t, str) and t.strip()]
+        if jrow is not None and isinstance(jrow.tags, list)
+        else []
+    )
+    runbook_excerpt = _sanitize_runbook_excerpt(jrow.runbook_note if jrow is not None else None)
+    coop_stats = _coop_member_stats(conn, worker, run, members=members)
+    auto_in_progress = bool(
+        conn.scalar(
+            sa.select(auto_recovery_attempt.c.id)
+            .where(
+                auto_recovery_attempt.c.crawl_run_id == run.id,
+                auto_recovery_attempt.c.state.in_(("SCHEDULED", "EXECUTING")),
+            )
+            .limit(1)
+        )
+    )
+    return {
+        "entry": entry_name,
+        "job_display_name": display_name,
+        "owner_username": owner_username,
+        "tags": tags,
+        "confirmed_facts": _build_confirmed_facts(worker, run, coop_stats),
+        "auto_recovery_in_progress": auto_in_progress,
+        **({"runbook_excerpt": runbook_excerpt} if runbook_excerpt else {}),
+    }
+
+
+def enqueue_auto_recovery_alert(
+    conn,
+    *,
+    run,
+    worker,
+    reason: str,
+    attempt_no: int,
+    max_retries: int,
+    detail: str,
+    strategy: str,
+    now: datetime | None = None,
+) -> dict:
+    """将自动恢复受阻或预算耗尽事件写入现有 alert_notification Outbox，携带业务上下文。"""
+    if reason not in ("auto_recovery_exhausted", "auto_recovery_blocked"):
+        raise ValueError(f"unsupported auto recovery alert reason: {reason}")
+    checked_at = _iso_utc(now or datetime.now(UTC))
+    key = {"job_id": run.snapshot["job_id"], "environment": run.environment}
+    business_ctx = _enrich_job_context(conn, worker, run)
+    payload = {
+        **key,
+        "project_id": run.project_id,
+        "reason": reason,
+        "transition": "firing",
+        "event_id": uuid4().hex,
+        "crawl_run_id": run.id,
+        "execution_id": worker.id,
+        "owner_epoch": worker.owner_epoch,
+        "control_status": worker.control_status,
+        "exit_status": worker.exit_status,
+        "acceptance_status": run.acceptance_status,
+        "checked_at": checked_at,
+        "starts_at": checked_at,
+        **business_ctx,
+        "stage": _ALERT_STAGE[reason],
+        "auto_recovery_attempt": attempt_no,
+        "auto_recovery_max_retries": max_retries,
+        "auto_recovery_strategy": strategy,
+        "auto_recovery_detail": detail,
+    }
+    conn.execute(alert_notification.insert().values(**key, reason=reason, payload=payload))
+    return payload
+
+
+def enqueue_replace_abort_alert(
+    conn,
+    *,
+    current_job,
+    environment: str,
+    target_run_id: str | None,
+    pending_trigger_id: str,
+    abort_reason: str,
+    now: datetime | None = None,
+) -> dict:
+    """将 REPLACE 停旧启新因安全闸门或超时中止的事件写入现有 alert_notification Outbox。"""
+    reason = "replace_aborted"
+    checked_at = _iso_utc(now or datetime.now(UTC))
+    key = {"job_id": current_job.id, "environment": environment}
+    run_row = (
+        conn.execute(sa.select(crawl_run).where(crawl_run.c.id == target_run_id)).one_or_none()
+        if target_run_id
+        else None
+    )
+    worker_row = (
+        conn.execute(
+            sa.select(execution)
+            .where(execution.c.crawl_run_id == target_run_id, ~execution.c.superseded)
+            .order_by(execution.c.role.desc(), execution.c.slot, execution.c.id)
+            .limit(1)
+        ).one_or_none()
+        if target_run_id
+        else None
+    )
+    if run_row is not None and worker_row is not None:
+        business_ctx = _enrich_job_context(conn, worker_row, run_row)
+    else:
+        owner_username = (
+            conn.scalar(
+                sa.select(account.c.username).where(account.c.id == current_job.owner_account_id)
+            )
+            if current_job.owner_account_id
+            else None
+        )
+        display_name = (
+            current_job.display_name.strip()
+            if isinstance(current_job.display_name, str) and current_job.display_name.strip()
+            else current_job.entry
+        )
+        tags = (
+            [t for t in current_job.tags if isinstance(t, str) and t.strip()]
+            if isinstance(current_job.tags, list)
+            else []
+        )
+        runbook_excerpt = _sanitize_runbook_excerpt(current_job.runbook_note)
+        business_ctx = {
+            "entry": current_job.entry,
+            "job_display_name": display_name,
+            "owner_username": owner_username,
+            "tags": tags,
+            "confirmed_facts": f"停旧启新中止原因 {abort_reason}",
+            "auto_recovery_in_progress": False,
+            **({"runbook_excerpt": runbook_excerpt} if runbook_excerpt else {}),
+        }
+    payload = {
+        **key,
+        "project_id": current_job.project_id,
+        "reason": reason,
+        "transition": "firing",
+        "event_id": uuid4().hex,
+        "crawl_run_id": target_run_id or "",
+        "execution_id": worker_row.id if worker_row is not None else "",
+        "owner_epoch": worker_row.owner_epoch if worker_row is not None else None,
+        "control_status": worker_row.control_status if worker_row is not None else None,
+        "exit_status": worker_row.exit_status if worker_row is not None else None,
+        "acceptance_status": run_row.acceptance_status if run_row is not None else None,
+        "checked_at": checked_at,
+        "starts_at": checked_at,
+        **business_ctx,
+        "stage": _ALERT_STAGE[reason],
+        "pending_trigger_id": pending_trigger_id,
+        "replace_abort_reason": abort_reason,
+    }
+    conn.execute(alert_notification.insert().values(**key, reason=reason, payload=payload))
+    return payload
+
+
+def _record(conn, worker, run, verdicts, *, members=None):
     key = {"job_id": run.snapshot["job_id"], "environment": run.environment}
     owner = run.snapshot["execution_id"] if "members" in run.snapshot else worker.id
     generation = original_claims(conn, owner)[job_slot(key["job_id"])]
+    business_ctx = _enrich_job_context(conn, worker, run, members=members)
     stmt = insert(alert_state).values(**key, conditions={})
     conn.execute(stmt.on_duplicate_key_update(job_id=key["job_id"]))
     conditions = conn.scalar(sa.select(alert_state.c.conditions).filter_by(**key).with_for_update())
@@ -503,6 +735,8 @@ def _record(conn, worker, run, verdicts):
             "checked_at": checked_at,
             "starts_at": starts_at,
             **({"resolved_at": resolved_at} if resolved_at is not None else {}),
+            **business_ctx,
+            "stage": _ALERT_STAGE.get(reason, "execution_runtime"),
         }
         entry = {
             "schema_version": ALERT_CONDITION_SCHEMA_VERSION,
@@ -556,7 +790,13 @@ def scan(engine, limit=32):
                     if active or all(peer.get(reason) is False for peer in peers)
                 }
             if verdicts:
-                _record(conn, worker, run, verdicts)
+                _record(
+                    conn,
+                    worker,
+                    run,
+                    verdicts,
+                    members=[worker, *others] if "members" in run.snapshot else None,
+                )
             conn.execute(execution.update().where(ex.id == worker.id).values(alert_due_at=due))
 
 
@@ -592,17 +832,51 @@ def _claim(engine):
         return row
 
 
+_ALERT_STAGE = {
+    "start_overdue": "dispatch_activation",
+    "run_failed": "execution_runtime",
+    "exit_unverified": "exit_verification",
+    "delivery_abnormal": "delivery_settlement",
+    "auto_recovery_exhausted": "auto_recovery",
+    "auto_recovery_blocked": "auto_recovery",
+    "replace_aborted": "overlap_policy",
+}
+_ALERT_STAGE_ZH = {
+    "dispatch_activation": "派发激活阶段",
+    "execution_runtime": "运行执行阶段",
+    "exit_verification": "退出核验阶段",
+    "delivery_settlement": "交付结算阶段",
+    "auto_recovery": "自动恢复策略",
+    "overlap_policy": "停旧启新策略",
+}
+_RUNBOOK_SECRET_RE = re.compile(
+    r"(?:"
+    r"[a-zA-Z][a-zA-Z0-9+.-]*://\S+"
+    r"|(?:Proxy-)?Authorization\s*:\s*(?:(?:Bearer|Basic|Digest|Token)\s+)?\S+"
+    r"|Cookie\s*:\s*[^\s;]+(?:\s*;\s*[A-Za-z0-9_.-]+=[^\s;]+)*"
+    r"|(?:Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{4,}"
+    r"|eyJ[A-Za-z0-9_-]{10,}(?:\.[A-Za-z0-9_-]*)*"
+    r"|[A-Za-z0-9_.-]*(?:password|passwd|pwd|secret|token|api[_-]?key|apikey|access[_-]?key|accesskey|private[_-]?key|credential|dsn)[A-Za-z0-9_.-]*\s*[:=]\s*(?:\"(?:\\.|[^\"])*\"|'(?:\\.|[^'])*'|\S+)"
+    r")",
+    re.IGNORECASE,
+)
 _ALERT_NEXT_STEPS = {
     "start_overdue": "核对目标部署控制路由、节点心跳与执行槽位，确认未卡在启动前。",
     "run_failed": "打开运行详情核对退出证明、实例日志与目标端交付覆盖。",
     "exit_unverified": "严禁直接释放资源；先到宿主机或控制端核实原进程是否物理退出。",
     "delivery_abnormal": "核对目标端提交证据、收据覆盖缺口与业务队列库存，必要时走人工核对工单。",
+    "auto_recovery_exhausted": "自动恢复预算已耗尽；请打开运行详情排查根因，修复后再手动恢复或重跑。",
+    "auto_recovery_blocked": "自动恢复因安全闸门或资源条件被阻止；请先人工核实后再决定恢复动作。",
+    "replace_aborted": "旧运行进入未核验、证据冲突、人工核对或停旧超时，已保守中止停旧启新且未强抢资源；请先打开旧运行详情人工核实。",
 }
 _ALERT_SEVERITY = {
     "start_overdue": "warning",
     "run_failed": "critical",
     "exit_unverified": "critical",
     "delivery_abnormal": "warning",
+    "auto_recovery_exhausted": "critical",
+    "auto_recovery_blocked": "warning",
+    "replace_aborted": "warning",
 }
 
 
@@ -615,7 +889,7 @@ def format_alertmanager_payload(
     """将平台业务事实告警转换为 Alertmanager /api/v2/alerts 协议数组。
 
     labels 保持低基数且以 (job_id, environment, reason) 为唯一指纹，
-    高基数定位信息（crawl_run_id、execution_id、owner_epoch、下一步入口）写入 annotations。
+    高基数定位信息与业务上下文（display_name、负责人、标签、阶段、已确认事实、运维提示）写入 annotations。
     """
     reason = str(payload.get("reason", "unknown"))
     transition = payload.get("transition", "firing")
@@ -632,8 +906,39 @@ def format_alertmanager_payload(
         "job_id": str(payload.get("job_id", "")),
         "reason": reason,
     }
+    entry_name = str(payload.get("entry") or "").strip()
+    display_name = str(payload.get("job_display_name") or "").strip()
+    owner_username = str(payload.get("owner_username") or "").strip()
+    raw_tags = payload.get("tags")
+    tags_list = (
+        [t.strip() for t in raw_tags if isinstance(t, str) and t.strip()]
+        if isinstance(raw_tags, list)
+        else []
+    )
+    stage = str(payload.get("stage") or _ALERT_STAGE.get(reason, "")).strip()
+    confirmed_facts = str(payload.get("confirmed_facts") or "").strip()
+    runbook_excerpt = _sanitize_runbook_excerpt(payload.get("runbook_excerpt"))
+
+    if display_name:
+        job_title = (
+            f"{display_name}（{entry_name}）"
+            if entry_name and entry_name != display_name
+            else display_name
+        )
+    elif entry_name:
+        job_title = entry_name
+    else:
+        job_title = labels["job_id"]
+    stage_zh = _ALERT_STAGE_ZH.get(stage, "")
+    stage_part = f"在{stage_zh}" if stage_zh else ""
+    owner_part = f" · 负责人 {owner_username}" if owner_username else ""
+    summary = (
+        f"[{labels['project_id']}/{labels['environment']}] "
+        f"作业 {job_title} {stage_part}触发 {reason}（{transition}）{owner_part}"
+    )
+
     annotations = {
-        "summary": f"[{labels['project_id']}/{labels['environment']}] 作业 {labels['job_id']} 触发 {reason}（{transition}）",
+        "summary": summary,
         "crawl_run_id": str(payload.get("crawl_run_id", "")),
         "execution_id": str(payload.get("execution_id", "")),
         "owner_epoch": str(payload.get("owner_epoch", "")),
@@ -643,6 +948,26 @@ def format_alertmanager_payload(
         "next_step": _ALERT_NEXT_STEPS.get(reason, "在 Strider Console 运行详情中核对退出与交付证据。"),
         "event_id": str(payload.get("event_id", "")),
     }
+    if entry_name:
+        annotations["entry"] = entry_name
+    if display_name:
+        annotations["job_display_name"] = display_name
+    if owner_username:
+        annotations["owner"] = owner_username
+    if tags_list:
+        annotations["tags"] = ", ".join(tags_list)
+    if stage:
+        annotations["stage"] = stage
+    if confirmed_facts:
+        annotations["confirmed_facts"] = confirmed_facts
+    if payload.get("auto_recovery_in_progress"):
+        annotations["auto_recovery_in_progress"] = "true"
+    if payload.get("auto_recovery_detail"):
+        annotations["auto_recovery_detail"] = str(payload["auto_recovery_detail"])
+    if payload.get("replace_abort_reason"):
+        annotations["replace_abort_reason"] = str(payload["replace_abort_reason"])
+    if runbook_excerpt:
+        annotations["runbook"] = runbook_excerpt
     alert: dict = {"labels": labels, "annotations": annotations}
     final_ends_at = ends_at if ends_at is not None else (resolved_at if transition == "resolved" and resolved_at else None)
     final_starts_at = starts_at
