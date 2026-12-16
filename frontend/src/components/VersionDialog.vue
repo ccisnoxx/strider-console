@@ -2,20 +2,29 @@
 import { computed, onMounted, ref } from 'vue'
 import { ElButton } from 'element-plus'
 import { activate, check, choices, message, reason, register, RequestError } from '../api'
-import type { Artifact, Check, Detail } from '../api'
+import type { Artifact, ArtifactDiagnostic, Check, Detail } from '../api'
 import ActionDialog from './shared/ActionDialog.vue'
 
 const props = defineProps<{ scope: Detail; initial: { id?: string; confirm?: boolean } }>()
 const emit = defineEmits<{ close: [result?: string] }>()
 
 const artifacts = ref<Artifact[]>([])
+const diagnostics = ref<ArtifactDiagnostic[]>([])
 const artifactId = ref('')
 const build = computed(() => artifacts.value.find(a => a.artifact_id === artifactId.value))
 const target = ref('')
+const selectedTargetStatus = computed(() =>
+  target.value ? build.value?.target_statuses?.[target.value] : undefined,
+)
 const checked = ref<Check>()
 const busy = ref(false)
 const errorText = ref('')
 const confirming = ref(props.initial.confirm)
+const stageLabels: Record<string, string> = {
+  artifact: '制品校验',
+  target: '目标配置',
+  readiness: '现场心跳',
+}
 
 const title = computed(() =>
   checked.value && confirming.value
@@ -68,7 +77,9 @@ async function inspect(id: string) {
 onMounted(() =>
   perform(async () => {
     if (props.initial.id) return inspect(props.initial.id)
-    artifacts.value = (await choices(props.scope)).artifacts
+    const res = await choices(props.scope)
+    artifacts.value = res.artifacts
+    diagnostics.value = res.diagnostics ?? []
   }),
 )
 
@@ -165,13 +176,53 @@ function switchDefault() {
         部署目标
         <select v-model="target" :disabled="busy || !build" @change="errorText = ''">
           <option value="" disabled>请选择部署目标</option>
-          <option v-for="id in build?.targets" :key="id">{{ id }}</option>
+          <option v-for="id in build?.targets" :key="id" :value="id">
+            {{ id }}
+            <template v-if="build?.target_statuses?.[id]">
+              · {{ build.target_statuses[id].ready ? `在线（容量 ${build.target_statuses[id].capacity ?? '—'}）` : '未就绪' }}
+            </template>
+          </option>
         </select>
       </label>
+      <p v-if="selectedTargetStatus" class="target-live-hint" :class="{ stale: !selectedTargetStatus.ready }">
+        <span class="status" :class="{ ready: selectedTargetStatus.ready }">
+          {{ selectedTargetStatus.ready ? '目标心跳在线' : '目标当前未就绪' }}
+        </span>
+        <span v-if="selectedTargetStatus.ready && selectedTargetStatus.capacity">
+          · 容量 {{ selectedTargetStatus.capacity }}
+        </span>
+        <span v-else-if="selectedTargetStatus.reason">
+          · {{ reason(selectedTargetStatus.reason) }}
+        </span>
+      </p>
+      <details v-if="diagnostics.length" class="diag-box">
+        <summary>存在 {{ diagnostics.length }} 项未通过校验的候选制品/目标</summary>
+        <ul class="diag-list">
+          <li v-for="(d, idx) in diagnostics" :key="idx">
+            <span class="badge">{{ stageLabels[d.stage] ?? d.stage }}</span>
+            <code v-if="d.artifact_id">{{ d.artifact_id }}</code>
+            <code v-if="d.target_id">{{ d.target_id }}</code>
+            <span>{{ reason(d.reason) }}</span>
+          </li>
+        </ul>
+      </details>
     </template>
 
     <p v-else-if="busy" role="status" class="muted">正在读取…</p>
-    <p v-else-if="!errorText" class="muted">当前环境暂无通过校验且已配置部署目标的制品。</p>
+    <template v-else-if="!errorText">
+      <p class="muted">当前环境暂无通过校验且已配置部署目标的制品。</p>
+      <details v-if="diagnostics.length" class="diag-box" open>
+        <summary>排查诊断：{{ diagnostics.length }} 项候选记录未通过校验</summary>
+        <ul class="diag-list">
+          <li v-for="(d, idx) in diagnostics" :key="idx">
+            <span class="badge">{{ stageLabels[d.stage] ?? d.stage }}</span>
+            <code v-if="d.artifact_id">{{ d.artifact_id }}</code>
+            <code v-if="d.target_id">{{ d.target_id }}</code>
+            <span>{{ reason(d.reason) }}</span>
+          </li>
+        </ul>
+      </details>
+    </template>
 
     <template #footer>
       <ElButton :disabled="busy" @click="emit('close')">关闭</ElButton>
@@ -202,3 +253,40 @@ function switchDefault() {
     </template>
   </ActionDialog>
 </template>
+
+<style scoped>
+.target-live-hint {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin: 10px 0 0;
+  font-size: 12.5px;
+  color: var(--text-secondary);
+}
+.target-live-hint.stale { color: var(--status-warn); }
+.diag-box {
+  margin-top: 14px;
+  padding: 10px 12px;
+  border-radius: var(--radius-control);
+  background: var(--surface-inset);
+  border: 1px solid var(--border-subtle);
+  font-size: 12.5px;
+}
+.diag-box summary { cursor: pointer; font-weight: 560; color: var(--status-warn); }
+.diag-list {
+  margin: 10px 0 0;
+  padding: 0;
+  list-style: none;
+  display: grid;
+  gap: 8px;
+}
+.diag-list li {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 6px 8px;
+  color: var(--text-secondary);
+  line-height: 1.5;
+}
+</style>

@@ -87,11 +87,12 @@ def capabilities_for(
     log_root: str | None = None,
     node_proxies: dict[str, dict] | None = None,
     loki_url: str | None = None,
+    node_id: str | None = None,
 ) -> dict:
     """明确返回运行实例的后端与遥测采集能力，避免前端把未配置误判为目录权限故障。"""
     dep = snapshot.get("deployment") or {}
     backend = dep.get("backend", "docker" if dep.get("node") else "local")
-    node_id = (dep.get("node") or {}).get("id")
+    resolved_node_id = node_id if node_id is not None else (dep.get("node") or {}).get("id")
     root = os.environ.get("CONSOLE_LOG_ROOT") if log_root is None else log_root
     proxies = (
         parse_node_proxies(os.environ.get("CONSOLE_NODE_LOG_PROXIES"))
@@ -108,7 +109,7 @@ def capabilities_for(
         else:
             log_cap = {"available": False, "mode": "unconfigured", "reason": "logs_unconfigured"}
     else:
-        if node_id and node_id in proxies:
+        if resolved_node_id and resolved_node_id in proxies:
             log_cap = {"available": True, "mode": "node_proxy", "reason": None}
         elif root:
             log_cap = {"available": True, "mode": "central_journal", "reason": None}
@@ -1347,6 +1348,19 @@ class Journal:
                 self.failed_seq_end = ev_seq
             self.close()
 
+    def write_summary(self, summary: dict) -> None:
+        """原子写入有界遥测汇总快照（<= 64KB），供本地或节点代理只读消费，不干扰 JSONL 游标。"""
+        try:
+            body = json.dumps(summary, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+            if len(body) > 65536:
+                return
+            self.path.mkdir(mode=0o700, parents=True, exist_ok=True)
+            tmp = self.path / ".summary.tmp"
+            tmp.write_bytes(body)
+            os.replace(tmp, self.path / "summary.json")
+        except OSError:
+            pass
+
     @contextmanager
     def writing(self):
         fd, self._reserved_fd = self._reserved_fd, None
@@ -1466,3 +1480,67 @@ class Reader:
                     heartbeat = time.monotonic()
                 time.sleep(0.2)
             page = self.page(page["next_cursor"], limit)
+
+
+def read_journal_summary(
+    root: str | Path,
+    control_id: str,
+    epoch: int,
+    *,
+    node_id: str | None = None,
+) -> dict | None:
+    """只读读取本地或中央日志卷内的有界 summary.json。"""
+    try:
+        target_dir = resolve_directory(root, control_id, epoch, node_id=node_id)
+        summary_file = target_dir / "summary.json"
+        if not summary_file.is_file() or summary_file.stat().st_size > 65536:
+            return None
+        data = json.loads(summary_file.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else None
+    except (OSError, ValueError):
+        return None
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """禁止内部节点代理请求跟随 HTTP 重定向，防止 Bearer 凭据外泄或 SSRF 跳转。"""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+_NO_REDIRECT_OPENER = urllib.request.build_opener(_NoRedirectHandler())
+
+
+def fetch_proxy_summary(
+    proxy_cfg: dict,
+    control_id: str,
+    epoch: int,
+    *,
+    timeout: float = 2.0,
+) -> dict | None:
+    """通过受控节点日志代理只读拉取有界遥测汇总（严格短超时、禁重定向，失败安全返回 None）。"""
+    if not isinstance(proxy_cfg, dict) or not isinstance(proxy_cfg.get("base_url"), str):
+        return None
+    base_url = proxy_cfg["base_url"].strip()
+    parsed = urllib.parse.urlparse(base_url)
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        return None
+    if not re.fullmatch(r"run_[0-9a-f]{32}", control_id) or type(epoch) is not int or epoch < 1:
+        return None
+    query = urllib.parse.urlencode({"control_run_id": control_id, "owner_epoch": str(epoch)})
+    url = f"{base_url.rstrip('/')}/internal/summary?{query}"
+    headers = {"Accept": "application/json"}
+    if proxy_cfg.get("token"):
+        headers["Authorization"] = f"Bearer {proxy_cfg['token']}"
+    req = urllib.request.Request(url, headers=headers, method="GET")
+    try:
+        with _NO_REDIRECT_OPENER.open(req, timeout=max(0.2, min(5.0, float(timeout)))) as resp:
+            if resp.status != 200:
+                return None
+            raw = resp.read(65537)
+            if len(raw) > 65536:
+                return None
+            data = json.loads(raw.decode("utf-8"))
+            return data if isinstance(data, dict) else None
+    except (urllib.error.URLError, TimeoutError, OSError, ValueError):
+        return None

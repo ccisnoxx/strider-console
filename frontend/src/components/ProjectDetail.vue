@@ -4,13 +4,15 @@ import { ElButton } from 'element-plus'
 import {
   BookMarked, Box, ChevronDown, GitBranch, Layers, Plus, RefreshCw, Server,
 } from 'lucide-vue-next'
-import { detail, message, roles, type Detail, type Project } from '../api'
+import { detail, message, reason, roles, type Detail, type Project } from '../api'
 import type { WorkspaceSection } from './shared/AppShell.vue'
 import VersionDialog from './VersionDialog.vue'
 import Overview from '../views/Overview.vue'
 import Jobs from '../views/Jobs.vue'
 import Runs from '../views/Runs.vue'
+import Monitoring from '../views/Monitoring.vue'
 import Nodes from '../views/Nodes.vue'
+import Members from '../views/Members.vue'
 
 const props = defineProps<{ project: Project; environment: string; initialRun?: string }>()
 const emit = defineEmits<{
@@ -89,6 +91,11 @@ function close(result = '') {
   dialog.value = undefined
   notice.value = result
   loadScope()
+}
+
+function onMembersRefresh() {
+  loadScope()
+  emit('refresh')
 }
 
 watch(
@@ -184,6 +191,13 @@ onUnmounted(() => {
       :role="scope.role"
     />
 
+    <Monitoring
+      v-else-if="section === 'monitoring'"
+      :scope="scope"
+      @open-run="showRun"
+      @open-jobs="section = 'jobs'"
+    />
+
     <Jobs
       v-else-if="section === 'jobs'"
       :project-id="project.project_id"
@@ -197,6 +211,12 @@ onUnmounted(() => {
       :scope="scope"
       :initial-deployment-id="linkedDeploymentId"
       @open-run="showRun"
+    />
+
+    <Members
+      v-else-if="section === 'members'"
+      :scope="scope"
+      @refresh="onMembersRefresh"
     />
 
     <template v-else>
@@ -252,6 +272,9 @@ onUnmounted(() => {
               <td>
                 <span class="status" :class="{ ready: row.ready }">
                   {{ row.ready ? '已就绪' : '未就绪' }}
+                </span>
+                <span v-if="!row.ready && row.reason" class="sub" style="color: var(--status-warn)">
+                  {{ reason(row.reason) }}
                 </span>
               </td>
               <td>

@@ -25,7 +25,7 @@ def submit(job_id):
         response = triggers.submit(engine(), g.operator, job_id, key, body)
     except ManifestError:
         return {"error": "invalid_request"}, 400
-    return response, 202 if response["decision"] == "ACCEPTED" else 200
+    return response, 202 if response["decision"] in ("ACCEPTED", "QUEUED") else 200
 
 
 @api.get("/runs")
@@ -50,6 +50,7 @@ def detail(run_id):
             node_proxies=logs.parse_node_proxies(
                 current_app.config.get("CONSOLE_NODE_LOG_PROXIES")
             ),
+            loki_url=current_app.config.get("CONSOLE_LOKI_URL"),
         )
 
 
@@ -58,11 +59,15 @@ def run_events(run_id):
     args = request.args
     direction = args.get("direction", "asc")
     if (
-        args.keys() - {"cursor", "limit", "source", "direction"}
+        args.keys() - {"cursor", "limit", "source", "direction", "execution_id"}
         or any(len(args.getlist(k)) != 1 for k in args)
         or direction not in ("asc", "desc")
         or ("source" in args and not args["source"])
         or ("cursor" in args and not args["cursor"])
+        or (
+            "execution_id" in args
+            and (not args["execution_id"] or len(args["execution_id"]) > 64)
+        )
         or not re.fullmatch(r"[1-9][0-9]{0,2}", args.get("limit", "50"))
         or int(args.get("limit", "50")) > 200
     ):
@@ -77,6 +82,7 @@ def run_events(run_id):
                 limit=int(args.get("limit", "50")),
                 source=args.get("source"),
                 direction=direction,
+                execution_id=args.get("execution_id"),
             )
     except details.InvalidEventCursor:
         return {"error": "invalid_cursor"}, 400

@@ -14,12 +14,12 @@ def view(conn, actor, project_id, environment, *, catalog):
     ).scalar_one()
     if catalog:
         try:
-            options = publications.choices(project_id, repository, environment)
+            options, diagnostics = publications.inspect_choices(project_id, repository, environment)
         except publications.Rejected as exc:
             grant.record(conn, "rejected", reason=exc.reason)
             return {"error": exc.reason}, exc.status
         grant.record(conn, "read")
-        return {"artifacts": options}
+        return {"artifacts": options, "diagnostics": diagnostics}
 
     current = conn.execute(
         sa.select(deployment_default).where(

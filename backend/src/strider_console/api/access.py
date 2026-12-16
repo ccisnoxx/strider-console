@@ -1,6 +1,7 @@
 """Console HTTP 认证边界。业务写入的授权与审计在各自事务中完成。"""
 
 import json
+import re
 
 import click
 import sqlalchemy as sa
@@ -107,6 +108,73 @@ def logout():
     with engine().begin() as conn:
         access.logout(conn, g.operator)
     return "", 204
+
+
+@api.get("/projects/<project_id>/environments/<environment>/members")
+def list_members(project_id, environment):
+    if (
+        request.args
+        or not access.VALID_NAME.fullmatch(project_id)
+        or not access.VALID_NAME.fullmatch(environment)
+    ):
+        return {"error": "invalid_request"}, 400
+    with engine().begin() as conn:
+        return access.list_members(conn, g.operator, project_id, environment)
+
+
+@api.get("/projects/<project_id>/environments/<environment>/accounts")
+def search_accounts(project_id, environment):
+    args = request.args
+    if (
+        not access.VALID_NAME.fullmatch(project_id)
+        or not access.VALID_NAME.fullmatch(environment)
+        or args.keys() - {"q", "limit"}
+        or any(len(args.getlist(k)) != 1 for k in args)
+        or "q" not in args
+        or not re.fullmatch(r"[1-9][0-9]{0,1}", args.get("limit", "20"))
+        or int(args.get("limit", "20")) > 20
+    ):
+        return {"error": "invalid_request"}, 400
+    with engine().begin() as conn:
+        return access.search_accounts(
+            conn,
+            g.operator,
+            project_id,
+            environment,
+            args["q"],
+            limit=int(args.get("limit", "20")),
+        )
+
+
+@api.get("/projects/<project_id>/environments/<environment>/member-audits")
+def list_member_audits(project_id, environment):
+    args = request.args
+    if (
+        not access.VALID_NAME.fullmatch(project_id)
+        or not access.VALID_NAME.fullmatch(environment)
+        or args.keys() - {"cursor", "limit"}
+        or any(len(args.getlist(k)) != 1 for k in args)
+        or (
+            "cursor" in args
+            and (
+                not re.fullmatch(r"[1-9][0-9]{0,18}", args["cursor"])
+                or int(args["cursor"]) > (2**63 - 1)
+            )
+        )
+        or not re.fullmatch(r"[1-9][0-9]{0,2}", args.get("limit", "50"))
+        or int(args.get("limit", "50")) > 100
+    ):
+        return {"error": "invalid_request"}, 400
+    cursor = int(args["cursor"]) if "cursor" in args else None
+    with engine().begin() as conn:
+        return access.list_member_audits(
+            conn,
+            g.operator,
+            project_id,
+            environment,
+            cursor=cursor,
+            limit=int(args.get("limit", "50")),
+        )
 
 
 @api.route(

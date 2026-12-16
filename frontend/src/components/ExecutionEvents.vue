@@ -4,23 +4,37 @@ import { ElButton } from 'element-plus'
 import { message, roles, type Detail as Project } from '../api'
 import { control, exits, readRunEvents, states, utc, verdicts, type Detail, type Status } from '../api/runs'
 
-const props = defineProps<{ run: Detail; role: Project['role'] }>()
+const props = defineProps<{ run: Detail; role: Project['role']; selectedExecutionId?: string }>()
+const emit = defineEmits<{ 'select-execution': [executionId: string] }>()
 const mode = ref<'live' | 'history'>('live')
 const pagedEvents = ref<Detail['events']>()
+const pagedTotal = ref<number | null>(null)
+const loadedMemberId = ref<string | null>(null)
 const pageCursor = ref<string | null>(null)
 const tailCursor = ref<string | null>(null)
 const hasMore = ref(false)
 const loadingEvents = ref(false)
 const pageError = ref('')
+const memberFilter = ref<string>('')
 let requestSeq = 0
 let disposed = false
+
+const isCooperative = computed(() => Boolean(props.run.cooperation))
+const activeMemberExecutionId = computed(() => {
+  if (!isCooperative.value) return undefined
+  if (memberFilter.value && memberFilter.value !== props.run.execution_id) return memberFilter.value
+  return undefined
+})
 
 const displayedEvents = computed(() =>
   mode.value === 'history' && pagedEvents.value ? pagedEvents.value : props.run.events,
 )
+const displayedTotal = computed(() =>
+  mode.value === 'history' && pagedTotal.value !== null ? pagedTotal.value : props.run.events_total,
+)
 
 const newEventsDelta = computed(() => {
-  if (mode.value !== 'history' || !pagedEvents.value || hasMore.value) return 0
+  if (mode.value !== 'history' || !pagedEvents.value || hasMore.value || activeMemberExecutionId.value) return 0
   const total = props.run.events_total ?? props.run.events.length
   return Math.max(0, total - pagedEvents.value.length)
 })
@@ -29,6 +43,8 @@ function resetHistory() {
   requestSeq++
   mode.value = 'live'
   pagedEvents.value = undefined
+  pagedTotal.value = null
+  loadedMemberId.value = null
   pageCursor.value = null
   tailCursor.value = null
   hasMore.value = false
@@ -36,29 +52,71 @@ function resetHistory() {
   pageError.value = ''
 }
 
-watch(() => props.run.crawl_run_id, resetHistory)
+watch(() => props.run.crawl_run_id, () => {
+  memberFilter.value = ''
+  resetHistory()
+})
+
+watch(
+  [() => props.selectedExecutionId, () => props.run.execution_id],
+  ([selected, repId]) => {
+    if (!isCooperative.value) return
+    const next = selected || repId
+    memberFilter.value = next
+    if (next && next !== repId) {
+      if (loadedMemberId.value !== next) {
+        loadMoreEvents(true, next)
+      }
+    } else if (loadedMemberId.value !== null) {
+      resetHistory()
+    }
+  },
+  { immediate: true },
+)
+
+function onSelectMember(value: string) {
+  memberFilter.value = value
+  if (value) emit('select-execution', value)
+  if (value && value !== props.run.execution_id) {
+    loadMoreEvents(true, value)
+  } else {
+    resetHistory()
+  }
+}
 
 onUnmounted(() => {
   disposed = true
   requestSeq++
 })
 
-async function loadMoreEvents(reset = false) {
-  if (loadingEvents.value) return
+async function loadMoreEvents(reset = false, explicitExecutionId?: string) {
+  if (!reset && loadingEvents.value) return
   const runId = props.run.crawl_run_id
+  const targetExec = explicitExecutionId !== undefined ? explicitExecutionId : activeMemberExecutionId.value
   const seq = ++requestSeq
   loadingEvents.value = true
   pageError.value = ''
+  if (reset) {
+    pagedEvents.value = undefined
+    pagedTotal.value = null
+    pageCursor.value = null
+    tailCursor.value = null
+    hasMore.value = false
+    loadedMemberId.value = targetExec ?? null
+  }
   try {
     const cursor = reset ? undefined : (pageCursor.value ?? tailCursor.value ?? undefined)
     const res = await readRunEvents(runId, {
       cursor,
       limit: 100,
       direction: 'asc',
+      executionId: targetExec,
     })
     if (disposed || seq !== requestSeq || props.run.crawl_run_id !== runId) return
     mode.value = 'history'
     pagedEvents.value = reset || !pagedEvents.value ? res.items : [...pagedEvents.value, ...res.items]
+    pagedTotal.value = res.total_count
+    loadedMemberId.value = targetExec ?? null
     pageCursor.value = res.next_cursor
     if (res.tail_cursor) {
       tailCursor.value = res.tail_cursor
@@ -131,7 +189,7 @@ function describe(event: Detail['events'][number]) {
     </p>
   </div>
 
-  <template v-if="run.attempts.length > 1">
+  <template v-if="!isCooperative && run.attempts.length > 1">
     <h3>执行沿革</h3>
     <dl class="run-fields">
       <template v-for="attempt in run.attempts" :key="attempt.execution_id">
@@ -156,7 +214,14 @@ function describe(event: Detail['events'][number]) {
     <template v-if="run.schedule">
       <dt>计划</dt>
       <dd>
-        <code>{{ run.schedule.cron }}</code> · {{ run.schedule.timezone }} · 修订 {{ run.schedule.revision }}
+        <code v-if="run.schedule.kind === 'interval' && run.schedule.interval_seconds">
+          固定间隔 {{ run.schedule.interval_seconds }}s（{{ run.schedule.interval_mode ?? 'fixed_rate' }}）
+        </code>
+        <code v-else-if="run.schedule.kind === 'date'">
+          单次定时 {{ run.schedule.run_at ?? '—' }}
+        </code>
+        <code v-else>{{ run.schedule.cron }}</code>
+        · {{ run.schedule.timezone }} · 修订 {{ run.schedule.revision }}
         · {{ utc(run.trigger.scheduled_at) }} UTC
       </dd>
     </template>
@@ -175,12 +240,24 @@ function describe(event: Detail['events'][number]) {
 
   <div class="run-row" style="margin-top: 20px">
     <h3 style="margin: 0">
-      事件时间线 · UTC<template v-if="run.events_total != null">（共 {{ run.events_total }} 条）</template>
+      事件时间线 · UTC<template v-if="displayedTotal != null">（共 {{ displayedTotal }} 条）</template>
       <span class="muted" style="margin-left: 8px; font-size: 12px; font-weight: 400">
         {{ mode === 'history' ? '历史浏览模式' : '实时尾随模式' }}
       </span>
     </h3>
-    <div style="display: flex; gap: 8px; align-items: center">
+    <div style="display: flex; gap: 8px; align-items: center; flex-wrap: wrap">
+      <select
+        v-if="isCooperative"
+        aria-label="按成员筛选事件"
+        :value="memberFilter || run.execution_id"
+        style="height: 28px; padding: 0 8px; border-radius: var(--radius-control); background: var(--surface-solid); border: 1px solid var(--border-strong); color: var(--text-primary); font-size: 12.5px"
+        @change="onSelectMember(($event.target as HTMLSelectElement).value)"
+      >
+        <option v-for="m in run.attempts" :key="m.execution_id" :value="m.execution_id">
+          {{ m.role === 'seeder' ? '投种者 (seeder)' : `消费者 #${m.slot ?? 0}` }}
+          {{ m.execution_id === run.execution_id ? ' · 代表实例' : '' }}
+        </option>
+      </select>
       <ElButton
         v-if="mode === 'live' && run.events_truncated"
         size="small"
@@ -202,8 +279,11 @@ function describe(event: Detail['events'][number]) {
         >
           拉取新增事件（+{{ newEventsDelta }}）
         </ElButton>
-        <ElButton size="small" @click="resetHistory">
+        <ElButton v-if="!activeMemberExecutionId" size="small" @click="resetHistory">
           返回实时
+        </ElButton>
+        <ElButton v-else size="small" :loading="loadingEvents" @click="loadMoreEvents(true)">
+          刷新该成员事件
         </ElButton>
       </template>
     </div>

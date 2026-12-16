@@ -4,6 +4,7 @@ import hashlib
 import re
 import secrets
 from dataclasses import dataclass, field
+from datetime import UTC
 from uuid import uuid4
 
 import sqlalchemy as sa
@@ -32,6 +33,7 @@ READ = {
     "job.list",
     "schedule.read",
     "schedule.preview",
+    "member.list",
 }
 CONTROL = {"run.start", "run.stop"}
 COMPENSATE = {
@@ -41,7 +43,8 @@ COMPENSATE = {
     "uncertain": "write.mark_completed",
 }
 PUBLISH = {"release.create", "deployment.create", "deployment.activate"}
-MEMBERSHIP = {"member.grant", "member.revoke"}
+MEMBERSHIP = {"member.grant", "member.revoke", "member.audit.read", "member.account.search"}
+ROLE_ORDER = {"admin": 0, "operator": 1, "developer": 2, "viewer": 3}
 VALID_NAME = re.compile(r"[a-zA-Z0-9_.-]{1,64}")
 SESSION_SECONDS = 8 * 3600
 
@@ -189,7 +192,7 @@ def logout(conn, session):
 def permits(role, environment, action):
     if action in READ:
         return role in ROLES
-    if action in CONTROL or action in {"job.create", "schedule.write"}:
+    if action in CONTROL or action in {"job.create", "job.update", "schedule.write"}:
         return role == "operator" or (role == "developer" and environment == "test")
     if (
         action in ("run.recover", "run.rerun", "run.manual_review")
@@ -259,6 +262,170 @@ def known_environment(conn, project_id, environment):
     raise NotFound
 
 
+def _utc_text(value):
+    if value is None:
+        return None
+    if isinstance(value, str):
+        return value
+    return value.replace(tzinfo=UTC).isoformat()
+
+
+def list_members(conn, actor: Session, project_id: str, environment: str) -> dict:
+    environment = known_environment(conn, project_id, environment)
+    grant = authorize(conn, actor, "member.list", project_id, environment, project_id)
+    rows = conn.execute(
+        sa.select(member.c.account_id, member.c.role, account.c.username)
+        .select_from(member.join(account, member.c.account_id == account.c.id))
+        .where(member.c.project_id == project_id, member.c.environment == environment)
+    ).all()
+    ordered = sorted(rows, key=lambda r: (ROLE_ORDER.get(r.role, 99), r.username, r.account_id))
+    grant.record(conn, "read")
+    return {
+        "project_id": project_id,
+        "environment": environment,
+        "role": grant.role,
+        "can_manage": permits(grant.role, environment, "member.grant"),
+        "members": [
+            {
+                "account_id": row.account_id,
+                "username": row.username,
+                "role": row.role,
+                "is_self": row.account_id == actor.caller,
+            }
+            for row in ordered
+        ],
+    }
+
+
+def search_accounts(
+    conn, actor: Session, project_id: str, environment: str, query: str, *, limit: int = 20
+) -> dict:
+    environment = known_environment(conn, project_id, environment)
+    grant = authorize(conn, actor, "member.account.search", project_id, environment, project_id)
+    if (
+        not isinstance(query, str)
+        or not 2 <= len(query) <= 64
+        or not VALID_NAME.fullmatch(query)
+        or type(limit) is not int
+        or not 1 <= limit <= 20
+    ):
+        raise Denied(
+            400,
+            reason="invalid_request",
+            action="member.account.search",
+            account_id=actor.caller,
+            project_id=project_id,
+            environment=environment,
+            object_id=project_id,
+            role=grant.role,
+        )
+    escaped = query.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+    m = member.c
+    a = account.c
+    rows = conn.execute(
+        sa.select(a.id, a.username, m.role)
+        .select_from(
+            account.outerjoin(
+                member,
+                sa.and_(
+                    m.account_id == a.id,
+                    m.project_id == project_id,
+                    m.environment == environment,
+                ),
+            )
+        )
+        .where(a.username.like(f"{escaped}%", escape="\\"))
+        .order_by(a.username, a.id)
+        .limit(limit)
+    ).all()
+    grant.record(conn, "read")
+    return {
+        "items": [
+            {
+                "account_id": row.id,
+                "username": row.username,
+                "current_role": row.role,
+            }
+            for row in rows
+        ]
+    }
+
+
+def list_member_audits(
+    conn,
+    actor: Session,
+    project_id: str,
+    environment: str,
+    *,
+    cursor: int | None = None,
+    limit: int = 50,
+) -> dict:
+    environment = known_environment(conn, project_id, environment)
+    grant = authorize(conn, actor, "member.audit.read", project_id, environment, project_id)
+    al = audit_log.c
+    conds = [
+        al.project_id == project_id,
+        al.environment == environment,
+        al.action.in_(("member.grant", "member.revoke", "member.bootstrap")),
+    ]
+    if cursor is not None:
+        conds.append(al.id < cursor)
+    rows = conn.execute(
+        sa.select(
+            al.id,
+            al.action,
+            al.account_id,
+            al.object_id,
+            al.previous_role,
+            al.new_role,
+            al.decision,
+            al.reason,
+            al.result,
+            al.created_at,
+        )
+        .where(*conds)
+        .order_by(al.id.desc())
+        .limit(limit + 1)
+    ).all()
+    has_more = len(rows) > limit
+    page_rows = rows[:limit]
+    account_ids = {
+        aid for row in page_rows for aid in (row.account_id, row.object_id) if aid
+    }
+    usernames = {}
+    if account_ids:
+        usernames = dict(
+            conn.execute(
+                sa.select(account.c.id, account.c.username).where(account.c.id.in_(account_ids))
+            )
+            .tuples()
+            .all()
+        )
+    grant.record(conn, "read")
+    items = [
+        {
+            "id": row.id,
+            "action": row.action,
+            "actor_id": row.account_id,
+            "actor_username": usernames.get(row.account_id) if row.account_id else None,
+            "target_id": row.object_id,
+            "target_username": usernames.get(row.object_id) if row.object_id else None,
+            "previous_role": row.previous_role,
+            "new_role": row.new_role,
+            "decision": row.decision,
+            "reason": row.reason,
+            "result": row.result,
+            "created_at": _utc_text(row.created_at),
+        }
+        for row in page_rows
+    ]
+    return {
+        "items": items,
+        "next_cursor": str(page_rows[-1].id) if has_more and page_rows else None,
+        "has_more": has_more,
+    }
+
+
 def set_role(conn, actor, project_id, environment, account_id, role):
     action = "member.grant" if role else "member.revoke"
     environment = known_environment(conn, project_id, environment)
@@ -275,6 +442,31 @@ def set_role(conn, actor, project_id, environment, account_id, role):
         member.c.account_id == target,
     )
     previous = conn.scalar(sa.select(member.c.role).where(binding).with_for_update())
+    # 防止撤权或降级导致项目/环境失去最后一位管理员而无法通过界面恢复授权。
+    if previous == "admin" and role != "admin":
+        admins = conn.scalars(
+            sa.select(member.c.account_id)
+            .where(
+                member.c.project_id == project_id,
+                member.c.environment == environment,
+                member.c.role == "admin",
+            )
+            .order_by(member.c.account_id)
+            .with_for_update()
+        ).all()
+        if len(admins) <= 1:
+            raise Denied(
+                409,
+                reason="last_admin_protected",
+                action=action,
+                account_id=actor.caller,
+                project_id=project_id,
+                environment=environment,
+                object_id=target,
+                role=grant.role,
+                previous_role=previous,
+                new_role=role,
+            )
     if role is None:
         conn.execute(member.delete().where(binding))
     elif previous:

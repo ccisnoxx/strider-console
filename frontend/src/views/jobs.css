@@ -69,6 +69,54 @@
 .time-pair:last-child { border-bottom: 0; }
 .time-pair.head { background: rgba(255, 255, 255, 0.03); color: var(--text-muted); font-weight: 600; }
 
+.job-filter-bar {
+  display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center;
+  gap: 10px 14px; margin: 0 0 14px; padding: 10px 12px;
+  border-radius: var(--radius-control); background: var(--surface-inset); border: 1px solid var(--border-subtle);
+}
+.job-presets, .job-filter-inputs { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.preset-chip {
+  padding: 5px 11px; border-radius: 999px; font-size: 12.5px;
+  border: 1px solid var(--border-subtle); background: var(--surface-solid); color: var(--text-secondary);
+}
+.preset-chip[aria-pressed="true"] {
+  border-color: var(--accent-link); background: var(--surface-row-selected); color: var(--text-primary); font-weight: 580;
+}
+.job-tag-select {
+  height: 32px; padding: 0 10px; border-radius: var(--radius-control);
+  background: var(--surface-solid); border: 1px solid var(--border-strong);
+  color: var(--text-primary); font-size: 12.5px;
+}
+.job-meta-inline { display: flex; flex-wrap: wrap; gap: 5px; margin-top: 4px; align-items: center; }
+.meta-chip {
+  display: inline-flex; align-items: center; gap: 4px;
+  padding: 1px 7px; border-radius: 999px; font-size: 11.5px;
+  background: var(--surface-inset); border: 1px solid var(--border-subtle); color: var(--text-secondary);
+}
+.tag-chip { color: var(--accent-link); }
+.pause-note { color: var(--status-warn); }
+.active-run-banner {
+  display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 10px;
+  margin: 14px 0; padding: 11px 14px; border-radius: var(--radius-control);
+  background: var(--surface-inset); border: 1px solid var(--border-strong); font-size: 13px;
+}
+.pending-banner {
+  display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 10px;
+  margin: 12px 0; padding: 10px 14px; border-radius: var(--radius-control);
+  background: var(--surface-inset); border: 1px solid var(--status-warn); font-size: 13px;
+}
+.pending-chip { color: var(--status-warn); font-weight: 560; }
+.status.queued { color: var(--status-warn); border-color: var(--status-warn); }
+.job-meta-card {
+  margin: 14px 0; padding: 13px 15px; border-radius: var(--radius-control);
+  background: var(--surface-inset); border: 1px solid var(--border-subtle);
+}
+.job-meta-grid {
+  display: grid; grid-template-columns: 96px minmax(0, 1fr); gap: 8px 14px; margin: 0; font-size: 13px;
+}
+.job-meta-grid dt { color: var(--text-muted); }
+.job-meta-grid dd { margin: 0; color: var(--text-primary); overflow-wrap: anywhere; }
+
 @media (max-width: 660px) {
   .job-list { margin-bottom: 14px; }
   .job-list tbody tr, .job-detail tbody tr {

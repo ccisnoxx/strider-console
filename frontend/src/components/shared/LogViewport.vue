@@ -3,10 +3,21 @@ import { computed, nextTick, onMounted, onUnmounted, ref } from 'vue'
 import { ElButton } from 'element-plus'
 import { Pause, Play } from 'lucide-vue-next'
 import { message } from '../../api'
-import { readLogs, type Detail, type LogEvent, type PermanentLogGap } from '../../api/runs'
+import { readLogs, type Detail, type LogCapability, type LogEvent, type PermanentLogGap } from '../../api/runs'
 
 // 父视图按执行和代次重建此组件。仅在整页读取成功后推进游标。
-const props = defineProps<{ run: Detail }>()
+const props = defineProps<{
+  run: Detail
+  executionId?: string
+  ownerEpoch?: number | null
+  logCapabilities?: LogCapability
+}>()
+
+const effectiveExecutionId = computed(() => props.executionId ?? props.run.execution_id)
+const effectiveOwnerEpoch = computed(() =>
+  props.ownerEpoch !== undefined ? props.ownerEpoch : props.run.owner_epoch,
+)
+const effectiveLogCap = computed(() => props.logCapabilities ?? props.run.capabilities?.logs)
 
 const records = ref<LogEvent[]>([])
 const metric = ref<Extract<LogEvent, { type: 'metric' }>>()
@@ -86,7 +97,7 @@ const modeLabels: Record<string, string> = {
 type TransportState = 'unconfigured' | 'waiting' | 'streaming' | 'catching_up' | 'paused' | 'unreachable' | 'closed'
 
 const transportState = computed<TransportState>(() => {
-  if (props.run.capabilities && !props.run.capabilities.logs.available) return 'unconfigured'
+  if (effectiveLogCap.value && !effectiveLogCap.value.available) return 'unconfigured'
   if (closed.value) return 'closed'
   if (error.value) return 'unreachable'
   if (paused.value) return 'paused'
@@ -255,8 +266,8 @@ function resumeFollow() {
 }
 
 async function follow() {
-  if (!props.run.owner_epoch) return
-  if (props.run.capabilities && !props.run.capabilities.logs.available) {
+  if (!effectiveOwnerEpoch.value) return
+  if (effectiveLogCap.value && !effectiveLogCap.value.available) {
     paused.value = true
     return
   }
@@ -264,7 +275,10 @@ async function follow() {
   error.value = ''
   const current = ++sequence
   try {
-    const page = await readLogs(props.run, cursor)
+    const page = await readLogs(props.run, cursor, {
+      execution_id: effectiveExecutionId.value,
+      owner_epoch: effectiveOwnerEpoch.value,
+    })
     if (current !== sequence) return
     const box = output.value
     const atBottom = !box || box.scrollHeight - box.scrollTop - box.clientHeight < 20
@@ -390,21 +404,21 @@ onUnmounted(() => {
 </script>
 
 <template>
-  <div v-if="run.capabilities" class="log-cap-bar">
-    <span>执行后端 <code>{{ run.capabilities.execution_backend }}</code></span>
-    <span>日志采集 <strong>{{ modeLabels[run.capabilities.logs.mode] ?? run.capabilities.logs.mode }}</strong></span>
+  <div v-if="run.capabilities || effectiveLogCap" class="log-cap-bar">
+    <span v-if="run.capabilities">执行后端 <code>{{ run.capabilities.execution_backend }}</code></span>
+    <span v-if="effectiveLogCap">日志采集 <strong>{{ modeLabels[effectiveLogCap.mode] ?? effectiveLogCap.mode }}</strong></span>
     <span v-if="cursorLabel">游标 <code>{{ cursorLabel }}</code></span>
   </div>
 
-  <p v-if="run.capabilities && !run.capabilities.logs.available" class="warning">
-    {{ (run.capabilities.logs.reason && gaps[run.capabilities.logs.reason]) ?? '当前后端未接入日志与即时指标采集。' }}
+  <p v-if="effectiveLogCap && !effectiveLogCap.available" class="warning">
+    {{ (effectiveLogCap.reason && gaps[effectiveLogCap.reason]) ?? '当前后端未接入日志与即时指标采集。' }}
   </p>
-  <p v-else-if="!run.owner_epoch" class="muted">尚无已观测的 Owner 代次，不能读取实例日志。</p>
+  <p v-else-if="!effectiveOwnerEpoch" class="muted">尚无已观测的 Owner 代次，不能读取实例日志。</p>
 
   <template v-else>
     <div class="run-row log-header">
       <div class="log-meta-group">
-        <code>{{ run.execution_id }} · Owner {{ run.owner_epoch }}</code>
+        <code>{{ effectiveExecutionId }} · Owner {{ effectiveOwnerEpoch }}</code>
         <span class="log-state-pill" :data-log-state="transportState">
           {{ transportLabels[transportState] }}
         </span>
