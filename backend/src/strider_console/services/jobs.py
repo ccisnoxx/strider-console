@@ -1,26 +1,32 @@
 """作业页的只读投影。作业看当前部署，历史触发看当次决定冻结的范围。"""
 
-from dataclasses import asdict
-
 import sqlalchemy as sa
 
-from strider_console.manifest import ManifestError, parse_manifest
+from strider_console.manifest import ManifestError, parse_manifest, uses_nodes
+from strider_console.profiles import DEFAULT_PROFILE_NAME, get_profile
 from strider_console.models import (
+    account,
+    crawl_run,
     deployment,
     deployment_default,
+    execution,
     job,
+    member,
+    pending_trigger,
     release,
+    resource_claim,
     schedule,
     trigger_record,
 )
 from strider_console.scheduler.cron import utc_text
-from strider_console.services import access
-from strider_console.services.resources import NotReady
+from strider_console.services import access, history
+from strider_console.services.resources import NotReady, job_slot
 from strider_console.services.settlement import (
     UnsupportedSettlement,
     entry_sink_targets,
     resolve_settlement,
 )
+from strider_console.services.stops import TERMINAL
 from strider_console.services.triggers import verified_entries
 
 
@@ -59,9 +65,10 @@ def _creation(conn, project_id, environment):
             {
                 "name": entry.name,
                 "kind": entry.kind,
-                "recovery_modes": entry.recovery_modes,
+                "recovery_modes": [] if uses_nodes(target.readiness) else entry.recovery_modes,
+                "default_resource_profile": entry.resource_profile or DEFAULT_PROFILE_NAME,
                 "sink_ids": sorted(targets),
-                "parameters": {key: asdict(rule) for key, rule in entry.properties.items()},
+                "parameters": {key: rule.to_schema() for key, rule in entry.properties.items()},
             }
         )
     if not settleable:
@@ -97,19 +104,162 @@ def _recent(conn, project_id, environment, job_id):
             "crawl_run_id": row.response["crawl_run_id"],
             # 原始 blocked_by 可指向其他范围，只读取受理时已经脱敏的响应。
             "blocked_by": row.response.get("blocked_by"),
+            **(
+                {"capacity_detail": row.response["capacity_detail"]}
+                if isinstance(row.response.get("capacity_detail"), dict)
+                else {}
+            ),
         }
         for row in records
     ]
 
 
-def _jobs(conn, project_id, environment):
-    d, j, r, s = deployment.c, job.c, release.c, schedule.c
-    records = conn.execute(
+def _run_snapshots(
+    conn, project_id: str, environment: str, job_ids: list[str], role: str
+) -> tuple[dict[str, dict], dict[str, dict]]:
+    if not job_ids:
+        return {}, {}
+    slot_to_job = {job_slot(jid): jid for jid in job_ids}
+    active_by_job: dict[str, str] = {}
+    for rkey, run_id in conn.execute(
+        sa.select(resource_claim.c.resource_key, resource_claim.c.crawl_run_id).where(
+            resource_claim.c.resource_key.in_(list(slot_to_job)),
+            resource_claim.c.crawl_run_id.is_not(None),
+        )
+    ):
+        active_by_job[slot_to_job[rkey]] = run_id
+
+    t, cr = trigger_record.c, crawl_run.c
+    ranked = (
         sa.select(
-            j.id, j.entry, j.recovery_mode, j.deployment_id, j.parameters, j.revision, j.acceptance_rules,
-            r.id.label("release_id"), r.manifest, r.framework_version,
-            s.revision.label("schedule_revision"), s.enabled, s.cron, s.timezone,
-            s.catch_up_minutes, s.next_at,
+            t.job_id.label("job_id"),
+            cr.id.label("run_id"),
+            sa.func.row_number()
+            .over(partition_by=t.job_id, order_by=[t.created_at.desc(), t.id.desc()])
+            .label("rn"),
+        )
+        .select_from(trigger_record.join(crawl_run, cr.trigger_id == t.id))
+        .where(
+            t.job_id.in_(job_ids),
+            t.decision == "ACCEPTED",
+            cr.project_id == project_id,
+            cr.environment == environment,
+        )
+        .subquery()
+    )
+    last_by_job: dict[str, str] = dict(
+        conn.execute(
+            sa.select(ranked.c.job_id, ranked.c.run_id).where(ranked.c.rn == 1)
+        )
+        .tuples()
+        .all()
+    )
+
+    needed_ids = set(active_by_job.values()) | set(last_by_job.values())
+    if not needed_ids:
+        return {}, {}
+    projected: dict[str, dict] = {}
+    coop_run_ids: set[str] = set()
+    for row in conn.execute(
+        history.projection().where(
+            crawl_run.c.id.in_(needed_ids),
+            crawl_run.c.project_id == project_id,
+            crawl_run.c.environment == environment,
+        )
+    ):
+        item = history.summary(row, role)
+        projected[row.id] = item
+        if "members" in row.snapshot:
+            coop_run_ids.add(row.id)
+
+    coop_counts: dict[str, dict] = {}
+    if coop_run_ids:
+        ex = execution.c
+        for row in conn.execute(
+            sa.select(ex.crawl_run_id, ex.control_status, ex.exit_status).where(
+                ex.crawl_run_id.in_(coop_run_ids), ~ex.superseded
+            )
+        ):
+            stat = coop_counts.setdefault(
+                row.crawl_run_id, {"total": 0, "active": 0, "failed": 0, "succeeded": 0}
+            )
+            stat["total"] += 1
+            if row.exit_status != "NOT_STARTED" and row.control_status not in TERMINAL:
+                stat["active"] += 1
+            if row.control_status == "failed":
+                stat["failed"] += 1
+            elif row.control_status == "succeeded":
+                stat["succeeded"] += 1
+
+    active_runs: dict[str, dict] = {}
+    for jid, rid in active_by_job.items():
+        if rid not in projected:
+            continue
+        s = projected[rid]
+        active_runs[jid] = {
+            "crawl_run_id": rid,
+            "control_status": s["control_status"],
+            "desired_state": s["desired_state"],
+            "exit_status": s["exit_status"],
+            "evidence_status": s["evidence_status"],
+            "acceptance_status": s["acceptance_status"],
+            "freshness": s["freshness"],
+            "created_at": s["created_at"],
+            "actions": s["actions"],
+            **({"cooperation": coop_counts[rid]} if rid in coop_counts else {}),
+        }
+
+    last_runs: dict[str, dict] = {}
+    for jid, rid in last_by_job.items():
+        if rid not in projected:
+            continue
+        s = projected[rid]
+        last_runs[jid] = {
+            "crawl_run_id": rid,
+            "control_status": s["control_status"],
+            "exit_status": s["exit_status"],
+            "acceptance_status": s["acceptance_status"],
+            "created_at": s["created_at"],
+        }
+    return active_runs, last_runs
+
+
+def _jobs(conn, project_id, environment, role):
+    d, j, r, s = deployment.c, job.c, release.c, schedule.c
+    rows = conn.execute(
+        sa.select(
+            j.id,
+            j.entry,
+            j.recovery_mode,
+            j.resource_profile,
+            j.auto_recovery_policy,
+            j.deployment_id,
+            j.parameters,
+            j.mutex_rules,
+            j.revision,
+            j.acceptance_rules,
+            j.display_name,
+            j.description,
+            j.owner_account_id,
+            j.tags,
+            j.source_summary,
+            j.sink_summary,
+            j.runbook_note,
+            j.metadata_revision,
+            r.id.label("release_id"),
+            r.manifest,
+            r.framework_version,
+            s.revision.label("schedule_revision"),
+            s.kind.label("schedule_kind"),
+            s.enabled,
+            s.cron,
+            s.interval_seconds,
+            s.interval_mode,
+            s.run_at,
+            s.timezone,
+            s.catch_up_minutes,
+            s.pause_reason,
+            s.next_at,
         )
         .select_from(
             job.join(deployment).join(release).outerjoin(
@@ -118,42 +268,126 @@ def _jobs(conn, project_id, environment):
         )
         .where(j.project_id == project_id, d.environment == environment)
         .order_by(j.created_at.desc(), j.id)
-    )
+    ).all()
+
+    job_ids = [row.id for row in rows]
+    owner_ids = {row.owner_account_id for row in rows if row.owner_account_id}
+    owner_names: dict[str, str] = {}
+    active_owners: set[str] = set()
+    if owner_ids:
+        owner_names = dict(
+            conn.execute(
+                sa.select(account.c.id, account.c.username).where(account.c.id.in_(owner_ids))
+            )
+            .tuples()
+            .all()
+        )
+        active_owners = set(
+            conn.scalars(
+                sa.select(member.c.account_id).where(
+                    member.c.project_id == project_id,
+                    member.c.environment == environment,
+                    member.c.account_id.in_(owner_ids),
+                )
+            ).all()
+        )
+
+    active_runs, last_runs = _run_snapshots(conn, project_id, environment, job_ids, role)
+
+    pending_by_job: dict[str, dict] = {}
+    if job_ids:
+        pt = pending_trigger.c
+        for prow in conn.execute(
+            sa.select(pending_trigger).where(
+                pt.active_slot.in_(job_ids), pt.environment == environment
+            )
+        ):
+            pending_by_job[prow.job_id] = {
+                "id": prow.id,
+                "mode": prow.mode,
+                "state": prow.state,
+                "source": prow.source,
+                "target_run_id": prow.target_run_id,
+                "coalesced_count": prow.coalesced_count,
+                "deadline_at": utc_text(prow.deadline_at),
+                "created_at": utc_text(prow.created_at),
+            }
+
     schemas = {}
-    for row in records:
+    for row in rows:
+        parameter_schema = None
+        manifest_profile = None
         try:
             if row.release_id not in schemas:
                 schemas[row.release_id] = parse_manifest(
                     row.manifest, framework_version=row.framework_version
                 ).spiders
-            parameters = schemas[row.release_id][row.entry].resolve(row.parameters)
+            entry_obj = schemas[row.release_id][row.entry]
+            parameters = entry_obj.resolve(row.parameters)
+            parameter_schema = {k: rule.to_schema() for k, rule in entry_obj.properties.items()}
+            manifest_profile = entry_obj.resource_profile
         except (KeyError, ManifestError):
             # 历史部署可能已不符合当前清单；仍能查看与暂停，不退回原始参数。
             parameters = None
+        effective_profile_name = row.resource_profile or manifest_profile or DEFAULT_PROFILE_NAME
+        try:
+            effective_profile = get_profile(effective_profile_name).to_dict()
+        except ValueError:
+            effective_profile = get_profile(None).to_dict()
         yield {
             "job_id": row.id,
             "revision": row.revision,
+            "metadata_revision": row.metadata_revision,
             "deployment_id": row.deployment_id,
             "entry": row.entry,
+            "display_name": row.display_name,
+            "description": row.description,
+            "owner_account_id": row.owner_account_id,
+            "owner": (
+                {
+                    "account_id": row.owner_account_id,
+                    "username": owner_names.get(row.owner_account_id),
+                    "active_in_scope": row.owner_account_id in active_owners,
+                }
+                if row.owner_account_id
+                else None
+            ),
+            "tags": list(row.tags) if isinstance(row.tags, list) else [],
+            "source_summary": row.source_summary,
+            "sink_summary": row.sink_summary,
+            "runbook_note": row.runbook_note,
             "recovery_mode": row.recovery_mode,
+            "resource_profile": row.resource_profile,
+            "effective_resource_profile": effective_profile,
+            "auto_recovery_policy": row.auto_recovery_policy,
+            "mutex_rules": row.mutex_rules if isinstance(row.mutex_rules, dict) else {"overlap": "SKIP"},
             "parameters": parameters,
+            "parameter_schema": parameter_schema,
             "min_inserted": {
                 key: str(value) for key, value in row.acceptance_rules.get("min_inserted", {}).items()
             },
             "schedule": None if row.schedule_revision is None else {
                 "revision": row.schedule_revision,
+                "kind": row.schedule_kind or "cron",
                 "enabled": row.enabled,
                 "cron": row.cron,
+                "interval_seconds": row.interval_seconds,
+                "interval_mode": row.interval_mode,
+                "run_at": utc_text(row.run_at) if row.run_at else None,
                 "timezone": row.timezone,
                 "catch_up_minutes": row.catch_up_minutes,
+                "pause_reason": row.pause_reason,
                 "next_at": utc_text(row.next_at) if row.next_at else None,
             },
+            "active_run": active_runs.get(row.id),
+            "last_run": last_runs.get(row.id),
+            "pending_trigger": pending_by_job.get(row.id),
         }
 
 
 def page(conn, actor, project_id, environment, selected):
     grant = access.authorize(conn, actor, "job.list", project_id, environment, project_id)
-    jobs = list(_jobs(conn, project_id, environment))
+    jobs = list(_jobs(conn, project_id, environment, grant.role))
     if selected is not None and not any(item["job_id"] == selected for item in jobs):
         raise access.NotFound
     if not selected and jobs:
@@ -161,7 +395,9 @@ def page(conn, actor, project_id, environment, selected):
     result = {
         "role": grant.role,
         "can_start": access.permits(grant.role, environment, "run.start"),
+        "can_stop": access.permits(grant.role, environment, "run.stop"),
         "can_schedule": access.permits(grant.role, environment, "schedule.write"),
+        "can_edit_metadata": access.permits(grant.role, environment, "job.update"),
         "creation": (
             _creation(conn, project_id, environment)
             if access.permits(grant.role, environment, "job.create")

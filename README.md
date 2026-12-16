@@ -5,7 +5,7 @@
 ## 目录结构
 
 - `release-manifest.json`：联合发布清单，固定 Strider 提交/标签/摘要与协议能力矩阵
-- `backend/`：Flask Web API、调度/派发后台进程、SQLAlchemy 模型、Alembic 迁移（`0001`～`0011`）与回归测试
+- `backend/`：Flask Web API、调度/派发后台进程、SQLAlchemy 模型、Alembic 迁移（`0001`～`0015`）与回归测试
 - `frontend/`：Vue 3 + TypeScript + Element Plus 管理端界面
 - `scripts/`：独立交付准备（`prepare-delivery`）与制品/能力校验（`verify-delivery`）脚本
 - `deploy/compose/console.Dockerfile`：多阶段生产镜像（Gunicorn WSGI + 静态前端 + 构建期制品强校验）

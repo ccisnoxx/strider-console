@@ -1,6 +1,7 @@
 """仅执行只读外部核对；外部控制端/业务存储读取不持有平台行锁，运行、占用、操作结果和 START 在短事务中原子提交。"""
 
 from collections import Counter
+import json
 from uuid import uuid4
 
 import sqlalchemy as sa
@@ -9,7 +10,7 @@ from redis import RedisError
 from strider_console.adapters.strider.dispatch import Conflict, Unavailable, Unconfirmed
 from strider_console.adapters.strider.evidence import settlement
 from strider_console.dispatcher.isolation import IoDeadlineExceeded, engine_db_lock
-from strider_console.manifest import valid_recovery_plan, valid_targets
+from strider_console.manifest import uses_nodes, valid_recovery_plan, valid_targets
 from strider_console.models import (
     crawl_run,
     deployment,
@@ -19,18 +20,65 @@ from strider_console.models import (
     run_operation,
     trigger_record,
 )
-from strider_console.services import access, resources
+from strider_console.profiles import get_profile
+from strider_console.services import access, nodes, resources
 from strider_console.services.commits import valid_commit
 from strider_console.services.delivery import delivery_summaries
+from strider_console.services.publications import node_namespace
 from strider_console.services.settlement import UnsupportedSettlement, resolve_settlement
 from strider_console.services.snapshots import (
     effective,
-    local_operations,
+    member_snapshot,
     persist_start,
     request_digest,
+    supports_operation,
 )
-from strider_console.services.stops import lock_attempt
+from strider_console.services.stops import lock_attempt, lock_intent, lock_members
 from strider_console.services.triggers import attach_claims, verified_entry
+
+
+def _business_keys(keys) -> list[str]:
+    return sorted(k for k in (keys or ()) if json.loads(k)[0] != "node")
+
+
+def _lock_target_attempt(conn, run, execution_id: str):
+    """按全局规范锁序锁定运行成员（协作组先按 id 升序锁全部 execution，再锁 START 意图）。"""
+    if "members" in run.snapshot:
+        members = lock_members(conn, run.id)
+        worker = next((m for m in members if m.id == execution_id), None)
+        if worker is None:
+            raise Blocked("stale_execution")
+        start = lock_intent(conn, worker.id, "START")
+        return worker, start, members
+    worker, start = lock_attempt(conn, execution_id)
+    return worker, start, [worker]
+
+
+def _verify_exit_for_recovery(conn, run, worker, start, members, kind: str) -> None:
+    if "members" in run.snapshot:
+        if any(
+            m.exit_status not in ("VERIFIED", "NOT_STARTED") or m.evidence_status == "CONFLICT"
+            for m in members
+        ):
+            raise Blocked("exit_unverified")
+        for m in members:
+            if m.exit_status == "VERIFIED":
+                m_start = start if m.id == worker.id else lock_intent(conn, m.id, "START")
+                if m_start.phase != "CONFIRMED":
+                    raise Blocked("exit_unverified")
+        return
+    cancelled = (
+        kind == "recover"
+        and worker.recovery
+        and worker.exit_status == "NOT_STARTED"
+        and start.phase in ("CANCELLED", "REJECTED")
+    )
+    if not cancelled and (
+        start.phase != "CONFIRMED"
+        or worker.exit_status != "VERIFIED"
+        or worker.evidence_status == "CONFLICT"
+    ):
+        raise Blocked("exit_unverified")
 
 
 class Blocked(Exception):
@@ -151,7 +199,7 @@ def _validate_business_facts(conn, snapshot, facts, *, fresh=False, cursor=0):
         for summary in delivery_summaries(conn, snapshot, check, persist=False):
             if set(summary["coverage"]["gaps"]) - {"no_evidence"}:
                 raise Blocked("target_unverified")
-    if snapshot["spider_kind"] == "AirSpider" and fresh:
+    if snapshot["spider_kind"] in ("AirSpider", "TaskSpider", "BatchSpider") and fresh:
         return []
     inventory = facts["inventory"]
     if (
@@ -215,8 +263,23 @@ def _recover(conn, control, run, worker, start, entry):
     if mode not in entry.recovery_modes or not valid_recovery_plan(plan) or plan["mode"] != mode:
         raise Blocked("unsupported_recovery")
     cursor = _previous(conn, control, snapshot, previous, start)
+    target = conn.execute(sa.select(deployment).where(deployment.c.id == snapshot["deployment"]["id"])).one()
+    new_placement = None
+    new_node_keys: list[str] | None = None
+    if uses_nodes(target.readiness):
+        orig_node = snapshot["deployment"].get("node") or {}
+        orig_node_id = orig_node.get("id")
+        if not orig_node_id:
+            raise Blocked("deployment_not_ready")
+        prof = get_profile((snapshot.get("resource_profile") or {}).get("name"))
+        try:
+            new_placement, new_node_keys = nodes.allocate_on_node(
+                conn, target, orig_node_id, prof.slots, required_labels=prof.required_labels
+            )
+        except nodes.NoCapacity as exc:
+            raise Blocked(exc.reason) from exc
     try:
-        generations = resources.inherit(conn, worker, snapshot)
+        generations = resources.inherit(conn, worker, snapshot, new_node_keys=new_node_keys)
     except resources.NotReady as exc:
         raise Blocked("resource_changed") from exc
     prior = _business(conn, control.routes[snapshot["deployment"]["id"]], snapshot, cursor=cursor)
@@ -224,6 +287,7 @@ def _recover(conn, control, run, worker, start, entry):
         "previous_control_run_id": previous.control_run_id,
         "previous_execution_id": previous.id,
         "resume_from": cursor if mode == "checkpoint" else 0,
+        **({"node": new_placement} if new_placement is not None else {}),
         **prior,
     }
     conn.execute(
@@ -256,11 +320,14 @@ def check_send(conn, control, worker, snapshot):
         raise Blocked("target_unverified")
 
 
-def _rerun(conn, control, run, operation, target, entry):
-    runtime_id = "run_" + uuid4().hex
-    snapshot = run.snapshot.copy()
+def _materialize_rerun_snapshot(conn, run, target, entry, runtime_id: str):
+    """构造独立重跑快照：若为 Docker 远程部署则在池内重新择优分配健康节点与多槽位（支持故障漂移与协作组）。"""
+    snapshot = dict(run.snapshot)
     snapshot.pop("schedule", None)
-    keys = resources.resource_keys(
+    snapshot.pop("members", None)
+    snapshot.pop("cooperation", None)
+    dep = dict(snapshot["deployment"])
+    biz_keys = resources.resource_keys(
         snapshot["job_id"],
         entry.name,
         entry.connections,
@@ -271,16 +338,66 @@ def _rerun(conn, control, run, operation, target, entry):
         resource_policy=entry.resource_policy,
         parameters=snapshot["parameters"],
     )
-    generations = resources.reserve(conn, snapshot["job_id"], keys)
+    exec_id = "exec_" + uuid4().hex
+    ctrl_id = runtime_id
+    all_keys = biz_keys
+    if uses_nodes(target.readiness):
+        prof = get_profile((snapshot.get("resource_profile") or {}).get("name"))
+        coop = target.readiness.get("cooperation")
+        is_coop = "members" in run.snapshot and isinstance(coop, dict) and coop.get("entry") == entry.name
+        size = (1 + coop["consumers"]) if is_coop else 1
+        try:
+            placements, slot_keys = nodes.allocate(conn, target, size, profile=prof)
+        except nodes.NoCapacity as exc:
+            raise Blocked(exc.reason) from exc
+        all_keys = sorted([*biz_keys, *slot_keys])
+        primary = placements[0]
+        base_ns = dep.get("base_namespace") or target.namespace
+        dep.update(
+            node=primary,
+            base_namespace=base_ns,
+            namespace=node_namespace(base_ns, primary["id"]),
+        )
+        if len(placements) > 1:
+            members = [
+                {
+                    "execution_id": exec_id if i == 0 else f"exec_{uuid4().hex}",
+                    "control_run_id": f"run_{uuid4().hex}",
+                    "role": "seeder" if i == 0 else "consumer",
+                    "slot": max(0, i - 1),
+                    "node": placement,
+                }
+                for i, placement in enumerate(placements)
+            ]
+            snapshot["members"] = members
+            ctrl_id = members[0]["control_run_id"]
+            plan = {
+                "runtime_run_id": runtime_id,
+                "seeder_id": members[0]["control_run_id"],
+                "consumer_ids": [m["control_run_id"] for m in members[1:]],
+                "binding_id": coop["binding_id"],
+                "snapshot_id": coop["snapshot_id"],
+            }
+            if coop.get("seed_count") is not None:
+                plan["seed_count"] = coop["seed_count"]
+            snapshot["cooperation"] = plan
     snapshot.update(
         parent_run_id=run.id,
         trigger_id="tr_" + uuid4().hex,
         crawl_run_id="cr_" + uuid4().hex,
         runtime_run_id=runtime_id,
-        control_run_id=runtime_id,
-        execution_id="exec_" + uuid4().hex,
-        resource_keys=keys,
+        control_run_id=ctrl_id,
+        execution_id=exec_id,
+        deployment=dep,
+        resource_keys=all_keys,
     )
+    return snapshot, all_keys
+
+
+def _rerun(conn, control, run, operation, target, entry):
+    runtime_id = "run_" + uuid4().hex
+    snapshot, keys = _materialize_rerun_snapshot(conn, run, target, entry, runtime_id)
+    generations = resources.reserve(conn, snapshot["job_id"], keys)
     _business(conn, control.routes[target.id], snapshot, fresh=True)
     response = {
         "decision": "ACCEPTED",
@@ -309,14 +426,13 @@ def _rerun(conn, control, run, operation, target, entry):
 
 def _decide(conn, control, run, operation):
     conn.scalar(sa.select(job.c.id).where(job.c.id == run.snapshot["job_id"]).with_for_update())
-    worker, start = lock_attempt(conn, operation.execution_id)
+    worker, start, members = _lock_target_attempt(conn, run, operation.execution_id)
     if worker.superseded or worker.crawl_run_id != run.id:
         raise Blocked("stale_execution")
     snapshot = effective(run.snapshot, worker.id, worker.control_run_id, worker.recovery)
     dep = snapshot["deployment"]
     if (
-        snapshot.get("spider_kind") not in ("Spider", "AirSpider")
-        or "recovery" not in local_operations(snapshot)
+        not supports_operation(run.snapshot, operation.kind)
         or not dep.get("identity")
         or worker.control_run_id != snapshot["control_run_id"]
         or worker.id != snapshot["execution_id"]
@@ -328,18 +444,7 @@ def _decide(conn, control, run, operation):
         or request_digest(snapshot) != start.request_digest
     ):
         raise Blocked("unsupported_release")
-    cancelled = (
-        operation.kind == "recover"
-        and worker.recovery
-        and worker.exit_status == "NOT_STARTED"
-        and start.phase in ("CANCELLED", "REJECTED")
-    )
-    if not cancelled and (
-        start.phase != "CONFIRMED"
-        or worker.exit_status != "VERIFIED"
-        or worker.evidence_status == "CONFLICT"
-    ):
-        raise Blocked("exit_unverified")
+    _verify_exit_for_recovery(conn, run, worker, start, members, operation.kind)
     target = conn.execute(sa.select(deployment).where(deployment.c.id == dep["id"])).one()
     entry = verified_entry(conn, target, snapshot["entry"])
     try:
@@ -359,7 +464,7 @@ def _decide(conn, control, run, operation):
             resource_policy=entry.resource_policy,
             parameters=snapshot["parameters"],
         )
-        != snapshot["resource_keys"]
+        != _business_keys(snapshot["resource_keys"])
     ):
         raise Blocked("resource_changed")
     if operation.kind == "recover":
@@ -370,6 +475,9 @@ def _decide(conn, control, run, operation):
         new, generations = _rerun(conn, control, run, operation, target, entry)
         attempt = 1
     persist_start(conn, new, "start_" + uuid4().hex, attempt=attempt)
+    if attempt == 1:
+        for m in new.get("members", [])[1:]:
+            persist_start(conn, member_snapshot(new, m), f"start_{uuid4().hex}")
     attach_claims(conn, new["crawl_run_id"], new["execution_id"], generations, attempt)
     return {
         key: new[key]
@@ -386,14 +494,13 @@ def _decide(conn, control, run, operation):
 def _validate_recovery_platform(conn, run, operation):
     """校验平台侧前置条件（无外部网络调用），返回供外部读取与提交阶段复用的上下文。"""
     conn.scalar(sa.select(job.c.id).where(job.c.id == run.snapshot["job_id"]).with_for_update())
-    worker, start = lock_attempt(conn, operation.execution_id)
+    worker, start, members = _lock_target_attempt(conn, run, operation.execution_id)
     if worker.superseded or worker.crawl_run_id != run.id:
         raise Blocked("stale_execution")
     snapshot = effective(run.snapshot, worker.id, worker.control_run_id, worker.recovery)
     dep = snapshot["deployment"]
     if (
-        snapshot.get("spider_kind") not in ("Spider", "AirSpider")
-        or "recovery" not in local_operations(snapshot)
+        not supports_operation(run.snapshot, operation.kind)
         or not dep.get("identity")
         or worker.control_run_id != snapshot["control_run_id"]
         or worker.id != snapshot["execution_id"]
@@ -405,18 +512,7 @@ def _validate_recovery_platform(conn, run, operation):
         or request_digest(snapshot) != start.request_digest
     ):
         raise Blocked("unsupported_release")
-    cancelled = (
-        operation.kind == "recover"
-        and worker.recovery
-        and worker.exit_status == "NOT_STARTED"
-        and start.phase in ("CANCELLED", "REJECTED")
-    )
-    if not cancelled and (
-        start.phase != "CONFIRMED"
-        or worker.exit_status != "VERIFIED"
-        or worker.evidence_status == "CONFLICT"
-    ):
-        raise Blocked("exit_unverified")
+    _verify_exit_for_recovery(conn, run, worker, start, members, operation.kind)
     target = conn.execute(sa.select(deployment).where(deployment.c.id == dep["id"])).one()
     entry = verified_entry(conn, target, snapshot["entry"])
     try:
@@ -436,7 +532,7 @@ def _validate_recovery_platform(conn, run, operation):
             resource_policy=entry.resource_policy,
             parameters=snapshot["parameters"],
         )
-        != snapshot["resource_keys"]
+        != _business_keys(snapshot["resource_keys"])
     ):
         raise Blocked("resource_changed")
 
@@ -687,8 +783,28 @@ def process_recovery(engine, control):
                         external_data["prev_record"],
                         external_data["prev_current"],
                     )
+                    new_placement = None
+                    new_node_keys = None
+                    if uses_nodes(ctx["target"].readiness):
+                        orig_node = prev_snapshot["deployment"].get("node") or {}
+                        orig_node_id = orig_node.get("id")
+                        if not orig_node_id:
+                            raise Blocked("deployment_not_ready")
+                        prof = get_profile((prev_snapshot.get("resource_profile") or {}).get("name"))
+                        try:
+                            new_placement, new_node_keys = nodes.allocate_on_node(
+                                conn,
+                                ctx["target"],
+                                orig_node_id,
+                                prof.slots,
+                                required_labels=prof.required_labels,
+                            )
+                        except nodes.NoCapacity as exc:
+                            raise Blocked(exc.reason) from exc
                     try:
-                        generations = resources.inherit(conn, worker, prev_snapshot)
+                        generations = resources.inherit(
+                            conn, worker, prev_snapshot, new_node_keys=new_node_keys
+                        )
                     except resources.NotReady as exc:
                         raise Blocked("resource_changed") from exc
                     prior = _validate_business_facts(
@@ -699,6 +815,7 @@ def process_recovery(engine, control):
                         "previous_control_run_id": previous.control_run_id,
                         "previous_execution_id": previous.id,
                         "resume_from": cursor if mode == "checkpoint" else 0,
+                        **({"node": new_placement} if new_placement is not None else {}),
                         **prior,
                     }
                     conn.execute(
@@ -716,38 +833,27 @@ def process_recovery(engine, control):
                     )
                     attempt = worker.attempt + 1
                 else:
-                    rerun_snapshot = plan["rerun_snapshot"]
-                    fresh_keys = resources.resource_keys(
-                        rerun_snapshot["job_id"],
-                        ctx["entry"].name,
-                        ctx["entry"].connections,
-                        ctx["target"].bindings,
-                        ctx["target"].readiness,
-                        plan["rerun_runtime_id"],
-                        kind=ctx["entry"].kind,
-                        resource_policy=ctx["entry"].resource_policy,
-                        parameters=rerun_snapshot["parameters"],
+                    new, all_keys = _materialize_rerun_snapshot(
+                        conn, run, ctx["target"], ctx["entry"], plan["rerun_runtime_id"]
                     )
-                    if fresh_keys != rerun_snapshot["resource_keys"]:
+                    if _business_keys(all_keys) != _business_keys(plan["rerun_snapshot"]["resource_keys"]):
                         raise Blocked("resource_changed")
-                    generations = resources.reserve(conn, rerun_snapshot["job_id"], fresh_keys)
-                    _validate_business_facts(
-                        conn, rerun_snapshot, external_data["facts"], fresh=True
-                    )
+                    generations = resources.reserve(conn, new["job_id"], all_keys)
+                    _validate_business_facts(conn, new, external_data["facts"], fresh=True)
                     response = {
                         "decision": "ACCEPTED",
                         "source": "rerun",
                         "parent_run_id": run.id,
                         "project_id": run.project_id,
                         "environment": run.environment,
-                        "job_id": rerun_snapshot["job_id"],
-                        "crawl_run_id": rerun_snapshot["crawl_run_id"],
-                        "trigger_id": rerun_snapshot["trigger_id"],
+                        "job_id": new["job_id"],
+                        "crawl_run_id": new["crawl_run_id"],
+                        "trigger_id": new["trigger_id"],
                     }
                     conn.execute(
                         trigger_record.insert().values(
                             id=response["trigger_id"],
-                            job_id=rerun_snapshot["job_id"],
+                            job_id=new["job_id"],
                             trigger_key="rerun:" + row.id,
                             source="rerun",
                             caller=row.account_id,
@@ -756,10 +862,12 @@ def process_recovery(engine, control):
                             response=response,
                         )
                     )
-                    new = rerun_snapshot
                     attempt = 1
 
                 persist_start(conn, new, "start_" + uuid4().hex, attempt=attempt)
+                if attempt == 1:
+                    for m in new.get("members", [])[1:]:
+                        persist_start(conn, member_snapshot(new, m), f"start_{uuid4().hex}")
                 attach_claims(conn, new["crawl_run_id"], new["execution_id"], generations, attempt)
                 result = {
                     key: new[key]

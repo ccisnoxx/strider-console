@@ -1,11 +1,13 @@
 <script setup lang="ts">
-import { computed, nextTick, onMounted, onUnmounted, ref } from 'vue'
+import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import { ElButton } from 'element-plus'
-import { Layers, ScrollText, ShieldCheck, SquareTerminal } from 'lucide-vue-next'
+import { BarChart3, Layers, ScrollText, ShieldCheck, SquareTerminal } from 'lucide-vue-next'
 import { message, type Detail as ProjectDetail } from '../api'
 import { runDetail, stopRun, type Detail } from '../api/runs'
 import ActionDialog from '../components/shared/ActionDialog.vue'
 import RunStateSummary from '../components/shared/RunStateSummary.vue'
+import AnomalyDrilldown from '../components/AnomalyDrilldown.vue'
+import CooperativeGroup from '../components/CooperativeGroup.vue'
 import DeliveryEvidence from '../components/DeliveryEvidence.vue'
 import ExecutionEvents from '../components/ExecutionEvents.vue'
 import InstanceLogs from '../components/InstanceLogs.vue'
@@ -17,6 +19,7 @@ defineEmits<{ back: []; open: [id: string] }>()
 
 const tabs = {
   delivery: { label: '交付证据', icon: Layers },
+  quality: { label: '业务质量', icon: BarChart3 },
   execution: { label: '执行与事件', icon: ScrollText },
   logs: { label: '实例日志', icon: SquareTerminal },
   issues: { label: '异常处置', icon: ShieldCheck },
@@ -25,6 +28,7 @@ type Tab = keyof typeof tabs
 
 const tab = ref<Tab>('delivery')
 const run = ref<Detail>()
+const selectedExecutionId = ref<string>()
 const stop = computed(() => run.value?.actions.stop)
 const confirm = ref(false)
 const busy = ref(false)
@@ -66,6 +70,20 @@ async function locate(target: Tab) {
   panel.value?.focus({ preventScroll: true })
   panel.value?.scrollIntoView({ block: 'nearest' })
 }
+
+function inspectMemberLogs(executionId: string) {
+  selectedExecutionId.value = executionId
+  locate('logs')
+}
+
+function inspectMemberEvents(executionId: string) {
+  selectedExecutionId.value = executionId
+  locate('execution')
+}
+
+watch(() => props.id, () => {
+  selectedExecutionId.value = undefined
+})
 
 function askStop() {
   invalidate()
@@ -118,7 +136,13 @@ onUnmounted(() => {
   >
     <template #recovery>
       <RecoveryActions
-        v-if="run && run.local_operations.includes('recovery') && ['Spider', 'AirSpider'].includes(run.spider_kind ?? '')"
+        v-if="
+          run &&
+          (run.local_operations.includes('recovery') ||
+            run.local_operations.includes('rerun') ||
+            Boolean(run.auto_recovery_attempts?.length) ||
+            Boolean(run.auto_recovery_policy?.enabled))
+        "
         :run="run"
         :operator="role === 'operator'"
         @refresh="load"
@@ -126,6 +150,14 @@ onUnmounted(() => {
       />
     </template>
   </RunStateSummary>
+
+  <CooperativeGroup
+    v-if="run?.cooperation"
+    :run="run"
+    :selected-execution-id="selectedExecutionId"
+    @inspect-logs="inspectMemberLogs"
+    @inspect-events="inspectMemberEvents"
+  />
 
   <section v-if="run" class="panel run-panel run-inspector">
     <nav class="project-tabs" aria-label="运行证据">
@@ -135,8 +167,20 @@ onUnmounted(() => {
     </nav>
     <div ref="panel" tabindex="-1">
       <DeliveryEvidence v-if="tab === 'delivery'" :run="run" />
-      <ExecutionEvents v-else-if="tab === 'execution'" :run="run" :role="role" />
-      <InstanceLogs v-else-if="tab === 'logs'" :run="run" :key="run.execution_id + ':' + run.owner_epoch" />
+      <AnomalyDrilldown v-else-if="tab === 'quality'" :run-id="run.crawl_run_id" inline />
+      <ExecutionEvents
+        v-else-if="tab === 'execution'"
+        :run="run"
+        :role="role"
+        :selected-execution-id="selectedExecutionId"
+        @select-execution="selectedExecutionId = $event"
+      />
+      <InstanceLogs
+        v-else-if="tab === 'logs'"
+        :run="run"
+        :selected-execution-id="selectedExecutionId"
+        @select-execution="selectedExecutionId = $event"
+      />
       <RunIssues v-else :run="run" :role="role" @locate="locate" @refresh="load" />
     </div>
 

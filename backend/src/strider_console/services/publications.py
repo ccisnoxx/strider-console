@@ -6,6 +6,8 @@ import re
 import time
 from pathlib import Path
 
+import yaml
+
 from strider_console.manifest import (
     SAFE_ID_RE,
     VERSION_RE,
@@ -206,31 +208,134 @@ def _target(target_id, plan, version, environment):
     return {"id": target_id, "namespace": namespace, **plan}
 
 
-def choices(project_id, repository, environment):
-    # 目录只读一次。未通过登记校验的制品和目标都不下发，提交时仍按当时的目录复核。
+def _artifact_belongs_to_project(item, project_id: str, repository: str) -> bool:
+    if not isinstance(item, dict):
+        return False
+    raw_manifest = item.get("manifest")
+    if isinstance(raw_manifest, str):
+        try:
+            parsed = parse_manifest(raw_manifest)
+            return parsed.project == project_id
+        except ManifestError:
+            try:
+                doc = yaml.safe_load(raw_manifest)
+                if isinstance(doc, dict) and isinstance(doc.get("project"), str):
+                    return doc["project"] == project_id
+            except yaml.YAMLError:
+                pass
+    return item.get("repository") == repository
+
+
+def inspect_choices(project_id, repository, environment):
+    """一次读取目录，返回合法候选项（附带轻量本地心跳探测）及仅属本范围的脱敏诊断列表。"""
     builds = read_file("artifacts.json")
     plans = read_file("targets.json")
+
+    scoped_targets = []
+    for key, plan in plans.items():
+        if (
+            isinstance(plan, dict)
+            and plan.get("project_id") == project_id
+            and plan.get("environment") == environment
+        ):
+            scoped_targets.append((key, plan))
+
     versions = {}
+    failed_builds = {}
+    diagnostics = []
+
     for key, item in builds.items():
         if not ID.fullmatch(key):
+            if _artifact_belongs_to_project(item, project_id, repository):
+                diagnostics.append(
+                    {
+                        "stage": "artifact",
+                        "artifact_id": None,
+                        "target_id": None,
+                        "reason": "build_identity",
+                    }
+                )
             continue
         try:
             versions[key] = _artifact(key, item, project_id, repository)
-        except Rejected:
-            continue
+        except Rejected as exc:
+            if _artifact_belongs_to_project(item, project_id, repository):
+                failed_builds[key] = exc.reason
+                diagnostics.append(
+                    {
+                        "stage": "artifact",
+                        "artifact_id": key,
+                        "target_id": None,
+                        "reason": exc.reason,
+                    }
+                )
+
     options = {}
-    for key, plan in plans.items():
-        if not ID.fullmatch(key) or not isinstance(plan, dict):
+    target_statuses = {}
+    for key, plan in scoped_targets:
+        if not ID.fullmatch(key):
+            diagnostics.append(
+                {
+                    "stage": "target",
+                    "artifact_id": None,
+                    "target_id": None,
+                    "reason": "invalid_target",
+                }
+            )
             continue
         build = plan.get("release_id")
-        if not isinstance(build, str) or build not in versions:
+        if not isinstance(build, str) or not ID.fullmatch(build):
+            diagnostics.append(
+                {
+                    "stage": "target",
+                    "artifact_id": None,
+                    "target_id": key,
+                    "reason": "target_mismatch",
+                }
+            )
+            continue
+        if build not in versions:
+            diagnostics.append(
+                {
+                    "stage": "target",
+                    "artifact_id": build,
+                    "target_id": key,
+                    "reason": "artifact_invalid" if build in failed_builds else "artifact_missing",
+                }
+            )
             continue
         try:
-            _target(key, plan, versions[build], environment)
-        except Rejected:
+            validated_plan = _target(key, plan, versions[build], environment)
+        except Rejected as exc:
+            diagnostics.append(
+                {
+                    "stage": "target",
+                    "artifact_id": build,
+                    "target_id": key,
+                    "reason": exc.reason,
+                }
+            )
             continue
         options.setdefault(build, []).append(key)
-    return [
+        proof = identity(validated_plan, versions[build])
+        try:
+            report = heartbeat(key, proof)
+        except Rejected as exc:
+            target_statuses[key] = {
+                "ready": False,
+                "reason": exc.reason,
+                "observed_at": None,
+                "capacity": None,
+            }
+        else:
+            target_statuses[key] = {
+                "ready": True,
+                "reason": None,
+                "observed_at": report.get("observed_at"),
+                "capacity": report.get("capacity"),
+            }
+
+    artifacts = [
         {
             "artifact_id": key,
             "git_sha": versions[key]["git_sha"],
@@ -238,8 +343,27 @@ def choices(project_id, repository, environment):
             "image_digest": versions[key]["image_digest"],
             "framework_version": versions[key]["framework_version"],
             "targets": sorted(options[key]),
+            "target_statuses": {tid: target_statuses[tid] for tid in sorted(options[key])},
         }
         for key in sorted(options)
+    ]
+    diagnostics.sort(
+        key=lambda d: (
+            d["stage"],
+            d["artifact_id"] or "",
+            d["target_id"] or "",
+            d["reason"],
+        )
+    )
+    return artifacts, diagnostics[:50]
+
+
+def choices(project_id, repository, environment):
+    # 目录只读一次。未通过登记校验的制品和目标都不下发，提交时仍按当时的目录复核。
+    artifacts, _ = inspect_choices(project_id, repository, environment)
+    return [
+        {k: v for k, v in item.items() if k != "target_statuses"}
+        for item in artifacts
     ]
 
 
@@ -293,6 +417,13 @@ def node_report(target_id, expected, node_id):
         or not VERSION_RE.fullmatch(checks["strider"])
     ):
         raise Rejected("invalid_node_report")
+    if "labels" in report:
+        from strider_console.profiles import normalize_node_labels
+
+        try:
+            report = {**report, "labels": list(normalize_node_labels(report.get("labels")))}
+        except ValueError as exc:
+            raise Rejected("invalid_node_report") from exc
     return report
 
 

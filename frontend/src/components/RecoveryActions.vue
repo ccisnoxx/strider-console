@@ -3,8 +3,8 @@ import { computed, onUnmounted, ref } from 'vue'
 import { ElButton } from 'element-plus'
 import { Play, RotateCcw } from 'lucide-vue-next'
 import { message, request } from '../api'
-import { modes } from '../api/jobs'
-import type { Detail } from '../api/runs'
+import { autoRecoveryStrategyLabels, modes } from '../api/jobs'
+import { utc, type AutoRecoveryAttempt, type Detail } from '../api/runs'
 import ActionDialog from './shared/ActionDialog.vue'
 
 const props = defineProps<{ run: Detail; operator: boolean }>()
@@ -33,7 +33,46 @@ const blocks: Record<string, string> = {
   target_unverified: '目标数据、收据或提交证据不一致。',
   settlement_unverified: '仍有未核实的事件或请求。',
   deployment_not_ready: '原部署当前不可用。',
+  no_registered_nodes: '节点池中暂无已登记的执行节点。',
+  all_nodes_draining: '全部执行节点均处于停收排空状态。',
+  all_nodes_stale: '全部执行节点心跳均已过期或能力核验失败。',
+  no_matching_node_label: '缺少具备该资源规格所需标签的可用节点。',
+  insufficient_slots: '当前无单节点具备足够连续空闲槽位。',
+  project_quota_exceeded: '当前项目/环境的活跃并发槽位已达上限配额。',
+  unsupported_recovery: '当前运行类型或模式不支持接续恢复。',
+  unsupported_release: '当前部署版本不支持该恢复操作。',
 }
+
+const arStates: Record<AutoRecoveryAttempt['state'], { label: string; tone: string }> = {
+  SCHEDULED: { label: '退避等待', tone: 'info' },
+  EXECUTING: { label: '核验执行中', tone: 'info' },
+  ACCEPTED: { label: '已触发恢复', tone: 'ok' },
+  BLOCKED: { label: '安全阻断', tone: 'warn' },
+  EXHAUSTED: { label: '预算耗尽', tone: 'danger' },
+  CANCELLED: { label: '已取消', tone: 'neutral' },
+}
+const arTriggers: Record<AutoRecoveryAttempt['trigger_reason'], string> = {
+  runtime_failed: '程序运行失败',
+  oom_killed: 'OOM 退出 (137)',
+  delivery_incomplete: '交付验收未通过',
+  unsafe_state: '不安全状态闸门',
+}
+
+const supportsRecover = computed(
+  () =>
+    props.run.local_operations.includes('recovery') &&
+    !props.run.cooperation &&
+    ['Spider', 'AirSpider'].includes(props.run.spider_kind ?? ''),
+)
+const supportsRerun = computed(
+  () =>
+    props.run.local_operations.includes('recovery') ||
+    props.run.local_operations.includes('rerun'),
+)
+const allMembersVerified = computed(() => {
+  if (!props.run.cooperation) return props.run.exit_status === 'VERIFIED'
+  return props.run.attempts.every(a => a.exit_status === 'VERIFIED' || a.exit_status === 'NOT_STARTED')
+})
 
 const cancelled = computed(
   () =>
@@ -126,9 +165,9 @@ async function submit() {
           父运行 {{ run.parent_run_id.slice(0, 12) }}
         </button>
       </div>
-      <div v-if="operator && (cancelled || run.exit_status === 'VERIFIED')" class="run-tools" style="margin-top: 0">
+      <div v-if="operator && (cancelled || allMembersVerified)" class="run-tools" style="margin-top: 0">
         <ElButton
-          v-if="interrupted && run.recovery_mode !== 'none'"
+          v-if="supportsRecover && interrupted && run.recovery_mode !== 'none'"
           type="primary"
           size="small"
           :disabled="!canRecover || busy"
@@ -136,7 +175,12 @@ async function submit() {
         >
           <Play :size="14" />恢复运行
         </ElButton>
-        <ElButton size="small" :disabled="!!run.held.length || busy" @click="ask('rerun')">
+        <ElButton
+          v-if="supportsRerun"
+          size="small"
+          :disabled="!!run.held.length || busy"
+          @click="ask('rerun')"
+        >
           <RotateCcw :size="14" />独立重跑
         </ElButton>
       </div>
@@ -144,13 +188,50 @@ async function submit() {
 
     <p v-if="notice && !prompt" role="status" class="warning">{{ notice }}</p>
     <p v-else-if="interrupted && run.exit_status === 'VERIFIED' && run.held.length" class="muted">
-      <template v-if="run.recovery_mode === 'none'">此作业未开启恢复。</template>
+      <template v-if="!supportsRecover">当前运行类型不支持接续恢复（仅支持释放占用后独立重跑）。</template>
+      <template v-else-if="run.recovery_mode === 'none'">此作业未开启恢复。</template>
       <template v-else-if="run.seeds?.cursor == null">缺少投种证据，不能恢复。</template>
       <template v-else-if="run.recovery_mode === 'consume_only' && !run.seeds.complete">
         只消费模式要求先投完全部种子。
       </template>
       原资源仍被占用，结算前不能独立重跑。
     </p>
+
+    <div
+      v-if="run.auto_recovery_policy?.enabled || run.auto_recovery_attempts?.length"
+      class="auto-recovery-box"
+      aria-label="自动恢复记录"
+    >
+      <div class="auto-recovery-head">
+        <strong>受控自动恢复</strong>
+        <span v-if="run.auto_recovery_policy?.enabled" class="muted">
+          冻结策略：{{ autoRecoveryStrategyLabels[run.auto_recovery_policy.strategy] }} · 最多
+          {{ run.auto_recovery_policy.max_retries }} 次（窗口
+          {{ run.auto_recovery_policy.window_max_restarts }} 次/{{
+            Math.round(run.auto_recovery_policy.window_seconds / 60)
+          }}分）
+        </span>
+      </div>
+      <div v-if="run.auto_recovery_attempts?.length" class="auto-recovery-list">
+        <div v-for="att in run.auto_recovery_attempts" :key="att.id" class="ar-row">
+          <span class="mono">#{{ att.attempt_no }}</span>
+          <span class="badge" :class="arStates[att.state].tone">{{ arStates[att.state].label }}</span>
+          <span>{{ att.strategy === 'recover' ? '接续恢复' : '独立重跑' }}</span>
+          <span class="muted">{{ arTriggers[att.trigger_reason] }}</span>
+          <code class="muted">计划 {{ utc(att.scheduled_at) }} UTC</code>
+          <span v-if="att.detail" class="muted">· {{ blocks[att.detail] ?? att.detail }}</span>
+          <button
+            v-if="att.target_crawl_run_id && att.target_crawl_run_id !== run.crawl_run_id"
+            type="button"
+            class="run-link mono"
+            @click="emit('open', att.target_crawl_run_id)"
+          >
+            后继运行 {{ att.target_crawl_run_id.slice(0, 12) }}
+          </button>
+        </div>
+      </div>
+      <p v-else class="muted" style="margin: 6px 0 0">尚未触发自动恢复排程。</p>
+    </div>
 
     <ActionDialog
       v-if="prompt"
@@ -188,4 +269,30 @@ async function submit() {
 .continuation p { margin-top: 10px; }
 .run-tools { justify-content: start; gap: 10px; }
 .run-tools .el-button + .el-button { margin-left: 0; }
+.auto-recovery-box {
+  margin-top: 12px;
+  padding: 10px 12px;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-control);
+  background: var(--surface-inset);
+}
+.auto-recovery-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+.auto-recovery-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 8px;
+}
+.ar-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  font-size: 12.5px;
+}
 </style>

@@ -20,11 +20,14 @@ from strider_console.dispatcher.isolation import (
     engine_db_lock,
     operation_deadline,
 )
+from strider_console.dispatcher.auto_recovery import process_auto_recovery
 from strider_console.dispatcher.manual_review import process_manual_review
 from strider_console.dispatcher.recovery import process_recovery
 from strider_console.metrics import MetricsServer, RuntimeMetrics, collect_platform_metrics
 from strider_console.scheduler import tick as scheduler_tick
+from strider_console.scheduler.pending import promote as promote_pending_triggers
 from strider_console.services import alerts
+from strider_console.services.monitoring_rollup import rollup_runs
 
 log = logging.getLogger(__name__)
 
@@ -48,6 +51,7 @@ def _scheduler_loop(
     while not stop.wait(interval):
         try:
             with engine_db_lock(engine):
+                promote_pending_triggers(engine)
                 scheduler_tick(engine, runtime_metrics=runtime_metrics)
             if runtime_metrics is not None:
                 runtime_metrics.record_scheduler_tick()
@@ -76,7 +80,9 @@ def dispatch_maintenance(
     tasks = (
         ("maint:diagnostics", lambda: process_one(engine, control)),
         ("maint:recovery", lambda: process_recovery(engine, control)),
+        ("maint:auto_recovery", lambda: process_auto_recovery(engine, control)),
         ("maint:manual_review", lambda: process_manual_review(engine, control)),
+        ("maint:monitoring_rollup", lambda: rollup_runs(engine)),
     )
     results: dict[str, str] = {}
     if sync or tracker.executor_for("maintenance") is None:

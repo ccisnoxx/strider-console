@@ -3,9 +3,17 @@
 from flask import Blueprint, g, request
 
 from strider_console.api.access import body_object, engine
+from strider_console.profiles import list_profiles
 from strider_console.services import access, jobs, schedules
 
 api = Blueprint("schedules", __name__)
+
+
+@api.get("/resource-profiles")
+def profiles():
+    if request.args:
+        return {"error": "invalid_query"}, 400
+    return {"profiles": list_profiles()}, 200, {"Cache-Control": "private, no-store"}
 
 
 @api.get("/projects/<project_id>/jobs")
@@ -30,6 +38,32 @@ def create():
         return {"error": "invalid_request"}, 400
     with engine().execution_options(isolation_level="READ COMMITTED").begin() as conn:
         return schedules.create_job(conn, g.operator, body)
+
+
+@api.patch("/jobs/<job_id>/metadata")
+def update_metadata(job_id):
+    body = body_object()
+    if body is None:
+        return {"error": "invalid_request"}, 400
+    with engine().begin() as conn:
+        return schedules.update_job_metadata(conn, g.operator, job_id, body)
+
+
+@api.patch("/jobs/<job_id>/policy")
+def update_policy(job_id):
+    body = body_object()
+    if body is None:
+        return {"error": "invalid_request"}, 400
+    with engine().begin() as conn:
+        return schedules.update_job_policy(conn, g.operator, job_id, body)
+
+
+@api.post("/jobs/<job_id>/pending/cancel")
+def cancel_pending(job_id):
+    if request.args or (request.get_data() and request.get_json(silent=True) != {}):
+        return {"error": "invalid_request"}, 400
+    with engine().begin() as conn:
+        return schedules.cancel_pending_trigger(conn, g.operator, job_id)
 
 
 def _manage(action, job_id):

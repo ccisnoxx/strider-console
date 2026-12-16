@@ -16,6 +16,8 @@ export type ExecutionNode = {
   capacity: number
   used: number
   available: number
+  labels?: string[]
+  supported_profiles?: string[]
   occupied: NodeOccupancy[]
 }
 

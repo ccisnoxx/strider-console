@@ -157,7 +157,7 @@ class Reporter:
         self.path = Path(directory) / "status.json"
         self.identity = identity(plan, build)
 
-    def publish(self, checks, *, capacity, error=None, node_id=None, namespace=None):
+    def publish(self, checks, *, capacity, error=None, node_id=None, namespace=None, labels=None):
         report = {
             "identity": self.identity,
             "observed_at": int(time.time()),
@@ -167,6 +167,8 @@ class Reporter:
         }
         if node_id is not None:
             report.update(node_id=node_id, namespace=namespace, backend="docker")
+            if labels is not None:
+                report["labels"] = list(labels)
         self.path.parent.mkdir(parents=True, exist_ok=True)
         tmp = self.path.with_suffix(".new")
         tmp.write_text(json.dumps(report), encoding="utf-8")

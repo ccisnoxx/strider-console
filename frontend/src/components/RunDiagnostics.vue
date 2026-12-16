@@ -27,6 +27,7 @@ const reasons: Record<string, string> = {
   ownership_changed: '原资源或执行代次已变化',
   binding_or_identity: '原实例或部署未核实',
   role_forbidden: '处置权限已变更',
+  remote_drain_unsupported: '远程 Docker 容器暂不支持运行中热排空重投，请待运行退出后再恢复或改用命令回放/写入核对',
 }
 
 type Proof = 'absent' | 'matched' | 'conflict'

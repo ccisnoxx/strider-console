@@ -33,6 +33,14 @@ from strider_console.adapters.strider.output import (
     invoke_docker_command_runner,
 )
 from strider_console.adapters.strider.readiness import Reporter, inspect as inspect_readiness
+from strider_console.manifest import ManifestError, parse_manifest
+from strider_console.profiles import (
+    BUILTIN_PROFILES,
+    DEFAULT_PROFILE_NAME,
+    normalize_node_labels,
+    profile_redis_key,
+    validate_profile_overrides,
+)
 from strider_console.release_manifest import IncompatibleStriderError, probe_installed_strider
 from strider_console.services import logs, publications
 
@@ -40,6 +48,7 @@ LOG = logging.getLogger(__name__)
 
 _REDIS_ALLOWED_KEYS = frozenset({"host", "port", "db", "username", "password", "ssl"})
 _LOG_QUERY_KEYS = frozenset({"control_run_id", "execution_id", "owner_epoch", "cursor", "limit"})
+_SUMMARY_QUERY_KEYS = frozenset({"control_run_id", "owner_epoch"})
 _CONTROL_RUN_ID_RE = re.compile(r"run_[0-9a-f]{32}")
 _EXEC_ID_RE = re.compile(r"[!-~]{1,64}")
 
@@ -115,6 +124,8 @@ class NodeConfig:
     reconcile_on_start: bool = True
     verify_docker: bool = False
     metrics_refresh_interval_sec: float = 0.0
+    labels: tuple[str, ...] = ()
+    profile_overrides: dict[str, dict[str, Any]] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         if not isinstance(self.node_id, str) or not logs.NODE_ID_RE.fullmatch(self.node_id):
@@ -143,6 +154,13 @@ class NodeConfig:
             raise NodeConfigError("日志分段、保留数或队列容量无效")
         if self.checks is None and self.checks_file is None and self.live_inspect is None:
             raise NodeConfigError("必须提供 checks、checks_file 或 live_inspect 之一以签发节点就绪能力")
+        try:
+            object.__setattr__(self, "labels", normalize_node_labels(self.labels))
+            object.__setattr__(
+                self, "profile_overrides", validate_profile_overrides(self.profile_overrides)
+            )
+        except ValueError as exc:
+            raise NodeConfigError(str(exc)) from exc
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "NodeConfig":
@@ -203,6 +221,8 @@ class NodeConfig:
             metrics_refresh_interval_sec=max(
                 0.0, float(data.get("metrics_refresh_interval_sec", 0.0))
             ),
+            labels=tuple(data.get("labels") or ()),
+            profile_overrides=dict(data.get("profile_overrides") or {}),
         )
 
     @classmethod
@@ -465,6 +485,31 @@ class NodeLogProxyServer:
                     self.end_headers()
                     self.wfile.write(body)
                     return
+                if parsed.path == "/internal/summary":
+                    auth = self.headers.get("Authorization") or ""
+                    if not hmac.compare_digest(auth, expected_auth):
+                        self._write_json(401, {"error": "unauthorized"})
+                        return
+                    qs = urllib.parse.parse_qs(parsed.query, keep_blank_values=True)
+                    if set(qs) - _SUMMARY_QUERY_KEYS or any(len(vals) != 1 for vals in qs.values()):
+                        self._write_json(400, {"error": "invalid_query"})
+                        return
+                    control_run_id = (qs.get("control_run_id") or [""])[0]
+                    raw_epoch = (qs.get("owner_epoch") or [""])[0]
+                    if (
+                        not _CONTROL_RUN_ID_RE.fullmatch(control_run_id)
+                        or not re.fullmatch(r"[1-9][0-9]{0,17}", raw_epoch)
+                    ):
+                        self._write_json(400, {"error": "invalid_query"})
+                        return
+                    summary = logs.read_journal_summary(
+                        log_root, control_run_id, int(raw_epoch), node_id=node_id
+                    )
+                    if summary is None:
+                        self._write_json(404, {"error": "not_found"})
+                        return
+                    self._write_json(200, summary)
+                    return
                 if parsed.path != "/internal/logs":
                     self._write_json(404, {"error": "not_found"})
                     return
@@ -488,8 +533,8 @@ class NodeLogProxyServer:
                 if (
                     not _CONTROL_RUN_ID_RE.fullmatch(control_run_id)
                     or not _EXEC_ID_RE.fullmatch(execution_id)
-                    or not raw_epoch.isdecimal()
-                    or not raw_limit.isdecimal()
+                    or not re.fullmatch(r"[1-9][0-9]{0,17}", raw_epoch)
+                    or not re.fullmatch(r"[1-9][0-9]{0,4}", raw_limit)
                 ):
                     self._write_json(400, {"error": "invalid_query"})
                     return
@@ -653,6 +698,7 @@ class NodeAgent:
             "namespace": self.context.node_namespace,
             "backend": "docker",
             "capacity": self.config.capacity,
+            "labels": list(self.config.labels),
             "active_collectors": backend.active_collectors if backend is not None else 0,
             "reattached_runs": self._reattached_runs,
             "expected_image_id": self.context.build["validation"]["image_id"],
@@ -668,6 +714,7 @@ class NodeAgent:
             error=None,
             node_id=self.config.node_id,
             namespace=self.context.node_namespace,
+            labels=self.config.labels,
         )
         _touch_health(self.config.health_file)
         self._last_heartbeat_at = time.monotonic()
@@ -702,7 +749,55 @@ class NodeAgent:
         self._last_reattach_at = time.monotonic()
         return attached
 
+    def _resolve_run_profile(self, run_id: str, target: str | None = None) -> str:
+        """优先读取并核验控制面写入的白名单模板名与摘要，缺失或不匹配时按角色回退默认模板。"""
+        rec = None
+        if self._store is not None:
+            try:
+                rec = self._store.get_run(run_id)
+            except Exception:
+                rec = None
+        expected_digest = getattr(rec, "request_digest", None) if rec is not None else None
+        is_coop_seeder = bool(
+            rec is not None
+            and getattr(rec, "cooperation", None) is not None
+            and getattr(rec.cooperation, "seeder_id", None) == run_id
+        )
+        if self._redis is not None:
+            try:
+                raw = self._redis.get(profile_redis_key(self.context.node_namespace, run_id))
+                if raw:
+                    decoded = raw.decode("utf-8") if isinstance(raw, (bytes, bytearray)) else str(raw)
+                    data = json.loads(decoded)
+                    if isinstance(data, dict) and data.get("profile") in BUILTIN_PROFILES:
+                        if expected_digest and data.get("digest") != expected_digest:
+                            LOG.warning(
+                                "运行 %s 资源模板指针摘要不匹配，已忽略并回退安全默认模板", run_id
+                            )
+                        else:
+                            return str(data["profile"])
+            except Exception as exc:
+                LOG.warning("读取运行 %s 资源模板指针失败，使用默认模板: %s", run_id, type(exc).__name__)
+        if is_coop_seeder:
+            return DEFAULT_PROFILE_NAME
+        if target and hasattr(self, "_manifest_profile_by_factory"):
+            prof = self._manifest_profile_by_factory.get(target)
+            if prof in BUILTIN_PROFILES:
+                return prof
+        return DEFAULT_PROFILE_NAME
+
     def _init_runtime(self, *, with_proxy: bool = True) -> None:
+        self._manifest_profile_by_factory: dict[str, str] = {}
+        try:
+            parsed_manifest = parse_manifest(
+                self.context.build["manifest"],
+                framework_version=self.context.build["framework_version"],
+            )
+            for sp in parsed_manifest.spiders.values():
+                if sp.resource_profile:
+                    self._manifest_profile_by_factory[sp.factory] = sp.resource_profile
+        except (ManifestError, KeyError):
+            self._manifest_profile_by_factory = {}
         expected_image_id = self.context.build["validation"]["image_id"]
         configured_image = (self.config.worker_image or "").strip()
         effective_image = (
@@ -769,6 +864,8 @@ class NodeAgent:
             command_runner=self._command_runner,
             expected_image_id=expected_image_id,
             verify_container_image=self.config.verify_docker,
+            profile_resolver=self._resolve_run_profile,
+            profile_overrides=self.config.profile_overrides,
         )
         self.supervisor = WorkerSupervisor(
             self.store,

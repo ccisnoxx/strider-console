@@ -409,9 +409,9 @@ def unstarted_claims(conn, worker):
         # 仅确认一个成员未启动不能撤销其他成员的占用。
         return {}
     claims = original_claims(conn, worker.id)
-    # 本次没有启动不等于前序留下的业务已结算。
+    # 本次没有启动不等于前序留下的业务已结算；仅释放计算槽（job 与 node 槽位）。
     if worker.recovery:
-        return {key: gen for key, gen in claims.items() if json.loads(key)[0] == "job"}
+        return {key: gen for key, gen in claims.items() if json.loads(key)[0] in ("job", "node")}
     return claims
 
 
@@ -449,27 +449,79 @@ def locked_claims(conn, keys):
 
 
 def owns_claims(conn, worker, snapshot):
-    claims = original_claims(conn, worker.id)
+    owner_id = (
+        snapshot["members"][0]["execution_id"]
+        if "members" in snapshot and snapshot["members"]
+        else worker.id
+    )
+    claims = original_claims(conn, owner_id)
     return set(claims) == set(snapshot["resource_keys"]) and locked_claims(conn, claims) == {
         key: (worker.crawl_run_id, generation) for key, generation in claims.items()
     }
 
 
-def inherit(conn, worker, snapshot):
-    """业务占用连续保留；已释放的计算槽也不得被别人借用过。换代使旧释放单失效。"""
+def inherit(conn, worker, snapshot, *, new_node_keys: list[str] | None = None):
+    """业务占用连续保留；已释放的计算槽（job_slot）不得被借用过；Docker 恢复按规范锁序重新预占节点槽位。"""
     claims = original_claims(conn, worker.id)
     slot = job_slot(snapshot["job_id"])
-    expected = {
-        key: (None if key == slot else worker.crawl_run_id, generation)
-        for key, generation in claims.items()
-    }
-    if set(claims) != set(snapshot["resource_keys"]) or locked_claims(conn, claims) != expected:
+    non_node_claims = {k: g for k, g in claims.items() if json.loads(k)[0] != "node"}
+    snap_non_node = {k for k in snapshot["resource_keys"] if json.loads(k)[0] != "node"}
+    if set(non_node_claims) != snap_non_node:
         raise NotReady
+    expected_non_node = {
+        key: (None if key == slot else worker.crawl_run_id, generation)
+        for key, generation in non_node_claims.items()
+    }
+    fresh_node_keys = list(new_node_keys or ())
+    all_keys = sorted(set(non_node_claims) | set(fresh_node_keys), key=claim_lock_order)
     c = resource_claim.c
-    for key in sorted(claims, key=claim_lock_order):
-        conn.execute(
-            resource_claim.update()
-            .where(c.resource_key == key)
-            .values(generation=c.generation + 1)
-        )
-    return {key: generation + 1 for key, generation in claims.items()}
+    generations: dict[str, int] = {}
+
+    for key in all_keys:
+        if key in non_node_claims:
+            row = conn.execute(
+                sa.select(c.crawl_run_id, c.generation)
+                .where(c.resource_key == key)
+                .with_for_update()
+            ).one_or_none()
+            if row is None or (row[0], row[1]) != expected_non_node[key]:
+                raise NotReady
+            next_gen = row[1] + 1
+            conn.execute(
+                resource_claim.update().where(c.resource_key == key).values(generation=next_gen)
+            )
+            generations[key] = next_gen
+        else:
+            row = conn.execute(
+                sa.select(c.crawl_run_id, c.generation)
+                .where(c.resource_key == key)
+                .with_for_update()
+            ).one_or_none()
+            if row is not None:
+                holder, gen = row
+                if holder is not None:
+                    raise Busy(holder, False)
+                next_gen = gen + 1
+                conn.execute(
+                    resource_claim.update().where(c.resource_key == key).values(generation=next_gen)
+                )
+                generations[key] = next_gen
+            else:
+                stmt = insert(resource_claim).values(resource_key=key, generation=1)
+                conn.execute(
+                    stmt.on_duplicate_key_update(
+                        generation=sa.case(
+                            (c.crawl_run_id.is_(None), c.generation + 1),
+                            else_=c.generation,
+                        )
+                    )
+                )
+                holder, gen = conn.execute(
+                    sa.select(c.crawl_run_id, c.generation)
+                    .where(c.resource_key == key)
+                    .with_for_update()
+                ).one()
+                if holder is not None:
+                    raise Busy(holder, False)
+                generations[key] = gen
+    return generations

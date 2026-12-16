@@ -67,6 +67,27 @@ function stateTone(state: ExecutionNode['state']) {
   return 'neutral'
 }
 
+function groupOccupied(occupied: ExecutionNode['occupied']) {
+  const byRun = new Map<string, { crawl_run_id: string; slots: number[]; generation: number }>()
+  for (const occ of occupied) {
+    const existing = byRun.get(occ.crawl_run_id)
+    if (existing) {
+      existing.slots.push(occ.slot)
+      existing.generation = Math.max(existing.generation, occ.generation)
+    } else {
+      byRun.set(occ.crawl_run_id, {
+        crawl_run_id: occ.crawl_run_id,
+        slots: [occ.slot],
+        generation: occ.generation,
+      })
+    }
+  }
+  return Array.from(byRun.values()).map(g => ({
+    ...g,
+    slots: g.slots.sort((a, b) => a - b),
+  }))
+}
+
 async function load() {
   if (disposed || !isOperator.value || !selectedDeploymentId.value) return
   invalidate()
@@ -232,6 +253,12 @@ onUnmounted(() => {
                 <div>
                   <b class="mono">{{ node.node_id }}</b>
                   <span class="sub">{{ node.heartbeat_valid ? '心跳与能力核验一致' : '心跳过期或容量不一致' }}</span>
+                  <div v-if="node.labels?.length || node.supported_profiles?.length" class="node-tags">
+                    <span v-for="lbl in node.labels ?? []" :key="lbl" class="badge info mono">{{ lbl }}</span>
+                    <span v-if="node.supported_profiles?.length" class="sub">
+                      可承载：{{ node.supported_profiles.join(' / ') }}
+                    </span>
+                  </div>
                 </div>
               </div>
             </td>
@@ -246,14 +273,14 @@ onUnmounted(() => {
             <td>
               <div v-if="node.occupied.length" class="occupied-list">
                 <button
-                  v-for="occ in node.occupied"
-                  :key="occ.slot"
+                  v-for="grp in groupOccupied(node.occupied)"
+                  :key="grp.crawl_run_id"
                   type="button"
                   class="run-link mono"
-                  :title="occ.crawl_run_id"
-                  @click="emit('open-run', occ.crawl_run_id)"
+                  :title="grp.crawl_run_id"
+                  @click="emit('open-run', grp.crawl_run_id)"
                 >
-                  槽位 {{ occ.slot }} · {{ occ.crawl_run_id.slice(0, 10) }} (#{{ occ.generation }})
+                  槽位 {{ grp.slots.join(',') }} · {{ grp.crawl_run_id.slice(0, 10) }} (#{{ grp.generation }})
                 </button>
               </div>
               <span v-else class="muted">空闲</span>
@@ -382,6 +409,13 @@ onUnmounted(() => {
   flex-direction: column;
   gap: 4px;
   font-size: 12.5px;
+}
+.node-tags {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 6px;
+  margin-top: 4px;
 }
 
 @media (max-width: 960px) {

@@ -10,6 +10,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from strider_console.api.access import api, create_account
 from strider_console.api.diagnostics import api as diagnostics
 from strider_console.api.manual_review import api as manual_review
+from strider_console.api.monitoring import api as monitoring
 from strider_console.api.recovery import api as recovery
 from strider_console.api.releases import api as releases
 from strider_console.api.schedules import api as schedules
@@ -19,6 +20,7 @@ from strider_console.db import platform_engine
 api.register_blueprint(triggers)
 api.register_blueprint(diagnostics)
 api.register_blueprint(manual_review)
+api.register_blueprint(monitoring)
 api.register_blueprint(recovery)
 api.register_blueprint(releases)
 api.register_blueprint(schedules)
@@ -59,7 +61,7 @@ def create_app() -> Flask:
             return {"database": "unavailable"}, 503
         if revision is None:
             return {"database": "unmigrated"}, 503
-        if revision != "0011":
+        if revision != "0015":
             return {"database": "migration_required", "revision": revision}, 503
         return {"database": "ok", "revision": revision}
 

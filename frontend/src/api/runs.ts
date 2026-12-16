@@ -1,5 +1,6 @@
 import { request } from './index'
-import type { Scope } from './jobs'
+import type { AutoRecoveryPolicy, Scope } from './jobs'
+import type { BusinessSummary } from './monitoring'
 
 export const states = {
   unobserved: '未观测', queued: '排队中', running: '运行中', stopping: '停止中',
@@ -71,23 +72,107 @@ export type RunOperation = {
   id: string; kind: string; state: 'PENDING' | 'ACCEPTED' | 'REJECTED'
   reason: string | null; result: Record<string, unknown> | null
 }
+export type LogCapability = {
+  available: boolean
+  mode: 'local_journal' | 'central_journal' | 'node_proxy' | 'loki' | 'unconfigured'
+  reason: string | null
+}
 export type BackendCapabilities = {
   execution_backend: 'local' | 'docker' | string
-  logs: { available: boolean; mode: 'local_journal' | 'central_journal' | 'node_proxy' | 'loki' | 'unconfigured'; reason: string | null }
+  logs: LogCapability
   metrics: { available: boolean; mode: string; structured: boolean; reason: string | null }
   cooperation: boolean; recovery: boolean
 }
+export type Attempt = {
+  attempt: number
+  execution_id: string
+  control_run_id: string
+  role?: 'seeder' | 'consumer' | 'worker' | string
+  slot?: number
+  node?: { id: string; capacity?: number; slot?: number; slots?: number[] }
+  desired_state?: string
+  control_status?: Status | null
+  activation_stage?: string | null
+  exit_status: keyof typeof exits
+  exit_code: number | null
+  evidence_status?: keyof typeof evidence
+  owner_epoch?: number | null
+  observed_at?: string | null
+  observation_failed_at?: string | null
+  log_capabilities?: LogCapability
+  resume_from: number | null
+  prior_keys: string[]
+}
+export type CooperationSummary = {
+  expected_size: number
+  seeder_execution_id: string
+  consumer_count: number
+  active_count: number
+  succeeded_count: number
+  failed_count: number
+  stopped_count: number
+  not_started_count: number
+  unverified_count: number
+  unobserved_count: number
+  outcome:
+    | 'running'
+    | 'partial_pending'
+    | 'aborting'
+    | 'member_failed'
+    | 'aborted'
+    | 'not_started'
+    | 'unverified'
+    | 'settled_succeeded'
+    | 'awaiting_settlement'
+    | 'unknown'
+}
+export type FrozenResourceProfile = {
+  name: string
+  slots: number
+  cpus: number
+  memory_mb: number
+  shm_mb?: number | null
+  pids_limit?: number
+  required_labels: string[]
+}
+export type AutoRecoveryAttempt = {
+  id: string
+  crawl_run_id: string
+  root_crawl_run_id: string
+  policy_revision: number
+  attempt_no: number
+  strategy: 'recover' | 'rerun'
+  trigger_reason: 'runtime_failed' | 'oom_killed' | 'delivery_incomplete' | 'unsafe_state'
+  state: 'SCHEDULED' | 'EXECUTING' | 'ACCEPTED' | 'BLOCKED' | 'EXHAUSTED' | 'CANCELLED'
+  scheduled_at: string
+  source_execution_id: string
+  target_execution_id: string | null
+  target_crawl_run_id: string | null
+  detail: string | null
+  created_at: string
+  updated_at: string
+}
 export type Detail = Run & {
   capabilities?: BackendCapabilities
-  local_operations: ('diagnostics' | 'recovery')[]
-  parameters: Record<string, number>; config_revision: string; binding_revision: string
+  cooperation?: CooperationSummary
+  business_summary?: BusinessSummary
+  local_operations: ('diagnostics' | 'recovery' | 'rerun')[]
+  parameters: Record<string, number | boolean | string>; config_revision: string; binding_revision: string
   seeds: { cursor: number | null; complete: boolean } | null
-  attempts: {
-    attempt: number; execution_id: string; control_run_id: string; exit_status: keyof typeof exits
-    exit_code: number | null; resume_from: number | null; prior_keys: string[]
-  }[]
-  instance: { role: string; slot: number; attempt: number }
-  schedule: { cron: string; timezone: string; revision: number } | null
+  attempts: Attempt[]
+  instance: { role: string; slot: number; attempt: number; node?: { id: string; capacity?: number; slot?: number; slots?: number[] } }
+  resource_profile?: FrozenResourceProfile
+  auto_recovery_policy?: AutoRecoveryPolicy
+  auto_recovery_attempts?: AutoRecoveryAttempt[]
+  schedule: {
+    kind?: 'cron' | 'interval' | 'date'
+    cron?: string | null
+    interval_seconds?: number | null
+    interval_mode?: string | null
+    run_at?: string | null
+    timezone: string
+    revision: number
+  } | null
   run_result: {
     execution_status: Status | null; succeeded: number | null; dead: number | null; uncertain: number | null
     source_failed?: number | null; source_succeeded?: number | null
@@ -166,13 +251,20 @@ export const readRunOperation = (runId: string, operationId: string) =>
   request<RunOperation>(path(runId) + '/operations/' + encodeURIComponent(operationId))
 export function readRunEvents(
   runId: string,
-  opts: { cursor?: string; limit?: number; source?: string; direction?: 'asc' | 'desc' } = {},
+  opts: {
+    cursor?: string
+    limit?: number
+    source?: string
+    direction?: 'asc' | 'desc'
+    executionId?: string
+  } = {},
 ) {
   const args = new URLSearchParams()
   if (opts.cursor) args.set('cursor', opts.cursor)
   if (opts.limit) args.set('limit', String(opts.limit))
   if (opts.source) args.set('source', opts.source)
   if (opts.direction) args.set('direction', opts.direction)
+  if (opts.executionId) args.set('execution_id', opts.executionId)
   const q = args.toString()
   return request<{
     items: RecordEvent[]
@@ -204,9 +296,16 @@ export type PermanentLogGap = {
   count: number
 }
 
-export function readLogs(run: Detail, cursor?: string) {
+export function readLogs(
+  run: Detail,
+  cursor?: string,
+  target?: { execution_id: string; owner_epoch: number },
+) {
+  const executionId = target?.execution_id ?? run.execution_id
+  const ownerEpoch = target?.owner_epoch ?? run.owner_epoch
   const args = new URLSearchParams({
-    execution_id: run.execution_id, owner_epoch: String(run.owner_epoch),
+    execution_id: executionId,
+    owner_epoch: String(ownerEpoch),
   })
   if (cursor) args.set('cursor', cursor)
   return request<{

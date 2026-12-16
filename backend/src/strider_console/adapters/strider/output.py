@@ -4,6 +4,7 @@ import hashlib
 import inspect
 import json
 import logging
+import math
 import os
 import re
 import subprocess
@@ -11,25 +12,56 @@ import time
 from contextlib import ExitStack
 from datetime import UTC, datetime
 from queue import Full, Queue
-from threading import Event, Lock, Thread
+from threading import Event, Lock, Thread, local
 
 from strider.control import DockerExecutionBackend, LocalProcessExecutionBackend
 
-from strider_console.services.logs import Journal, directory, inspect_journal_state
+from strider_console.profiles import (
+    docker_resource_args,
+    get_profile,
+    merge_docker_args,
+    validate_profile_overrides,
+)
+from strider_console.services.logs import (
+    Journal,
+    directory,
+    inspect_journal_state,
+    read_journal_summary,
+)
 
 LOG = logging.getLogger(__name__)
 MAX_LINE = 8192
 STRUCTURED_EVENT_PREFIX = "strider.event "
 STRUCTURED_METRIC_PREFIX = "strider.metric.json "
+FIELD_QUALITY_PREFIX = "strider.field_quality.json "
+QUALITY_SAMPLE_PREFIX = "strider.quality_sample.json "
 SAFE_KEY_RE = re.compile(r"[a-zA-Z][a-zA-Z0-9_.-]{0,47}")
 SAFE_REF_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}")
+SAFE_TOKEN_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,63}")
 SENSITIVE_KEY_RE = re.compile(
     r"(?:pass|pwd|secret|token|key|auth|cookie|cred|dsn|uri|url|bearer|private|cert|signature)",
     re.IGNORECASE,
 )
-SECRET_VALUE_RE = re.compile(
-    r"(?:[a-zA-Z][a-zA-Z0-9+.-]*://\S+|Bearer\s+\S+|eyJ[A-Za-z0-9_-]{10,})",
+CUSTOM_METRIC_SENSITIVE_KEY_RE = re.compile(
+    r"(?:pass|pwd|secret|token|cookie|cred|dsn|private|cert|signature"
+    r"|api[_-]?key|apikey|access[_-]?key|accesskey|authorization|auth[_-]|[_-]auth$|^auth$)",
     re.IGNORECASE,
+)
+SECRET_VALUE_RE = re.compile(
+    r"(?:"
+    r"[a-zA-Z][a-zA-Z0-9+.-]*://\S+"
+    r"|(?:Proxy-)?Authorization\s*:\s*(?:(?:Bearer|Basic|Digest|Token)\s+)?\S+"
+    r"|Cookie\s*:\s*[^\s;]+(?:\s*;\s*[A-Za-z0-9_.-]+=[^\s;]+)*"
+    r"|(?:Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{4,}"
+    r"|eyJ[A-Za-z0-9_-]{10,}(?:\.[A-Za-z0-9_-]*)*"
+    r"|[A-Za-z0-9_.-]*(?:password|passwd|pwd|secret|token|api[_-]?key|access[_-]?key|private[_-]?key|credential|dsn)[A-Za-z0-9_.-]*\s*[:=]\s*(?:\"(?:\\.|[^\"])*\"|'(?:\\.|[^'])*'|\S+)"
+    r")",
+    re.IGNORECASE,
+)
+QUALITY_STAGES = frozenset({"extract", "validate", "commit"})
+QUALITY_FIELD_TYPES = frozenset({"string", "integer", "number", "boolean", "array", "object", "any"})
+SAMPLE_ERROR_CODES = frozenset(
+    {"missing", "null_value", "empty_value", "type_mismatch", "rule_failed", "parse_exception"}
 )
 LEVELS = frozenset({"DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"})
 METRIC_FIELDS = (
@@ -154,6 +186,37 @@ def _parse_structured_metric(text: str) -> tuple[int, dict] | None:
     for key in METRIC_FIELDS[3:]:
         if key in raw and type(raw[key]) is int and raw[key] >= 0:
             counts[key] = raw[key]
+    for key in ("parse_errors", "retries", "items_extracted", "items_validated"):
+        if key in raw and type(raw[key]) is int and raw[key] >= 0:
+            counts[key] = raw[key]
+    for key in ("avg_latency_ms", "p95_latency_ms"):
+        v = raw.get(key)
+        if type(v) in (int, float) and not math.isnan(float(v)) and not math.isinf(float(v)) and float(v) >= 0:
+            counts[key] = round(float(v), 3)
+    if isinstance(raw.get("parsers"), dict):
+        parsers = {}
+        for pname, pstat in raw["parsers"].items():
+            if len(parsers) >= 16:
+                break
+            if not isinstance(pname, str) or not SAFE_TOKEN_RE.fullmatch(pname) or not isinstance(pstat, dict):
+                continue
+            entry = {}
+            for ck in ("succeeded", "errors", "items"):
+                cv = pstat.get(ck)
+                if type(cv) is int and cv >= 0:
+                    entry[ck] = cv
+            lat = pstat.get("avg_latency_ms")
+            if (
+                type(lat) in (int, float)
+                and not math.isnan(float(lat))
+                and not math.isinf(float(lat))
+                and float(lat) >= 0
+            ):
+                entry["avg_latency_ms"] = round(float(lat), 3)
+            if entry:
+                parsers[pname] = entry
+        if parsers:
+            counts["parsers"] = parsers
     custom = {}
     if isinstance(raw.get("custom"), dict):
         for k, v in raw["custom"].items():
@@ -162,14 +225,232 @@ def _parse_structured_metric(text: str) -> tuple[int, dict] | None:
             if (
                 isinstance(k, str)
                 and SAFE_KEY_RE.fullmatch(k)
-                and not SENSITIVE_KEY_RE.search(k)
+                and not CUSTOM_METRIC_SENSITIVE_KEY_RE.search(k)
                 and type(v) in (int, float)
+                and not math.isnan(float(v))
+                and not math.isinf(float(v))
                 and v >= 0
             ):
                 custom[k] = v
     if custom:
         counts["custom"] = custom
     return sample, counts
+
+
+def _parse_field_quality(text: str) -> dict | None:
+    if not text.startswith(FIELD_QUALITY_PREFIX):
+        return None
+    try:
+        raw = json.loads(text[len(FIELD_QUALITY_PREFIX) :])
+    except ValueError:
+        return None
+    if not isinstance(raw, dict):
+        return None
+    target = raw.get("target")
+    stage = raw.get("stage", "extract")
+    sample_rate = raw.get("sample_rate", 1.0)
+    raw_fields = raw.get("fields")
+    rounded_rate = (
+        round(float(sample_rate), 4)
+        if type(sample_rate) in (int, float) and math.isfinite(float(sample_rate))
+        else 0.0
+    )
+    if (
+        not isinstance(target, str)
+        or not SAFE_TOKEN_RE.fullmatch(target)
+        or stage not in QUALITY_STAGES
+        or type(sample_rate) not in (int, float)
+        or not math.isfinite(float(sample_rate))
+        or not 0.0 < float(sample_rate) <= 1.0
+        or rounded_rate <= 0.0
+        or not isinstance(raw_fields, list)
+    ):
+        return None
+    parsed_fields = []
+    truncated = bool(raw.get("truncated")) or len(raw_fields) > 64
+    for item in raw_fields[:64]:
+        if not isinstance(item, dict):
+            continue
+        fname = item.get("field")
+        ftype = item.get("field_type", "any")
+        if (
+            not isinstance(fname, str)
+            or not SAFE_TOKEN_RE.fullmatch(fname)
+            or ftype not in QUALITY_FIELD_TYPES
+        ):
+            continue
+        cnt = {}
+        ok = True
+        for k in (
+            "total_records",
+            "valid_count",
+            "missing_count",
+            "null_count",
+            "empty_count",
+            "type_error_count",
+            "rule_error_count",
+        ):
+            v = item.get(k, 0)
+            if type(v) is not int or v < 0:
+                ok = False
+                break
+            cnt[k] = v
+        if not ok:
+            continue
+        if (
+            cnt["valid_count"]
+            + cnt["missing_count"]
+            + cnt["null_count"]
+            + cnt["empty_count"]
+            + cnt["type_error_count"]
+            + cnt["rule_error_count"]
+            != cnt["total_records"]
+        ):
+            continue
+        parsed_fields.append(
+            {
+                "target_name": target,
+                "field_name": fname,
+                "field_type": ftype,
+                "stage": stage,
+                "sample_rate": rounded_rate,
+                **cnt,
+            }
+        )
+    return {"fields": parsed_fields, "truncated": truncated}
+
+
+def _parse_quality_sample(text: str) -> dict | None:
+    if not text.startswith(QUALITY_SAMPLE_PREFIX):
+        return None
+    try:
+        raw = json.loads(text[len(QUALITY_SAMPLE_PREFIX) :])
+    except ValueError:
+        return None
+    if not isinstance(raw, dict):
+        return None
+    target = raw.get("target")
+    field = raw.get("field")
+    stage = raw.get("stage", "extract")
+    error_code = raw.get("error_code")
+    fp = raw.get("record_fingerprint")
+    if (
+        not isinstance(target, str)
+        or not SAFE_TOKEN_RE.fullmatch(target)
+        or not isinstance(field, str)
+        or not SAFE_TOKEN_RE.fullmatch(field)
+        or stage not in QUALITY_STAGES
+        or error_code not in SAMPLE_ERROR_CODES
+        or not isinstance(fp, str)
+        or not re.fullmatch(r"[0-9a-fA-F:_-]{8,32}", fp)
+    ):
+        return None
+    out: dict = {
+        "target_name": target,
+        "field_name": field,
+        "stage": stage,
+        "error_code": error_code,
+        "record_fingerprint": fp[:32],
+    }
+    parser = raw.get("parser")
+    if isinstance(parser, str) and SAFE_TOKEN_RE.fullmatch(parser):
+        out["parser_name"] = parser
+    for tk in ("expected_type", "actual_type"):
+        tv = raw.get(tk)
+        if isinstance(tv, str) and SAFE_TOKEN_RE.fullmatch(tv):
+            out[tk] = tv[:24]
+    hint = raw.get("safe_hint")
+    if isinstance(hint, str) and hint.strip() and hint.isprintable():
+        out["safe_hint"] = _redact_text(hint.replace("\r", " ").replace("\n", " "), max_len=128)
+    return out
+
+
+class RunTelemetrySummary:
+    """采集边界内维护的有界运行遥测摘要（<=64 字段、<=20 样本、<=16 自定义指标与解析器）。"""
+
+    def __init__(self, initial: dict | None = None) -> None:
+        self.latest_metric: dict | None = None
+        self.last_metric_at: float | None = None
+        self.field_quality: dict[tuple[str, str, str], dict] = {}
+        self.samples: list[dict] = []
+        self.has_gaps: bool = False
+        self.truncated: bool = False
+        self._dirty: bool = False
+        self._last_flush_at: float = 0.0
+        if isinstance(initial, dict):
+            self.load_from(initial)
+
+    def load_from(self, data: dict | None) -> None:
+        """节点重启 reattach 时回载已有 summary.json，避免续采刷新覆盖历史字段质量与样本。"""
+        if not isinstance(data, dict):
+            return
+        if isinstance(data.get("metric"), dict):
+            self.latest_metric = dict(data["metric"])
+        if type(data.get("last_metric_at")) in (int, float) and math.isfinite(float(data["last_metric_at"])):
+            self.last_metric_at = float(data["last_metric_at"])
+        self.has_gaps = bool(data.get("has_gaps"))
+        self.truncated = bool(data.get("truncated"))
+        for item in data.get("field_quality") or []:
+            if not isinstance(item, dict) or len(self.field_quality) >= 64:
+                continue
+            tname = item.get("target_name")
+            fname = item.get("field_name")
+            stage = item.get("stage")
+            if isinstance(tname, str) and isinstance(fname, str) and stage in QUALITY_STAGES:
+                self.field_quality[(tname, fname, stage)] = dict(item)
+        for sample in data.get("samples") or []:
+            if len(self.samples) >= 20:
+                break
+            if isinstance(sample, dict):
+                self.samples.append(dict(sample))
+
+    def record_metric(self, counts: dict, observed_at: float) -> None:
+        self.latest_metric = dict(counts)
+        self.last_metric_at = float(observed_at)
+        self._dirty = True
+
+    def record_field_quality(self, parsed: dict) -> None:
+        if parsed.get("truncated"):
+            self.truncated = True
+        for item in parsed.get("fields", []):
+            key = (item["target_name"], item["field_name"], item["stage"])
+            if key not in self.field_quality and len(self.field_quality) >= 64:
+                self.truncated = True
+                continue
+            self.field_quality[key] = item
+            self._dirty = True
+
+    def record_sample(self, sample: dict, observed_at: float) -> None:
+        if len(self.samples) >= 20:
+            self.truncated = True
+            return
+        self.samples.append({**sample, "occurred_at": float(observed_at)})
+        self._dirty = True
+
+    def mark_gap(self) -> None:
+        self.has_gaps = True
+        self._dirty = True
+
+    def should_flush(self, now: float, *, force: bool = False) -> bool:
+        if not self._dirty:
+            return False
+        if force:
+            return True
+        return (now - self._last_flush_at) >= 10.0
+
+    def export(self, now: float) -> dict:
+        self._dirty = False
+        self._last_flush_at = float(now)
+        return {
+            "schema_version": 2,
+            "updated_at": float(now),
+            "last_metric_at": self.last_metric_at,
+            "has_gaps": self.has_gaps,
+            "truncated": self.truncated,
+            "metric": self.latest_metric,
+            "field_quality": list(self.field_quality.values()),
+            "samples": list(self.samples),
+        }
 
 
 def _safe_log(text):
@@ -378,6 +659,7 @@ class Capture:
         parse_docker_timestamps: bool = False,
         resume_floor_ns: int | None = None,
         resume_seen_fingerprints: dict[str, int] | None = None,
+        initial_summary: dict | None = None,
     ):
         self.journal = journal
         self.queue = Queue(maxsize=capacity)
@@ -394,6 +676,7 @@ class Capture:
         self._resume_floor_ns = resume_floor_ns
         self._resume_seen_fps: dict[str, int] = dict(resume_seen_fingerprints or {})
         self._initial_metric_counts = initial_metric_counts
+        self.summary = RunTelemetrySummary(initial_summary)
         if hasattr(self.journal, "set_identity"):
             self.journal.set_identity(
                 {
@@ -449,7 +732,13 @@ class Capture:
                             if self.parse_docker_timestamps
                             else line
                         )
-                        if channel == "stdout" and payload_part.startswith(b"strider.metric"):
+                        if channel == "stdout" and payload_part.startswith(
+                            (
+                                b"strider.metric",
+                                b"strider.field_quality.json ",
+                                b"strider.quality_sample.json ",
+                            )
+                        ):
                             metrics_lost = True
         finally:
             # EOF 后才允许等待队列空位，此时已经没有子进程向这条管道写入。
@@ -463,6 +752,7 @@ class Capture:
     def _emit_metric_sample(self, base: dict, current: int, counts: dict) -> None:
         missing = current - self.sequence - 1
         if missing > 0:
+            self.summary.mark_gap()
             self._emit(
                 {
                     **base,
@@ -485,17 +775,23 @@ class Capture:
                     "success_ratio": counts["succeeded"] / total if total else None,
                 }
             )
+            obs_ts = base.get("observed_at", base.get("at", time.time()))
+            self.summary.record_metric(counts, obs_ts)
+            if hasattr(self.journal, "write_summary") and self.summary.should_flush(obs_ts):
+                self.journal.write_summary(self.summary.export(obs_ts))
             if self.stats is not None:
                 self.stats.record_metric_sample(
                     self._run_key(),
                     succeeded=counts["succeeded"],
                     failed=counts["failed"],
-                    observed_at=base.get("observed_at", base.get("at", time.time())),
+                    observed_at=obs_ts,
                     active=True,
                 )
 
     def record(self, channel, line, observed):
         if not line:
+            if channel == "stdout":
+                self.summary.mark_gap()
             self._emit(
                 {
                     "stream": channel,
@@ -549,7 +845,20 @@ class Capture:
                 self.metrics_active = True
                 return
             if text == "strider.metrics.unavailable":
+                self.summary.mark_gap()
                 self._emit({**base, "type": "gap", "reason": "metrics_unavailable"})
+                return
+            fq = _parse_field_quality(text)
+            if fq is not None:
+                self.summary.record_field_quality(fq)
+                if hasattr(self.journal, "write_summary") and self.summary.should_flush(observed):
+                    self.journal.write_summary(self.summary.export(observed))
+                return
+            qs = _parse_quality_sample(text)
+            if qs is not None:
+                self.summary.record_sample(qs, observed)
+                if hasattr(self.journal, "write_summary") and self.summary.should_flush(observed):
+                    self.journal.write_summary(self.summary.export(observed))
                 return
             structured_metric = _parse_structured_metric(text)
             if structured_metric is not None:
@@ -562,6 +871,7 @@ class Capture:
                 current = int((sample or ended)[1])
                 missing = current - self.sequence - int(bool(sample))
                 if missing > 0:
+                    self.summary.mark_gap()
                     self._emit(
                         {
                             **base,
@@ -578,6 +888,7 @@ class Capture:
                     self.sequence = current
                     values = (sample[2] or "").split()
                     if len(values) not in (3, len(METRIC_FIELDS)):
+                        self.summary.mark_gap()
                         self._emit(
                             {
                                 **base,
@@ -640,6 +951,8 @@ class Capture:
                 while active:
                     channel, line, dropped, metrics_lost, observed = self.queue.get()
                     if dropped:
+                        if channel == "stdout" or metrics_lost:
+                            self.summary.mark_gap()
                         if self.stats is not None:
                             self.stats.record_dropped(channel, dropped)
                         self._emit(
@@ -660,6 +973,7 @@ class Capture:
                         self.record(channel, line, observed)
                 if self.metrics_active:
                     now_ts = time.time()
+                    self.summary.mark_gap()
                     self._emit(
                         {
                             "type": "gap",
@@ -673,6 +987,10 @@ class Capture:
                     self._emit({"type": "end"})
                 else:
                     finalize(self)
+                if hasattr(self.journal, "write_summary") and self.summary.should_flush(
+                    time.time(), force=True
+                ):
+                    self.journal.write_summary(self.summary.export(time.time()))
         finally:
             if self.stats is not None:
                 self.stats.finish_run(run_key)
@@ -809,8 +1127,12 @@ class DockerLoggingBackend(DockerExecutionBackend):
         log_stream_factory=None,
         expected_image_id: str | None = None,
         verify_container_image: bool = False,
+        profile_resolver=None,
+        profile_overrides: dict | None = None,
         **kwargs,
     ):
+        self._tls_extra_args = local()
+        self._base_extra_run_args: tuple[str, ...] = ()
         raw_runner = kwargs.get("command_runner")
         adapted_runner = adapt_strider_command_runner(raw_runner)
         if raw_runner is not None:
@@ -827,10 +1149,25 @@ class DockerLoggingBackend(DockerExecutionBackend):
         self._audit_command_runner = adapted_runner
         self.expected_image_id = expected_image_id
         self.verify_container_image = bool(verify_container_image)
+        self._profile_resolver = profile_resolver
+        self._profile_overrides = validate_profile_overrides(profile_overrides)
         self._lock = Lock()
         self._writers: set[Capture] = set()
         self._attached: set[tuple[str, int]] = set()
         self.telemetry_stats = TelemetryStats()
+
+    @property
+    def extra_run_args(self) -> tuple[str, ...]:
+        tls = getattr(self, "_tls_extra_args", None)
+        if tls is not None:
+            override = getattr(tls, "value", None)
+            if override is not None:
+                return override
+        return getattr(self, "_base_extra_run_args", ())
+
+    @extra_run_args.setter
+    def extra_run_args(self, value) -> None:
+        self._base_extra_run_args = tuple(value)
 
     def _inspect_container_image(self, container_ref: str) -> str | None:
         container = container_ref.removeprefix("docker:")
@@ -970,6 +1307,7 @@ class DockerLoggingBackend(DockerExecutionBackend):
                     except Exception:
                         rc = proc.poll()
                     now_ts = time.time()
+                    cap.summary.mark_gap()
                     gap = {
                         "type": "gap",
                         "reason": "collector_interrupted",
@@ -988,6 +1326,7 @@ class DockerLoggingBackend(DockerExecutionBackend):
                     cap._emit({"type": "end"})
                     return
                 now_ts = time.time()
+                cap.summary.mark_gap()
                 cap._emit(
                     {
                         "type": "gap",
@@ -1013,6 +1352,7 @@ class DockerLoggingBackend(DockerExecutionBackend):
             LOG.warning("Docker 日志采集异常（不影响 Worker 运行）%s: %s", container_ref, type(exc).__name__)
             try:
                 now_ts = time.time()
+                capture.summary.mark_gap()
                 with capture.journal.writing():
                     capture._emit(
                         {
@@ -1024,6 +1364,8 @@ class DockerLoggingBackend(DockerExecutionBackend):
                             "observed_at": now_ts,
                         }
                     )
+                    if hasattr(capture.journal, "write_summary"):
+                        capture.journal.write_summary(capture.summary.export(now_ts))
             except OSError:
                 pass
         finally:
@@ -1041,7 +1383,25 @@ class DockerLoggingBackend(DockerExecutionBackend):
                     self._attached.discard(attach_key)
 
     def spawn(self, *, run_id, owner_epoch, **kwargs):
-        spawned = super().spawn(run_id=run_id, owner_epoch=owner_epoch, **kwargs)
+        resolved_profile = None
+        if callable(self._profile_resolver):
+            try:
+                resolved_profile = self._profile_resolver(run_id, kwargs.get("target"))
+                if resolved_profile is not None:
+                    prof = get_profile(resolved_profile)
+                    res_args = docker_resource_args(
+                        prof, overrides=self._profile_overrides.get(prof.name)
+                    )
+                    self._tls_extra_args.value = merge_docker_args(
+                        self._base_extra_run_args, res_args
+                    )
+            except Exception as exc:
+                LOG.warning("解析或渲染运行 %s 资源模板失败，沿用节点默认参数: %s", run_id, type(exc).__name__)
+                self._tls_extra_args.value = None
+        try:
+            spawned = super().spawn(run_id=run_id, owner_epoch=owner_epoch, **kwargs)
+        finally:
+            self._tls_extra_args.value = None
         ref = getattr(spawned, "execution_ref", None)
         if ref:
             journal = None
@@ -1123,6 +1483,11 @@ class DockerLoggingBackend(DockerExecutionBackend):
                 effective_since: str | int | None = since if isinstance(since, str) else int(since)
             else:
                 effective_since = state.get("resume_since")
+            prior_summary = (
+                read_journal_summary(self.log_root, run_id, owner_epoch, node_id=self.node_id)
+                if state["exists"]
+                else None
+            )
             capture = Capture(
                 journal,
                 self.capacity,
@@ -1136,6 +1501,7 @@ class DockerLoggingBackend(DockerExecutionBackend):
                 parse_docker_timestamps=True,
                 resume_floor_ns=state.get("durable_source_ts_ns"),
                 resume_seen_fingerprints=state.get("boundary_fingerprints"),
+                initial_summary=prior_summary,
             )
             capture.thread = Thread(
                 target=self._collect,

@@ -9,19 +9,19 @@ from flask import Blueprint, g, request
 from strider_console.api.access import body_object, engine
 from strider_console.models import crawl_run, execution, run_operation
 from strider_console.services import access
-from strider_console.services.snapshots import local_operations, request_digest
+from strider_console.services.snapshots import request_digest, supports_operation
 from strider_console.services.triggers import authorize_run
 
 api = Blueprint("recovery", __name__)
 op = run_operation.c
 
 
-def _scope(conn, run_id, action):
+def _scope(conn, run_id, action, kind):
     row = conn.execute(sa.select(crawl_run).where(crawl_run.c.id == run_id)).one_or_none()
     if not row:
         raise access.NotFound
     grant = authorize_run(conn, g.operator, row, action)
-    if "recovery" not in local_operations(row.snapshot):
+    if not supports_operation(row.snapshot, kind):
         raise access.Denied(
             409,
             reason="unsupported_release",
@@ -57,7 +57,7 @@ def read(run_id, operation_id):
         ).one_or_none()
         if row is None:
             raise access.NotFound
-        if row.kind in ("recover", "rerun") and "recovery" not in local_operations(run.snapshot):
+        if row.kind in ("recover", "rerun") and not supports_operation(run.snapshot, row.kind):
             raise access.Denied(
                 409,
                 reason="unsupported_release",
@@ -77,7 +77,7 @@ def submit(run_id, kind):
     body = body_object()
     key = request.headers.get("Idempotency-Key", "")
     with engine().begin() as conn:
-        grant = _scope(conn, run_id, "run." + kind)
+        grant = _scope(conn, run_id, "run." + kind, kind)
         if (
             not body
             or body.keys() != {"execution_id"}

@@ -2,7 +2,7 @@
 
 import sqlalchemy as sa
 
-from strider_console.manifest import ManifestError, parse_manifest
+from strider_console.manifest import ManifestError, parse_manifest, uses_nodes
 from strider_console.models import (
     crawl_run,
     deployment,
@@ -153,7 +153,9 @@ def _activate(conn, target, version, expected_revision):
             try:
                 entry = manifest.spiders[current.entry]
                 entry.resolve(current.parameters)
-                if current.recovery_mode not in ("none", *entry.recovery_modes):
+                if current.recovery_mode not in ("none", *entry.recovery_modes) or (
+                    current.recovery_mode != "none" and uses_nodes(target.readiness)
+                ):
                     raise Rejected("incompatible_job", 409)
                 resolve_settlement(
                     entry, target.bindings, target.readiness, current.acceptance_rules

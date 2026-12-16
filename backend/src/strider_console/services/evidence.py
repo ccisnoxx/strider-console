@@ -7,6 +7,7 @@ from uuid import uuid4
 import sqlalchemy as sa
 
 from strider_console.models import crawl_run, execution, resource_claim, run_event
+from strider_console.profiles import placement_slots
 from strider_console.services.delivery import assess_observation, delivery_summaries
 from strider_console.services.resources import (
     job_slot,
@@ -265,9 +266,10 @@ def _claims(log, snapshot, verified, settled, reason):
     if "node" in dep:
         placements = [m["node"] for m in snapshot["members"]] if "members" in snapshot else [dep["node"]]
         for node in placements:
-            slots.add(node_slot(
-                snapshot["project_id"], dep["environment"], dep["pool"], node["id"], node["slot"]
-            ))
+            for s_idx in placement_slots(node):
+                slots.add(
+                    node_slot(snapshot["project_id"], dep["environment"], dep["pool"], node["id"], s_idx)
+                )
     run_id = log.worker.crawl_run_id
     for kind, allowed in (("compute", verified), ("business", settled)):
         claims = {k: g for k, g in original.items() if (k in slots) == (kind == "compute")}

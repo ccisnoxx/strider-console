@@ -2,7 +2,24 @@ import { session, expired } from '../stores/session'
 
 export type Project = { project_id: string; environments: string[] }
 type Build = { git_sha: string; image_digest: string; framework_version: string }
-export type Artifact = Build & { artifact_id: string; git_ref: string; targets: string[] }
+export type TargetLiveStatus = {
+  ready: boolean
+  reason: string | null
+  observed_at: number | null
+  capacity: number | null
+}
+export type ArtifactDiagnostic = {
+  stage: 'artifact' | 'target' | 'readiness'
+  artifact_id: string | null
+  target_id: string | null
+  reason: string
+}
+export type Artifact = Build & {
+  artifact_id: string
+  git_ref: string
+  targets: string[]
+  target_statuses?: Record<string, TargetLiveStatus>
+}
 type Pointer = { default_revision: number; default_deployment_id: string | null }
 export type Deployment = Build & {
   release_id: string
@@ -47,8 +64,33 @@ const errors: Record<string, string> = {
   execution_not_observed: '尚未观测到该实例代次。',
   invalid_cron: '请填写有效的五段 Cron 表达式。',
   invalid_timezone: '请填写有效的 IANA 时区，例如 Asia/Shanghai。',
-  invalid_window: '补跑窗口必须是正整数分钟。',
+  invalid_window: '补跑窗口必须是有效整数分钟（单次定时可填 0 表示错过即跳过）。',
+  invalid_monitoring_window: '统计时间窗口无效（仅支持 24h、7d、30d）。',
+  invalid_schedule_kind: '不支持的计划类型（仅支持 cron、interval、date）。',
+  invalid_interval: '固定间隔须在 60 秒至 365 天之间。',
+  invalid_run_at: '请填写有效的执行时间（ISO-8601）。',
+  schedule_in_past: '指定执行时间已早于当前时刻，请调整为未来时间后再保存或启用。',
   schedule_changed: '计划已被修改，请重新打开计划核对。',
+  job_changed: '作业执行修订已变化，请刷新后重试。',
+  invalid_mutex_rules: '重叠策略配置无效，请检查策略类型与超时秒数范围。',
+  invalid_resource_profile: '所选资源规格模板无效，请从平台内置模板列表中选择。',
+  invalid_auto_recovery_policy: '自动恢复策略配置无效或与当前中断恢复模式冲突，请检查策略与阈值范围。',
+  no_registered_nodes: '节点池中暂无已登记的执行节点，请先在执行节点页完成登记。',
+  all_nodes_draining: '所有远程执行节点均处于停收排空状态，请先恢复节点接收。',
+  all_nodes_stale: '所有远程执行节点心跳均已过期或能力核验失败，请检查节点 Agent 状态。',
+  no_matching_node_label: '缺少具备该资源规格所需标签（如 browser / high-mem）的可用执行节点。',
+  insufficient_slots: '当前没有单个健康节点具备足够的空闲槽位以容纳本次资源规格。',
+  project_quota_exceeded: '当前项目/环境的活跃并发槽位已达到配额上限。',
+  remote_drain_unsupported: '远程 Docker 容器暂不支持运行中热排空重投，请待运行退出后再恢复或使用命令回放/写入核对。',
+  holder_requires_manual_review: '当前运行处于未核验退出、证据冲突或人工核对状态，不能自动停旧启新，请先核查旧运行。',
+  old_run_unverified: '旧运行退出状态未核验，已保守中止自动替换，未强抢资源。',
+  old_run_conflict: '旧运行存在证据冲突，已保守中止自动替换，未强抢资源。',
+  old_run_manual_review: '旧运行已进入人工核对，已保守中止自动替换。',
+  replace_timeout: '等待旧运行完成可信退出已超时，已中止本次替换。',
+  wait_timeout: '合并等待已超时，排队触发已过期。',
+  queued_waiting: '已有运行中实例，已进入单槽合并等待。',
+  coalesced_into_pending: '已合并到当前等待槽（仅保留最新参数）。',
+  replacing_active_run: '已向旧运行发出停止请求，将在可信退出后自动启动新运行。',
   idempotency_conflict: '请求与原触发内容不一致，请核对最近触发。',
   already_submitted: '该对象已提交处置，请核对原操作。',
   forbidden: '当前角色没有操作权限，请刷新项目。',
@@ -56,13 +98,21 @@ const errors: Record<string, string> = {
   publication_unavailable: '无法读取发布目录或现场报告，请检查部署服务。',
   invalid_catalog: '发布目录格式不正确，请核对构建记录。',
   immutable_revision: '此编号已登记其他内容，请使用新的编号。',
-  build_unverified: '制品未通过构建校验。',
-  build_identity: '制品版本信息不完整。',
-  registry_mismatch: '入口注册表与制品不一致。',
+  build_unverified: '制品未通过构建校验（passed 不为 true 或仓库/项目不匹配）。',
+  build_identity: '制品版本信息不完整（git_ref、git_sha、摘要或版本格式不合法）。',
+  invalid_manifest: '制品内的 strider.console/v1 清单 YAML 格式或字段声明无效。',
+  registry_mismatch: '入口注册表与清单声明的工厂不一致。',
   runtime_mismatch: '实际运行环境与制品不一致。',
   binding_mismatch: '连接绑定与部署计划不一致。',
+  invalid_binding: '部署目标的连接别名与清单声明不匹配，或库类型/参数格式无效。',
+  invalid_cooperation: '协作执行配置与清单 cooperative_consumers 或 Docker 后端要求不匹配。',
+  invalid_target: '部署目标字段、后端类型或命名空间格式无效。',
+  invalid_node_route: '远程节点路由命名空间或后端上报与部署计划不一致。',
+  isolation_unverified: '目标输出表未通过细粒度资源锁预检（索引或幂等写入策略核验失败）。',
+  artifact_missing: '部署目标引用的制品编号不在 artifacts.json 中。',
+  artifact_invalid: '部署目标引用的制品未通过构建校验，请先排查对应制品诊断项。',
   image_mismatch: '运行镜像与制品不一致。',
-  target_mismatch: '部署目标与发布版不匹配。',
+  target_mismatch: '部署目标与发布版或环境不匹配。',
   preflight_failed: '执行环境预检未通过。',
   unverified_deployment: '此部署缺少就绪证明。',
   deployment_not_ready: '部署心跳已过期或没有可用容量，请重新检查。',
@@ -74,6 +124,10 @@ const errors: Record<string, string> = {
   node_not_registered: '该节点尚未在当前节点池登记。',
   inventory_unverified: '业务队列或 Outbox 库存无法核验，拒绝释放业务占用。',
   in_flight_work_remaining: '业务队列或 Outbox 仍有在途处理中的租约，拒绝释放。',
+  last_admin_protected: '当前环境至少需保留一位管理员，不能撤销或降级最后一位管理员。',
+  metadata_changed: '作业业务信息已被其他人修改，请刷新后重试。',
+  invalid_owner: '所选负责人不是当前项目环境的有效成员。',
+  invalid_metadata: '业务元数据格式或长度不符合要求（最多 10 个标签，单标签不超过 32 字符）。',
 }
 
 export function reason(code: string) {
@@ -82,14 +136,18 @@ export function reason(code: string) {
 
 export class RequestError extends Error {
   readonly code?: string
-  constructor(message: string, code?: string) {
+  readonly status?: number
+  constructor(message: string, code?: string, status?: number) {
     super(message)
     this.code = code
+    this.status = status
   }
 }
 
 export async function request<T>(
-  path: string, body?: object, options: { method?: 'PUT'; key?: string } = {},
+  path: string,
+  body?: object,
+  options: { method?: 'PUT' | 'PATCH' | 'DELETE'; key?: string } = {},
 ): Promise<T> {
   const actor = session.value
   const response = await fetch('/api/v1/' + path, {
@@ -111,7 +169,7 @@ export async function request<T>(
     throw new RequestError(reason(''))
   }
   const data = await response.json()
-  if (!response.ok) throw new RequestError(reason(data.error), data.error)
+  if (!response.ok) throw new RequestError(reason(data.error), data.error, response.status)
   return data
 }
 
@@ -122,9 +180,9 @@ export function message(error: unknown) {
 }
 
 export async function login(username: string, password: string) {
-  const result = await request<{ access_token: string }>('auth/login', { username, password })
+  const result = await request<{ access_token: string; account_id?: string }>('auth/login', { username, password })
   expired.value = false
-  session.value = { name: username, token: result.access_token, starts: new Map() }
+  session.value = { name: username, accountId: result.account_id, token: result.access_token, starts: new Map() }
 }
 
 export async function logout() {
@@ -139,7 +197,7 @@ export const list = () => request<{ projects: Project[] }>('projects')
 export const detail = (id: string, env: string) =>
   request<Detail>(projectPath(id) + '?environment=' + encodeURIComponent(env))
 export const choices = (scope: Detail) =>
-  request<{ artifacts: Artifact[] }>(
+  request<{ artifacts: Artifact[]; diagnostics?: ArtifactDiagnostic[] }>(
     projectPath(scope.project_id) + '/artifacts?environment=' + encodeURIComponent(scope.environment),
   )
 export const check = (id: string) => request<Check>(deploymentPath(id))

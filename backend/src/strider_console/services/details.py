@@ -7,16 +7,19 @@ from datetime import UTC, datetime
 import sqlalchemy as sa
 
 from strider_console.models import (
+    auto_recovery_attempt,
     crawl_run,
     execution,
     resource_claim,
     run_event,
 )
-from strider_console.services import logs
+from strider_console.services import access, logs
 from strider_console.services.commits import commits_page as read_commits_page
 from strider_console.services.commits import read_revisions
 from strider_console.services.history import projection, summary, utc_text
+from strider_console.services.monitoring_rollup import read_run_business_summary
 from strider_console.services.snapshots import local_operations
+from strider_console.services.stops import TERMINAL
 from strider_console.services.triggers import NotFound, authorize_run
 
 EVENT_INLINE_LIMIT = 100
@@ -43,8 +46,8 @@ def _kind(key, task_tables):
     return parts[3] if parts[0] == "redis" else "sink"
 
 
-def _visible_events_clause(run, snapshot):
-    visible = run_event.c.execution_id == run.execution_id
+def _visible_events_clause(execution_id: str, snapshot: dict):
+    visible = run_event.c.execution_id == execution_id
     if "members" in snapshot:
         # 控制轨迹属于选中的实例；组级验收、人工结案与释放始终归档在投种者上。
         visible = sa.or_(
@@ -57,6 +60,57 @@ def _visible_events_clause(run, snapshot):
             ),
         )
     return visible
+
+
+def _cooperation_summary(snapshot: dict, exec_rows, *, settled: bool) -> dict:
+    members = snapshot["members"]
+    active_rows = [e for e in exec_rows if not e.superseded]
+    active_count = sum(
+        1
+        for e in active_rows
+        if e.exit_status != "NOT_STARTED" and e.control_status not in TERMINAL
+    )
+    succeeded_count = sum(1 for e in active_rows if e.control_status == "succeeded")
+    failed_count = sum(1 for e in active_rows if e.control_status == "failed")
+    stopped_count = sum(1 for e in active_rows if e.control_status == "stopped")
+    not_started_count = sum(1 for e in active_rows if e.exit_status == "NOT_STARTED")
+    unverified_count = sum(1 for e in active_rows if e.exit_status == "UNVERIFIED")
+    unobserved_count = sum(
+        1
+        for e in active_rows
+        if e.exit_status != "NOT_STARTED" and e.control_status is None
+    )
+
+    if failed_count > 0 and active_count > 0:
+        outcome = "aborting"
+    elif failed_count > 0:
+        outcome = "member_failed"
+    elif unverified_count > 0:
+        outcome = "unverified"
+    elif active_count > 0:
+        outcome = "partial_pending" if unobserved_count > 0 else "running"
+    elif active_rows and not_started_count == len(active_rows):
+        outcome = "not_started"
+    elif stopped_count > 0 or not_started_count > 0:
+        outcome = "aborted"
+    elif active_rows and succeeded_count == len(active_rows):
+        outcome = "settled_succeeded" if settled else "awaiting_settlement"
+    else:
+        outcome = "unknown"
+
+    return {
+        "expected_size": len(members),
+        "seeder_execution_id": snapshot["execution_id"],
+        "consumer_count": sum(1 for m in members if m.get("role") == "consumer"),
+        "active_count": active_count,
+        "succeeded_count": succeeded_count,
+        "failed_count": failed_count,
+        "stopped_count": stopped_count,
+        "not_started_count": not_started_count,
+        "unverified_count": unverified_count,
+        "unobserved_count": unobserved_count,
+        "outcome": outcome,
+    }
 
 
 def _format_event(event, task_tables: set[str]) -> dict:
@@ -132,7 +186,7 @@ def _decode_event_cursor(cursor: str) -> tuple[datetime, str, str]:
         raise InvalidEventCursor("invalid_cursor") from exc
 
 
-def detail(conn, operator, run_id, *, log_root=None, node_proxies=None):
+def detail(conn, operator, run_id, *, log_root=None, node_proxies=None, loki_url=None):
     run = conn.execute(projection().where(crawl_run.c.id == run_id)).one_or_none()
     if run is None:
         raise NotFound
@@ -142,7 +196,7 @@ def detail(conn, operator, run_id, *, log_root=None, node_proxies=None):
         snapshot["deployment"].get("task_table"),
         (snapshot["deployment"].get("batch") or {}).get("source"),
     } - {None}
-    visible = _visible_events_clause(run, snapshot)
+    visible = _visible_events_clause(run.execution_id, snapshot)
     ev = run_event.c
 
     # 1. 目标化单行查询最新验收投影、投种游标与人工核对状态，不依赖遍历全量历史事件。
@@ -226,28 +280,122 @@ def detail(conn, operator, run_id, *, log_root=None, node_proxies=None):
         )
     ]
     roster = {m["execution_id"]: m for m in snapshot.get("members", [])}
-    node = roster[run.execution_id]["node"] if roster else snapshot["deployment"].get("node")
-    attempts = [
-        {"execution_id": e.id, "control_run_id": e.control_run_id, "attempt": e.attempt,
-         **({"role": e.role, "slot": e.slot,
-             **({"node": roster[e.id]["node"]} if grant.role == "operator" else {})}
-            if roster else {}),
-         "control_status": e.control_status, "exit_status": e.exit_status,
-         "exit_code": e.exit_code, "owner_epoch": e.owner_epoch,
-         "resume_from": e.recovery["resume_from"] if e.recovery else None,
-         "prior_keys": e.recovery["prior_keys"] if e.recovery else []}
-        for e in conn.execute(sa.select(execution).where(
-            execution.c.crawl_run_id == run_id
-        ).order_by(execution.c.attempt, execution.c.role.desc(), execution.c.slot))
+    exec_rows = conn.execute(
+        sa.select(execution)
+        .where(execution.c.crawl_run_id == run_id)
+        .order_by(execution.c.attempt, execution.c.role.desc(), execution.c.slot)
+    ).all()
+    if roster:
+        node = roster[run.execution_id]["node"]
+    else:
+        current_exec = next((e for e in exec_rows if e.id == run.execution_id), None)
+        node = (
+            (current_exec.recovery or {}).get("node")
+            if current_exec is not None and isinstance(current_exec.recovery, dict)
+            else None
+        ) or snapshot["deployment"].get("node")
+    attempts = []
+    for e in exec_rows:
+        member_meta = roster.get(e.id)
+        member_node = member_meta.get("node") if member_meta else None
+        attempt_node = (
+            member_node
+            if roster
+            else (
+                (e.recovery or {}).get("node")
+                if isinstance(e.recovery, dict) and e.recovery.get("node")
+                else (snapshot["deployment"].get("node") if e.attempt == 1 else None)
+            )
+        )
+        item = {
+            "execution_id": e.id,
+            "control_run_id": e.control_run_id,
+            "attempt": e.attempt,
+            **(
+                {
+                    "role": e.role,
+                    "slot": e.slot,
+                    **({"node": member_node} if grant.role == "operator" and member_node else {}),
+                    "log_capabilities": logs.capabilities_for(
+                        snapshot,
+                        log_root=log_root,
+                        node_proxies=node_proxies,
+                        loki_url=loki_url,
+                        node_id=(member_node or {}).get("id"),
+                    )["logs"],
+                }
+                if roster
+                else ({"node": attempt_node} if grant.role == "operator" and attempt_node else {})
+            ),
+            "desired_state": e.desired_state,
+            "control_status": e.control_status,
+            "activation_stage": e.activation_stage,
+            "exit_status": e.exit_status,
+            "exit_code": e.exit_code,
+            "evidence_status": e.evidence_status,
+            "owner_epoch": e.owner_epoch,
+            "observed_at": utc_text(e.observed_at),
+            "observation_failed_at": utc_text(e.observation_failed_at),
+            "resume_from": e.recovery["resume_from"] if e.recovery else None,
+            "prior_keys": e.recovery["prior_keys"] if e.recovery else [],
+        }
+        attempts.append(item)
+    cooperation = (
+        _cooperation_summary(snapshot, exec_rows, settled=assessment.get("settled", False))
+        if roster
+        else None
+    )
+    business_summary = read_run_business_summary(conn, run_id)
+    root_id = snapshot.get("root_crawl_run_id") or run_id
+    ar = auto_recovery_attempt.c
+    ar_rows = conn.execute(
+        sa.select(auto_recovery_attempt)
+        .where(
+            ar.project_id == run.project_id,
+            ar.environment == run.environment,
+            sa.or_(
+                ar.root_crawl_run_id == root_id,
+                ar.crawl_run_id == run_id,
+                ar.target_crawl_run_id == run_id,
+            ),
+        )
+        .order_by(ar.attempt_no, ar.created_at, ar.id)
+        .limit(20)
+    ).all()
+    auto_recovery_attempts = [
+        {
+            "id": row.id,
+            "crawl_run_id": row.crawl_run_id,
+            "root_crawl_run_id": row.root_crawl_run_id,
+            "policy_revision": row.policy_revision,
+            "attempt_no": row.attempt_no,
+            "strategy": row.strategy,
+            "trigger_reason": row.trigger_reason,
+            "state": row.state,
+            "scheduled_at": utc_text(row.scheduled_at),
+            "source_execution_id": row.source_execution_id,
+            "target_execution_id": row.target_execution_id,
+            "target_crawl_run_id": row.target_crawl_run_id,
+            "detail": row.detail,
+            "created_at": utc_text(row.created_at),
+            "updated_at": utc_text(row.updated_at),
+        }
+        for row in ar_rows
     ]
     grant.record(conn, "read")
     return {
         **summary(run, grant.role),
+        **({"business_summary": business_summary} if business_summary is not None else {}),
         "capabilities": logs.capabilities_for(
-            snapshot, log_root=log_root, node_proxies=node_proxies
+            snapshot,
+            log_root=log_root,
+            node_proxies=node_proxies,
+            loki_url=loki_url,
+            node_id=(node or {}).get("id"),
         ),
         "parameters": snapshot["parameters"],
         "attempts": attempts,
+        **({"cooperation": cooperation} if cooperation is not None else {}),
         "local_operations": local_operations(snapshot),
         "seeds": seeds,
         "schedule": snapshot.get("schedule"),
@@ -258,6 +406,17 @@ def detail(conn, operator, run_id, *, log_root=None, node_proxies=None):
         "config_revision": snapshot["deployment"]["config_revision"],
         "binding_revision": snapshot["deployment"]["binding_revision"],
         **({"resource_policy": snapshot["resource_policy"]} if "resource_policy" in snapshot else {}),
+        **(
+            {"resource_profile": snapshot["resource_profile"]}
+            if "resource_profile" in snapshot
+            else {}
+        ),
+        **(
+            {"auto_recovery_policy": snapshot["auto_recovery_policy"]}
+            if "auto_recovery_policy" in snapshot
+            else {}
+        ),
+        "auto_recovery_attempts": auto_recovery_attempts,
         "delivery_status": assessment.get("delivery_status", "unknown"),
         "run_result": assessment.get("run_result"),
         "risks": assessment.get("risks", []),
@@ -295,6 +454,7 @@ def events_page(
     limit: int = 50,
     source: str | None = None,
     direction: str = "asc",
+    execution_id: str | None = None,
 ) -> dict:
     """按 (observed_at, event_key, id) 稳定游标正/反向分页读取运行事件，每次重新校验权限。"""
     if direction not in ("asc", "desc"):
@@ -304,11 +464,31 @@ def events_page(
         raise NotFound
     grant = authorize_run(conn, operator, run, "run.read")
     snapshot = run.snapshot
+    target_execution_id = run.execution_id
+    if execution_id is not None:
+        exists = conn.scalar(
+            sa.select(execution.c.id).where(
+                execution.c.crawl_run_id == run_id,
+                execution.c.id == execution_id,
+            )
+        )
+        if exists is None:
+            raise access.Denied(
+                404,
+                reason="execution_mismatch",
+                action="run.read",
+                role=grant.role,
+                account_id=operator.caller,
+                project_id=grant.project_id,
+                environment=grant.environment,
+                object_id=run.id,
+            )
+        target_execution_id = execution_id
     task_tables = {
         snapshot["deployment"].get("task_table"),
         (snapshot["deployment"].get("batch") or {}).get("source"),
     } - {None}
-    visible = _visible_events_clause(run, snapshot)
+    visible = _visible_events_clause(target_execution_id, snapshot)
     ev = run_event.c
     conds = [visible]
     if source:

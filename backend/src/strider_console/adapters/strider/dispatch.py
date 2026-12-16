@@ -1,5 +1,6 @@
 """固定部署的 START / STOP 控制入口。Web 和迁移进程不导入此模块。"""
 
+import json
 from importlib.metadata import version
 
 from redis import Redis, RedisError
@@ -10,6 +11,7 @@ from strider import control
 from strider_console.adapters.strider.evidence import execution_observation, settlement
 from strider_console.io_deadline import IoDeadlineExceeded, remaining_io_timeout
 from strider_console.manifest import uses_nodes
+from strider_console.profiles import BUILTIN_PROFILES, DEFAULT_PROFILE_NAME, profile_redis_key
 from strider_console.release_manifest import IncompatibleStriderError, probe_installed_strider
 from strider_console.services.publications import live, node_namespace
 from strider_console.services.snapshots import request_digest
@@ -161,6 +163,25 @@ class Control:
                     options["recovery_plan"] = control.RecoveryPlan(**snapshot["recovery_plan"])
                     options["previous_control_run_id"] = snapshot.get("recovery", {}).get(
                         "previous_control_run_id"
+                    )
+                dep = snapshot.get("deployment") or {}
+                prof_snap = snapshot.get("resource_profile")
+                members = snapshot.get("members") or []
+                is_seeder = bool(
+                    members and snapshot.get("execution_id") == members[0].get("execution_id")
+                )
+                effective_prof_name = (
+                    DEFAULT_PROFILE_NAME
+                    if is_seeder
+                    else (prof_snap.get("name") if isinstance(prof_snap, dict) else None)
+                )
+                if dep.get("node") and effective_prof_name in BUILTIN_PROFILES:
+                    # 仅向节点控制命名空间写入白名单模板名与摘要指针，严禁透传原始 Docker CLI 参数；
+                    # 协作组 seeder 仅占 1 槽且可落普通节点，容器资源固定采用默认轻量模板防止超卖。
+                    service.store.redis_client.set(
+                        profile_redis_key(dep["namespace"], run_id),
+                        json.dumps({"profile": effective_prof_name, "digest": digest}, separators=(",", ":")),
+                        ex=7 * 86400,
                     )
                 result = service.create_run_once(
                     run_id, snapshot["entry"], snapshot["parameters"], digest, **options

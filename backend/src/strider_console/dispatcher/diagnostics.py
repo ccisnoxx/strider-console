@@ -7,6 +7,7 @@
 """
 
 from dataclasses import dataclass
+import json
 import time
 
 import sqlalchemy as sa
@@ -56,9 +57,10 @@ class _WorkerSnapshot:
 def _snapshot_binding(conn, job, run_snapshot):
     """在短事务内锁定当前 execution、START 与原资源代次，返回脱离连接的可变外调上下文。"""
     current = conn.scalar(
-        sa.select(execution.c.id).where(
-            execution.c.crawl_run_id == job.crawl_run_id, ~execution.c.superseded
-        )
+        sa.select(execution.c.id)
+        .where(execution.c.crawl_run_id == job.crawl_run_id, ~execution.c.superseded)
+        .order_by(execution.c.role.desc(), execution.c.slot, execution.c.id)
+        .limit(1)
     )
     if current is None:
         raise Conflict
@@ -77,10 +79,13 @@ def _snapshot_binding(conn, job, run_snapshot):
     claims = original_claims(conn, worker.id)
     if not claims or set(claims) != set(snapshot["resource_keys"]):
         raise Conflict
-    # 核实退出后计算槽可先行释放；写入核对仍须持有全部原业务资源。
+    # 核实退出后计算槽（job 与 node）可先行释放；写入核对仍须持有全部原业务资源。
     required = claims.copy()
     if job.kind == "uncertain" and worker.exit_status == "VERIFIED":
-        required.pop(job_slot(snapshot["job_id"]))
+        required.pop(job_slot(snapshot["job_id"]), None)
+        for k in list(required):
+            if json.loads(k)[0] == "node":
+                required.pop(k, None)
     c = resource_claim.c
     held = {}
     # 严格按全局 claim_lock_order (job -> mysql -> partition -> batch/node/redis) 逐键加共享锁，避免与 reserve/release 锁序反转。

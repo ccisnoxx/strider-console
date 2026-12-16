@@ -242,6 +242,9 @@ def _acquire_drain_lock(fd, *, timeout: float = 2.0) -> bool:
 
 
 def _can_publish(stack, service, snapshot, worker, record, queue, *, sending):
+    if snapshot["deployment"].get("backend") == "docker":
+        # 远程 Docker 容器无同宿主机排空文件锁，严禁向运行中容器盲目热重投请求/事件。
+        return False
     if worker.desired_state != "RUN" or record.status.value != "running" or not record.pid:
         return False
     # 本地部署实例通过排空锁文件协同，后台只读挂载同一目录。
@@ -369,6 +372,7 @@ def inspect_object(
                 candidates = list(_requests(backend, context, snapshot, config.get("mysql")))
                 truncated = len(candidates) > 100
 
+        is_docker = snapshot["deployment"].get("backend") == "docker"
         publishing = kind in ("request", "event") and any(not c.item["blocked"] for c in candidates)
         active = not publishing or _can_publish(
             stack, service, snapshot, worker, record, queue, sending=bool(ticket)
@@ -378,7 +382,7 @@ def inspect_object(
             if not held or worker.owner_epoch != record.owner_epoch:
                 item["blocked"] = "ownership_changed"
             elif not active and not item["blocked"]:
-                item["blocked"] = "run_inactive"
+                item["blocked"] = "remote_drain_unsupported" if is_docker else "run_inactive"
         report = {
             "epoch": record.owner_epoch,
             "generations": _generations(generations),

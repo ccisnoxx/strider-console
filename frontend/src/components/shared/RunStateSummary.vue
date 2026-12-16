@@ -37,6 +37,7 @@ const deliverySummaryText = computed(() => {
 
 const triggerLabel = computed(() => {
   const source = props.run?.trigger.source
+  if (source === 'auto_recovery') return '自动恢复'
   if (source === 'rerun') return '独立重跑'
   if (source === 'manual') return '手动触发'
   return '计划触发'
@@ -85,6 +86,13 @@ const triggerLabel = computed(() => {
         <span>{{ triggerLabel }}</span>
         <span>{{ utc(run.created_at) }} UTC</span>
         <span>部署 <code>{{ run.deployment_id }}</code></span>
+        <span
+          v-if="run.resource_profile"
+          class="badge mono"
+          :title="`CPU ${run.resource_profile.cpus} / 内存 ${run.resource_profile.memory_mb} MiB${run.resource_profile.shm_mb ? ` / shm ${run.resource_profile.shm_mb} MiB` : ''}`"
+        >
+          规格 {{ run.resource_profile.name }} · {{ run.resource_profile.slots }} 槽 ({{ run.resource_profile.cpus }}C/{{ run.resource_profile.memory_mb }}MiB)
+        </span>
         <span v-if="run.owner_epoch !== null">Owner <code>#{{ run.owner_epoch }}</code></span>
         <span v-if="run.manual_closed" class="badge ok">已人工结案</span>
         <span v-else-if="run.settled" class="badge ok">已结算</span>

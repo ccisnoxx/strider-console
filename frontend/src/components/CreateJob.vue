@@ -1,9 +1,26 @@
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue'
+import { computed, onMounted, ref, watch } from 'vue'
 import { ElButton, ElInput } from 'element-plus'
-import { message, RequestError } from '../api'
-import { create, modes, type Creation, type Scope } from '../api/jobs'
+import { message, roles, RequestError } from '../api'
+import {
+  autoRecoveryStrategyLabels,
+  create,
+  formatProfileLimits,
+  listResourceProfiles,
+  modes,
+  overlapLabels,
+  type AutoRecoveryPolicy,
+  type AutoRecoveryStrategy,
+  type Creation,
+  type MutexRules,
+  type OverlapMode,
+  type ResourceProfile,
+  type Scope,
+} from '../api/jobs'
+import { listMembers, type MemberItem } from '../api/members'
+import { initialRawParams, validateRawParams } from '../utils/params'
 import ActionDialog from './shared/ActionDialog.vue'
+import ParameterFields, { type RawParamMap } from './shared/ParameterFields.vue'
 
 const props = defineProps<{ scope: Scope; options: Creation }>()
 const emit = defineEmits<{ close: [jobId?: string] }>()
@@ -12,22 +29,57 @@ const selected = ref(props.options.entries[0].name)
 const entry = computed(() => props.options.entries.find(e => e.name === selected.value)!)
 const sinkIds = computed(() => entry.value.sink_ids ?? props.options.sink_ids)
 const mode = ref('none')
-const fields = ref<Record<string, string>>({})
+const overlap = ref<OverlapMode>('SKIP')
+const waitTimeout = ref('3600')
+const replaceTimeout = ref('300')
+const profiles = ref<ResourceProfile[]>([])
+const resourceProfile = ref('')
+const autoEnabled = ref(false)
+const autoStrategy = ref<AutoRecoveryStrategy>('recover_then_rerun')
+const autoMaxRetries = ref('2')
+const fields = ref<RawParamMap>({})
 const thresholds = ref<Record<string, string>>({})
+const displayName = ref('')
+const ownerAccountId = ref('')
+const tagsText = ref('')
+const sourceSummary = ref('')
+const sinkSummary = ref('')
+const description = ref('')
+const members = ref<MemberItem[]>([])
 const busy = ref(false)
 const error = ref('')
+
+onMounted(async () => {
+  try {
+    members.value = (await listMembers(props.scope)).members
+  } catch {
+    members.value = []
+  }
+  try {
+    profiles.value = (await listResourceProfiles()).profiles
+  } catch {
+    profiles.value = []
+  }
+})
 
 watch(
   entry,
   current => {
     mode.value = 'none'
-    fields.value = Object.fromEntries(
-      Object.entries(current.parameters).map(([name, rule]) => [name, String(rule.default)]),
-    )
+    if (autoStrategy.value === 'recover_only') {
+      autoStrategy.value = 'recover_then_rerun'
+    }
+    fields.value = initialRawParams(current.parameters)
     error.value = ''
   },
   { immediate: true },
 )
+
+watch(mode, currentMode => {
+  if (currentMode === 'none' && autoStrategy.value === 'recover_only') {
+    autoStrategy.value = 'recover_then_rerun'
+  }
+})
 
 // 后端接受 64 位整数。超过安全整数的门槛不能先转成 Number 再发送。
 function limit(value: string) {
@@ -46,24 +98,58 @@ async function submit() {
   error.value = ''
   busy.value = true
   try {
-    const parameters: Record<string, number> = {}
-    for (const [key, rule] of Object.entries(entry.value.parameters)) {
-      const raw = fields.value[key].trim()
-      const value = Number(raw)
-      if (
-        !/^-?\d+$/.test(raw) ||
-        !Number.isSafeInteger(value) ||
-        value < rule.minimum ||
-        value > rule.maximum
-      ) {
-        throw new RequestError(`${key} 必须是 ${rule.minimum}～${rule.maximum} 的整数。`)
-      }
-      parameters[key] = value
-    }
+    const parameters = validateRawParams(entry.value.parameters, fields.value)
     const minimum: Record<string, unknown> = {}
     for (const id of sinkIds.value) {
       const raw = thresholds.value[id]?.trim()
       if (raw) minimum[id] = limit(raw)
+    }
+    const tags = tagsText.value
+      .split(/[,，\s]+/)
+      .map(s => s.trim())
+      .filter(Boolean)
+    if (tags.length > 10) {
+      throw new RequestError('最多设置 10 个分类标签。')
+    }
+    const metadata = {
+      ...(displayName.value.trim() ? { display_name: displayName.value.trim() } : {}),
+      ...(ownerAccountId.value ? { owner_account_id: ownerAccountId.value } : {}),
+      ...(tags.length ? { tags } : {}),
+      ...(sourceSummary.value.trim() ? { source_summary: sourceSummary.value.trim() } : {}),
+      ...(sinkSummary.value.trim() ? { sink_summary: sinkSummary.value.trim() } : {}),
+      ...(description.value.trim() ? { description: description.value.trim() } : {}),
+    }
+    let mutexRules: MutexRules = { overlap: 'SKIP' }
+    if (overlap.value === 'COALESCE_ONE') {
+      const sec = Number(waitTimeout.value.trim())
+      if (!/^\d+$/.test(waitTimeout.value.trim()) || sec < 60 || sec > 86400) {
+        throw new RequestError('合并等待超时须为 60～86400 之间的整数秒。')
+      }
+      mutexRules = { overlap: 'COALESCE_ONE', wait_timeout_seconds: sec }
+    } else if (overlap.value === 'REPLACE') {
+      const sec = Number(replaceTimeout.value.trim())
+      if (!/^\d+$/.test(replaceTimeout.value.trim()) || sec < 30 || sec > 3600) {
+        throw new RequestError('停旧超时须为 30～3600 之间的整数秒。')
+      }
+      mutexRules = { overlap: 'REPLACE', replace_timeout_seconds: sec }
+    }
+    let autoPolicy: AutoRecoveryPolicy | null = null
+    if (autoEnabled.value) {
+      const retries = Number(autoMaxRetries.value.trim())
+      if (!/^\d+$/.test(autoMaxRetries.value.trim()) || retries < 1 || retries > 5) {
+        throw new RequestError('单链最大自动恢复次数须为 1～5 的整数。')
+      }
+      autoPolicy = {
+        enabled: true,
+        strategy: autoStrategy.value,
+        retry_on: ['runtime_failed', 'oom_killed'],
+        max_retries: retries,
+        initial_delay_seconds: 30,
+        backoff_multiplier: 2,
+        max_delay_seconds: 600,
+        window_seconds: 3600,
+        window_max_restarts: 5,
+      }
     }
     const result = await create(
       props.scope,
@@ -72,6 +158,10 @@ async function submit() {
       parameters,
       minimum,
       mode.value,
+      metadata,
+      mutexRules,
+      resourceProfile.value || null,
+      autoPolicy,
     )
     emit('close', result.job_id)
   } catch (e) {
@@ -101,10 +191,7 @@ async function submit() {
           </option>
         </select>
       </label>
-      <label v-for="(rule, key) in entry.parameters" :key="key">
-        {{ key }}（{{ rule.minimum }}～{{ rule.maximum }}）
-        <ElInput v-model="fields[key]" :aria-label="key" inputmode="numeric" :disabled="busy" />
-      </label>
+      <ParameterFields v-model="fields" :schema="entry.parameters" :disabled="busy" />
       <label v-if="entry.recovery_modes.length">
         中断恢复方式
         <select v-model="mode" :disabled="busy">
@@ -113,6 +200,61 @@ async function submit() {
           </option>
         </select>
       </label>
+      <details class="thresholds">
+        <summary>重叠冲突策略（当前：{{ overlapLabels[overlap] }}）</summary>
+        <label>
+          上一轮未结束时的处理策略
+          <select v-model="overlap" :disabled="busy">
+            <option value="SKIP">{{ overlapLabels.SKIP }}</option>
+            <option value="COALESCE_ONE">{{ overlapLabels.COALESCE_ONE }}</option>
+            <option value="REPLACE">{{ overlapLabels.REPLACE }}</option>
+          </select>
+        </label>
+        <label v-if="overlap === 'COALESCE_ONE'">
+          等待超时（秒，60～86400）
+          <ElInput v-model="waitTimeout" inputmode="numeric" :disabled="busy" />
+        </label>
+        <label v-if="overlap === 'REPLACE'">
+          等待旧运行退出超时（秒，30～3600）
+          <ElInput v-model="replaceTimeout" inputmode="numeric" :disabled="busy" />
+        </label>
+      </details>
+      <details class="thresholds">
+        <summary>
+          资源规格与自动恢复（规格：{{ resourceProfile || entry.default_resource_profile || 'http-small' }}）
+        </summary>
+        <label>
+          资源规格模板
+          <select v-model="resourceProfile" :disabled="busy">
+            <option value="">
+              沿用入口默认（{{ entry.default_resource_profile || 'http-small' }}）
+            </option>
+            <option v-for="prof in profiles" :key="prof.name" :value="prof.name">
+              {{ prof.label }}（{{ prof.name }} · {{ prof.slots }} 槽 · {{ formatProfileLimits(prof) }}）
+            </option>
+          </select>
+        </label>
+        <label style="display: flex; flex-direction: row; align-items: center; gap: 8px; margin-top: 10px">
+          <input v-model="autoEnabled" type="checkbox" style="width: auto; margin: 0" :disabled="busy" />
+          <span>启用受控异常自动恢复（默认退避 30s×2，窗口上限 5 次/时）</span>
+        </label>
+        <template v-if="autoEnabled">
+          <label>
+            恢复动作策略
+            <select v-model="autoStrategy" :disabled="busy">
+              <option value="recover_then_rerun">{{ autoRecoveryStrategyLabels.recover_then_rerun }}</option>
+              <option value="recover_only" :disabled="mode === 'none'">
+                {{ autoRecoveryStrategyLabels.recover_only }}
+              </option>
+              <option value="rerun_only">{{ autoRecoveryStrategyLabels.rerun_only }}</option>
+            </select>
+          </label>
+          <label>
+            单链最大连续重试（1～5）
+            <ElInput v-model="autoMaxRetries" inputmode="numeric" :disabled="busy" />
+          </label>
+        </template>
+      </details>
       <details v-if="sinkIds.length" class="thresholds">
         <summary>最低新增量（可选）</summary>
         <label v-for="id in sinkIds" :key="id">
@@ -125,6 +267,38 @@ async function submit() {
             placeholder="留空不设门槛"
             :disabled="busy"
           />
+        </label>
+      </details>
+      <details class="thresholds">
+        <summary>业务名称、负责人与标签（可选）</summary>
+        <label>
+          业务名称
+          <ElInput v-model="displayName" maxlength="128" placeholder="留空默认显示爬虫入口名" :disabled="busy" />
+        </label>
+        <label>
+          负责人
+          <select v-model="ownerAccountId" :disabled="busy">
+            <option value="">暂不指定</option>
+            <option v-for="m in members" :key="m.account_id" :value="m.account_id">
+              {{ m.username }}（{{ roles[m.role] }}）
+            </option>
+          </select>
+        </label>
+        <label>
+          标签（逗号或空格分隔）
+          <ElInput v-model="tagsText" placeholder="例如：核心业务, 每日" :disabled="busy" />
+        </label>
+        <label>
+          数据来源说明
+          <ElInput v-model="sourceSummary" maxlength="256" placeholder="可选" :disabled="busy" />
+        </label>
+        <label>
+          输出目标说明
+          <ElInput v-model="sinkSummary" maxlength="256" placeholder="可选" :disabled="busy" />
+        </label>
+        <label>
+          业务描述
+          <ElInput v-model="description" maxlength="512" placeholder="可选" :disabled="busy" />
         </label>
       </details>
     </form>

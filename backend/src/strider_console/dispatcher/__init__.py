@@ -197,6 +197,11 @@ def send(engine: sa.Engine, control: Control, ticket: Claim, *, runtime_metrics=
                     _write(conn, row, "PENDING", {"reason": "node_not_ready"})
                     return OUTCOME_NOOP
             needs_check = bool(row.recovery or row.snapshot.get("parent_run_id"))
+            needs_fresh_check = bool(
+                row.snapshot.get("parent_run_id")
+                and not row.recovery
+                and worker.role != "consumer"
+            )
             if needs_check:
                 if not resource_service.owns_claims(conn, worker, row.snapshot):
                     cancel_unstarted(conn, worker, start, rejected=True, reason="resource_changed")
@@ -242,7 +247,7 @@ def send(engine: sa.Engine, control: Control, ticket: Claim, *, runtime_metrics=
                 remote_contacted = True
                 facts = _fetch_business_facts(route, source)
                 ext_payload = ("recovery", prev_record, prev_current, facts)
-            else:
+            elif needs_fresh_check:
                 facts = _fetch_business_facts(route, row.snapshot)
                 ext_payload = ("fresh", facts)
     except (Unavailable, IoDeadlineExceeded) as exc:
@@ -935,7 +940,10 @@ def cycle(
             runtime_metrics=runtime_metrics,
         )
         if run_scheduler:
+            from strider_console.scheduler.pending import promote
+
             with engine_db_lock(engine):
+                promote(engine)
                 tick(engine, runtime_metrics=runtime_metrics)
         dispatch_starts(
             engine,

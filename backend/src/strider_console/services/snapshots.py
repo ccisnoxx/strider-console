@@ -27,8 +27,25 @@ def request_digest(value: dict) -> str:
 
 
 def local_operations(snapshot):
-    """从冻结的本地部署能力决定可用运维工具。"""
+    """从冻结的部署能力决定可用运维工具（含本地与远程 Docker 分层能力）。"""
     return snapshot["deployment"].get("local_operations", [])
+
+
+def supports_operation(snapshot: dict, kind: str) -> bool:
+    """按运行类型与后端能力判断 diagnostics / recover / rerun 是否受支持。"""
+    ops = local_operations(snapshot)
+    if kind == "diagnostics":
+        return "diagnostics" in ops
+    if kind == "recover":
+        return (
+            "recovery" in ops
+            and snapshot["deployment"].get("backend") != "docker"
+            and "members" not in snapshot
+            and snapshot.get("spider_kind") in ("Spider", "AirSpider")
+        )
+    if kind == "rerun":
+        return "recovery" in ops or "rerun" in ops
+    return False
 
 
 def record_initial_run(
@@ -40,9 +57,10 @@ def record_initial_run(
     execution_id: str,
     control_run_id: str,
     intent_id: str,
-    parameters: dict[str, int],
+    parameters: dict[str, int | bool | str],
     resource_keys: list[str],
     node=None,
+    resource_profile: dict | None = None,
 ) -> None:
     """只接受已决触发及已解析的实际参数；不自行提交、不联系控制层。"""
     row = conn.execute(
@@ -55,6 +73,8 @@ def record_initial_run(
             job.c.acceptance_rules,
             job.c.recovery_mode,
             job.c.mutex_rules,
+            job.c.resource_profile,
+            job.c.auto_recovery_policy,
             deployment.c.id.label("deployment_id"),
             deployment.c.environment,
             deployment.c.pool,
@@ -122,7 +142,13 @@ def record_initial_run(
         operations = ["diagnostics"]
         if entry.kind in ("Spider", "AirSpider"):
             operations.append("recovery")
+        else:
+            operations.append("rerun")
         snapshot["deployment"]["local_operations"] = operations
+    elif backend == "docker":
+        # 已锁定框架 strider==1.0.0a2+st402.1 的 WorkerSupervisor 仅允许本地进程后端携带 run_context；
+        # 远程 Docker 节点支持分层诊断与跨节点独立重跑，不开放原地 recover。
+        snapshot["deployment"]["local_operations"] = ["diagnostics", "rerun"]
     if node:
         from strider_console.services.publications import node_namespace
 
@@ -190,6 +216,19 @@ def record_initial_run(
         entry, row.bindings, row.readiness, row.acceptance_rules
     )
     snapshot["resource_policy"] = entry.resource_policy.as_frozen(parameters)
+    if resource_profile is not None:
+        snapshot["resource_profile"] = resource_profile
+    else:
+        from strider_console.profiles import get_profile
+
+        snapshot["resource_profile"] = get_profile(
+            row.resource_profile or entry.resource_profile
+        ).as_frozen()
+    if isinstance(row.auto_recovery_policy, dict) and row.auto_recovery_policy.get("enabled"):
+        snapshot["auto_recovery_policy"] = {
+            **row.auto_recovery_policy,
+            "policy_revision": row.revision,
+        }
     if row.readiness.get("identity"):
         snapshot["deployment"]["identity"] = row.readiness["identity"]
     if row.validation.get("kind") == "external_ci":
@@ -217,7 +256,7 @@ def member_snapshot(snapshot, member):
 
 
 def effective(snapshot, execution_id, control_id, recovery):
-    """逻辑运行保留首次快照；后继只叠加本次执行身份和获准的接续依据。"""
+    """逻辑运行保留首次快照；后继只叠加本次执行身份、获准的接续依据与重分配的节点槽位。"""
     if "members" in snapshot:
         for member in snapshot["members"]:
             if member["execution_id"] == execution_id:
@@ -225,7 +264,28 @@ def effective(snapshot, execution_id, control_id, recovery):
         raise ValueError("执行不在冻结的协作名单中")
     if not recovery:
         return snapshot
-    return dict(snapshot, execution_id=execution_id, control_run_id=control_id, recovery=recovery)
+    dep = snapshot["deployment"]
+    keys = snapshot["resource_keys"]
+    if isinstance(recovery.get("node"), dict):
+        from strider_console.profiles import placement_slots
+        from strider_console.services.resources import node_slot
+
+        new_node = recovery["node"]
+        dep = dict(dep, node=new_node)
+        biz_keys = [k for k in keys if json.loads(k)[0] != "node"]
+        node_keys = [
+            node_slot(snapshot["project_id"], dep["environment"], dep["pool"], new_node["id"], s_idx)
+            for s_idx in placement_slots(new_node)
+        ]
+        keys = sorted([*biz_keys, *node_keys])
+    return dict(
+        snapshot,
+        execution_id=execution_id,
+        control_run_id=control_id,
+        recovery=recovery,
+        deployment=dep,
+        resource_keys=keys,
+    )
 
 
 def persist_start(conn, snapshot, intent_id, *, attempt=1):
