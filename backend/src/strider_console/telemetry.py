@@ -6,9 +6,13 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
+import math
 import os
+import random
+import re
 import sys
 import threading
 import time
@@ -19,7 +23,26 @@ EVENT_PREFIX = "strider.event "
 METRIC_PREFIX = "strider.metric.json "
 METRIC_END_PREFIX = "strider.metrics.end "
 METRIC_UNAVAILABLE = "strider.metrics.unavailable"
+FIELD_QUALITY_PREFIX = "strider.field_quality.json "
+QUALITY_SAMPLE_PREFIX = "strider.quality_sample.json "
 VALID_LEVELS = frozenset({"DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"})
+FIELD_TYPES = frozenset({"string", "integer", "number", "boolean", "array", "object", "any"})
+QUALITY_STAGES = frozenset({"extract", "validate", "commit"})
+SAMPLE_ERROR_CODES = frozenset(
+    {"missing", "null_value", "empty_value", "type_mismatch", "rule_failed", "parse_exception"}
+)
+_SAFE_TOKEN_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,63}")
+_HINT_SECRET_RE = re.compile(
+    r"(?:"
+    r"[a-zA-Z][a-zA-Z0-9+.-]*://\S+"
+    r"|(?:Proxy-)?Authorization\s*:\s*(?:(?:Bearer|Basic|Digest|Token)\s+)?\S+"
+    r"|Cookie\s*:\s*[^\s;]+(?:\s*;\s*[A-Za-z0-9_.-]+=[^\s;]+)*"
+    r"|(?:Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{4,}"
+    r"|eyJ[A-Za-z0-9_-]{10,}(?:\.[A-Za-z0-9_-]*)*"
+    r"|[A-Za-z0-9_.-]*(?:password|passwd|pwd|secret|token|api[_-]?key|access[_-]?key|private[_-]?key|credential|cookie|dsn)[A-Za-z0-9_.-]*\s*[:=]\s*(?:\"(?:\\.|[^\"])*\"|'(?:\\.|[^'])*'|\S+)"
+    r")",
+    re.IGNORECASE,
+)
 
 
 def _clean_str(value: Any, *, max_len: int = 128) -> str | None:
@@ -145,6 +168,13 @@ class TelemetryEmitter:
         ready: int,
         extra_counts: dict[str, int] | None = None,
         custom: dict[str, int | float] | None = None,
+        parse_errors: int | None = None,
+        retries: int | None = None,
+        avg_latency_ms: float | None = None,
+        p95_latency_ms: float | None = None,
+        items_extracted: int | None = None,
+        items_validated: int | None = None,
+        parsers: dict[str, dict[str, int | float]] | None = None,
     ) -> dict[str, Any]:
         with self._lock:
             self._sample_seq += 1
@@ -156,14 +186,194 @@ class TelemetryEmitter:
             "failed": max(0, int(failed)),
             "ready": max(0, int(ready)),
         }
+        for name, val in (
+            ("parse_errors", parse_errors),
+            ("retries", retries),
+            ("items_extracted", items_extracted),
+            ("items_validated", items_validated),
+        ):
+            if val is not None and type(val) is int and val >= 0:
+                payload[name] = val
+        for name, val in (
+            ("avg_latency_ms", avg_latency_ms),
+            ("p95_latency_ms", p95_latency_ms),
+        ):
+            if (
+                val is not None
+                and type(val) in (int, float)
+                and not math.isnan(float(val))
+                and not math.isinf(float(val))
+                and float(val) >= 0.0
+            ):
+                payload[name] = round(float(val), 3)
         if isinstance(extra_counts, dict):
             for key, val in extra_counts.items():
                 if key not in payload and type(val) is int and val >= 0:
                     payload[key] = val
         if isinstance(custom, dict) and custom:
             payload["custom"] = custom
+        if isinstance(parsers, dict) and parsers:
+            clean_parsers: dict[str, dict[str, int | float]] = {}
+            for pname, pstat in parsers.items():
+                if len(clean_parsers) >= 16:
+                    break
+                if not isinstance(pname, str) or not _SAFE_TOKEN_RE.fullmatch(pname):
+                    continue
+                if not isinstance(pstat, dict):
+                    continue
+                entry: dict[str, int | float] = {}
+                for ck in ("succeeded", "errors", "items"):
+                    cv = pstat.get(ck)
+                    if type(cv) is int and cv >= 0:
+                        entry[ck] = cv
+                lat = pstat.get("avg_latency_ms")
+                if (
+                    type(lat) in (int, float)
+                    and not math.isnan(float(lat))
+                    and not math.isinf(float(lat))
+                    and float(lat) >= 0.0
+                ):
+                    entry["avg_latency_ms"] = round(float(lat), 3)
+                if entry:
+                    clean_parsers[pname] = entry
+            if clean_parsers:
+                payload["parsers"] = clean_parsers
         line = METRIC_PREFIX + json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
         self._write_line(line)
+        return payload
+
+    def emit_field_quality(
+        self,
+        target: str,
+        fields: list[dict[str, Any]],
+        *,
+        stage: str = "extract",
+        sample_rate: float = 1.0,
+        truncated: bool = False,
+    ) -> dict[str, Any]:
+        """发射严格分类的字段质量快照（遵守 6 项互斥计数守恒，0 与 False 计为合法值）。"""
+        if not isinstance(target, str) or not _SAFE_TOKEN_RE.fullmatch(target):
+            raise ValueError(f"无效的 target 标识: {target!r}")
+        if stage not in QUALITY_STAGES:
+            raise ValueError(f"无效的字段质量阶段: {stage!r}")
+        rate = float(sample_rate)
+        rounded_rate = round(rate, 4) if not (math.isnan(rate) or math.isinf(rate)) else 0.0
+        if math.isnan(rate) or math.isinf(rate) or not 0.0 < rate <= 1.0 or rounded_rate <= 0.0:
+            raise ValueError("sample_rate 必须在 [0.0001, 1] 区间内")
+        bounded_fields = []
+        for item in fields[:64]:
+            if not isinstance(item, dict):
+                continue
+            fname = item.get("field")
+            ftype = item.get("field_type", "any")
+            if (
+                not isinstance(fname, str)
+                or not _SAFE_TOKEN_RE.fullmatch(fname)
+                or ftype not in FIELD_TYPES
+            ):
+                continue
+            counts = {}
+            for k in (
+                "total_records",
+                "valid_count",
+                "missing_count",
+                "null_count",
+                "empty_count",
+                "type_error_count",
+                "rule_error_count",
+            ):
+                v = item.get(k, 0)
+                if type(v) is not int or v < 0:
+                    raise ValueError(f"字段质量计数必须为非负整数: {fname}.{k}")
+                counts[k] = v
+            if (
+                counts["valid_count"]
+                + counts["missing_count"]
+                + counts["null_count"]
+                + counts["empty_count"]
+                + counts["type_error_count"]
+                + counts["rule_error_count"]
+                != counts["total_records"]
+            ):
+                raise ValueError(f"字段质量六项计数之和必须等于 total_records: {fname}")
+            bounded_fields.append({"field": fname, "field_type": ftype, **counts})
+        is_truncated = bool(truncated) or len(fields) > 64
+        payload = {
+            "target": target,
+            "stage": stage,
+            "sample_rate": rounded_rate,
+            "fields": bounded_fields,
+            **({"truncated": True} if is_truncated else {}),
+        }
+        # 按每批 16 个字段分片发射，确保单行 JSON 远小于采集边界 MAX_LINE(8192B)。
+        if not bounded_fields:
+            self._write_line(
+                FIELD_QUALITY_PREFIX + json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+            )
+        else:
+            for start in range(0, len(bounded_fields), 16):
+                chunk = bounded_fields[start : start + 16]
+                chunk_payload = {
+                    "target": target,
+                    "stage": stage,
+                    "sample_rate": rounded_rate,
+                    "fields": chunk,
+                    **({"truncated": True} if is_truncated and start == 0 else {}),
+                }
+                self._write_line(
+                    FIELD_QUALITY_PREFIX
+                    + json.dumps(chunk_payload, ensure_ascii=False, separators=(",", ":"))
+                )
+        return payload
+
+    def emit_quality_sample(
+        self,
+        *,
+        target: str,
+        field: str,
+        error_code: str,
+        stage: str = "extract",
+        parser: str | None = None,
+        expected_type: str | None = None,
+        actual_type: str | None = None,
+        record_fingerprint: str | None = None,
+        safe_hint: str | None = None,
+    ) -> dict[str, Any]:
+        """发射脱敏结构化异常样本摘要（严禁携带原始字段值、正文或凭据）。"""
+        if not isinstance(target, str) or not _SAFE_TOKEN_RE.fullmatch(target):
+            raise ValueError(f"无效的 target: {target!r}")
+        if not isinstance(field, str) or not _SAFE_TOKEN_RE.fullmatch(field):
+            raise ValueError(f"无效的 field: {field!r}")
+        if stage not in QUALITY_STAGES or error_code not in SAMPLE_ERROR_CODES:
+            raise ValueError("无效的 stage 或 error_code")
+        fp = (
+            record_fingerprint[:32]
+            if isinstance(record_fingerprint, str) and re.fullmatch(r"[0-9a-fA-F:_-]{8,32}", record_fingerprint)
+            else hashlib.sha256(f"{target}:{field}:{time.time_ns()}".encode()).hexdigest()[:16]
+        )
+        cleaned_hint = None
+        if isinstance(safe_hint, str):
+            normalized = " ".join(safe_hint.replace("\r", " ").replace("\n", " ").split())
+            if normalized:
+                cleaned_hint = _HINT_SECRET_RE.sub("[redacted]", normalized)[:128]
+        payload: dict[str, Any] = {
+            "target": target,
+            "field": field,
+            "stage": stage,
+            "error_code": error_code,
+            "record_fingerprint": fp,
+        }
+        if isinstance(parser, str) and _SAFE_TOKEN_RE.fullmatch(parser):
+            payload["parser"] = parser
+        if isinstance(expected_type, str) and _SAFE_TOKEN_RE.fullmatch(expected_type):
+            payload["expected_type"] = expected_type[:24]
+        if isinstance(actual_type, str) and _SAFE_TOKEN_RE.fullmatch(actual_type):
+            payload["actual_type"] = actual_type[:24]
+        if cleaned_hint:
+            payload["safe_hint"] = cleaned_hint
+        self._write_line(
+            QUALITY_SAMPLE_PREFIX + json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+        )
         return payload
 
     def emit_metrics_unavailable(self) -> None:
@@ -271,3 +481,206 @@ class PeriodicMetricSampler:
         if final_sample:
             self.sample_once()
         self.emitter.end_metrics()
+
+
+@dataclass(frozen=True)
+class FieldRule:
+    """字段质量规则：显式区分 missing、null、类型错、空值与业务规则错，0/False 对数值和布尔类型严格合法。"""
+
+    name: str
+    field_type: str = "any"
+    nullable: bool = False
+    allow_empty: bool = False
+    validator: Callable[[Any], bool] | None = None
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.name, str) or not _SAFE_TOKEN_RE.fullmatch(self.name):
+            raise ValueError(f"无效的字段名: {self.name!r}")
+        if self.field_type not in FIELD_TYPES:
+            raise ValueError(f"不支持的字段类型: {self.field_type!r}")
+
+
+def _matches_field_type(field_type: str, value: Any) -> bool:
+    if field_type == "any":
+        return True
+    if field_type == "boolean":
+        return type(value) is bool
+    if field_type == "integer":
+        return type(value) is int
+    if field_type == "number":
+        return (
+            type(value) in (int, float)
+            and not math.isnan(float(value))
+            and not math.isinf(float(value))
+        )
+    if field_type == "string":
+        return type(value) is str
+    if field_type == "array":
+        return isinstance(value, (list, tuple))
+    if field_type == "object":
+        return isinstance(value, dict)
+    return False
+
+
+class FieldQualityTracker:
+    """线程安全的严格字段质量统计器（支持抽样、硬上限截断与脱敏异常样本收集）。"""
+
+    def __init__(
+        self,
+        target: str,
+        rules: list[FieldRule] | tuple[FieldRule, ...],
+        *,
+        stage: str = "extract",
+        sample_rate: float = 1.0,
+        max_fields: int = 64,
+        max_samples: int = 20,
+        emitter: TelemetryEmitter | None = None,
+    ):
+        if not isinstance(target, str) or not _SAFE_TOKEN_RE.fullmatch(target):
+            raise ValueError(f"无效的 target: {target!r}")
+        if stage not in QUALITY_STAGES:
+            raise ValueError(f"无效的 stage: {stage!r}")
+        rate = float(sample_rate)
+        rounded_rate = round(rate, 4) if not (math.isnan(rate) or math.isinf(rate)) else 0.0
+        if math.isnan(rate) or math.isinf(rate) or not 0.0 < rate <= 1.0 or rounded_rate <= 0.0:
+            raise ValueError("sample_rate 必须在 [0.0001, 1] 区间内")
+        self.target = target
+        self.stage = stage
+        self.sample_rate = rounded_rate
+        self.max_fields = max(1, min(64, int(max_fields)))
+        self.max_samples = max(0, min(20, int(max_samples)))
+        self.emitter = emitter
+        self._lock = threading.Lock()
+        self._rules: list[FieldRule] = list(rules[: self.max_fields])
+        self._truncated_fields = len(rules) > self.max_fields
+        self._stats: dict[str, dict[str, int]] = {
+            r.name: {
+                "total_records": 0,
+                "valid_count": 0,
+                "missing_count": 0,
+                "null_count": 0,
+                "empty_count": 0,
+                "type_error_count": 0,
+                "rule_error_count": 0,
+            }
+            for r in self._rules
+        }
+        self._samples: list[dict[str, Any]] = []
+        self._emitted_sample_idx = 0
+
+    def observe_record(
+        self,
+        record: dict[str, Any],
+        *,
+        parser: str | None = None,
+        record_key: str | None = None,
+        force_sample: bool = False,
+    ) -> bool:
+        """评估一条业务记录；若因抽样跳过返回 False。"""
+        if not isinstance(record, dict):
+            return False
+        if not force_sample and self.sample_rate < 1.0 and random.random() >= self.sample_rate:
+            return False
+        fp_seed = record_key if isinstance(record_key, str) and record_key else f"{time.time_ns()}:{id(record)}"
+        fp = hashlib.sha256(f"{self.target}:{fp_seed}".encode("utf-8", "replace")).hexdigest()[:16]
+
+        with self._lock:
+            for rule in self._rules:
+                st = self._stats[rule.name]
+                st["total_records"] += 1
+                err_code: str | None = None
+                expected_t: str | None = None
+                actual_t: str | None = None
+                hint: str | None = None
+
+                if rule.name not in record:
+                    st["missing_count"] += 1
+                    err_code = "missing"
+                    expected_t = rule.field_type
+                else:
+                    val = record[rule.name]
+                    if val is None:
+                        if rule.nullable:
+                            st["valid_count"] += 1
+                        else:
+                            st["null_count"] += 1
+                            err_code = "null_value"
+                            expected_t = rule.field_type
+                            actual_t = "NoneType"
+                    elif not _matches_field_type(rule.field_type, val):
+                        st["type_error_count"] += 1
+                        err_code = "type_mismatch"
+                        expected_t = rule.field_type
+                        actual_t = type(val).__name__
+                    elif (
+                        not rule.allow_empty
+                        and isinstance(val, (str, list, tuple, dict))
+                        and (len(val.strip()) == 0 if isinstance(val, str) else len(val) == 0)
+                    ):
+                        st["empty_count"] += 1
+                        err_code = "empty_value"
+                        expected_t = rule.field_type
+                        actual_t = type(val).__name__
+                        hint = "len=0"
+                    elif rule.validator is not None:
+                        try:
+                            passed = bool(rule.validator(val))
+                        except Exception as exc:
+                            passed = False
+                            hint = f"validator:{type(exc).__name__}"
+                        if passed:
+                            st["valid_count"] += 1
+                        else:
+                            st["rule_error_count"] += 1
+                            err_code = "rule_failed"
+                            expected_t = rule.field_type
+                            actual_t = type(val).__name__
+                            hint = hint or "validator_rejected"
+                    else:
+                        st["valid_count"] += 1
+
+                if err_code is not None and len(self._samples) < self.max_samples:
+                    self._samples.append(
+                        {
+                            "target": self.target,
+                            "field": rule.name,
+                            "stage": self.stage,
+                            "error_code": err_code,
+                            "parser": parser,
+                            "expected_type": expected_t,
+                            "actual_type": actual_t,
+                            "record_fingerprint": fp,
+                            "safe_hint": hint,
+                        }
+                    )
+        return True
+
+    def snapshot(self) -> list[dict[str, Any]]:
+        with self._lock:
+            return [
+                {"field": r.name, "field_type": r.field_type, **self._stats[r.name]}
+                for r in self._rules
+            ]
+
+    def samples(self) -> list[dict[str, Any]]:
+        with self._lock:
+            return [dict(s) for s in self._samples]
+
+    def flush(self, emitter: TelemetryEmitter | None = None) -> dict[str, Any]:
+        target_emitter = emitter or self.emitter
+        if target_emitter is None:
+            raise ValueError("flush() 需要提供 TelemetryEmitter")
+        fields = self.snapshot()
+        with self._lock:
+            pending_samples = self._samples[self._emitted_sample_idx :]
+            self._emitted_sample_idx = len(self._samples)
+        emitted = target_emitter.emit_field_quality(
+            self.target,
+            fields,
+            stage=self.stage,
+            sample_rate=self.sample_rate,
+            truncated=self._truncated_fields,
+        )
+        for sample in pending_samples:
+            target_emitter.emit_quality_sample(**sample)
+        return emitted

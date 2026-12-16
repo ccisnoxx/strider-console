@@ -1,10 +1,12 @@
 <script setup lang="ts">
 import { computed } from 'vue'
-import type { Detail } from '../api/runs'
+import { formatEtaText } from '../api/monitoring'
+import { utc, type Detail } from '../api/runs'
 
 const props = defineProps<{ run: Detail }>()
 const batch = computed(() => props.run.batch_monitor)
 const counts = computed(() => batch.value?.settlement)
+const biz = computed(() => props.run.business_summary)
 const missing: Record<string, string> = {
   no_opening: '缺少本次开批决定，无法区分未到期与已开批。',
   invalid_opening: '开批记录不完整，无法确认批次身份。',
@@ -58,6 +60,21 @@ const outcome = computed(() => {
           {{ batch?.closed_by === 'peer' ? '其他执行者关批' : '本次执行关批' }} · 同批同代回执已核对
         </span>
       </template>
+      <div v-if="biz" class="biz-timeliness" aria-label="批次时效分析">
+        <span>
+          有效速率：<b class="mono">{{ biz.effective_rate_per_min !== null ? `${biz.effective_rate_per_min} 条/分` : '—' }}</b>
+        </span>
+        <span>
+          最后进展：<b class="mono">{{ biz.last_progress_at ? `${utc(biz.last_progress_at)} UTC` : '—' }}</b>
+        </span>
+        <span :class="{ stale: biz.eta_status === 'stalled' || biz.overrun_risk }">
+          时效评估：<b>{{ formatEtaText(biz) }}</b>
+        </span>
+        <span v-if="biz.overrun_risk" class="badge warn">预计超出 SLA</span>
+        <span v-if="biz.slowest_parser" class="muted mono">
+          最慢解析器：{{ biz.slowest_parser.name }} ({{ biz.slowest_parser.avg_latency_ms }} ms)
+        </span>
+      </div>
     </div>
   </section>
 </template>
@@ -71,4 +88,16 @@ const outcome = computed(() => {
 .batch-line .status { font-size: 14px; }
 .batch-monitor p { font-variant-numeric: tabular-nums; }
 .batch-monitor .muted { font-size: 13px; overflow-wrap: anywhere; }
+.biz-timeliness {
+  margin-top: 10px;
+  padding-top: 8px;
+  border-top: 1px dashed var(--border-subtle);
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 14px;
+  font-size: 12.5px;
+  color: var(--text-secondary);
+}
+.biz-timeliness b { color: var(--text-primary); font-weight: 560; }
 </style>

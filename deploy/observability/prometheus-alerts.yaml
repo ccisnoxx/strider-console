@@ -134,3 +134,25 @@ groups:
         annotations:
           summary: "指标快照 {{ $labels.scope }} 过期或后台采集持续失败"
           next_step: "检查平台 MySQL / 节点日志目录负载及 strider_metrics_collection_errors_total 增长原因。"
+
+      - alert: StriderBusinessRunStalled
+        expr: strider_business_stalled_runs > 0
+        for: 3m
+        labels:
+          service: strider-console
+          source: metrics
+          severity: warning
+        annotations:
+          summary: "项目 {{ $labels.project_id }}/{{ $labels.environment }} 存在停滞中的活跃运行"
+          next_step: "打开 Strider Console 业务监控页面定位停滞运行、慢解析器及节点实例日志。"
+
+      - alert: StriderBusinessFieldQualityAnomaly
+        expr: strider_business_field_anomaly_jobs > 0
+        for: 5m
+        labels:
+          service: strider-console
+          source: metrics
+          severity: warning
+        annotations:
+          summary: "项目 {{ $labels.project_id }}/{{ $labels.environment }} 最新运行出现字段质量异常"
+          next_step: "打开 Strider Console 业务监控页面查看掉底字段、代码/配置版本变更与脱敏异常样本。"

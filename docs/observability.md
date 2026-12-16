@@ -9,7 +9,7 @@
 | 控制状态、退出证明、提交证据、资源代次、人工核对审计 | 平台 MySQL | **唯一权威裁决源**。日志出现“完成”、指标归零或看板变绿，均不可替代提交证明与退出证明。 |
 | 推进延迟、吞吐、积压、路由退避、节点容量、采集健康 | Prometheus | 趋势分析、容量规划与基础设施/推进滞后告警；抓取独立 `/metrics`，不扫描业务库。 |
 | 结构化事件日志、异常排障与历史追溯 | 节点 Journal + Alloy + Loki | 近期实时排障优先读 Journal / 受控节点代理；历史检索由 Console 后端鉴权后经 `LokiReader` 查询。 |
-| 业务事实告警 | 平台 MySQL 告警 Outbox | `run_failed`、`exit_unverified`、`delivery_abnormal`、`start_overdue` 的唯一通知源，可直发自定义 Webhook 或适配 Alertmanager `/api/v2/alerts`。 |
+| 业务事实告警 | 平台 MySQL 告警 Outbox | `run_failed`、`exit_unverified`、`delivery_abnormal`、`start_overdue`（状态跃迁 + 续报）以及 `auto_recovery_exhausted`、`auto_recovery_blocked`、`replace_aborted`（策略阻断/耗尽事件）的唯一通知源，可直发自定义 Webhook 或适配 Alertmanager `/api/v2/alerts`。 |
 
 ## 2. 业务爬虫结构化发射 SDK（`strider_console.telemetry`）
 
@@ -26,7 +26,8 @@
 
 - **平台侧（Dispatcher）**：设置 `CONSOLE_METRICS_BIND=0.0.0.0:9108` 启动 `MetricsServer`（`GET /metrics`），默认通过 `MetricsSnapshotCache`（`CONSOLE_METRICS_REFRESH_SEC=10`）在后台定时生成快照，避免高频抓取冲击平台 MySQL，并同步暴露 `strider_metrics_snapshot_timestamp_seconds`、`strider_metrics_snapshot_age_seconds`、`strider_metrics_collection_duration_seconds`、`strider_metrics_collection_errors_total` 与 `strider_metrics_snapshot_stale` 自监控指标。
 - **节点侧（Node Agent）**：复用 `NodeLogProxyServer` 的 `GET /metrics`（强制 Bearer Token 鉴权，配置 `metrics_refresh_interval_sec` 启用快照缓存隔离目录扫描），暴露节点容量、活跃采集器、重启续采数、背压丢弃、写入失败、采集中断、最新采样时间戳、本地 Journal 磁盘占用，以及活跃/历史双层去重累计的 `strider_worker_requests_succeeded_total` / `failed_total`。
-- **低基数护栏**：`metrics.py` 显式禁止将 `crawl_run_id`、`execution_id`、`control_run_id`、`request_id`、`container_id`、`trace_id`、`url`、`error_message` 写入指标标签；缺失数据仅暴露新鲜度时间戳与缺口，不填零掩盖。
+- **低基数护栏**：`metrics.py` 显式禁止将 `crawl_run_id`、`execution_id`、`control_run_id`、`request_id`、`container_id`、`trace_id`、`url`、`error_message`、`field_name`、`parser_name`、`target_name` 写入指标标签；缺失数据仅暴露新鲜度时间戳与缺口，不填零掩盖。
+- **业务监控有界汇总（Alembic `0014`）**：`run_business_metrics`、`run_field_quality`（单运行上限 64 字段，严格区分 `missing`/`null`/`empty`/`type_error`/`rule_error`/`valid` 且 `0`/`False` 计为合法）与 `run_quality_samples`（单运行上限 20 条脱敏结构化摘要，绝不存原始正文/值）由 Dispatcher 在事务外采摘、短事务落库，用于业务四视图与 6 步异常下钻；Prometheus 仅暴露作业/环境级低基数业务汇总指标（`strider_business_runs_total`、`strider_business_items_committed_total`、`strider_business_stalled_runs`、`strider_business_field_anomaly_jobs`）。
 
 ## 4. 日志采集、全局清理与授权 Loki 检索
 
@@ -38,5 +39,9 @@
 
 ## 5. 告警分级与 Alertmanager 适配
 
-- **业务事实告警（MySQL Outbox + 周期状态同步）**：在 `dispatcher` 中设置 `CONSOLE_ALERT_WEBHOOK`；若对接 Alertmanager `/api/v2/alerts`，同时设置 `CONSOLE_ALERT_FORMAT=alertmanager` 与 `CONSOLE_PUBLIC_URL=https://console.example.com`。系统保留 Outbox 状态跃迁审计，同时由持久化 `alert_state` 驱动周期续报（默认每 60s 续报活跃告警并续期 `endsAt`，保持首次 `startsAt` 不变；恢复后在默认 180s 窗口内重报 `resolved` 以覆盖 Alertmanager 重启与瞬时网络抖动）。
+- **业务事实告警（MySQL Outbox + 周期状态同步）**：在 `dispatcher` 中设置 `CONSOLE_ALERT_WEBHOOK`；若对接 Alertmanager `/api/v2/alerts`，同时设置 `CONSOLE_ALERT_FORMAT=alertmanager` 与 `CONSOLE_PUBLIC_URL=https://console.example.com`。系统保留 Outbox 状态跃迁审计，同时由持久化 `alert_state` 驱动周期续报（默认每 60s 续报活跃告警并续期 `endsAt`，保持首次 `startsAt` 不变；恢复后在默认 180s 窗口内重报 `resolved` 以覆盖 Alertmanager 重启与瞬时网络抖动）。作业业务名称、负责人、标签、阶段（含 `auto_recovery` / `overlap_policy`）、已确认事实与自动恢复进度均写入 `payload` 与 Alertmanager `annotations`，`labels` 维持低基数指纹稳定。
+- **策略阻断与预算耗尽告警（离散 Outbox 事件）**：
+  - `auto_recovery_exhausted`（`critical`）：单链 `max_retries` 或作业滑动窗口 `window_max_restarts` 自动恢复预算耗尽；
+  - `auto_recovery_blocked`（`warning`）：自动恢复命中安全硬闸门（超出宽限的 `exit_unverified`、`evidence_conflict`、`manual_review_open`）或节点容量/策略阻断；
+  - `replace_aborted`（`warning`）：`REPLACE` 停旧启新因旧运行进入 `old_run_unverified` / `old_run_conflict` / `old_run_manual_review` 或 `replace_timeout` 保守中止且未强抢资源。
 - **基础设施与推进告警（Prometheus）**：加载 `deploy/observability/prometheus-alerts.yaml`，所有规则携带 `source: metrics`，与业务事实告警（`source: business_fact`）职责分离、互不重复。

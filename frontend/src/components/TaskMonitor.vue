@@ -1,9 +1,11 @@
 <script setup lang="ts">
 import { computed } from 'vue'
+import { formatEtaText } from '../api/monitoring'
 import { utc, type Detail } from '../api/runs'
 
 const props = defineProps<{ run: Detail }>()
 const monitor = computed(() => props.run.task_monitor)
+const biz = computed(() => props.run.business_summary)
 // 同一读数不重复归档，使用这份证据的记录时间，不拿页面刷新时间充当采样时间。
 const recordedAt = computed(
   () =>
@@ -74,6 +76,21 @@ const missing: Record<string, string> = {
         <strong v-else>未知</strong>
       </div>
     </div>
+    <div v-if="biz" class="task-timeliness" aria-label="任务时效分析">
+      <span>
+        有效处理速率：<b class="mono">{{ biz.effective_rate_per_min !== null ? `${biz.effective_rate_per_min} 条/分` : '—' }}</b>
+      </span>
+      <span>
+        最后有进度时间：<b class="mono">{{ biz.last_progress_at ? `${utc(biz.last_progress_at)} UTC` : '—' }}</b>
+      </span>
+      <span :class="{ stale: biz.eta_status === 'stalled' || biz.overrun_risk }">
+        预计完成：<b>{{ formatEtaText(biz) }}</b>
+      </span>
+      <span v-if="biz.overrun_risk" class="badge warn">预计超出 SLA</span>
+      <span v-if="biz.slowest_parser" class="muted mono">
+        最慢解析器：{{ biz.slowest_parser.name }} ({{ biz.slowest_parser.avg_latency_ms }} ms)
+      </span>
+    </div>
   </section>
 </template>
 
@@ -107,6 +124,20 @@ const missing: Record<string, string> = {
   font-variant-numeric: tabular-nums;
 }
 .task-counts small { font-size: 13px; font-weight: 500; color: var(--text-muted); font-family: var(--font-sans); }
+.task-timeliness {
+  margin-top: 8px;
+  padding: 9px 14px;
+  border-radius: var(--radius-control);
+  background: var(--surface-inset);
+  border: 1px solid var(--border-subtle);
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 14px;
+  font-size: 12.5px;
+  color: var(--text-secondary);
+}
+.task-timeliness b { color: var(--text-primary); font-weight: 560; }
 @media (max-width: 820px) {
   .task-counts { grid-template-columns: 1fr; padding: 0 14px; }
   .task-counts > div { grid-template-columns: 1fr auto; align-items: center; padding: 10px 0; }

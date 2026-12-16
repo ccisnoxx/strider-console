@@ -31,8 +31,8 @@ function onEnvironmentChange(env: string) {
   }
 }
 
-function choose(project: Project) {
-  if (selected.value?.project_id === project.project_id) return
+function choose(project: Project, force = false) {
+  if (!force && selected.value?.project_id === project.project_id) return
   deepLinkRunId.value = undefined
   deepLinkError.value = ''
   selected.value = project
@@ -81,7 +81,7 @@ async function refresh() {
     }
     const active = projects.value.find(p => p.project_id === selected.value?.project_id)
     if (active?.environments.includes(environment.value)) selected.value = active
-    else if (projects.value.length) choose(active ?? projects.value[0])
+    else if (projects.value.length) choose(active ?? projects.value[0], true)
     else selected.value = undefined
   } catch (error) {
     errorText.value = message(error)

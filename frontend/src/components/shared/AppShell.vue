@@ -3,6 +3,7 @@ import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import { ElDropdown, ElDropdownItem, ElDropdownMenu, ElInput } from 'element-plus'
 import {
   Activity,
+  BarChart3,
   CalendarDays,
   ChevronDown,
   ChevronRight,
@@ -14,11 +15,19 @@ import {
   Menu,
   Search,
   Server,
+  Users,
   X,
 } from 'lucide-vue-next'
 import type { Project } from '../../api'
 
-export type WorkspaceSection = 'overview' | 'versions' | 'jobs' | 'runs' | 'nodes'
+export type WorkspaceSection =
+  | 'overview'
+  | 'versions'
+  | 'jobs'
+  | 'runs'
+  | 'monitoring'
+  | 'nodes'
+  | 'members'
 
 const props = defineProps<{
   projects: Project[]
@@ -41,7 +50,9 @@ const navItems: { key: WorkspaceSection; label: string; icon: typeof Layers }[] 
   { key: 'versions', label: '版本与部署', icon: Layers },
   { key: 'jobs', label: '作业与计划', icon: CalendarDays },
   { key: 'runs', label: '运行中心', icon: Activity },
+  { key: 'monitoring', label: '业务监控', icon: BarChart3 },
   { key: 'nodes', label: '执行节点', icon: Server },
+  { key: 'members', label: '成员与权限', icon: Users },
 ]
 
 const search = ref('')

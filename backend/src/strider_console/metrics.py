@@ -29,6 +29,7 @@ from strider_console.models import (
     execution,
     execution_node,
     resource_claim,
+    run_business_metrics,
     trigger_record,
 )
 from strider_console.services import logs, publications
@@ -47,6 +48,9 @@ FORBIDDEN_LABELS = frozenset(
         "trace_id",
         "url",
         "error_message",
+        "field_name",
+        "parser_name",
+        "target_name",
     }
 )
 DEFAULT_LATENCY_BUCKETS = (0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0, 60.0)
@@ -346,6 +350,74 @@ def collect_platform_metrics(
                 )
             ).all()
 
+            # 6. 业务监控严格低基数汇总（仅项目/环境/作业/终态验收态，严禁字段名与运行 ID）
+            rbm = run_business_metrics.c
+            biz_scopes = sorted(
+                {
+                    (str(p), str(e))
+                    for p, e in conn.execute(
+                        sa.select(rbm.project_id, rbm.environment).distinct()
+                    ).all()
+                }
+            )
+            biz_run_rows = conn.execute(
+                sa.select(
+                    rbm.project_id,
+                    rbm.environment,
+                    rbm.acceptance_status,
+                    sa.func.count(),
+                )
+                .where(rbm.finalized.is_(True))
+                .group_by(rbm.project_id, rbm.environment, rbm.acceptance_status)
+            ).all()
+            biz_committed_rows = conn.execute(
+                sa.select(
+                    rbm.project_id,
+                    rbm.environment,
+                    rbm.job_id,
+                    sa.func.coalesce(sa.func.sum(rbm.items_committed), 0),
+                )
+                .where(rbm.items_committed.is_not(None))
+                .group_by(rbm.project_id, rbm.environment, rbm.job_id)
+            ).all()
+            biz_stalled_rows = conn.execute(
+                sa.select(
+                    rbm.project_id,
+                    rbm.environment,
+                    sa.func.count(),
+                )
+                .where(rbm.finalized.is_(False), rbm.eta_status == "stalled")
+                .group_by(rbm.project_id, rbm.environment)
+            ).all()
+            latest_per_job = (
+                sa.select(
+                    rbm.job_id,
+                    rbm.environment,
+                    sa.func.max(rbm.started_at).label("max_started"),
+                )
+                .group_by(rbm.job_id, rbm.environment)
+                .subquery()
+            )
+            biz_anomaly_rows = conn.execute(
+                sa.select(
+                    rbm.project_id,
+                    rbm.environment,
+                    sa.func.count(sa.distinct(rbm.job_id)),
+                )
+                .select_from(
+                    run_business_metrics.join(
+                        latest_per_job,
+                        sa.and_(
+                            rbm.job_id == latest_per_job.c.job_id,
+                            rbm.environment == latest_per_job.c.environment,
+                            rbm.started_at == latest_per_job.c.max_started,
+                        ),
+                    )
+                )
+                .where(rbm.field_anomaly_count > 0)
+                .group_by(rbm.project_id, rbm.environment)
+            ).all()
+
     # 计划指标
     if runtime_metrics is not None:
         if runtime_metrics.last_scheduler_tick is not None:
@@ -596,6 +668,54 @@ def collect_platform_metrics(
             )
 
     # 告警 Outbox 指标
+    if biz_run_rows:
+        builder.add_metric(
+            "strider_business_runs_total",
+            "counter",
+            "Total finalized runs grouped by project, environment, and acceptance status.",
+            [
+                (
+                    {"project_id": str(p), "environment": str(e), "acceptance_status": str(acc)},
+                    int(cnt),
+                )
+                for p, e, acc, cnt in biz_run_rows
+            ],
+        )
+    if biz_committed_rows:
+        builder.add_metric(
+            "strider_business_items_committed_total",
+            "counter",
+            "Total authoritative committed items grouped by project, environment, and job.",
+            [
+                ({"project_id": str(p), "environment": str(e), "job_id": str(jid)}, int(total or 0))
+                for p, e, jid, total in biz_committed_rows
+            ],
+        )
+    stalled_map = {(str(p), str(e)): int(cnt) for p, e, cnt in biz_stalled_rows}
+    anomaly_map = {(str(p), str(e)): int(cnt) for p, e, cnt in biz_anomaly_rows}
+    builder.add_metric(
+        "strider_business_stalled_runs",
+        "gauge",
+        "Active runs currently detected as stalled without progress.",
+        [
+            ({"project_id": p, "environment": e}, stalled_map.get((p, e), 0))
+            for p, e in biz_scopes
+        ]
+        if biz_scopes
+        else [(None, 0)],
+    )
+    builder.add_metric(
+        "strider_business_field_anomaly_jobs",
+        "gauge",
+        "Jobs whose latest run observed field quality anomalies.",
+        [
+            ({"project_id": p, "environment": e}, anomaly_map.get((p, e), 0))
+            for p, e in biz_scopes
+        ]
+        if biz_scopes
+        else [(None, 0)],
+    )
+
     builder.add_metric(
         "strider_alert_outbox_pending",
         "gauge",
