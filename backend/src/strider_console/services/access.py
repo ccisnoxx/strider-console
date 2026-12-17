@@ -30,6 +30,7 @@ READ = {
     "logs.subscribe",
     "artifact.read",
     "session.read",
+    "alert.read",
     "deployment.read",
     "project.read",
     "job.list",
@@ -194,6 +195,8 @@ def logout(conn, session):
 def permits(role, environment, action):
     if action in READ:
         return role in ROLES
+    if action == "audit.read":
+        return role in ("operator", "admin")
     if action in CONTROL or action in {"job.create", "job.update", "schedule.write"}:
         return role == "operator" or (role == "developer" and environment == "test")
     if (

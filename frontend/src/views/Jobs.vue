@@ -21,6 +21,7 @@ import { message, RequestError } from '../api'
 import { session } from '../stores/session'
 import {
   autoRecoveryStrategyLabels,
+  batchToggleSchedules,
   cancelPending,
   dryRun,
   explanation,
@@ -49,9 +50,21 @@ const emit = defineEmits<{ role: [role: JobPage['role']]; run: [id: string] }>()
 const data = ref<JobPage>()
 const current = computed(() => data.value?.jobs.find(item => item.job_id === data.value?.selected_job_id))
 const modal = ref<
-  'create' | 'schedule' | 'metadata' | 'policy' | 'pause' | 'stop' | 'manual_start' | 'dry_run' | 'cancel_pending'
+  | 'create'
+  | 'schedule'
+  | 'metadata'
+  | 'policy'
+  | 'pause'
+  | 'stop'
+  | 'manual_start'
+  | 'dry_run'
+  | 'cancel_pending'
+  | 'batch_pause'
+  | 'batch_resume'
 >()
 const pauseReasonInput = ref('')
+const batchPauseReason = ref('')
+const selectedJobIds = ref<string[]>([])
 const manualParamFields = ref<RawParamMap>({})
 const manualParamError = ref('')
 const manualStartSourceRun = ref<string | null>(null)
@@ -122,6 +135,74 @@ const filteredJobs = computed(() => {
   })
 })
 
+const selectedSet = computed(() => new Set(selectedJobIds.value))
+const selectedJobs = computed(() =>
+  filteredJobs.value.filter(job => selectedSet.value.has(job.job_id)),
+)
+const allFilteredSelected = computed(() => {
+  if (!filteredJobs.value.length) return false
+  const cap = filteredJobs.value.slice(0, 50)
+  return cap.every(j => selectedSet.value.has(j.job_id))
+})
+
+function toggleJobSelection(jobId: string) {
+  const cur = new Set(selectedJobIds.value)
+  if (cur.has(jobId)) {
+    cur.delete(jobId)
+  } else if (cur.size < 50) {
+    cur.add(jobId)
+  }
+  selectedJobIds.value = Array.from(cur)
+}
+
+function toggleSelectAllFiltered() {
+  if (allFilteredSelected.value) {
+    const visible = new Set(filteredJobs.value.map(j => j.job_id))
+    selectedJobIds.value = selectedJobIds.value.filter(id => !visible.has(id))
+  } else {
+    selectedJobIds.value = filteredJobs.value.slice(0, 50).map(j => j.job_id)
+  }
+}
+
+function clearSelection() {
+  selectedJobIds.value = []
+}
+
+async function submitBatchSchedule(enabled: boolean) {
+  if (pending.value || !selectedJobs.value.length) return
+  invalidate()
+  pending.value = true
+  notice.value = error.value = ''
+  try {
+    const expectedRevs: Record<string, number> = {}
+    for (const j of selectedJobs.value) {
+      if (j.schedule) expectedRevs[j.job_id] = j.schedule.revision
+    }
+    const reasonText = batchPauseReason.value.trim()
+    const res = await batchToggleSchedules(props, {
+      enabled,
+      job_ids: selectedJobs.value.map(j => j.job_id),
+      ...(!enabled && reasonText ? { pause_reason: reasonText } : {}),
+      expected_revisions: expectedRevs,
+    })
+    modal.value = undefined
+    selectedJobIds.value = []
+    batchPauseReason.value = ''
+    const { updated, unchanged, skipped, conflict } = res.summary
+    const label = enabled ? '批量恢复计划' : '批量暂停计划'
+    const parts = [`更新 ${updated} 个`]
+    if (unchanged) parts.push(`无变化 ${unchanged} 个`)
+    if (skipped) parts.push(`跳过 ${skipped} 个`)
+    if (conflict) parts.push(`修订冲突 ${conflict} 个`)
+    notice.value = `${label}完成：${parts.join('，')}。`
+  } catch (e) {
+    error.value = message(e)
+    modal.value = undefined
+  } finally {
+    await load(current.value?.job_id)
+    pending.value = false
+  }
+}
 function next(plan: Schedule) {
   return new Date(plan.next_at!).toLocaleString('sv-SE', {
     timeZone: plan.timezone, year: 'numeric', month: '2-digit', day: '2-digit',
@@ -151,6 +232,12 @@ async function load(id = current.value?.job_id) {
     const page = await jobs(props, id)
     if (request !== sequence) return
     data.value = page
+    if (!page.can_schedule) {
+      selectedJobIds.value = []
+    } else {
+      const visibleIds = new Set(filteredJobs.value.map(j => j.job_id))
+      selectedJobIds.value = selectedJobIds.value.filter(jid => visibleIds.has(jid))
+    }
     emit('role', page.role)
     timer = window.setTimeout(() => {
       notice.value = ''
@@ -202,7 +289,18 @@ const dryRunDiffsById = computed(() => {
 })
 
 function open(
-  type: 'create' | 'schedule' | 'metadata' | 'policy' | 'pause' | 'stop' | 'manual_start' | 'dry_run' | 'cancel_pending',
+  type:
+    | 'create'
+    | 'schedule'
+    | 'metadata'
+    | 'policy'
+    | 'pause'
+    | 'stop'
+    | 'manual_start'
+    | 'dry_run'
+    | 'cancel_pending'
+    | 'batch_pause'
+    | 'batch_resume',
 ) {
   invalidate()
   notice.value = error.value = ''
@@ -210,6 +308,8 @@ function open(
   manualStartDriftNotes.value = []
   if (type === 'pause') {
     pauseReasonInput.value = current.value?.schedule?.pause_reason ?? ''
+  } else if (type === 'batch_pause') {
+    batchPauseReason.value = ''
   } else if ((type === 'manual_start' || type === 'dry_run') && current.value) {
     manualParamFields.value = current.value.parameter_schema
       ? initialRawParams(current.value.parameter_schema, current.value.parameters)
@@ -404,6 +504,27 @@ async function dispatch(
     pending.value = false
   }
 }
+watch([preset, tagFilter, searchText], () => {
+  const visibleIds = new Set(filteredJobs.value.map(j => j.job_id))
+  selectedJobIds.value = selectedJobIds.value.filter(jid => visibleIds.has(jid))
+})
+watch(
+  () => [props.projectId, props.environment] as const,
+  () => {
+    selectedJobIds.value = []
+    modal.value = undefined
+    batchPauseReason.value = ''
+    manualStartSourceRun.value = null
+    manualStartDriftNotes.value = []
+    preset.value = 'all'
+    tagFilter.value = ''
+    searchText.value = ''
+    data.value = undefined
+    error.value = ''
+    notice.value = ''
+    load(props.initialJobId)
+  },
+)
 watch(
   () => props.initialJobId,
   id => {
@@ -466,13 +587,47 @@ onUnmounted(() => {
         </div>
       </div>
 
+      <div v-if="data.can_schedule && filteredJobs.length" class="batch-bar" role="region" aria-label="批量定时计划操作">
+        <label class="batch-select-all">
+          <input
+            type="checkbox"
+            :checked="allFilteredSelected"
+            :disabled="pending"
+            @change="toggleSelectAllFiltered"
+          />
+          <span>
+            {{ selectedJobIds.length ? `已选 ${selectedJobIds.length} 个作业` : '全选当前筛选（最多 50 个）' }}
+          </span>
+        </label>
+        <div v-if="selectedJobIds.length" class="batch-actions">
+          <ElButton size="small" type="warning" plain :disabled="pending" @click="open('batch_pause')">
+            <Pause :size="13" />批量暂停计划
+          </ElButton>
+          <ElButton size="small" plain :disabled="pending" @click="open('batch_resume')">
+            <Play :size="13" />批量恢复计划
+          </ElButton>
+          <ElButton size="small" text :disabled="pending" @click="clearSelection">清空</ElButton>
+        </div>
+      </div>
+
       <table v-if="filteredJobs.length" aria-label="作业列表">
         <thead><tr><th>作业</th><th>当前运行态</th><th>定时计划</th><th>下次触发</th></tr></thead>
         <tbody>
           <tr v-for="job in filteredJobs" :key="job.job_id" :class="{ selected: current === job }"
             @click="!pending && current !== job && refresh('', job.job_id)">
             <td>
-              <button class="build" :disabled="pending" :aria-pressed="current === job" :title="job.job_id">
+              <div class="job-row-lead">
+                <input
+                  v-if="data.can_schedule"
+                  type="checkbox"
+                  class="job-row-check"
+                  :aria-label="`选择作业 ${job.display_name || job.entry}`"
+                  :checked="selectedSet.has(job.job_id)"
+                  :disabled="pending || (!selectedSet.has(job.job_id) && selectedJobIds.length >= 50)"
+                  @click.stop
+                  @change="toggleJobSelection(job.job_id)"
+                />
+                <button class="build" :disabled="pending" :aria-pressed="current === job" :title="job.job_id">
                 <Box :size="21" />
                 <span>
                   <b>{{ job.display_name || job.entry }}</b>
@@ -506,6 +661,7 @@ onUnmounted(() => {
                   </span>
                 </span>
               </button>
+              </div>
             </td>
             <td>
               <template v-if="job.active_run">
@@ -901,6 +1057,53 @@ onUnmounted(() => {
         <ElButton :disabled="pending" @click="cancelModal">返回</ElButton>
         <ElButton type="warning" :loading="pending" @click="dispatch(current, 'cancel_pending')">
           确认取消等待
+        </ElButton>
+      </template>
+    </ActionDialog>
+
+    <ActionDialog
+      v-if="modal === 'batch_pause' && selectedJobs.length"
+      title="批量暂停定时计划"
+      :scope="`${props.projectId} / ${props.environment}`"
+      :identifier="`已选 ${selectedJobs.length} 个作业`"
+      consequence="仅暂停所选作业未来的定时触发，不会停止正在运行的实例；未配置计划或已暂停的作业将按实情跳过或保持不变。恢复后不补跑暂停期间错过的时刻。"
+      tone="warning"
+      width="520px"
+      :busy="pending"
+      @close="cancelModal"
+    >
+      <label style="margin-top: 0">
+        统一暂停原因（可选，写入所选作业的计划说明与审计）
+        <ElInput
+          v-model="batchPauseReason"
+          maxlength="256"
+          placeholder="例如：上游接口维护窗口 02:00-04:00"
+          :disabled="pending"
+        />
+      </label>
+      <template #footer>
+        <ElButton :disabled="pending" @click="cancelModal">取消</ElButton>
+        <ElButton type="warning" :loading="pending" @click="submitBatchSchedule(false)">
+          确认批量暂停（{{ selectedJobs.length }}）
+        </ElButton>
+      </template>
+    </ActionDialog>
+
+    <ActionDialog
+      v-if="modal === 'batch_resume' && selectedJobs.length"
+      title="批量恢复定时计划"
+      :scope="`${props.projectId} / ${props.environment}`"
+      :identifier="`已选 ${selectedJobs.length} 个作业`"
+      consequence="将恢复所选作业的定时计划并从当前时刻重新计算下次触发（不补跑暂停期间错过的时刻）；未配置计划或已过期的单次计划会自动安全跳过。"
+      tone="info"
+      width="520px"
+      :busy="pending"
+      @close="cancelModal"
+    >
+      <template #footer>
+        <ElButton :disabled="pending" @click="cancelModal">取消</ElButton>
+        <ElButton type="primary" :loading="pending" @click="submitBatchSchedule(true)">
+          确认批量恢复（{{ selectedJobs.length }}）
         </ElButton>
       </template>
     </ActionDialog>

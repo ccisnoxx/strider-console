@@ -890,3 +890,174 @@ def manage(conn, actor, action, job_id, body):
     except InvalidSchedule as exc:
         grant.record(conn, "rejected", reason=str(exc))
         return {"error": str(exc)}, 400
+
+
+MAX_BATCH_SCHEDULE_JOBS = 50
+
+
+def batch_toggle_schedules(conn, actor, project_id: str, body: dict):
+    """受控批量暂停/恢复项目环境内指定作业的定时计划。
+
+    并发与安全不变量：
+    1. 严格按 `job_id` 升序加锁（`FOR UPDATE`），防止并发批量运维产生 InnoDB 死锁。
+    2. 越权或不属于 `(project_id, environment)` 的作业统一返回 `skipped (not_in_scope)`，防跨项目探测。
+    3. 逐条记录 `schedule.write` 审计日志，单条冲突或过期单次计划不阻塞其余合法作业收敛。
+    """
+    required = {"environment", "enabled", "job_ids"}
+    optional = {"pause_reason", "expected_revisions"}
+    if not required <= body.keys() or body.keys() - required - optional:
+        return {"error": "invalid_request"}, 400
+    raw_env = body.get("environment")
+    enabled = body.get("enabled")
+    raw_job_ids = body.get("job_ids")
+    if (
+        not isinstance(raw_env, str)
+        or not access.VALID_NAME.fullmatch(raw_env)
+        or type(enabled) is not bool
+        or not isinstance(raw_job_ids, list)
+        or not 1 <= len(raw_job_ids) <= MAX_BATCH_SCHEDULE_JOBS
+        or any(not isinstance(jid, str) or not access.VALID_NAME.fullmatch(jid) for jid in raw_job_ids)
+    ):
+        return {"error": "invalid_request"}, 400
+
+    pause_reason = None
+    if "pause_reason" in body:
+        try:
+            pause_reason = _clean_single_line(body["pause_reason"], 256)
+        except _InvalidMetadata:
+            return {"error": "invalid_request"}, 400
+        if enabled and pause_reason is not None:
+            return {"error": "invalid_request"}, 400
+
+    expected_revs: dict[str, int] = {}
+    if "expected_revisions" in body and body["expected_revisions"] is not None:
+        raw_revs = body["expected_revisions"]
+        if not isinstance(raw_revs, dict) or len(raw_revs) > MAX_BATCH_SCHEDULE_JOBS:
+            return {"error": "invalid_request"}, 400
+        for k, v in raw_revs.items():
+            if not isinstance(k, str) or not access.VALID_NAME.fullmatch(k) or type(v) is not int or v < 0:
+                return {"error": "invalid_request"}, 400
+            expected_revs[k] = v
+
+    environment = access.known_environment(conn, project_id, raw_env)
+    # 作用域写权限校验（operator 或 test 环境 developer）
+    scope_grant = access.authorize(conn, actor, "schedule.write", project_id, environment, project_id)
+
+    # 去重后按 job_id 升序加锁，消除并发批处理死锁风险
+    unique_ids = sorted(set(raw_job_ids))
+    now = conn.scalar(sa.select(sa.func.utc_timestamp(6)))
+
+    results: list[dict] = []
+    counts = {"requested": len(unique_ids), "updated": 0, "unchanged": 0, "skipped": 0, "conflict": 0}
+
+    for jid in unique_ids:
+        # 先无锁校验不可变的 job.project_id，不属于当前项目直接跳过，杜绝跨项目行锁争用
+        owner_proj = conn.scalar(sa.select(job.c.project_id).where(job.c.id == jid))
+        if owner_proj != project_id:
+            counts["skipped"] += 1
+            results.append({"job_id": jid, "status": "skipped", "reason": "not_in_scope"})
+            continue
+
+        # 仅锁定 job 行（绝不对 deployment 加 FOR UPDATE，保持与 deployment.activate / manage 一致的锁序）
+        jrow = conn.execute(
+            sa.select(job.c.id, job.c.project_id, job.c.deployment_id)
+            .where(job.c.id == jid, job.c.project_id == project_id)
+            .with_for_update()
+        ).one_or_none()
+        if jrow is None:
+            counts["skipped"] += 1
+            results.append({"job_id": jid, "status": "skipped", "reason": "not_in_scope"})
+            continue
+
+        dep_env = conn.scalar(
+            sa.select(deployment.c.environment).where(deployment.c.id == jrow.deployment_id)
+        )
+        if dep_env != environment:
+            counts["skipped"] += 1
+            results.append({"job_id": jid, "status": "skipped", "reason": "not_in_scope"})
+            continue
+
+        job_grant = access.Grant(actor, "schedule.write", project_id, environment, jid, scope_grant.role)
+        plan = conn.execute(
+            sa.select(schedule)
+            .where(schedule.c.job_id == jid, schedule.c.environment == environment)
+            .with_for_update()
+        ).one_or_none()
+        if plan is None:
+            counts["skipped"] += 1
+            results.append({"job_id": jid, "status": "skipped", "reason": "no_schedule"})
+            continue
+
+        if jid in expected_revs and plan.revision != expected_revs[jid]:
+            counts["conflict"] += 1
+            job_grant.record(conn, "rejected", reason="schedule_changed")
+            results.append(
+                {
+                    "job_id": jid,
+                    "status": "conflict",
+                    "reason": "schedule_changed",
+                    "current_revision": int(plan.revision),
+                }
+            )
+            continue
+
+        target_reason = None if enabled else (
+            pause_reason if "pause_reason" in body else plan.pause_reason
+        )
+        if bool(plan.enabled) == enabled and plan.pause_reason == target_reason:
+            counts["unchanged"] += 1
+            job_grant.record(conn, "unchanged")
+            results.append(
+                {
+                    "job_id": jid,
+                    "status": "unchanged",
+                    "revision": int(plan.revision),
+                    "next_at": utc_text(plan.next_at) if plan.next_at else None,
+                    "pause_reason": plan.pause_reason,
+                }
+            )
+            continue
+
+        try:
+            spec = ScheduleSpec.from_row(plan)
+            next_at = spec.first_after(now) if enabled else None
+        except InvalidSchedule as exc:
+            counts["skipped"] += 1
+            job_grant.record(conn, "rejected", reason=str(exc))
+            results.append({"job_id": jid, "status": "skipped", "reason": str(exc)})
+            continue
+
+        new_revision = int(plan.revision) + 1
+        conn.execute(
+            schedule.update()
+            .where(schedule.c.id == plan.id)
+            .values(
+                revision=new_revision,
+                enabled=enabled,
+                pause_reason=target_reason,
+                next_at=next_at,
+            )
+        )
+        job_grant.record(conn, "saved" if enabled else "paused")
+        counts["updated"] += 1
+        results.append(
+            {
+                "job_id": jid,
+                "status": "updated",
+                "revision": new_revision,
+                "next_at": utc_text(next_at) if next_at else None,
+                "pause_reason": target_reason,
+            }
+        )
+
+    scope_grant.record(
+        conn,
+        f"batch_{'resume' if enabled else 'pause'}:{counts['updated']}/{counts['requested']}",
+    )
+    return {
+        "project_id": project_id,
+        "environment": environment,
+        "enabled": enabled,
+        "summary": counts,
+        "results": results,
+    }, 200

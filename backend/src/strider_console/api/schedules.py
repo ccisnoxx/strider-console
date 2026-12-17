@@ -87,3 +87,15 @@ def read(job_id):
 @api.put("/jobs/<job_id>/schedule")
 def save(job_id):
     return _manage("schedule.write", job_id)
+
+
+@api.post("/projects/<project_id>/jobs/schedules/batch", endpoint="batch_toggle")
+def batch_toggle(project_id):
+    if request.args or not access.VALID_NAME.fullmatch(project_id):
+        return {"error": "invalid_request"}, 400
+    body = body_object()
+    if body is None:
+        return {"error": "invalid_request"}, 400
+    with engine().execution_options(isolation_level="READ COMMITTED").begin() as conn:
+        data, status = schedules.batch_toggle_schedules(conn, g.operator, project_id, body)
+    return data, status, {"Cache-Control": "private, no-store"}

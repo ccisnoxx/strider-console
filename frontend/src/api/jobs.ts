@@ -408,6 +408,51 @@ export const cancelPending = (job: Job) =>
     jobPath(job) + '/pending/cancel',
     {},
   )
+export type BatchScheduleResultItem = {
+  job_id: string
+  status: 'updated' | 'unchanged' | 'skipped' | 'conflict'
+  reason?: string
+  revision?: number
+  current_revision?: number
+  next_at?: string | null
+  pause_reason?: string | null
+}
+export type BatchScheduleResponse = {
+  project_id: string
+  environment: string
+  enabled: boolean
+  summary: {
+    requested: number
+    updated: number
+    unchanged: number
+    skipped: number
+    conflict: number
+  }
+  results: BatchScheduleResultItem[]
+}
+export const batchToggleSchedules = (
+  scope: Scope,
+  payload: {
+    enabled: boolean
+    job_ids: string[]
+    pause_reason?: string | null
+    expected_revisions?: Record<string, number>
+  },
+) =>
+  request<BatchScheduleResponse>(
+    `projects/${encodeURIComponent(scope.projectId)}/jobs/schedules/batch`,
+    {
+      environment: scope.environment,
+      enabled: payload.enabled,
+      job_ids: payload.job_ids,
+      ...(!payload.enabled && payload.pause_reason !== undefined
+        ? { pause_reason: payload.pause_reason }
+        : {}),
+      ...(payload.expected_revisions && Object.keys(payload.expected_revisions).length
+        ? { expected_revisions: payload.expected_revisions }
+        : {}),
+    },
+  )
 export const start = (job: Job, key: string, parameters?: Record<string, ParamValue>) =>
   request<Decision>(jobPath(job) + '/runs', parameters ? { parameters } : {}, { key })
 export const dryRun = (

@@ -52,6 +52,13 @@ test('desktop E2E: sessions -> job deep link -> dry-run schema drift prefill -> 
   await expect(cpTable).toContainText('page=42')
   await expect(cpTable).toContainText('首次执行')
   await expect(page.locator('body')).not.toContainText('DO_NOT_LEAK_E2E')
+
+  // 5. 进入「告警与审计」中心，验证活跃告警与操作审计日志 Tab
+  await page.getByRole('button', { name: '告警与审计' }).click()
+  await expect(page.getByRole('heading', { name: '告警与操作审计' })).toBeVisible()
+  await expect(page.locator('.alert-card').first()).toContainText('共享会话待人工介入')
+  await page.getByRole('tab', { name: '操作审计日志' }).click()
+  await expect(page.getByRole('button', { name: '查询' })).toBeVisible()
 })
 
 test('mobile 390px layout guard: dry-run compare table & checkpoint timeline stay readable without overflow', async ({
@@ -102,4 +109,11 @@ test('mobile 390px layout guard: dry-run compare table & checkpoint timeline sta
   })
   expect(cpLayout.theadDisplay).toBe('table-header-group')
   expect(cpLayout.overflow).toBeLessThanOrEqual(2)
+
+  // 切到告警与审计视图，确认 390px 下无水平溢出
+  await page.getByRole('button', { name: '打开导航菜单' }).click()
+  await page.getByRole('button', { name: '告警与审计' }).click()
+  await expect(page.locator('.alert-card').first()).toBeVisible()
+  const govOverflow = await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth)
+  expect(govOverflow).toBeLessThanOrEqual(2)
 })

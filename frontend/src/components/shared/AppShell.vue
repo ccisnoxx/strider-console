@@ -16,6 +16,7 @@ import {
   Menu,
   Search,
   Server,
+  ShieldAlert,
   Users,
   X,
 } from 'lucide-vue-next'
@@ -28,6 +29,7 @@ export type WorkspaceSection =
   | 'runs'
   | 'monitoring'
   | 'sessions'
+  | 'governance'
   | 'nodes'
   | 'members'
 
@@ -54,6 +56,7 @@ const navItems: { key: WorkspaceSection; label: string; icon: typeof Layers }[] 
   { key: 'runs', label: '运行中心', icon: Activity },
   { key: 'monitoring', label: '业务监控', icon: BarChart3 },
   { key: 'sessions', label: '共享会话', icon: KeyRound },
+  { key: 'governance', label: '告警与审计', icon: ShieldAlert },
   { key: 'nodes', label: '执行节点', icon: Server },
   { key: 'members', label: '成员与权限', icon: Users },
 ]

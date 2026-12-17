@@ -220,7 +220,7 @@ def test_alembic_0016_migration_graph_and_downgrade_upgrade_roundtrip(console_en
     cfg = Config(str(REPO_ROOT / "backend" / "alembic.ini"))
     cfg.set_main_option("script_location", str(REPO_ROOT / "backend" / "migrations"))
     scripts = ScriptDirectory.from_config(cfg)
-    assert scripts.get_heads() == ["0017"]
+    assert scripts.get_heads() == ["0018"]
     rev = scripts.get_revision("0016")
     assert rev is not None
     assert rev.down_revision == "0015"

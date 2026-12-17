@@ -5,6 +5,7 @@ import type { JobPage } from '../api/jobs'
 
 const jobsMock = vi.fn()
 const startMock = vi.fn()
+const batchToggleMock = vi.fn()
 
 vi.mock('../api/jobs', async importOriginal => {
   const actual = await importOriginal<typeof import('../api/jobs')>()
@@ -12,6 +13,7 @@ vi.mock('../api/jobs', async importOriginal => {
     ...actual,
     jobs: (...args: unknown[]) => jobsMock(...args),
     start: (...args: unknown[]) => startMock(...args),
+    batchToggleSchedules: (...args: unknown[]) => batchToggleMock(...args),
   }
 })
 
@@ -57,7 +59,15 @@ function makeJobPage(): JobPage {
           dry_flag: { type: 'boolean', default: false },
         },
         min_inserted: {},
-        schedule: null,
+        schedule: {
+          kind: 'cron',
+          cron: '0 * * * *',
+          timezone: 'UTC',
+          enabled: true,
+          revision: 3,
+          next_at: '2026-12-17T03:00:00Z',
+          catch_up_minutes: 30,
+        },
         active_run: null,
         last_run: null,
         pending_trigger: null,
@@ -88,6 +98,7 @@ describe('Jobs.vue dry-run promote, drift guard, idempotency, and initialJobId',
   beforeEach(() => {
     jobsMock.mockReset()
     startMock.mockReset()
+    batchToggleMock.mockReset()
     session.value = {
       name: 'op_user',
       accountId: 'acc_1',
@@ -146,5 +157,88 @@ describe('Jobs.vue dry-run promote, drift guard, idempotency, and initialJobId',
 
     const promoteBtn = wrapper.find('.dry-run-compare-table button.el-button')
     expect(promoteBtn.attributes('disabled')).toBeDefined()
+  })
+
+  it('submits controlled batch schedule pause with expected_revisions and pause_reason', async () => {
+    jobsMock.mockResolvedValue(makeJobPage())
+    batchToggleMock.mockResolvedValue({
+      project_id: 'proj_d2',
+      environment: 'prod',
+      enabled: false,
+      summary: { requested: 1, updated: 1, unchanged: 0, skipped: 0, conflict: 0 },
+      results: [{ job_id: 'job_mall_a', status: 'updated', revision: 4, next_at: null, pause_reason: '站点维护' }],
+    })
+
+    const wrapper = mount(Jobs, {
+      props: { projectId: 'proj_d2', environment: 'prod' },
+      global: { stubs: { ActionDialog: ActionDialogStub } },
+    })
+    await flushPromises()
+
+    await wrapper.find('.job-row-check').trigger('change')
+    expect(wrapper.text()).toContain('已选 1 个作业')
+
+    await wrapper.find('.batch-actions button').trigger('click')
+    await flushPromises()
+    expect(wrapper.text()).toContain('批量暂停定时计划')
+
+    const reasonInput = wrapper.find('.action-dialog-stub input')
+    await reasonInput.setValue('站点维护')
+    const confirmBtns = wrapper.findAll('.action-dialog-stub button')
+    await confirmBtns[confirmBtns.length - 1].trigger('click')
+    await flushPromises()
+
+    expect(batchToggleMock).toHaveBeenCalledWith(
+      expect.objectContaining({ projectId: 'proj_d2', environment: 'prod' }),
+      {
+        enabled: false,
+        job_ids: ['job_mall_a'],
+        pause_reason: '站点维护',
+        expected_revisions: { job_mall_a: 3 },
+      },
+    )
+    expect(wrapper.text()).toContain('批量暂停计划完成：更新 1 个')
+  })
+
+  it('prunes hidden selections on filter change and omits empty pause_reason (P2 #5 & #6)', async () => {
+    jobsMock.mockResolvedValue(makeJobPage())
+    batchToggleMock.mockResolvedValue({
+      project_id: 'proj_d2',
+      environment: 'prod',
+      enabled: false,
+      summary: { requested: 1, updated: 0, unchanged: 1, skipped: 0, conflict: 0 },
+      results: [{ job_id: 'job_mall_a', status: 'unchanged', revision: 3 }],
+    })
+
+    const wrapper = mount(Jobs, {
+      props: { projectId: 'proj_d2', environment: 'prod' },
+      global: { stubs: { ActionDialog: ActionDialogStub } },
+    })
+    await flushPromises()
+
+    // 勾选作业后留空暂停原因确认：不得发送 pause_reason 字段覆盖原暂停说明
+    await wrapper.find('.job-row-check').trigger('change')
+    await wrapper.find('.batch-actions button').trigger('click')
+    await flushPromises()
+    const confirmBtns = wrapper.findAll('.action-dialog-stub button')
+    await confirmBtns[confirmBtns.length - 1].trigger('click')
+    await flushPromises()
+
+    expect(batchToggleMock).toHaveBeenCalledWith(
+      expect.objectContaining({ projectId: 'proj_d2', environment: 'prod' }),
+      {
+        enabled: false,
+        job_ids: ['job_mall_a'],
+        expected_revisions: { job_mall_a: 3 },
+      },
+    )
+
+    // 再次勾选后切换筛选使作业隐藏：选中集合应同步裁剪，隐藏批量栏
+    await wrapper.find('.job-row-check').trigger('change')
+    expect(wrapper.text()).toContain('已选 1 个作业')
+    const pausedPresetBtn = wrapper.findAll('.preset-chip').find(b => b.text() === '计划已暂停')!
+    await pausedPresetBtn.trigger('click')
+    await flushPromises()
+    expect(wrapper.find('.batch-actions').exists()).toBe(false)
   })
 })

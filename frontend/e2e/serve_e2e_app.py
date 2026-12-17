@@ -138,10 +138,10 @@ def _seed_db(db_path: Path):
     now = datetime.now(UTC).replace(tzinfo=None)
 
     with engine.begin() as conn:
-        # 写入 alembic_version='0017' 使真实 /healthz 端点返回 200 ok
+        # 写入 alembic_version='0018' 使真实 /healthz 端点返回 200 ok
         conn.execute(sa.text("CREATE TABLE IF NOT EXISTS alembic_version (version_num VARCHAR(32) NOT NULL PRIMARY KEY)"))
         conn.execute(sa.text("DELETE FROM alembic_version"))
-        conn.execute(sa.text("INSERT INTO alembic_version (version_num) VALUES ('0017')"))
+        conn.execute(sa.text("INSERT INTO alembic_version (version_num) VALUES ('0018')"))
 
         conn.execute(project.insert().values(id="proj_e2e", repository="https://example.com/proj_e2e.git"))
         conn.execute(

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""MySQL 8 Alembic 迁移（0001 -> 0017 -> 0016 -> 0017）实测与离线方言检查脚本。"""
+"""MySQL 8 Alembic 迁移（0001 -> 0018 -> 0017 -> 0018）实测与离线方言检查脚本。"""
 
 from __future__ import annotations
 
@@ -25,7 +25,7 @@ def _alembic_config(*, output_buffer: io.StringIO | None = None) -> Config:
 
 
 def check_sql_offline() -> int:
-    """在无真实 MySQL 实例时离线渲染 0015 <-> 0016 与 0016 <-> 0017 的 MySQL 8 DDL 并校验修订图与关键语句。"""
+    """在无真实 MySQL 实例时离线渲染 0015 <-> 0016 <-> 0017 <-> 0018 的 MySQL 8 DDL 并校验修订图与关键语句。"""
     import importlib.util
     from alembic.migration import MigrationContext
     from alembic.operations import Operations
@@ -33,11 +33,13 @@ def check_sql_offline() -> int:
 
     script_dir = ScriptDirectory.from_config(_alembic_config())
     heads = script_dir.get_heads()
-    assert heads == ["0017"], f"Expected single Alembic head ['0017'], got {heads}"
+    assert heads == ["0018"], f"Expected single Alembic head ['0018'], got {heads}"
     rev_0016 = script_dir.get_revision("0016")
     assert rev_0016 is not None and rev_0016.down_revision == "0015"
     rev_0017 = script_dir.get_revision("0017")
     assert rev_0017 is not None and rev_0017.down_revision == "0016"
+    rev_0018 = script_dir.get_revision("0018")
+    assert rev_0018 is not None and rev_0018.down_revision == "0017"
 
     def _render_pair(filename: str, mod_name: str) -> tuple[str, str]:
         mig_path = _REPO_ROOT / "backend" / "migrations" / "versions" / filename
@@ -98,7 +100,20 @@ def check_sql_offline() -> int:
         if token not in down_17:
             raise AssertionError(f"0017->0016 MySQL 离线回滚 DDL 缺少预期语句: {token}\n{down_17}")
 
-    print("OK: MySQL 8 offline SQL verified for 0015 -> 0016 -> 0017 and downgrades.")
+    up_18, down_18 = _render_pair("0018_widen_alert_notification_reason.py", "mig_0018")
+    for token in (
+        "ALTER TABLE alert_notification MODIFY reason VARCHAR(64) NOT NULL",
+    ):
+        if token not in up_18:
+            raise AssertionError(f"0017->0018 MySQL 离线 DDL 缺少预期语句: {token}\n{up_18}")
+    for token in (
+        "CHAR_LENGTH(reason) > 32",
+        "ALTER TABLE alert_notification MODIFY reason VARCHAR(32) NOT NULL",
+    ):
+        if token not in down_18:
+            raise AssertionError(f"0018->0017 MySQL 离线回滚 DDL 缺少预期语句: {token}\n{down_18}")
+
+    print("OK: MySQL 8 offline SQL verified for 0015 -> 0016 -> 0017 -> 0018 and downgrades.")
     return 0
 
 
@@ -125,7 +140,7 @@ def run_live_mysql_roundtrip() -> int:
     from strider_console.db import platform_engine
 
     cfg = _alembic_config()
-    print("[1/4] alembic upgrade head (0017)...")
+    print("[1/4] alembic upgrade head (0018)...")
     command.upgrade(cfg, "head")
 
     engine = platform_engine()
@@ -158,23 +173,30 @@ def run_live_mysql_roundtrip() -> int:
             ).all()
         }
         assert "run_checkpoint" in cp_tables, "Missing 0017 table run_checkpoint"
+        reason_len = conn.scalar(
+            sa.text(
+                "SELECT CHARACTER_MAXIMUM_LENGTH FROM information_schema.COLUMNS "
+                "WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'alert_notification' AND COLUMN_NAME = 'reason'"
+            )
+        )
+        assert reason_len is not None and int(reason_len) >= 64, f"Expected alert_notification.reason >= 64, got {reason_len}"
 
-    print("[2/4] alembic downgrade 0016...")
-    command.downgrade(cfg, "0016")
+    print("[2/4] alembic downgrade 0017...")
+    command.downgrade(cfg, "0017")
 
-    print("[3/4] alembic upgrade head (0017 idempotency check)...")
+    print("[3/4] alembic upgrade head (0018 idempotency check)...")
     command.upgrade(cfg, "head")
 
     with engine.connect() as conn:
         rev = conn.scalar(sa.text("SELECT version_num FROM alembic_version"))
-        assert rev == "0017", f"Unexpected final revision: {rev}"
+        assert rev == "0018", f"Unexpected final revision: {rev}"
 
-    print("[4/4] OK: MySQL 8 migration roundtrip 0001 -> 0017 -> 0016 -> 0017 passed.")
+    print("[4/4] OK: MySQL 8 migration roundtrip 0001 -> 0018 -> 0017 -> 0018 passed.")
     return 0
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Verify Alembic 0017 migration on MySQL 8.")
+    parser = argparse.ArgumentParser(description="Verify Alembic 0018 migration on MySQL 8.")
     parser.add_argument(
         "--check-sql-offline",
         action="store_true",

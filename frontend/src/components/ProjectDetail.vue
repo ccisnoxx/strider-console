@@ -13,6 +13,7 @@ const Jobs = defineAsyncComponent(() => import('../views/Jobs.vue'))
 const Runs = defineAsyncComponent(() => import('../views/Runs.vue'))
 const Monitoring = defineAsyncComponent(() => import('../views/Monitoring.vue'))
 const Sessions = defineAsyncComponent(() => import('../views/Sessions.vue'))
+const Governance = defineAsyncComponent(() => import('../views/Governance.vue'))
 const Nodes = defineAsyncComponent(() => import('../views/Nodes.vue'))
 const Members = defineAsyncComponent(() => import('../views/Members.vue'))
 
@@ -214,6 +215,14 @@ onUnmounted(() => {
       :scope="scope"
       @open-run="showRun"
       @open-job="openJob"
+    />
+
+    <Governance
+      v-else-if="section === 'governance'"
+      :scope="scope"
+      @open-run="showRun"
+      @open-job="openJob"
+      @open-sessions="section = 'sessions'"
     />
 
     <Jobs

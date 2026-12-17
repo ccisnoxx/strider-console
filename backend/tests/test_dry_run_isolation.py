@@ -267,7 +267,7 @@ def test_alembic_0017_migration_roundtrip_and_offline_sql(console_engine):
     cfg = Config(str(REPO_ROOT / "backend" / "alembic.ini"))
     cfg.set_main_option("script_location", str(REPO_ROOT / "backend" / "migrations"))
     scripts = ScriptDirectory.from_config(cfg)
-    assert scripts.get_heads() == ["0017"]
+    assert scripts.get_heads() == ["0018"]
     rev = scripts.get_revision("0017")
     assert rev is not None and rev.down_revision == "0016"
 

@@ -464,20 +464,20 @@ def test_job_metadata_lifecycle_pause_reason_and_active_run_projection(tmp_path:
         )
 
 
-def test_healthz_requires_schema_revision_0017(tmp_path: Path):
+def test_healthz_requires_schema_revision_0018(tmp_path: Path):
     engine = make_sqlite_engine(tmp_path / "health.db")
     with engine.begin() as conn:
         conn.execute(sa.text("CREATE TABLE alembic_version (version_num VARCHAR(32) NOT NULL)"))
-        conn.execute(sa.text("INSERT INTO alembic_version (version_num) VALUES ('0016')"))
+        conn.execute(sa.text("INSERT INTO alembic_version (version_num) VALUES ('0017')"))
 
     with patch("strider_console.api.platform_engine", return_value=engine):
         client = create_app().test_client()
         old = client.get("/healthz")
         assert old.status_code == 503
-        assert old.get_json() == {"database": "migration_required", "revision": "0016"}
+        assert old.get_json() == {"database": "migration_required", "revision": "0017"}
 
         with engine.begin() as conn:
-            conn.execute(sa.text("UPDATE alembic_version SET version_num = '0017'"))
+            conn.execute(sa.text("UPDATE alembic_version SET version_num = '0018'"))
         ok = client.get("/healthz")
         assert ok.status_code == 200
-        assert ok.get_json() == {"database": "ok", "revision": "0017"}
+        assert ok.get_json() == {"database": "ok", "revision": "0018"}

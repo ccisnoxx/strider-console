@@ -336,7 +336,7 @@ alert_notification = table(
     sa.Column("id", sa.BigInteger, primary_key=True),
     sa.Column("job_id", ID, nullable=False),
     sa.Column("environment", ID, nullable=False),
-    sa.Column("reason", sa.String(32), nullable=False),
+    sa.Column("reason", sa.String(64), nullable=False),
     sa.Column("payload", sa.JSON, nullable=False),
     sa.Column("attempts", sa.Integer, nullable=False, server_default="0"),
     sa.Column("retry_at", TIME, nullable=False, server_default=NOW),

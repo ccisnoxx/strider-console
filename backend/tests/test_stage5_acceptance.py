@@ -674,7 +674,7 @@ def test_stage5_mysql_innodb_migration_and_concurrent_locks_gate():
         app = create_app()
         health = app.test_client().get("/healthz")
         assert health.status_code == 200
-        assert health.get_json() == {"database": "ok", "revision": "0017"}
+        assert health.get_json() == {"database": "ok", "revision": "0018"}
 
         # 准备满足 MySQL 8.4 外键与触发器约束的隔离测试父记录（仅在 finally 释放 resource_claim，不删除只追加表）
         from datetime import UTC, datetime
