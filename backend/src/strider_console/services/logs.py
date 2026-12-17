@@ -1115,17 +1115,18 @@ def inspect_journal_state(path: Path) -> dict:
                     lost_to = event.get("lost_seq_to")
                     if type(lost_to) is int and lost_to > last_seq:
                         last_seq = lost_to
-                    if ev_type == "metric":
+                    if ev_type in ("metric", "script_metric"):
                         sample = event.get("sample")
                         if type(sample) is int and sample > last_metric_sample:
                             last_metric_sample = sample
-                            succ = event.get("succeeded")
-                            fail = event.get("failed")
-                            if type(succ) is int and type(fail) is int:
-                                last_metric_counts = (succ, fail)
+                            if ev_type == "metric":
+                                succ = event.get("succeeded")
+                                fail = event.get("failed")
+                                if type(succ) is int and type(fail) is int:
+                                    last_metric_counts = (succ, fail)
 
                     # 采集器健康事件（gap/end/docker_cli）绝不推进业务源日志水位。
-                    is_business = ev_type in ("log", "metric") and event.get("source") != "docker_cli"
+                    is_business = ev_type in ("log", "metric", "script_metric") and event.get("source") != "docker_cli"
                     if not is_business:
                         continue
 
@@ -1542,5 +1543,64 @@ def fetch_proxy_summary(
                 return None
             data = json.loads(raw.decode("utf-8"))
             return data if isinstance(data, dict) else None
+    except (urllib.error.URLError, TimeoutError, OSError, ValueError):
+        return None
+
+
+def verify_proxy_artifacts(
+    proxy_cfg: dict,
+    control_id: str,
+    epoch: int,
+    artifact_contract: dict,
+    *,
+    timeout: float = 8.0,
+) -> dict | None:
+    """通过受控节点代理只读执行独立产物核验（严格 Bearer 鉴权、短超时、禁重定向）。"""
+    if not isinstance(proxy_cfg, dict) or not isinstance(proxy_cfg.get("base_url"), str):
+        return None
+    base_url = proxy_cfg["base_url"].strip()
+    parsed = urllib.parse.urlparse(base_url)
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        return None
+    if not re.fullmatch(r"run_[0-9a-f]{32}", control_id) or type(epoch) is not int or epoch < 1:
+        return None
+    eff_timeout = max(0.2, min(15.0, float(timeout)))
+    payload = json.dumps(
+        {
+            "control_run_id": control_id,
+            "owner_epoch": epoch,
+            "artifact_contract": artifact_contract,
+            "time_budget_sec": max(0.2, eff_timeout - 0.5),
+        },
+        ensure_ascii=False,
+        separators=(",", ":"),
+    ).encode("utf-8")
+    if len(payload) > 65536:
+        return None
+    url = f"{base_url.rstrip('/')}/internal/artifacts/verify"
+    headers = {
+        "Accept": "application/json",
+        "Content-Type": "application/json; charset=utf-8",
+    }
+    if proxy_cfg.get("token"):
+        headers["Authorization"] = f"Bearer {proxy_cfg['token']}"
+    req = urllib.request.Request(url, data=payload, headers=headers, method="POST")
+    try:
+        with _NO_REDIRECT_OPENER.open(req, timeout=eff_timeout) as resp:
+            if resp.status != 200:
+                return None
+            raw = resp.read(65537)
+            if len(raw) > 65536:
+                return None
+            data = json.loads(raw.decode("utf-8"))
+            if (
+                not isinstance(data, dict)
+                or data.get("status") not in ("passed", "failed", "gap")
+                or not isinstance(data.get("artifacts"), list)
+                or not isinstance(data.get("failures"), list)
+                or not isinstance(data.get("gaps"), list)
+            ):
+                return None
+            return data
     except (urllib.error.URLError, TimeoutError, OSError, ValueError):
         return None

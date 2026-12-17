@@ -107,12 +107,16 @@ def _merge_member_summaries(
             "has_gaps": False,
             "truncated": False,
             "metric": None,
+            "script_metric": None,
             "field_quality": [],
             "samples": [],
         }
     has_gaps = False
     truncated = False
     metric_agg: dict[str, Any] = {}
+    script_metric_agg: dict[str, Any] = {}
+    script_last_progress_ts: float | None = None
+    script_reports_by_id: dict[str, int] = {}
     latency_weighted_sum = 0.0
     latency_weight_total = 0.0
     p95_max: float | None = None
@@ -180,6 +184,52 @@ def _merge_member_summaries(
                         pw = max(1, int(pstat.get("succeeded", 0) or 0) + int(pstat.get("errors", 0) or 0))
                         cur["_lat_sum"] += float(plat) * pw
                         cur["_lat_w"] += pw
+
+        smetric = summary.get("script_metric")
+        if isinstance(smetric, dict):
+            stage = smetric.get("stage")
+            if isinstance(stage, str) and re.fullmatch(r"[a-zA-Z][a-zA-Z0-9_.-]{0,47}", stage):
+                script_metric_agg["stage"] = stage
+            sstatus = smetric.get("stage_status")
+            if sstatus in ("running", "ok", "degraded", "failed"):
+                script_metric_agg["stage_status"] = sstatus
+            for skey in ("processed", "written", "errors"):
+                sval = smetric.get(skey)
+                if type(sval) is int and sval >= 0:
+                    script_metric_agg[skey] = int(script_metric_agg.get(skey, 0)) + sval
+            lpa = smetric.get("last_progress_at")
+            if type(lpa) in (int, float) and math.isfinite(float(lpa)) and 0 < float(lpa) < 253402300799:
+                f_lpa = float(lpa)
+                script_last_progress_ts = (
+                    f_lpa
+                    if script_last_progress_ts is None
+                    else max(script_last_progress_ts, f_lpa)
+                )
+            raw_scustom = smetric.get("custom")
+            if isinstance(raw_scustom, dict):
+                for ck, cv in raw_scustom.items():
+                    if ck not in custom_sum and len(custom_sum) >= 16:
+                        truncated = True
+                        continue
+                    if type(cv) in (int, float) and math.isfinite(float(cv)) and float(cv) >= 0:
+                        custom_sum[ck] = custom_sum.get(ck, 0.0) + float(cv)
+                        custom_cnt[ck] = custom_cnt.get(ck, 0) + 1
+                        custom_all_int[ck] = custom_all_int.get(ck, True) and (type(cv) is int)
+            raw_sreports = smetric.get("artifact_reports")
+            if isinstance(raw_sreports, list):
+                for rep in raw_sreports[:8]:
+                    if not isinstance(rep, dict):
+                        continue
+                    aid = rep.get("id")
+                    cnt = rep.get("reported_records")
+                    if (
+                        isinstance(aid, str)
+                        and _SAFE_TOKEN_RE.fullmatch(aid)
+                        and type(cnt) is int
+                        and cnt >= 0
+                        and (aid in script_reports_by_id or len(script_reports_by_id) < 8)
+                    ):
+                        script_reports_by_id[aid] = cnt
 
         for fq in summary.get("field_quality") or []:
             if not isinstance(fq, dict):
@@ -346,11 +396,23 @@ def _merge_member_summaries(
             final_parsers[pname] = entry
         metric_agg["parsers"] = final_parsers
 
+    if script_last_progress_ts is not None:
+        script_metric_agg["last_progress_at"] = script_last_progress_ts
+    if script_reports_by_id:
+        script_metric_agg["artifact_reports"] = [
+            {"id": aid, "reported_records": cnt}
+            for aid, cnt in script_reports_by_id.items()
+        ]
+
+    has_any_payload = bool(
+        metric_agg or script_metric_agg or field_agg or samples_agg or has_gaps or truncated
+    )
     return {
-        "has_telemetry": True,
+        "has_telemetry": has_any_payload,
         "has_gaps": has_gaps,
         "truncated": truncated,
         "metric": metric_agg or None,
+        "script_metric": script_metric_agg or None,
         "field_quality": list(field_agg.values()),
         "samples": samples_agg,
     }
@@ -370,6 +432,9 @@ def _compute_progress_and_eta(
     prior_samples: list[dict] | None,
     prior_last_progress_at: datetime | None,
     mon_cfg: MonitoringConfig,
+    script_processed: int | None = None,
+    script_errors: int | None = None,
+    script_last_progress_at: datetime | None = None,
 ) -> dict[str, Any]:
     """诚实计算有效处理速率、最后进展时间、ETA 与停滞状态（样本不足或总量未知时绝不编造 ETA）。"""
     work_total: int | None = None
@@ -416,6 +481,9 @@ def _compute_progress_and_eta(
             if queue:
                 work_todo = queue.get("ready") if type(queue.get("ready")) is int else None
                 work_doing = queue.get("processing") if type(queue.get("processing")) is int else None
+    elif spider_kind == "PythonScript":
+        work_done = script_processed
+        work_failed = script_errors
     else:
         work_done = requests_succeeded
         work_failed = requests_failed
@@ -428,6 +496,10 @@ def _compute_progress_and_eta(
     progress_val = work_done if work_done is not None else requests_succeeded
 
     last_progress_at = prior_last_progress_at
+    if script_last_progress_at is not None and (
+        last_progress_at is None or script_last_progress_at > last_progress_at
+    ):
+        last_progress_at = script_last_progress_at
     if progress_val is not None:
         prev_val = None
         for pt in reversed(samples):
@@ -484,9 +556,13 @@ def _compute_progress_and_eta(
         elif work_total is None or work_total <= 0:
             eta_status = "total_unknown"
             eta_reason = (
-                "spider_kind_unbounded"
-                if spider_kind in ("Spider", "AirSpider")
-                else "total_not_reported"
+                "script_total_unbounded"
+                if spider_kind == "PythonScript"
+                else (
+                    "spider_kind_unbounded"
+                    if spider_kind in ("Spider", "AirSpider")
+                    else "total_not_reported"
+                )
             )
         elif not progress_observable:
             eta_status = "insufficient_samples"
@@ -767,6 +843,30 @@ def rollup_runs(
         assessment = item["assessment"]
         run_res = assessment.get("run_result") if isinstance(assessment.get("run_result"), dict) else {}
         tmetric = merged["metric"] or {}
+        smetric = merged["script_metric"] or {}
+        script_stage = smetric.get("stage")
+        script_processed = (
+            smetric.get("processed")
+            if type(smetric.get("processed")) is int and 0 <= smetric.get("processed") <= 9223372036854775807
+            else None
+        )
+        script_written = (
+            smetric.get("written")
+            if type(smetric.get("written")) is int and 0 <= smetric.get("written") <= 9223372036854775807
+            else None
+        )
+        script_errors = (
+            smetric.get("errors")
+            if type(smetric.get("errors")) is int and 0 <= smetric.get("errors") <= 9223372036854775807
+            else None
+        )
+        script_artifact_reports = smetric.get("artifact_reports") or None
+        script_lpa_ts = smetric.get("last_progress_at")
+        script_lpa_dt = (
+            datetime.fromtimestamp(float(script_lpa_ts), UTC).replace(tzinfo=None)
+            if type(script_lpa_ts) in (int, float) and 0 < float(script_lpa_ts) < 253402300799
+            else None
+        )
 
         # 请求与解析指标（权威 run_result 优先，遥测补充解析/重试/耗时）
         req_succ = (
@@ -873,6 +973,11 @@ def rollup_runs(
         else:
             fq_stage = None
 
+        spider_kind_str = str(snap.get("spider_kind") or "Spider")
+        is_script = spider_kind_str == "PythonScript"
+        declared_tel_mode = (snap.get("capabilities") or {}).get(
+            "telemetry_mode", "none" if is_script else "strider"
+        )
         proxy_transient_failure = bool(proxy_attempted and proxy_failed and not merged["has_telemetry"])
         if merged["has_telemetry"]:
             completeness = (
@@ -880,6 +985,10 @@ def rollup_runs(
             )
         elif proxy_transient_failure:
             completeness = "unavailable"
+        elif is_script:
+            completeness = (
+                "unavailable" if (declared_tel_mode == "sdk" and item["terminal"]) else "not_instrumented"
+            )
         else:
             completeness = "legacy_only"
 
@@ -889,7 +998,7 @@ def rollup_runs(
         duration_sec = round(max(0.0, (ref_end - started_at).total_seconds()), 3)
 
         prog = _compute_progress_and_eta(
-            spider_kind=str(snap.get("spider_kind") or "Spider"),
+            spider_kind=spider_kind_str,
             control_status=item["control_status"],
             exit_status=item["exit_status"],
             started_at=started_at,
@@ -901,6 +1010,9 @@ def rollup_runs(
             prior_samples=item["prior_samples"],
             prior_last_progress_at=item["prior_last_progress_at"],
             mon_cfg=mon_cfg,
+            script_processed=script_processed,
+            script_errors=script_errors,
+            script_last_progress_at=script_lpa_dt,
         )
 
         # 仅在终态、资源占用已释放、验收态已收敛（未知态须已人工结案）且非代理瞬时故障时封口
@@ -962,6 +1074,11 @@ def rollup_runs(
             "telemetry_completeness": completeness,
             "custom_metrics": tmetric.get("custom"),
             "parser_breakdown": tmetric.get("parsers"),
+            "current_stage": script_stage,
+            "script_processed": script_processed,
+            "script_written": script_written,
+            "script_errors": script_errors,
+            "script_artifact_reports": script_artifact_reports,
             **prog,
             "finalized": finalized,
             "updated_at": now_dt,
@@ -1005,6 +1122,11 @@ def rollup_runs(
         "field_anomaly_count",
         "custom_metrics",
         "parser_breakdown",
+        "current_stage",
+        "script_processed",
+        "script_written",
+        "script_errors",
+        "script_artifact_reports",
     )
     written = 0
     prepared.sort(key=lambda entry: entry[0]["crawl_run_id"])
@@ -1129,5 +1251,10 @@ def read_run_business_summary(conn, run_id: str) -> dict | None:
         "overrun_risk": bool(row.overrun_risk),
         "slowest_parser": slowest_parser,
         "custom_metrics": row.custom_metrics or {},
+        "current_stage": row.current_stage,
+        "script_processed": row.script_processed,
+        "script_written": row.script_written,
+        "script_errors": row.script_errors,
+        "script_artifact_reports": row.script_artifact_reports or [],
         "updated_at": utc_text(row.updated_at),
     }

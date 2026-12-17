@@ -4,6 +4,7 @@ import { ElButton } from 'element-plus'
 import { ExternalLink, GitBranch, Play, RefreshCw, ShieldAlert, X } from 'lucide-vue-next'
 import { message } from '../api'
 import {
+  completenessLabels,
   errorCodeLabels,
   formatDuration,
   formatEtaText,
@@ -135,6 +136,41 @@ watch(
           <p v-else class="muted" style="margin: 0; font-size: 13px">
             该作业尚无更早的“验收通过且字段无异常”基线运行可供对比。
           </p>
+        </div>
+      </div>
+
+      <div v-if="detail.spider_kind === 'PythonScript' && detail.summary" class="dd-section">
+        <h4>
+          脚本运行遥测摘要
+          <span class="badge" style="margin-left: 6px">
+            {{ completenessLabels[detail.summary.telemetry_completeness] ?? detail.summary.telemetry_completeness }}
+          </span>
+        </h4>
+        <p v-if="detail.summary.telemetry_completeness === 'not_instrumented'" class="empty">
+          该普通 Python 脚本未接入轻量业务遥测 SDK，平台仅记录控制状态、物理退出证明与日志（不生成虚假零值）。
+        </p>
+        <div v-else class="dd-box">
+          <dl class="dd-kv">
+            <dt>当前阶段</dt>
+            <dd class="mono">{{ detail.summary.current_stage ?? '—' }}</dd>
+            <dt>处理 / 写入 / 错误</dt>
+            <dd class="mono">
+              {{ detail.summary.script_processed ?? '—' }} / {{ detail.summary.script_written ?? '—' }} /
+              {{ detail.summary.script_errors ?? '—' }}
+            </dd>
+            <dt>有效处理速率</dt>
+            <dd class="mono">
+              {{ detail.summary.effective_rate_per_min !== null ? `${detail.summary.effective_rate_per_min} 条/分` : '—' }}
+            </dd>
+            <dt v-if="detail.summary.script_artifact_reports?.length">脚本自报产物参考</dt>
+            <dd v-if="detail.summary.script_artifact_reports?.length" class="mono">
+              {{
+                detail.summary.script_artifact_reports
+                  .map(r => `${r.id}: ${r.reported_records}`)
+                  .join(' · ')
+              }}（自报参考，非验收依据）
+            </dd>
+          </dl>
         </div>
       </div>
 

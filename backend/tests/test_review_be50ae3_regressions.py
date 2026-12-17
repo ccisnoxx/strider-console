@@ -461,6 +461,7 @@ def test_f1_recovery_external_io_runs_outside_platform_transaction(tmp_path):
             recovery_modes=(),
             cooperative=False,
             resource_policy=None,
+            capabilities=None,
         )
 
         def fake_fetch(_route, _snap):

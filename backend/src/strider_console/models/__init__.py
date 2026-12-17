@@ -488,11 +488,22 @@ run_business_metrics = table(
     sa.Column("eta_reason", sa.String(64)),
     sa.Column("overrun_risk", sa.Boolean(), nullable=False, server_default="0"),
     sa.Column("progress_samples", sa.JSON(none_as_null=True)),
+    sa.Column("current_stage", sa.String(48)),
+    sa.Column("script_processed", sa.BigInteger()),
+    sa.Column("script_written", sa.BigInteger()),
+    sa.Column("script_errors", sa.BigInteger()),
+    sa.Column("script_artifact_reports", sa.JSON(none_as_null=True)),
     sa.Column("finalized", sa.Boolean(), nullable=False, server_default="0"),
     sa.Column("updated_at", TIME, nullable=False, server_default=NOW),
     sa.CheckConstraint(
-        "telemetry_completeness IN ('complete', 'partial_gaps', 'legacy_only', 'unavailable')",
+        "telemetry_completeness IN ('complete', 'partial_gaps', 'legacy_only', 'unavailable', 'not_instrumented')",
         name="ck_rbm_completeness",
+    ),
+    sa.CheckConstraint(
+        "(script_processed IS NULL OR script_processed >= 0) "
+        "AND (script_written IS NULL OR script_written >= 0) "
+        "AND (script_errors IS NULL OR script_errors >= 0)",
+        name="ck_rbm_script_counts",
     ),
     sa.CheckConstraint(
         "eta_status IN ('estimated', 'completed', 'stalled', 'total_unknown', 'insufficient_samples', 'not_applicable')",

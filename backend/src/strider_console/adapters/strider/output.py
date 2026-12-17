@@ -22,6 +22,10 @@ from strider_console.profiles import (
     merge_docker_args,
     validate_profile_overrides,
 )
+from strider_console.services.artifact_verifier import (
+    CONTAINER_ARTIFACT_MOUNT,
+    prepare_artifact_run_directory,
+)
 from strider_console.services.logs import (
     Journal,
     directory,
@@ -33,8 +37,10 @@ LOG = logging.getLogger(__name__)
 MAX_LINE = 8192
 STRUCTURED_EVENT_PREFIX = "strider.event "
 STRUCTURED_METRIC_PREFIX = "strider.metric.json "
+SCRIPT_METRIC_PREFIX = "strider.script_metric.json "
 FIELD_QUALITY_PREFIX = "strider.field_quality.json "
 QUALITY_SAMPLE_PREFIX = "strider.quality_sample.json "
+SCRIPT_STAGE_STATUSES = frozenset({"running", "ok", "degraded", "failed"})
 SAFE_KEY_RE = re.compile(r"[a-zA-Z][a-zA-Z0-9_.-]{0,47}")
 SAFE_REF_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}")
 SAFE_TOKEN_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,63}")
@@ -122,7 +128,7 @@ def _parse_structured_event(text: str) -> dict | None:
         return None
     try:
         raw = json.loads(text[len(STRUCTURED_EVENT_PREFIX) :])
-    except ValueError:
+    except (ValueError, RecursionError):
         return None
     if not isinstance(raw, dict):
         return None
@@ -170,7 +176,7 @@ def _parse_structured_metric(text: str) -> tuple[int, dict] | None:
         return None
     try:
         raw = json.loads(text[len(STRUCTURED_METRIC_PREFIX) :])
-    except ValueError:
+    except (ValueError, RecursionError):
         return None
     if not isinstance(raw, dict):
         return None
@@ -237,12 +243,82 @@ def _parse_structured_metric(text: str) -> tuple[int, dict] | None:
     return sample, counts
 
 
+def _parse_script_metric(text: str) -> tuple[int, dict] | None:
+    if not text.startswith(SCRIPT_METRIC_PREFIX):
+        return None
+    try:
+        raw = json.loads(text[len(SCRIPT_METRIC_PREFIX) :])
+    except (ValueError, RecursionError):
+        return None
+    if not isinstance(raw, dict):
+        return None
+    sample = raw.get("sample")
+    if type(sample) is not int or not 1 <= sample <= 9223372036854775807:
+        return None
+    out: dict = {}
+    stage = raw.get("stage")
+    if isinstance(stage, str) and SAFE_KEY_RE.fullmatch(stage):
+        out["stage"] = stage
+    stage_status = raw.get("stage_status")
+    if isinstance(stage_status, str) and stage_status in SCRIPT_STAGE_STATUSES:
+        out["stage_status"] = stage_status
+    for key in ("processed", "written", "errors"):
+        val = raw.get(key)
+        if type(val) is int and 0 <= val <= 9223372036854775807:
+            out[key] = val
+    lpa = raw.get("last_progress_at")
+    if (
+        type(lpa) in (int, float)
+        and math.isfinite(float(lpa))
+        and 0.0 < float(lpa) < 253402300799.0
+    ):
+        out["last_progress_at"] = round(float(lpa), 3)
+    custom = {}
+    if isinstance(raw.get("custom"), dict):
+        for k, v in raw["custom"].items():
+            if len(custom) >= 16:
+                break
+            if (
+                isinstance(k, str)
+                and SAFE_KEY_RE.fullmatch(k)
+                and not CUSTOM_METRIC_SENSITIVE_KEY_RE.search(k)
+                and type(v) in (int, float)
+                and math.isfinite(float(v))
+                and v >= 0
+            ):
+                custom[k] = v
+    if custom:
+        out["custom"] = custom
+    reports = []
+    if isinstance(raw.get("artifact_reports"), list):
+        seen_ids: set[str] = set()
+        for item in raw["artifact_reports"]:
+            if len(reports) >= 8:
+                break
+            if not isinstance(item, dict):
+                continue
+            aid = item.get("id")
+            cnt = item.get("reported_records")
+            if (
+                isinstance(aid, str)
+                and SAFE_TOKEN_RE.fullmatch(aid)
+                and aid not in seen_ids
+                and type(cnt) is int
+                and 0 <= cnt <= 9223372036854775807
+            ):
+                seen_ids.add(aid)
+                reports.append({"id": aid, "reported_records": cnt})
+    if reports:
+        out["artifact_reports"] = reports
+    return sample, out
+
+
 def _parse_field_quality(text: str) -> dict | None:
     if not text.startswith(FIELD_QUALITY_PREFIX):
         return None
     try:
         raw = json.loads(text[len(FIELD_QUALITY_PREFIX) :])
-    except ValueError:
+    except (ValueError, RecursionError):
         return None
     if not isinstance(raw, dict):
         return None
@@ -370,6 +446,7 @@ class RunTelemetrySummary:
 
     def __init__(self, initial: dict | None = None) -> None:
         self.latest_metric: dict | None = None
+        self.latest_script_metric: dict | None = None
         self.last_metric_at: float | None = None
         self.field_quality: dict[tuple[str, str, str], dict] = {}
         self.samples: list[dict] = []
@@ -386,6 +463,8 @@ class RunTelemetrySummary:
             return
         if isinstance(data.get("metric"), dict):
             self.latest_metric = dict(data["metric"])
+        if isinstance(data.get("script_metric"), dict):
+            self.latest_script_metric = dict(data["script_metric"])
         if type(data.get("last_metric_at")) in (int, float) and math.isfinite(float(data["last_metric_at"])):
             self.last_metric_at = float(data["last_metric_at"])
         self.has_gaps = bool(data.get("has_gaps"))
@@ -406,6 +485,11 @@ class RunTelemetrySummary:
 
     def record_metric(self, counts: dict, observed_at: float) -> None:
         self.latest_metric = dict(counts)
+        self.last_metric_at = float(observed_at)
+        self._dirty = True
+
+    def record_script_metric(self, payload: dict, observed_at: float) -> None:
+        self.latest_script_metric = dict(payload)
         self.last_metric_at = float(observed_at)
         self._dirty = True
 
@@ -448,6 +532,7 @@ class RunTelemetrySummary:
             "has_gaps": self.has_gaps,
             "truncated": self.truncated,
             "metric": self.latest_metric,
+            "script_metric": self.latest_script_metric,
             "field_quality": list(self.field_quality.values()),
             "samples": list(self.samples),
         }
@@ -735,6 +820,7 @@ class Capture:
                         if channel == "stdout" and payload_part.startswith(
                             (
                                 b"strider.metric",
+                                b"strider.script_metric.json ",
                                 b"strider.field_quality.json ",
                                 b"strider.quality_sample.json ",
                             )
@@ -787,6 +873,35 @@ class Capture:
                     observed_at=obs_ts,
                     active=True,
                 )
+
+    def _emit_script_metric_sample(self, base: dict, current: int, payload: dict) -> None:
+        missing = current - self.sequence - 1
+        if missing > 0:
+            self.summary.mark_gap()
+            self._emit(
+                {
+                    **base,
+                    "type": "gap",
+                    "reason": "metrics_missing",
+                    "count": missing,
+                    "permanent": True,
+                }
+            )
+        if current > self.sequence:
+            self.metrics_active = True
+            self.sequence = current
+            self._emit(
+                {
+                    **base,
+                    "type": "script_metric",
+                    "sample": current,
+                    **payload,
+                }
+            )
+            obs_ts = base.get("observed_at", base.get("at", time.time()))
+            self.summary.record_script_metric(payload, obs_ts)
+            if hasattr(self.journal, "write_summary") and self.summary.should_flush(obs_ts):
+                self.journal.write_summary(self.summary.export(obs_ts))
 
     def record(self, channel, line, observed):
         if not line:
@@ -859,6 +974,11 @@ class Capture:
                 self.summary.record_sample(qs, observed)
                 if hasattr(self.journal, "write_summary") and self.summary.should_flush(observed):
                     self.journal.write_summary(self.summary.export(observed))
+                return
+            script_metric = _parse_script_metric(text)
+            if script_metric is not None:
+                sample_num, sm_payload = script_metric
+                self._emit_script_metric_sample(base, sample_num, sm_payload)
                 return
             structured_metric = _parse_structured_metric(text)
             if structured_metric is not None:
@@ -1007,6 +1127,8 @@ class LoggingBackend(LocalProcessExecutionBackend):
         keep=5,
         capacity=256,
         python_executable=None,
+        artifact_root=None,
+        artifact_targets=None,
     ):
         super().__init__(python_executable=python_executable)
         if segment_bytes < 512 or keep < 1 or capacity < 1:
@@ -1015,6 +1137,8 @@ class LoggingBackend(LocalProcessExecutionBackend):
         self.segment_bytes = segment_bytes
         self.keep = keep
         self.capacity = capacity
+        self.artifact_root = artifact_root
+        self._artifact_targets = frozenset(artifact_targets or ())
         self._lock = Lock()
         self._writers = set()
 
@@ -1059,10 +1183,19 @@ class LoggingBackend(LocalProcessExecutionBackend):
                         raise ValueError("实例身份不匹配")
                     return sinks[channel]
 
+                spawn_kwargs = dict(kwargs)
+                art_root = self.artifact_root or os.environ.get("CONSOLE_ARTIFACT_ROOT")
+                target_spec = spawn_kwargs.get("target")
+                if art_root and target_spec in self._artifact_targets:
+                    run_art_dir = prepare_artifact_run_directory(art_root, run_id, int(owner_epoch))
+                    merged_env = dict(spawn_kwargs.get("env") or {})
+                    merged_env["STRIDER_ARTIFACT_DIR"] = str(run_art_dir)
+                    spawn_kwargs["env"] = merged_env
+
                 backend = LocalProcessExecutionBackend(
                     python_executable=self.python_executable, output_factory=output
                 )
-                return backend.spawn(run_id=run_id, owner_epoch=owner_epoch, **kwargs)
+                return backend.spawn(run_id=run_id, owner_epoch=owner_epoch, **spawn_kwargs)
         finally:
             if not started:
                 journal.release_reservation()
@@ -1129,6 +1262,9 @@ class DockerLoggingBackend(DockerExecutionBackend):
         verify_container_image: bool = False,
         profile_resolver=None,
         profile_overrides: dict | None = None,
+        artifact_root=None,
+        artifact_targets=None,
+        init_targets=None,
         **kwargs,
     ):
         self._tls_extra_args = local()
@@ -1151,6 +1287,9 @@ class DockerLoggingBackend(DockerExecutionBackend):
         self.verify_container_image = bool(verify_container_image)
         self._profile_resolver = profile_resolver
         self._profile_overrides = validate_profile_overrides(profile_overrides)
+        self.artifact_root = artifact_root
+        self._artifact_targets = frozenset(artifact_targets or ())
+        self._init_targets = frozenset(init_targets or ())
         self._lock = Lock()
         self._writers: set[Capture] = set()
         self._attached: set[tuple[str, int]] = set()
@@ -1383,21 +1522,35 @@ class DockerLoggingBackend(DockerExecutionBackend):
                     self._attached.discard(attach_key)
 
     def spawn(self, *, run_id, owner_epoch, **kwargs):
+        target_spec = kwargs.get("target")
         resolved_profile = None
+        extra_args = list(self._base_extra_run_args)
         if callable(self._profile_resolver):
             try:
-                resolved_profile = self._profile_resolver(run_id, kwargs.get("target"))
+                resolved_profile = self._profile_resolver(run_id, target_spec)
                 if resolved_profile is not None:
                     prof = get_profile(resolved_profile)
                     res_args = docker_resource_args(
                         prof, overrides=self._profile_overrides.get(prof.name)
                     )
-                    self._tls_extra_args.value = merge_docker_args(
-                        self._base_extra_run_args, res_args
-                    )
+                    extra_args = list(merge_docker_args(self._base_extra_run_args, res_args))
             except Exception as exc:
                 LOG.warning("解析或渲染运行 %s 资源模板失败，沿用节点默认参数: %s", run_id, type(exc).__name__)
-                self._tls_extra_args.value = None
+        if target_spec in self._init_targets and "--init" not in extra_args:
+            extra_args.append("--init")
+        if self.artifact_root and target_spec in self._artifact_targets:
+            run_art_dir = prepare_artifact_run_directory(
+                self.artifact_root, run_id, int(owner_epoch), node_id=self.node_id
+            )
+            extra_args.extend(
+                [
+                    "-v",
+                    f"{run_art_dir}:{CONTAINER_ARTIFACT_MOUNT}:rw",
+                    "-e",
+                    f"STRIDER_ARTIFACT_DIR={CONTAINER_ARTIFACT_MOUNT}",
+                ]
+            )
+        self._tls_extra_args.value = tuple(extra_args) if extra_args != list(self._base_extra_run_args) else None
         try:
             spawned = super().spawn(run_id=run_id, owner_epoch=owner_epoch, **kwargs)
         finally:

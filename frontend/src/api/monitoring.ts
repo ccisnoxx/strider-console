@@ -18,7 +18,7 @@ export type BusinessSummary = {
   field_sample_total: number | null
   field_sample_rate: number | null
   field_anomaly_count: number
-  telemetry_completeness: 'complete' | 'partial_gaps' | 'legacy_only' | 'unavailable'
+  telemetry_completeness: 'complete' | 'partial_gaps' | 'legacy_only' | 'unavailable' | 'not_instrumented'
   work_total: number | null
   work_done: number | null
   work_todo: number | null
@@ -38,6 +38,11 @@ export type BusinessSummary = {
   overrun_risk: boolean
   slowest_parser: { name: string; avg_latency_ms: number } | null
   custom_metrics: Record<string, number>
+  current_stage?: string | null
+  script_processed?: number | null
+  script_written?: number | null
+  script_errors?: number | null
+  script_artifact_reports?: { id: string; reported_records: number }[]
   updated_at: string
 }
 
@@ -46,6 +51,7 @@ export type RequestParsePoint = {
   job_id: string
   job_label: string
   entry: string
+  spider_kind?: string
   release_id: string
   git_sha: string
   started_at: string
@@ -61,6 +67,11 @@ export type RequestParsePoint = {
   p95_latency_ms: number | null
   acceptance_status: string
   control_status: string | null
+  telemetry_completeness?: BusinessSummary['telemetry_completeness']
+  current_stage?: string | null
+  script_processed?: number | null
+  script_written?: number | null
+  script_errors?: number | null
   field_anomaly_count: number
 }
 
@@ -127,6 +138,11 @@ export type ProgressBoardItem = {
   duration_seconds: number | null
   control_status: string | null
   acceptance_status: string
+  telemetry_completeness?: BusinessSummary['telemetry_completeness']
+  current_stage?: string | null
+  script_processed?: number | null
+  script_written?: number | null
+  script_errors?: number | null
   finalized: boolean
   work_total: number | null
   work_done: number | null
@@ -178,6 +194,8 @@ export type MonitoringOverview = {
   kpi: {
     total_runs: number
     passed_runs: number
+    not_configured_runs?: number
+    not_instrumented_runs?: number
     failed_runs: number
     active_runs: number
     stalled_runs: number
@@ -326,6 +344,15 @@ export const etaReasonLabels: Record<string, string> = {
   no_progress_window: '超过停滞阈值无新增进展',
   not_started: '本次运行未启动',
   script_uninstrumented: '普通脚本未接入业务进度上报',
+  script_total_unbounded: '普通脚本未声明总量，按阶段与速率追踪',
+}
+
+export const completenessLabels: Record<BusinessSummary['telemetry_completeness'], string> = {
+  complete: '完整业务遥测',
+  partial_gaps: '部分遥测缺口',
+  legacy_only: '存量兼容汇总',
+  unavailable: '遥测不可用',
+  not_instrumented: '未接入业务遥测',
 }
 
 export function formatDuration(seconds: number | null | undefined): string {

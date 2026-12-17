@@ -177,7 +177,11 @@ const completenessBadge = computed(() => {
     return { tone: 'warn', text: `部分遥测缺口（${counts.partial_gaps} 次运行）` }
   }
   if ((counts.complete ?? 0) > 0) {
-    return { tone: 'ok', text: `完整业务遥测（${counts.complete} 次运行）` }
+    const suffix = (counts.not_instrumented ?? 0) > 0 ? ` · 另有 ${counts.not_instrumented} 次未接入脚本` : ''
+    return { tone: 'ok', text: `完整业务遥测（${counts.complete} 次运行${suffix}）` }
+  }
+  if ((counts.not_instrumented ?? 0) > 0 && !(counts.legacy_only ?? 0)) {
+    return { tone: '', text: `未接入业务遥测（${counts.not_instrumented} 次脚本运行）` }
   }
   if ((counts.legacy_only ?? 0) > 0) {
     return { tone: 'info', text: `存量兼容汇总（${counts.legacy_only} 次运行）` }
@@ -405,7 +409,7 @@ onUnmounted(() => {
           <span class="kpi-label">统计运行数</span>
           <strong class="kpi-val mono">{{ data.kpi.total_runs }}</strong>
           <span class="muted">
-            通过 {{ data.kpi.passed_runs }} · 失败 {{ data.kpi.failed_runs }} · 进行中 {{ data.kpi.active_runs }}
+            通过 {{ data.kpi.passed_runs }}<template v-if="(data.kpi.not_configured_runs ?? 0) > 0"> · 未配置 {{ data.kpi.not_configured_runs }}</template> · 失败 {{ data.kpi.failed_runs }} · 进行中 {{ data.kpi.active_runs }}
           </span>
         </div>
 
@@ -515,7 +519,16 @@ onUnmounted(() => {
                   </td>
                   <td class="mono">{{ p.release_id }} · {{ p.git_sha.slice(0, 7) }}</td>
                   <td class="mono">
-                    {{ p.requests_succeeded ?? '—' }} / {{ p.requests_failed ?? '—' }} / {{ p.parse_errors ?? '—' }}
+                    <template v-if="p.spider_kind === 'PythonScript'">
+                      <span v-if="p.telemetry_completeness === 'not_instrumented'" class="muted">未接入业务遥测</span>
+                      <span v-else>
+                        处理 {{ p.script_processed ?? '—' }} / 写 {{ p.script_written ?? '—' }} / 错 {{ p.script_errors ?? '—' }}
+                        <span v-if="p.current_stage" class="badge" style="margin-left: 6px">{{ p.current_stage }}</span>
+                      </span>
+                    </template>
+                    <template v-else>
+                      {{ p.requests_succeeded ?? '—' }} / {{ p.requests_failed ?? '—' }} / {{ p.parse_errors ?? '—' }}
+                    </template>
                   </td>
                   <td class="mono">{{ formatRatio(p.success_ratio) }}</td>
                   <td>{{ verdictLabel(p.acceptance_status) }}</td>
@@ -710,7 +723,14 @@ onUnmounted(() => {
                     </span>
                   </td>
                   <td>
-                    <template v-if="item.work_total !== null && item.work_done !== null">
+                    <template v-if="item.spider_kind === 'PythonScript'">
+                      <span v-if="item.telemetry_completeness === 'not_instrumented'" class="muted">未接入业务进度</span>
+                      <div v-else class="mono" style="font-size: 12.5px">
+                        <span v-if="item.current_stage" class="badge" style="margin-right: 6px">{{ item.current_stage }}</span>
+                        处理 {{ item.script_processed ?? '—' }} · 写 {{ item.script_written ?? '—' }} · 错 {{ item.script_errors ?? '—' }}
+                      </div>
+                    </template>
+                    <template v-else-if="item.work_total !== null && item.work_done !== null">
                       <div class="mon-prog-row">
                         <span class="mono">{{ item.work_done }} / {{ item.work_total }}</span>
                         <span class="muted mono">{{ progressPercent(item.work_done, item.work_total) }}%</span>

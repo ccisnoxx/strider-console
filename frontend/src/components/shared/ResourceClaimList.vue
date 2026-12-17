@@ -22,6 +22,7 @@ const kindLabels: Record<string, string> = {
   sink_concurrent: '并发目标表',
   queue: '队列',
   outbox: '事件 Outbox',
+  session: '共享会话',
 }
 
 const inventoryMeta: Record<'IDLE' | 'BUSY' | 'UNKNOWN', { label: string; cls: string }> = {

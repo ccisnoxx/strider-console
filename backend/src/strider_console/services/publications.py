@@ -17,6 +17,8 @@ from strider_console.manifest import (
     valid_batch_config,
     valid_identifier,
     valid_targets,
+    validate_runtime_attestation,
+    validate_session_bindings,
 )
 from strider_console.services.settlement import (
     UnsupportedSettlement,
@@ -78,15 +80,23 @@ def artifact(build_id, project_id, repository):
 
 
 def _artifact(build_id, item, project_id, repository):
+    if not isinstance(item, dict):
+        raise Rejected("invalid_catalog")
+    has_runtime_att = "runtime_attestation" in item
     _fields(
         item,
         "repository git_ref git_sha image_digest image_id source_digest lock_digest "
-        "python_version framework_version manifest registry passed",
+        "python_version framework_version manifest registry passed"
+        + (" runtime_attestation" if has_runtime_att else ""),
     )
     if item["repository"] != repository or item["passed"] is not True:
         raise Rejected("build_unverified")
     if (
-        not all(isinstance(v, str) for k, v in item.items() if k not in ("registry", "passed"))
+        not all(
+            isinstance(v, str)
+            for k, v in item.items()
+            if k not in ("registry", "passed", "runtime_attestation")
+        )
         or not REF.fullmatch(item["git_ref"])
         or not re.fullmatch("[0-9a-f]{40}", item["git_sha"])
         or (not item["git_ref"].startswith("refs/") and item["git_ref"] != item["git_sha"])
@@ -114,6 +124,31 @@ def _artifact(build_id, item, project_id, repository):
                 raise Rejected("registry_mismatch")
         elif spec != entry.factory:
             raise Rejected("registry_mismatch")
+
+    non_python_stacks = {
+        entry.runtime_stack
+        for entry in manifest.entries.values()
+        if entry.runtime_stack != "python"
+    }
+    runtime_attestation = None
+    if non_python_stacks and not has_runtime_att:
+        raise Rejected("runtime_attestation_missing")
+    if has_runtime_att:
+        try:
+            runtime_attestation = validate_runtime_attestation(
+                item["runtime_attestation"], required_stacks=non_python_stacks
+            )
+        except ValueError as exc:
+            raise Rejected("invalid_runtime_attestation") from exc
+
+    validation = {
+        "verified": True,
+        "kind": "external_ci",
+        **{k: item[k] for k in ("git_ref", "image_id", "python_version", "source_digest")},
+    }
+    if runtime_attestation is not None:
+        validation["runtime_attestation"] = runtime_attestation
+
     return {
         "id": build_id,
         "project_id": project_id,
@@ -128,11 +163,7 @@ def _artifact(build_id, item, project_id, repository):
                 "framework_version",
             )
         },
-        "validation": {
-            "verified": True,
-            "kind": "external_ci",
-            **{k: item[k] for k in ("git_ref", "image_id", "python_version", "source_digest")},
-        },
+        "validation": validation,
     }
 
 
@@ -152,6 +183,7 @@ def _target(target_id, plan, version, environment):
 
     cooperative = "cooperation" in plan
     has_backend = "backend" in plan
+    has_sessions = "session_bindings" in plan
     backend = plan.get("backend", "local")
     if backend not in ("local", "docker"):
         raise Rejected("invalid_target")
@@ -164,7 +196,8 @@ def _target(target_id, plan, version, environment):
         plan,
         "project_id environment release_id pool control_ref config_revision binding_revision bindings"
         + (" cooperation" if cooperative else "")
-        + (" backend" if has_backend else ""),
+        + (" backend" if has_backend else "")
+        + (" session_bindings" if has_sessions else ""),
     )
     if (
         plan["project_id"] != version["project_id"]
@@ -173,13 +206,31 @@ def _target(target_id, plan, version, environment):
         or version["validation"].get("kind") != "external_ci"
     ):
         raise Rejected("target_mismatch")
-    if not all(isinstance(v, str) and ID.fullmatch(v) for k, v in plan.items() if k != "bindings"):
+    if not all(
+        isinstance(v, str) and ID.fullmatch(v)
+        for k, v in plan.items()
+        if k not in ("bindings", "session_bindings")
+    ):
         raise Rejected("invalid_target")
     namespace = ":".join(
         (plan["project_id"], environment, plan["release_id"], plan["pool"], target_id)
     )
     if len(namespace) > 192:
         raise Rejected("invalid_target")
+
+    required_session_refs = {
+        entry.capabilities.session_ref
+        for entry in manifest.entries.values()
+        if entry.capabilities.session_mode == "shared_ref" and entry.capabilities.session_ref
+    }
+    normalized_sessions = None
+    if required_session_refs or has_sessions:
+        try:
+            normalized_sessions = validate_session_bindings(
+                plan.get("session_bindings"), required_refs=required_session_refs
+            )
+        except ValueError as exc:
+            raise Rejected("invalid_session_binding") from exc
 
     bindings = plan["bindings"]
     declared_aliases = {alias for entry in manifest.spiders.values() for alias in entry.connections}
@@ -218,7 +269,10 @@ def _target(target_id, plan, version, environment):
                 raise Rejected("invalid_binding")
         else:
             raise Rejected("invalid_binding")
-    return {"id": target_id, "namespace": namespace, **plan}
+    result = {"id": target_id, "namespace": namespace, **plan}
+    if normalized_sessions is not None:
+        result["session_bindings"] = normalized_sessions
+    return result
 
 
 def _artifact_belongs_to_project(item, project_id: str, repository: str) -> bool:
@@ -395,6 +449,7 @@ def _fresh(report, expected):
         "runtime_mismatch",
         "binding_mismatch",
         "preflight_failed",
+        "parquet_verifier_unavailable",
     ):
         raise Rejected(error)
     observed = report.get("observed_at")
@@ -440,19 +495,34 @@ def node_report(target_id, expected, node_id):
     return report
 
 
+_EXPLICIT_NODE_ERRORS = (
+    "parquet_verifier_unavailable",
+    "runtime_mismatch",
+    "image_mismatch",
+    "registry_mismatch",
+    "binding_mismatch",
+    "preflight_failed",
+)
+
+
 def heartbeat(target_id, expected):
     root = os.environ.get("CONSOLE_PUBLICATIONS")
     if root:
         path = Path(root) / "live" / target_id / "nodes"
         if path.is_dir():
+            explicit_error: Rejected | None = None
             try:
                 for directory in sorted(path.iterdir()):
                     try:
                         return node_report(target_id, expected, directory.name)
-                    except Rejected:
+                    except Rejected as exc:
+                        if exc.reason in _EXPLICIT_NODE_ERRORS and explicit_error is None:
+                            explicit_error = exc
                         continue
             except OSError as exc:
                 raise Rejected("publication_unavailable", 503) from exc
+            if explicit_error is not None:
+                raise explicit_error
             raise Rejected("deployment_not_ready", 409)
     return _fresh(read_file(f"live/{target_id}/status.json"), expected)
 
@@ -487,6 +557,7 @@ def checked_deployment(target_id, version, environment):
     manifest = parse_manifest(version["manifest"], framework_version=version["framework_version"])
     expected_entries = {name: entry.kind for name, entry in manifest.spiders.items()}
     planned_backend = plan.pop("backend", None)
+    planned_sessions = plan.pop("session_bindings", None)
     reported_backend = report.get("backend")
     backend = planned_backend or reported_backend or "local"
     if backend == "local" and (reported_backend == "docker" or report.get("node_id")):
@@ -495,6 +566,13 @@ def checked_deployment(target_id, version, environment):
         raise Rejected("invalid_node_route")
 
     capabilities = {"backend": backend, "entries": expected_entries}
+    if planned_sessions is not None:
+        capabilities["session_bindings"] = planned_sessions
+    expected_att = version["validation"].get("runtime_attestation")
+    if expected_att is not None:
+        if checks.get("runtime_attestation") != expected_att:
+            raise Rejected("runtime_mismatch")
+        capabilities["runtime_attestation"] = expected_att
     if uses_nodes(capabilities):
         if report.get("namespace") != node_namespace(plan["namespace"], report.get("node_id", "")):
             raise Rejected("invalid_node_route")

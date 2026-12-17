@@ -35,13 +35,29 @@ const existingAr = props.job.auto_recovery_policy
 const isScript = computed(
   () => props.job.runner_type === 'python_script' || props.job.entry_kind === 'PythonScript',
 )
+const isArtifactCheck = computed(
+  () => props.job.settlement_adapter === 'script.artifact_check' && Boolean(props.job.artifacts?.length),
+)
+const artifactSpecs = computed(() => (isArtifactCheck.value ? (props.job.artifacts ?? []) : []))
+const artifactThresholds = ref<Record<string, string>>(
+  Object.fromEntries(
+    (props.job.artifacts ?? []).map(a => [a.id, props.job.min_records?.[a.id] ?? '']),
+  ),
+)
 const needsBrowser = computed(() => (props.job.runtime_stack ?? '').includes('browser'))
 const autoEnabled = ref<boolean>(Boolean(existingAr?.enabled))
 const autoStrategy = ref<AutoRecoveryStrategy>(
   existingAr?.strategy ?? (isScript.value ? 'rerun_only' : 'recover_then_rerun'),
 )
 const autoTriggers = ref<AutoRecoveryTrigger[]>(
-  existingAr?.retry_on?.length ? [...existingAr.retry_on] : ['runtime_failed', 'oom_killed'],
+  (() => {
+    const base: AutoRecoveryTrigger[] = existingAr?.retry_on?.length
+      ? [...existingAr.retry_on]
+      : ['runtime_failed', 'oom_killed']
+    return isScript.value && !isArtifactCheck.value
+      ? base.filter(t => t !== 'delivery_incomplete')
+      : base
+  })(),
 )
 const maxRetries = ref(String(existingAr?.max_retries ?? 2))
 const initialDelay = ref(String(existingAr?.initial_delay_seconds ?? 30))
@@ -104,7 +120,11 @@ async function submit() {
 
     let autoPolicy: AutoRecoveryPolicy | null = null
     if (autoEnabled.value) {
-      if (!autoTriggers.value.length) {
+      const effectiveTriggers =
+        isScript.value && !isArtifactCheck.value
+          ? autoTriggers.value.filter(t => t !== 'delivery_incomplete')
+          : [...autoTriggers.value]
+      if (!effectiveTriggers.length) {
         throw new RequestError('启用自动恢复时至少需勾选一项触发条件。')
       }
       const retries = parseBoundedInt(maxRetries.value, 1, 5, '最大连续恢复次数')
@@ -122,7 +142,7 @@ async function submit() {
       autoPolicy = {
         enabled: true,
         strategy: autoStrategy.value,
-        retry_on: [...autoTriggers.value],
+        retry_on: effectiveTriggers,
         max_retries: retries,
         initial_delay_seconds: initSec,
         backoff_multiplier: Math.round(mult * 100) / 100,
@@ -134,10 +154,34 @@ async function submit() {
       autoPolicy = { ...existingAr, enabled: false }
     }
 
+    let minRecordsPatch: Record<string, unknown> | undefined
+    if (isArtifactCheck.value) {
+      const nextLimits: Record<string, unknown> = {}
+      for (const art of artifactSpecs.value) {
+        const raw = (artifactThresholds.value[art.id] ?? '').trim()
+        if (!raw) continue
+        if (!/^\d+$/.test(raw) || BigInt(raw) > 9223372036854775807n) {
+          throw new RequestError(`产物 ${art.id} 最低记录数须为有效非负整数。`)
+        }
+        if (BigInt(raw) < BigInt(art.min_records)) {
+          throw new RequestError(`产物 ${art.id} 最低记录数不得低于清单下限 ${art.min_records}。`)
+        }
+        if (Number.isSafeInteger(Number(raw))) {
+          nextLimits[art.id] = Number(raw)
+        } else if ('rawJSON' in JSON && typeof JSON.rawJSON === 'function') {
+          nextLimits[art.id] = JSON.rawJSON(BigInt(raw).toString())
+        } else {
+          throw new RequestError('当前浏览器不支持发送超出安全整数范围的门槛。')
+        }
+      }
+      minRecordsPatch = nextLimits
+    }
+
     await updatePolicy(props.job, {
       mutex_rules: rules,
       resource_profile: resourceProfile.value || null,
       auto_recovery_policy: autoPolicy,
+      ...(isArtifactCheck.value ? { min_records: minRecordsPatch ?? {} } : {}),
     })
     emit('close', true)
   } catch (e) {
@@ -251,7 +295,7 @@ async function submit() {
           <div class="trigger-checks">
             <span class="field-caption">允许自动恢复的失败类型</span>
             <label
-              v-for="key in (isScript ? (['runtime_failed', 'oom_killed'] as const) : (['runtime_failed', 'oom_killed', 'delivery_incomplete'] as const))"
+              v-for="key in (isScript && !isArtifactCheck ? (['runtime_failed', 'oom_killed'] as const) : (['runtime_failed', 'oom_killed', 'delivery_incomplete'] as const))"
               :key="key"
               class="checkbox-row"
             >
@@ -296,6 +340,20 @@ async function submit() {
             安全硬闸门：用户主动停止、退出未核验（UNVERIFIED）、证据冲突（CONFLICT）或人工核对未结案时绝不自动重启，将直接阻断并发送告警通知。
           </p>
         </template>
+      </fieldset>
+
+      <fieldset v-if="isArtifactCheck" class="policy-section">
+        <legend>4. 产物验收最低记录数门槛</legend>
+        <label v-for="art in artifactSpecs" :key="art.id" style="margin-top: 8px">
+          {{ art.id }}（{{ art.format }} · {{ art.relative_path }} · 清单下限 {{ art.min_records }}）
+          <ElInput
+            v-model="artifactThresholds[art.id]"
+            inputmode="numeric"
+            maxlength="19"
+            :placeholder="`留空沿用清单下限 ${art.min_records}`"
+            :disabled="busy"
+          />
+        </label>
       </fieldset>
     </form>
 

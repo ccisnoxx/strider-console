@@ -61,6 +61,20 @@ def _creation(conn, project_id, environment):
             continue
         targets = {} if entry.is_script else (entry_sink_targets(target.readiness, entry.name) or {})
         sink_ids.update(targets)
+        session_meta = None
+        if (
+            entry.capabilities.session_mode == "shared_ref"
+            and entry.capabilities.session_ref
+            and isinstance(target.readiness.get("session_bindings"), dict)
+            and isinstance(
+                target.readiness["session_bindings"].get(entry.capabilities.session_ref), dict
+            )
+        ):
+            session_meta = {
+                "ref": entry.capabilities.session_ref,
+                "restore_strategy": entry.capabilities.session_restore_strategy,
+                **target.readiness["session_bindings"][entry.capabilities.session_ref],
+            }
         settleable.append(
             {
                 "name": entry.name,
@@ -69,6 +83,12 @@ def _creation(conn, project_id, environment):
                 "runtime_stack": entry.runtime_stack,
                 "settlement_adapter": settled["adapter_id"],
                 "capabilities": entry.capabilities.as_dict(),
+                **({"session_binding": session_meta} if session_meta is not None else {}),
+                **(
+                    {"artifacts": [a.as_dict() for a in entry.artifacts]}
+                    if entry.artifacts
+                    else {}
+                ),
                 **(
                     {"script_log_mode": entry.script.log_mode}
                     if entry.script is not None
@@ -86,6 +106,11 @@ def _creation(conn, project_id, environment):
         "deployment_id": target.id,
         "default_revision": current.revision,
         "sink_ids": sorted(sink_ids),
+        **(
+            {"runtime_attestation": target.readiness["runtime_attestation"]}
+            if isinstance(target.readiness.get("runtime_attestation"), dict)
+            else {}
+        ),
         "entries": settleable,
     }
 
@@ -255,6 +280,7 @@ def _jobs(conn, project_id, environment, role):
             j.sink_summary,
             j.runbook_note,
             j.metadata_revision,
+            d.readiness.label("deployment_readiness"),
             r.id.label("release_id"),
             r.manifest,
             r.framework_version,
@@ -329,6 +355,15 @@ def _jobs(conn, project_id, environment, role):
         entry_kind = None
         runner_type = None
         runtime_stack = None
+        settlement_adapter = None
+        artifacts = None
+        session_binding = None
+        dep_readiness = row.deployment_readiness if isinstance(row.deployment_readiness, dict) else {}
+        runtime_attestation = (
+            dep_readiness["runtime_attestation"]
+            if isinstance(dep_readiness.get("runtime_attestation"), dict)
+            else None
+        )
         try:
             if row.release_id not in schemas:
                 schemas[row.release_id] = parse_manifest(
@@ -341,6 +376,22 @@ def _jobs(conn, project_id, environment, role):
             entry_kind = entry_obj.kind
             runner_type = entry_obj.runner_type
             runtime_stack = entry_obj.runtime_stack
+            settlement_adapter = entry_obj.settlement_adapter
+            if entry_obj.artifacts:
+                artifacts = [a.as_dict() for a in entry_obj.artifacts]
+            if (
+                entry_obj.capabilities.session_mode == "shared_ref"
+                and entry_obj.capabilities.session_ref
+                and isinstance(dep_readiness.get("session_bindings"), dict)
+                and isinstance(
+                    dep_readiness["session_bindings"].get(entry_obj.capabilities.session_ref), dict
+                )
+            ):
+                session_binding = {
+                    "ref": entry_obj.capabilities.session_ref,
+                    "restore_strategy": entry_obj.capabilities.session_restore_strategy,
+                    **dep_readiness["session_bindings"][entry_obj.capabilities.session_ref],
+                }
         except (KeyError, ManifestError):
             # 历史部署可能已不符合当前清单；仍能查看与暂停，不退回原始参数。
             parameters = None
@@ -358,6 +409,14 @@ def _jobs(conn, project_id, environment, role):
             **({"entry_kind": entry_kind} if entry_kind is not None else {}),
             **({"runner_type": runner_type} if runner_type is not None else {}),
             **({"runtime_stack": runtime_stack} if runtime_stack is not None else {}),
+            **({"settlement_adapter": settlement_adapter} if settlement_adapter is not None else {}),
+            **({"artifacts": artifacts} if artifacts is not None else {}),
+            **({"session_binding": session_binding} if session_binding is not None else {}),
+            **(
+                {"runtime_attestation": runtime_attestation}
+                if runtime_attestation is not None
+                else {}
+            ),
             "display_name": row.display_name,
             "description": row.description,
             "owner_account_id": row.owner_account_id,
@@ -383,6 +442,9 @@ def _jobs(conn, project_id, environment, role):
             "parameter_schema": parameter_schema,
             "min_inserted": {
                 key: str(value) for key, value in row.acceptance_rules.get("min_inserted", {}).items()
+            },
+            "min_records": {
+                key: str(value) for key, value in row.acceptance_rules.get("min_records", {}).items()
             },
             "schedule": None if row.schedule_revision is None else {
                 "revision": row.schedule_revision,

@@ -269,6 +269,7 @@ def create_job(conn, actor, body):
     optional = {
         "parameters",
         "min_inserted",
+        "min_records",
         "recovery_mode",
         "mutex_rules",
         "resource_profile",
@@ -366,6 +367,22 @@ def create_job(conn, actor, body):
             grant.record(conn, "rejected", reason="invalid_delivery_rule")
             return {"error": "invalid_delivery_rule"}, 400
         rules["min_inserted"] = limits
+    if "min_records" in body:
+        art_floors = {a.id: a.min_records for a in getattr(entry, "artifacts", ()) or ()}
+        limits = body["min_records"]
+        if (
+            entry.settlement_adapter != "script.artifact_check"
+            or not isinstance(limits, dict)
+            or not limits
+            or not limits.keys() <= art_floors.keys()
+            or any(
+                type(v) is not int or not art_floors[k] <= v <= 2**63 - 1
+                for k, v in limits.items()
+            )
+        ):
+            grant.record(conn, "rejected", reason="invalid_delivery_rule")
+            return {"error": "invalid_delivery_rule"}, 400
+        rules["min_records"] = limits
     try:
         resolve_settlement(entry, target.bindings, target.readiness, rules)
     except UnsupportedSettlement as exc:
@@ -500,7 +517,7 @@ def update_job_policy(conn, actor, job_id: str, body: dict):
     )
     expected = body.get("expected_revision")
     supplied = set(body) - {"expected_revision"}
-    allowed_policy_fields = {"mutex_rules", "resource_profile", "auto_recovery_policy"}
+    allowed_policy_fields = {"mutex_rules", "resource_profile", "auto_recovery_policy", "min_records"}
     if (
         type(expected) is not int
         or expected < 1
@@ -514,7 +531,7 @@ def update_job_policy(conn, actor, job_id: str, body: dict):
         return {"error": "job_changed"}, 409
     updates: dict = {}
     entry_obj = None
-    if "resource_profile" in body or "auto_recovery_policy" in body:
+    if "resource_profile" in body or "auto_recovery_policy" in body or "min_records" in body:
         rel = conn.execute(
             sa.select(release.c.manifest, release.c.framework_version).where(
                 release.c.id == target.release_id
@@ -552,6 +569,30 @@ def update_job_policy(conn, actor, job_id: str, body: dict):
                 recovery_mode="none" if uses_nodes(target.readiness) else current.recovery_mode,
                 spider_kind=spider_kind,
             )
+        if "min_records" in body:
+            if entry_obj is None or entry_obj.settlement_adapter != "script.artifact_check":
+                raise _InvalidMetadata("invalid_delivery_rule")
+            raw_mr = body["min_records"]
+            art_floors = {a.id: a.min_records for a in entry_obj.artifacts}
+            next_rules = dict(current.acceptance_rules or {})
+            if raw_mr is None or raw_mr == {}:
+                next_rules.pop("min_records", None)
+            else:
+                if (
+                    not isinstance(raw_mr, dict)
+                    or not raw_mr.keys() <= art_floors.keys()
+                    or any(
+                        type(v) is not int or not art_floors[k] <= v <= 2**63 - 1
+                        for k, v in raw_mr.items()
+                    )
+                ):
+                    raise _InvalidMetadata("invalid_delivery_rule")
+                next_rules["min_records"] = dict(raw_mr)
+            try:
+                resolve_settlement(entry_obj, target.bindings, target.readiness, next_rules)
+            except UnsupportedSettlement as exc:
+                raise _InvalidMetadata("invalid_delivery_rule") from exc
+            updates["acceptance_rules"] = next_rules
     except _InvalidMetadata as exc:
         grant.record(conn, "rejected", reason=exc.reason)
         return {"error": exc.reason}, 400
@@ -566,10 +607,12 @@ def update_job_policy(conn, actor, job_id: str, body: dict):
         if "auto_recovery_policy" in updates
         else current.auto_recovery_policy
     )
+    new_rules = updates.get("acceptance_rules", current.acceptance_rules)
     if (
         new_mutex == current.mutex_rules
         and new_prof == current.resource_profile
         and new_auto == current.auto_recovery_policy
+        and new_rules == current.acceptance_rules
     ):
         grant.record(conn, "unchanged")
         return {
@@ -578,6 +621,9 @@ def update_job_policy(conn, actor, job_id: str, body: dict):
             "mutex_rules": new_mutex,
             "resource_profile": new_prof,
             "auto_recovery_policy": new_auto,
+            "min_records": {
+                k: str(v) for k, v in (new_rules or {}).get("min_records", {}).items()
+            },
         }, 200
     next_rev = current.revision + 1
     conn.execute(
@@ -590,6 +636,9 @@ def update_job_policy(conn, actor, job_id: str, body: dict):
         "mutex_rules": new_mutex,
         "resource_profile": new_prof,
         "auto_recovery_policy": new_auto,
+        "min_records": {
+            k: str(v) for k, v in (new_rules or {}).get("min_records", {}).items()
+        },
     }, 200
 
 

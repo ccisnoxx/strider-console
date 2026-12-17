@@ -602,6 +602,17 @@ onUnmounted(() => {
               {{ formatAutoRecoverySummary(current.auto_recovery_policy) }}
             </span>
           </dd>
+          <template v-if="current.runner_type === 'python_script' || current.session_binding">
+            <dt>执行与验收</dt>
+            <dd>
+              <code class="badge">{{ current.runner_type || 'strider' }}</code>
+              <code v-if="current.runtime_stack" class="badge" style="margin-left: 6px">{{ current.runtime_stack }}</code>
+              <code v-if="current.settlement_adapter" class="badge" style="margin-left: 6px">{{ current.settlement_adapter }}</code>
+              <span v-if="current.session_binding" class="muted" style="margin-left: 6px">
+                会话引用 <code>{{ current.session_binding.ref }}</code>（{{ current.session_binding.allow_concurrent ? '允许并发' : '独占互斥' }}）
+              </span>
+            </dd>
+          </template>
           <template v-if="current.source_summary || current.sink_summary">
             <dt>来源 / 输出</dt>
             <dd>{{ current.source_summary || '—' }} → {{ current.sink_summary || '—' }}</dd>
@@ -618,6 +629,7 @@ onUnmounted(() => {
       </div>
 
       <p v-for="(value, sink) in current.min_inserted" :key="sink" class="minimum">{{ sink }} · 最低新增 {{ value }}</p>
+      <p v-for="(value, artifactId) in current.min_records" :key="'art-' + artifactId" class="minimum">产物 {{ artifactId }} · 最低记录数 {{ value }}</p>
       <p v-if="notice" class="notice" role="status">{{ notice }}</p>
       <h3>最近触发</h3>
       <p v-if="!data.recent.length" class="empty">暂无触发记录</p>

@@ -311,6 +311,9 @@ class Control:
                 watermarks=watermarks,
                 batch_limit=batch_limit,
                 time_budget_sec=time_budget_sec,
+                owner_epoch=result.get("owner_epoch"),
+                exit_code=observation["exit_proof"].get("exit_code"),
+                control_status=result.get("status"),
             )
         if (
             observation

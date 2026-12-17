@@ -284,6 +284,10 @@ class ScriptRuntimeConfig:
     project_root: Path | None = None
     python_executable: str | None = None
     env_allowlist_extra: tuple[str, ...] = ()
+    settlement_adapter: str = "script.process_exit"
+    artifact_specs: tuple[dict[str, Any], ...] = ()
+    session_ref: str | None = None
+    session_restore_strategy: str | None = None
 
     def resolved_root(self) -> Path:
         if self.project_root is not None:
@@ -315,6 +319,10 @@ class PythonScriptRunner:
         self.entry_name = config.entry_name
         self.spec = config.spec
         self.runtime_stack = config.runtime_stack
+        self.settlement_adapter = config.settlement_adapter
+        self.artifact_specs = config.artifact_specs
+        self.session_ref = config.session_ref
+        self.session_restore_strategy = config.session_restore_strategy
         self.run_id = run_id
         self.parameters = params
         self.stop_event = stop_event if stop_event is not None else threading.Event()
@@ -381,6 +389,14 @@ class PythonScriptRunner:
         env["STRIDER_ENTRY_NAME"] = self.entry_name
         env["STRIDER_RUN_ID"] = self.run_id
         env["STRIDER_RUNTIME_RUN_ID"] = self.run_id
+        if self.config.settlement_adapter == "script.artifact_check":
+            art_dir = os.environ.get("STRIDER_ARTIFACT_DIR", "").strip()
+            if art_dir:
+                env["STRIDER_ARTIFACT_DIR"] = art_dir
+        if self.config.session_ref:
+            env["STRIDER_SESSION_REF"] = self.config.session_ref
+        if self.config.session_restore_strategy:
+            env["STRIDER_SESSION_RESTORE_STRATEGY"] = self.config.session_restore_strategy
         if self.spec.module is not None:
             existing_pp = env.get("PYTHONPATH", "")
             prefixes = [str(workdir)]
@@ -814,6 +830,10 @@ def make_script_factory(
     project_root: str | Path | None = None,
     python_executable: str | None = None,
     env_allowlist_extra: tuple[str, ...] = (),
+    settlement_adapter: str = "script.process_exit",
+    artifact_specs: tuple[dict[str, Any], ...] | list[dict[str, Any]] = (),
+    session_ref: str | None = None,
+    session_restore_strategy: str | None = None,
 ) -> Callable[..., PythonScriptRunner]:
     """供 CI 生成不可变入口绑定模块调用，产出兼容 worker_entry 的无副作用工厂函数。"""
     if runtime_stack not in RUNTIME_STACKS:
@@ -835,6 +855,7 @@ def make_script_factory(
     if script_module is not None:
         raw_spec["module"] = script_module
     spec = _script_spec(raw_spec, entry_name=entry_name)
+    normalized_artifacts = tuple(dict(a) for a in artifact_specs) if artifact_specs else ()
     cfg = ScriptRuntimeConfig(
         entry_name=entry_name,
         spec=spec,
@@ -842,6 +863,10 @@ def make_script_factory(
         project_root=Path(project_root).resolve() if project_root is not None else None,
         python_executable=python_executable,
         env_allowlist_extra=tuple(env_allowlist_extra),
+        settlement_adapter=settlement_adapter,
+        artifact_specs=normalized_artifacts,
+        session_ref=session_ref,
+        session_restore_strategy=session_restore_strategy,
     )
 
     def _factory(*, run_id: str, parameters: dict[str, Any], stop_event: threading.Event):
@@ -856,4 +881,7 @@ def make_script_factory(
     _factory.__strider_script_spec__ = spec
     _factory.__strider_script_entry__ = entry_name
     _factory.__strider_runtime_stack__ = runtime_stack
+    _factory.__strider_settlement_adapter__ = settlement_adapter
+    _factory.__strider_artifact_specs__ = normalized_artifacts
+    _factory.__strider_session_ref__ = session_ref
     return _factory

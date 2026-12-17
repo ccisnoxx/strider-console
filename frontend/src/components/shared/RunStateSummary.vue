@@ -25,15 +25,33 @@ const stopReasons: Record<string, string> = {
 }
 
 const stopAction = computed(() => props.run?.actions.stop)
+const isArtifactCheck = computed(() => props.run?.settlement_adapter === 'script.artifact_check')
 const isProcessExit = computed(
   () =>
-    props.run?.settlement_adapter === 'script.process_exit' ||
-    props.run?.runner_type === 'python_script',
+    !isArtifactCheck.value &&
+    (props.run?.settlement_adapter === 'script.process_exit' ||
+      props.run?.runner_type === 'python_script'),
 )
 
 const deliverySummaryText = computed(() => {
   const current = props.run
   if (!current) return ''
+  if (isArtifactCheck.value) {
+    const verdictsList = current.artifact_verdicts
+    const expectedTotal = current.artifact_contract?.artifacts.length ?? verdictsList?.length ?? 0
+    if (verdictsList?.length) {
+      const ok = verdictsList.filter(v => v.status === 'passed').length
+      return `独立核验通过 ${ok} / ${expectedTotal || verdictsList.length} 项产物`
+    }
+    if (
+      current.acceptance_status === 'FAILED' ||
+      current.control_status === 'stopped' ||
+      current.control_status === 'failed'
+    ) {
+      return '进程非正常退出或已停止，未执行产物验收'
+    }
+    return expectedTotal ? `待独立核验 ${expectedTotal} 项产物` : '独立产物验收契约'
+  }
   if (isProcessExit.value) return '进程完成契约（无框架事务交付）'
   if (current.batch_monitor?.origin === 'not_due') return '本次未开批'
   if (current.delivery_summaries?.length) return `已核对 ${current.delivery_summaries.length} 个目标端`
@@ -103,6 +121,15 @@ const triggerLabel = computed(() => {
           规格 {{ run.resource_profile.name }} · {{ run.resource_profile.slots }} 槽 ({{ run.resource_profile.cpus }}C/{{ run.resource_profile.memory_mb }}MiB)
         </span>
         <span v-if="run.owner_epoch !== null">Owner <code>#{{ run.owner_epoch }}</code></span>
+        <span v-if="run.runtime_attestation?.node_version" class="badge mono">
+          Node {{ run.runtime_attestation.node_version }}
+        </span>
+        <span v-if="run.runtime_attestation?.browser_engine" class="badge mono">
+          {{ run.runtime_attestation.browser_engine }} {{ run.runtime_attestation.browser_version }}
+        </span>
+        <span v-if="run.session_binding" class="badge mono">
+          会话 {{ run.session_binding.ref }} · {{ run.session_binding.allow_concurrent ? '共享并发' : '互斥独占' }}
+        </span>
         <span v-if="run.manual_closed" class="badge ok">已人工结案</span>
         <span v-else-if="run.settled" class="badge ok">已结算</span>
       </div>
@@ -121,7 +148,9 @@ const triggerLabel = computed(() => {
           </span>
         </div>
         <div>
-          <span class="axis-label">{{ isProcessExit ? '2. 交付契约' : '2. 框架交付' }}</span>
+          <span class="axis-label">
+            {{ isArtifactCheck ? '2. 独立产物验收' : isProcessExit ? '2. 交付契约' : '2. 框架交付' }}
+          </span>
           <b class="status" :data-state="run.delivery_status">{{ delivery[run.delivery_status] }}</b>
           <span class="axis-sub">{{ deliverySummaryText }}</span>
         </div>

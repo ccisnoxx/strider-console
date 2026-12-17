@@ -128,6 +128,11 @@ def _write_script_publication(pub_root, *, project_id: str, build_id: str, targe
             "manifest": manifest_text,
             "registry": registry,
             "passed": True,
+            "runtime_attestation": {
+                "stacks": ["python-node"],
+                "node_version": "20.11.0",
+                "npm_lock_digest": digest,
+            },
         }
     }
     targets = {
@@ -161,6 +166,11 @@ def _write_script_publication(pub_root, *, project_id: str, build_id: str, targe
         "bindings": {},
         "strict": True,
         "preflight_pids": {"daily_sync": 2001},
+        "runtime_attestation": {
+            "stacks": ["python-node"],
+            "node_version": "20.11.0",
+            "npm_lock_digest": digest,
+        },
     }
     live_dir = pub_root / "live" / target_id
     live_dir.mkdir(parents=True, exist_ok=True)
@@ -440,6 +450,11 @@ def test_browser_script_profile_enforcement_and_diagnostics_denial(console_engin
                     "manifest": manifest_text,
                     "registry": registry,
                     "passed": True,
+                    "runtime_attestation": {
+                        "stacks": ["python-browser"],
+                        "browser_engine": "chromium",
+                        "browser_version": "124.0.6367.207",
+                    },
                 }
             }
         ),
@@ -485,6 +500,11 @@ def test_browser_script_profile_enforcement_and_diagnostics_denial(console_engin
                     "bindings": {},
                     "strict": True,
                     "preflight_pids": {"browser_job": 2002},
+                    "runtime_attestation": {
+                        "stacks": ["python-browser"],
+                        "browser_engine": "chromium",
+                        "browser_version": "124.0.6367.207",
+                    },
                 },
                 "error": None,
             }

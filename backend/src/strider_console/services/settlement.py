@@ -30,6 +30,7 @@ class SettlementAdapter:
     requires_run_result: bool = True
     requires_task_table: bool = False
     requires_batch_config: bool = False
+    requires_artifact_check: bool = False
     supported_rules: frozenset[str] = frozenset({"min_inserted"})
 
 
@@ -69,16 +70,25 @@ BUILTIN_ADAPTERS: tuple[SettlementAdapter, ...] = (
         requires_run_result=False,
         supported_rules=frozenset(),
     ),
+    SettlementAdapter(
+        adapter_id="script.artifact_check",
+        version="1",
+        spider_kinds=("PythonScript",),
+        requires_redis=False,
+        requires_mysql=False,
+        requires_run_result=False,
+        requires_artifact_check=True,
+        supported_rules=frozenset({"min_records"}),
+    ),
 )
 
 _REGISTRY: dict[tuple[str, str], SettlementAdapter] = {
     (adapter.adapter_id, adapter.version): adapter for adapter in BUILTIN_ADAPTERS
 }
-_DEFAULT_BY_KIND: dict[str, tuple[str, str]] = {
-    kind: (adapter.adapter_id, adapter.version)
-    for adapter in BUILTIN_ADAPTERS
-    for kind in adapter.spider_kinds
-}
+_DEFAULT_BY_KIND: dict[str, tuple[str, str]] = {}
+for _adapter in BUILTIN_ADAPTERS:
+    for _kind in _adapter.spider_kinds:
+        _DEFAULT_BY_KIND.setdefault(_kind, (_adapter.adapter_id, _adapter.version))
 
 
 def register_adapter(adapter: SettlementAdapter) -> None:
@@ -143,6 +153,7 @@ def valid_acceptance_rules(
     sink_targets: dict[str, str],
     *,
     supported_rules: frozenset[str] = frozenset({"min_inserted"}),
+    artifact_floors: dict[str, int] | None = None,
 ) -> bool:
     if not isinstance(rules, dict) or rules.keys() - supported_rules:
         return False
@@ -154,6 +165,18 @@ def valid_acceptance_rules(
             or any(type(v) is not int or not 0 <= v <= 2**63 - 1 for v in limits.values())
         ):
             return False
+    if "min_records" in rules:
+        floors = artifact_floors or {}
+        limits = rules["min_records"]
+        if (
+            not isinstance(limits, dict)
+            or not limits.keys() <= floors.keys()
+            or any(
+                type(v) is not int or not floors[k] <= v <= 2**63 - 1
+                for k, v in limits.items()
+            )
+        ):
+            return False
     return True
 
 
@@ -161,12 +184,19 @@ def expected_script_contract(entry, *, adapter_id: str | None = None) -> dict | 
     if not getattr(entry, "is_script", False) or getattr(entry, "script", None) is None:
         return None
     resolved_adapter = adapter_id or entry.settlement_adapter or "script.process_exit"
-    return {
+    contract: dict = {
         "runner": "python_script",
         "runtime_stack": entry.runtime_stack,
         "script": entry.script.as_dict(),
         "settlement_adapter": resolved_adapter,
     }
+    artifacts = getattr(entry, "artifacts", ()) or ()
+    if artifacts:
+        contract["artifacts"] = [a.as_dict() for a in artifacts]
+    caps = getattr(entry, "capabilities", None)
+    if caps is not None and caps.session_mode == "shared_ref" and caps.session_ref:
+        contract["session_ref"] = caps.session_ref
+    return contract
 
 
 def entry_script_contract(readiness: dict | None, entry_name: str) -> dict | None:
@@ -231,8 +261,17 @@ def resolve_settlement(
         observed_contract = entry_script_contract(readiness, entry.name)
         if expected_contract is None or observed_contract != expected_contract:
             raise UnsupportedSettlement("unsupported_settlement")
+        artifact_floors = None
+        if adapter.requires_artifact_check:
+            artifacts = getattr(entry, "artifacts", ()) or ()
+            if not artifacts:
+                raise UnsupportedSettlement("unsupported_settlement")
+            artifact_floors = {a.id: a.min_records for a in artifacts}
         if acceptance_rules is not None and not valid_acceptance_rules(
-            acceptance_rules, {}, supported_rules=adapter.supported_rules
+            acceptance_rules,
+            {},
+            supported_rules=adapter.supported_rules,
+            artifact_floors=artifact_floors,
         ):
             raise UnsupportedSettlement("unsupported_settlement")
         return {
@@ -325,6 +364,20 @@ def verify_snapshot_settlement(snapshot: dict) -> SettlementAdapter | None:
         script_contract = dep.get("script_contract")
         if not isinstance(script_contract, dict) or desc is None:
             return None
+        if adapter.requires_artifact_check:
+            from strider_console.services.artifact_verifier import validate_frozen_artifact_contract
+
+            try:
+                frozen_items = validate_frozen_artifact_contract(snapshot.get("artifact_contract"))
+            except ValueError:
+                return None
+            declared_artifacts = script_contract.get("artifacts")
+            if not isinstance(declared_artifacts, list) or len(declared_artifacts) != len(frozen_items):
+                return None
+            if {a.get("id") for a in declared_artifacts if isinstance(a, dict)} != {
+                item["id"] for item in frozen_items
+            }:
+                return None
         expected = settlement_config_digest(
             spider_kind=kind,
             script_contract=script_contract,

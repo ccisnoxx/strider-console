@@ -1,5 +1,7 @@
 """控制层可信视图与运行结算的只读观察。连接配置不进入观察结果。"""
 
+import os
+
 import sqlalchemy as sa
 from redis import Redis, RedisError
 from strider import RedisEventOutboxStore
@@ -18,6 +20,7 @@ from strider_console.adapters.strider.redis_identity import (
     read_redis_identity,
 )
 from strider_console.io_deadline import IoDeadlineExceeded, remaining_io_timeout
+from strider_console.services import artifact_verifier, logs
 from strider_console.services.delivery import DELIVERY, storage_observation
 from strider_console.services.settlement import verify_snapshot_settlement
 
@@ -204,6 +207,109 @@ def _inventory(endpoint, snapshot, *, admission=False):
     }, pending
 
 
+def _observe_script_artifacts(
+    route: dict,
+    snapshot: dict,
+    *,
+    owner_epoch: int | None,
+    exit_code: int | None,
+    control_status: str | None,
+    time_budget_sec: float | None,
+    node_proxies: dict | None,
+    artifact_root: str | None,
+) -> dict:
+    # 进程非正常退出或未成功时不把缺文件误报为核验缺口，交由 delivery.py 直接按进程失败裁决。
+    if control_status in ("failed", "stopped") or (exit_code is not None and exit_code != 0):
+        return {
+            "inventory": None,
+            "check": {"tasks": None, "inputs": {}, "artifacts": None, "failures": [], "gaps": []},
+            "gaps": [],
+        }
+    contract = snapshot.get("artifact_contract")
+    try:
+        expected_specs = artifact_verifier.validate_frozen_artifact_contract(contract)
+    except ValueError:
+        return {"inventory": None, "check": None, "gaps": ["invalid_artifact_contract"]}
+
+    if type(owner_epoch) is not int or owner_epoch < 1:
+        return {"inventory": None, "check": None, "gaps": ["artifact_verifier_unavailable"]}
+
+    dep = snapshot.get("deployment") or {}
+    backend = dep.get("backend", "docker" if dep.get("node") else "local")
+    control_run_id = snapshot["control_run_id"]
+    try:
+        budget = remaining_io_timeout(
+            float(time_budget_sec) if time_budget_sec is not None else 8.0
+        )
+    except IoDeadlineExceeded:
+        return {"inventory": None, "check": None, "gaps": ["artifact_verifier_unavailable"]}
+
+    if backend == "docker":
+        node_info = dep.get("node") or {}
+        node_id = node_info.get("id")
+        proxies = (
+            node_proxies
+            if node_proxies is not None
+            else (
+                route.get("node_proxies")
+                if isinstance(route.get("node_proxies"), dict)
+                else logs.parse_node_proxies(os.environ.get("CONSOLE_NODE_LOG_PROXIES"))
+            )
+        )
+        proxy_cfg = proxies.get(node_id) if isinstance(proxies, dict) and node_id else None
+        if not proxy_cfg:
+            return {"inventory": None, "check": None, "gaps": ["artifact_verifier_unavailable"]}
+        report = logs.verify_proxy_artifacts(
+            proxy_cfg,
+            control_run_id,
+            owner_epoch,
+            contract,
+            timeout=budget,
+        )
+        if report is None:
+            return {"inventory": None, "check": None, "gaps": ["artifact_verifier_unavailable"]}
+    else:
+        art_root = (
+            artifact_root
+            or route.get("artifact_root")
+            or os.environ.get("CONSOLE_ARTIFACT_ROOT")
+        )
+        if not art_root:
+            return {"inventory": None, "check": None, "gaps": ["artifact_root_unconfigured"]}
+        try:
+            run_dir = artifact_verifier.artifact_run_directory(art_root, control_run_id, owner_epoch)
+        except ValueError:
+            return {"inventory": None, "check": None, "gaps": ["invalid_artifact_contract"]}
+        report = artifact_verifier.verify_run_artifacts(
+            run_dir, contract, time_budget_sec=budget
+        )
+
+    # 防御性校验：除根目录整体不可达 gap 外，必须覆盖全部声明产物 ID
+    expected_ids = {s["id"] for s in expected_specs}
+    reported_items = report.get("artifacts") if isinstance(report.get("artifacts"), list) else []
+    reported_ids = {
+        item.get("id")
+        for item in reported_items
+        if isinstance(item, dict) and isinstance(item.get("id"), str)
+    }
+    gaps = [g for g in (report.get("gaps") or []) if isinstance(g, str)]
+    failures = [f for f in (report.get("failures") or []) if isinstance(f, str)]
+    if not gaps and reported_ids != expected_ids:
+        gaps.append("artifact_verifier_unavailable")
+
+    return {
+        "inventory": None,
+        "check": {
+            "tasks": None,
+            "inputs": {},
+            "artifacts": reported_items,
+            "failures": sorted(set(failures)),
+            "gaps": sorted(set(gaps)),
+        },
+        "gaps": [],
+    }
+
+
 def settlement(
     route,
     snapshot,
@@ -213,6 +319,11 @@ def settlement(
     watermarks=None,
     batch_limit: int | None = None,
     time_budget_sec: float | None = None,
+    owner_epoch: int | None = None,
+    exit_code: int | None = None,
+    control_status: str | None = None,
+    node_proxies: dict | None = None,
+    artifact_root: str | None = None,
 ):
     """按冻结部署只读观察队列、事件与业务存储结算；后台非准入路径默认启用每轮有界增量扫描。"""
     config = route.get("business") or {}
@@ -220,6 +331,17 @@ def settlement(
     if adapter is None:
         return {"inventory": None, "check": None, "gaps": ["unsupported_settlement"]}
     if not adapter.requires_redis and not adapter.requires_mysql:
+        if adapter.requires_artifact_check and not admission:
+            return _observe_script_artifacts(
+                route,
+                snapshot,
+                owner_epoch=owner_epoch,
+                exit_code=exit_code,
+                control_status=control_status,
+                time_budget_sec=time_budget_sec,
+                node_proxies=node_proxies,
+                artifact_root=artifact_root,
+            )
         return {
             "inventory": None,
             "check": {"tasks": None, "inputs": {}, "failures": [], "gaps": []},

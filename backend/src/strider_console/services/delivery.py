@@ -452,6 +452,28 @@ def _verify_script_receipt(worker, receipt, risks):
         risks.gaps.add("receipt_conflict")
 
 
+def _sanitize_artifact_verdicts(raw_items) -> list[dict] | None:
+    if not isinstance(raw_items, list):
+        return None
+    allowed = (
+        "id",
+        "resolved_relative_path",
+        "format",
+        "status",
+        "sha256",
+        "size_bytes",
+        "record_count",
+        "min_records",
+        "missing_fields_count",
+        "error_code",
+    )
+    out = []
+    for item in raw_items:
+        if isinstance(item, dict) and isinstance(item.get("id"), str):
+            out.append({k: item.get(k) for k in allowed})
+    return out
+
+
 def assess_observation(
     worker,
     snapshot,
@@ -467,6 +489,7 @@ def assess_observation(
     risks = _Risks(gaps=set(gaps))
     adapter = verify_snapshot_settlement(snapshot)
     if adapter is not None and not adapter.requires_run_result:
+        artifact_verdicts = None
         if worker.exit_status != "NOT_STARTED":
             if worker.exit_status != "VERIFIED":
                 risks.gaps.add("exit_unverified")
@@ -484,9 +507,43 @@ def assess_observation(
             if check is not None:
                 risks.failures.update(check["failures"])
                 risks.gaps.update(check["gaps"])
+                artifact_verdicts = _sanitize_artifact_verdicts(check.get("artifacts"))
+            if adapter.requires_artifact_check and not risks.failures:
+                if check is None:
+                    risks.gaps.add("artifact_unobserved")
+                elif not risks.gaps:
+                    expected_ids = {
+                        a["id"]
+                        for a in (snapshot.get("artifact_contract") or {}).get("artifacts") or ()
+                        if isinstance(a, dict) and isinstance(a.get("id"), str)
+                    }
+                    observed_ids = {a["id"] for a in (artifact_verdicts or ())}
+                    if not expected_ids or observed_ids != expected_ids:
+                        risks.gaps.add("artifact_unobserved")
+                    else:
+                        for item in artifact_verdicts or ():
+                            if item.get("status") == "failed":
+                                risks.failures.add(
+                                    f"artifact.{item['id']}.{item.get('error_code') or 'failed'}"
+                                )
+                            elif item.get("status") != "passed":
+                                risks.gaps.add(
+                                    f"artifact.{item['id']}.{item.get('error_code') or 'unverified'}"
+                                )
         verdict = risks.verdict(worker)
-        if verdict == "PASSED":
-            verdict = "NOT_CONFIGURED"
+        if not adapter.requires_artifact_check:
+            if verdict == "PASSED":
+                verdict = "NOT_CONFIGURED"
+            delivery_status = "not_applicable"
+        else:
+            if verdict == "PASSED":
+                delivery_status = "complete"
+            elif verdict == "FAILED":
+                delivery_status = "failed"
+            elif verdict == "NOT_APPLICABLE":
+                delivery_status = "not_applicable"
+            else:
+                delivery_status = "unknown"
         unsettled = sorted(risks.gaps)
         return {
             "trigger_id": snapshot["trigger_id"],
@@ -501,7 +558,12 @@ def assess_observation(
             "exit_code": worker.exit_code,
             "evidence_status": worker.evidence_status,
             "run_result": None,
-            "delivery_status": "not_applicable",
+            "delivery_status": delivery_status,
+            **(
+                {"artifact_verdicts": artifact_verdicts}
+                if artifact_verdicts is not None
+                else {}
+            ),
             "risks": sorted(risks.failures | risks.gaps),
             "acceptance_status": verdict,
         }, unsettled

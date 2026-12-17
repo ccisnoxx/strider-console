@@ -35,6 +35,8 @@ def _kind(key, task_tables):
         return "node"
     if parts[0] == "job":
         return "compute"
+    if parts[0] == "session":
+        return "session"
     if parts[0] == "batch":
         return "coordinator"
     if parts[0] == "mysql_partition":
@@ -402,6 +404,26 @@ def detail(conn, operator, run_id, *, log_root=None, node_proxies=None, loki_url
         **(
             {"entry_capabilities": snapshot["capabilities"]}
             if isinstance(snapshot.get("capabilities"), dict)
+            else {}
+        ),
+        **(
+            {"runtime_attestation": snapshot["deployment"]["runtime_attestation"]}
+            if isinstance((snapshot.get("deployment") or {}).get("runtime_attestation"), dict)
+            else {}
+        ),
+        **(
+            {"session_binding": snapshot["session_binding"]}
+            if isinstance(snapshot.get("session_binding"), dict)
+            else {}
+        ),
+        **(
+            {"artifact_contract": snapshot["artifact_contract"]}
+            if isinstance(snapshot.get("artifact_contract"), dict)
+            else {}
+        ),
+        **(
+            {"artifact_verdicts": assessment["artifact_verdicts"]}
+            if isinstance(assessment.get("artifact_verdicts"), list)
             else {}
         ),
         "attempts": attempts,

@@ -28,14 +28,36 @@ const emit = defineEmits<{ close: [jobId?: string] }>()
 const selected = ref(props.options.entries[0].name)
 const entry = computed(() => props.options.entries.find(e => e.name === selected.value)!)
 const isScript = computed(() => entry.value.runner_type === 'python_script' || entry.value.kind === 'PythonScript')
+const isArtifactCheck = computed(() => entry.value.settlement_adapter === 'script.artifact_check')
+const artifactSpecs = computed(() => (isArtifactCheck.value ? (entry.value.artifacts ?? []) : []))
 const needsBrowser = computed(() => (entry.value.runtime_stack ?? '').includes('browser'))
 const sinkIds = computed(() => (isScript.value ? [] : (entry.value.sink_ids ?? props.options.sink_ids)))
+const runtimeBadgeText = computed(() => {
+  const att = props.options.runtime_attestation
+  if (!att) return ''
+  const parts: string[] = []
+  if (att.node_version) parts.push(`Node ${att.node_version}`)
+  if (att.browser_engine && att.browser_version) parts.push(`${att.browser_engine} ${att.browser_version}`)
+  return parts.join(' · ')
+})
+const sessionBadgeText = computed(() => {
+  const sb = entry.value.session_binding
+  if (!sb) return ''
+  return `受控会话 ${sb.ref}（${sb.allow_concurrent ? '允许并发' : '平台互斥独占'} · ${sb.provider}）`
+})
 const entrySummaryText = computed(() => {
   const stack = entry.value.runtime_stack ?? 'python'
   if (isScript.value) {
     const logHint =
       entry.value.script_log_mode === 'redacted_lines' ? '受控脱敏行日志' : '仅结构化与异常摘要日志'
-    return `普通 Python 脚本（环境 ${stack}）：自动提供运行状态、真实退出码与日志（${logHint}）；未配置独立业务数据验收与断点恢复。`
+    const settleHint = isArtifactCheck.value
+      ? `独立核验 ${artifactSpecs.value.length} 项输出产物（支持配置最低记录数门槛）`
+      : '未配置独立业务数据验收'
+    const telHint =
+      entry.value.capabilities?.telemetry_mode === 'sdk'
+        ? '已声明轻量脚本遥测 SDK'
+        : '未接入业务进度遥测'
+    return `普通 Python 脚本（环境 ${stack}）：提供运行状态、真实退出码与日志（${logHint}）；${settleHint}；${telHint}；不支持断点恢复。`
   }
   return `Strider ${entry.value.kind}（环境 ${stack}）：按框架事务契约核验数据交付。`
 })
@@ -50,6 +72,7 @@ const autoStrategy = ref<AutoRecoveryStrategy>('recover_then_rerun')
 const autoMaxRetries = ref('2')
 const fields = ref<RawParamMap>({})
 const thresholds = ref<Record<string, string>>({})
+const artifactThresholds = ref<Record<string, string>>({})
 const displayName = ref('')
 const ownerAccountId = ref('')
 const tagsText = ref('')
@@ -81,8 +104,12 @@ watch(
     if (scriptEntry) {
       autoStrategy.value = 'rerun_only'
       thresholds.value = {}
+      artifactThresholds.value = {}
     } else if (autoStrategy.value === 'recover_only') {
       autoStrategy.value = 'recover_then_rerun'
+      artifactThresholds.value = {}
+    } else {
+      artifactThresholds.value = {}
     }
     if ((current.runtime_stack ?? '').includes('browser') && resourceProfile.value) {
       const prof = profiles.value.find(p => p.name === resourceProfile.value)
@@ -124,6 +151,16 @@ async function submit() {
     for (const id of sinkIds.value) {
       const raw = thresholds.value[id]?.trim()
       if (raw) minimum[id] = limit(raw)
+    }
+    const minRecords: Record<string, unknown> = {}
+    for (const art of artifactSpecs.value) {
+      const raw = artifactThresholds.value[art.id]?.trim()
+      if (!raw) continue
+      const parsed = limit(raw)
+      if (BigInt(raw) < BigInt(art.min_records)) {
+        throw new RequestError(`产物 ${art.id} 的最低记录数不得低于清单下限 ${art.min_records}。`)
+      }
+      minRecords[art.id] = parsed
     }
     const tags = tagsText.value
       .split(/[,，\s]+/)
@@ -183,6 +220,7 @@ async function submit() {
       mutexRules,
       resourceProfile.value || null,
       autoPolicy,
+      minRecords,
     )
     emit('close', result.job_id)
   } catch (e) {
@@ -212,8 +250,17 @@ async function submit() {
           </option>
         </select>
       </label>
-      <p class="muted" style="margin: 6px 0 12px; font-size: 12.5px; line-height: 1.5">
+      <p class="muted" style="margin: 6px 0 10px; font-size: 12.5px; line-height: 1.5">
         {{ entrySummaryText }}
+      </p>
+      <p
+        v-if="runtimeBadgeText || sessionBadgeText"
+        class="muted mono"
+        style="margin: -4px 0 12px; font-size: 12px; line-height: 1.4"
+      >
+        <span v-if="runtimeBadgeText">已验镜像运行时：{{ runtimeBadgeText }}</span>
+        <span v-if="runtimeBadgeText && sessionBadgeText"> · </span>
+        <span v-if="sessionBadgeText">{{ sessionBadgeText }}</span>
       </p>
       <ParameterFields v-model="fields" :schema="entry.parameters" :disabled="busy" />
       <label v-if="!isScript && entry.recovery_modes.length">
@@ -285,6 +332,20 @@ async function submit() {
             <ElInput v-model="autoMaxRetries" inputmode="numeric" :disabled="busy" />
           </label>
         </template>
+      </details>
+      <details v-if="artifactSpecs.length" class="thresholds">
+        <summary>产物最低记录数门槛（可选，不可低于清单下限）</summary>
+        <label v-for="art in artifactSpecs" :key="art.id">
+          {{ art.id }}（{{ art.format }} · {{ art.relative_path }} · 清单下限 {{ art.min_records }}）
+          <ElInput
+            v-model="artifactThresholds[art.id]"
+            :aria-label="art.id"
+            maxlength="19"
+            inputmode="numeric"
+            :placeholder="`留空沿用清单下限 ${art.min_records}`"
+            :disabled="busy"
+          />
+        </label>
       </details>
       <details v-if="sinkIds.length" class="thresholds">
         <summary>最低新增量（可选）</summary>

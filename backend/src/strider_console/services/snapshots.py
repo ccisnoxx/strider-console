@@ -212,6 +212,44 @@ def record_initial_run(
         entry_targets = entry_sink_targets(row.readiness, row.entry)
         if entry_targets:
             snapshot["deployment"]["sink_targets"] = entry_targets
+    if isinstance(row.readiness.get("runtime_attestation"), dict):
+        snapshot["deployment"]["runtime_attestation"] = row.readiness["runtime_attestation"]
+    if (
+        entry.capabilities.session_mode == "shared_ref"
+        and entry.capabilities.session_ref
+        and isinstance(row.readiness.get("session_bindings"), dict)
+        and isinstance(row.readiness["session_bindings"].get(entry.capabilities.session_ref), dict)
+    ):
+        sb_meta = row.readiness["session_bindings"][entry.capabilities.session_ref]
+        snapshot["session_binding"] = {
+            "ref": entry.capabilities.session_ref,
+            "restore_strategy": entry.capabilities.session_restore_strategy,
+            **sb_meta,
+        }
+    if entry.is_script and entry.settlement_adapter == "script.artifact_check" and entry.artifacts:
+        rule_floors = (
+            row.acceptance_rules.get("min_records")
+            if isinstance(row.acceptance_rules, dict)
+            and isinstance(row.acceptance_rules.get("min_records"), dict)
+            else {}
+        )
+        frozen_artifacts = []
+        for art in entry.artifacts:
+            eff_min = max(art.min_records, int(rule_floors.get(art.id, art.min_records)))
+            frozen_artifacts.append(
+                {
+                    "id": art.id,
+                    "resolved_relative_path": art.resolve_path(parameters),
+                    "format": art.format,
+                    "required_fields": list(art.required_fields),
+                    "min_records": eff_min,
+                    "max_bytes": art.max_bytes,
+                }
+            )
+        snapshot["artifact_contract"] = {
+            "root_ref": "run_artifacts",
+            "artifacts": frozen_artifacts,
+        }
     resources_meta = row.readiness.get("resources") or {}
     redis_alias = next(
         (

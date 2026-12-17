@@ -57,9 +57,7 @@ def _valid_bindings(entry: Spider, bindings: dict) -> bool:
             return False
         kinds.append(kind)
     if entry.kind == SCRIPT_KIND:
-        if (entry.settlement_adapter or "script.process_exit") == "script.process_exit":
-            return not entry.connections and not bindings
-        return True
+        return not entry.connections and not bindings
     expected_kinds = ["mysql"] if entry.kind == "AirSpider" else ["mysql", "redis"]
     return sorted(kinds) == expected_kinds
 
@@ -104,6 +102,10 @@ def preflight(
         payload["script"] = entry.script.as_dict()
         payload["runtime_stack"] = entry.runtime_stack
         payload["settlement_adapter"] = entry.settlement_adapter or "script.process_exit"
+        if entry.artifacts:
+            payload["artifacts"] = [a.as_dict() for a in entry.artifacts]
+        if entry.capabilities.session_mode == "shared_ref" and entry.capabilities.session_ref:
+            payload["session_ref"] = entry.capabilities.session_ref
     proc = subprocess.run(
         [
             python,
@@ -527,13 +529,41 @@ def _plan_meta(plan) -> dict:
 
 
 def _observe_script(runner, parameters: dict) -> dict:
+    from pathlib import Path
+
     from strider_console.runners.python_script import PythonScriptRunner, resolve_script_paths
+    from strider_console.services.artifact_verifier import parquet_support_available
 
     if not isinstance(runner, PythonScriptRunner):
         raise TypeError("PythonScript 入口工厂必须返回 PythonScriptRunner")
     if runner.state != "created" or runner.pid is not None:
         raise RuntimeError("PythonScriptRunner 构造期不得启动子进程")
     resolve_script_paths(runner.spec, runner.config.resolved_root())
+
+    expected_artifacts = list(parameters.get("artifacts") or [])
+    actual_artifacts = [dict(a) for a in runner.artifact_specs]
+    parquet_ok = True
+    if any(a.get("format") == "parquet" for a in expected_artifacts):
+        parquet_ok = parquet_support_available()
+
+    artifact_root_ok = True
+    if runner.settlement_adapter == "script.artifact_check":
+        env_art_root = os.environ.get("CONSOLE_ARTIFACT_ROOT", "").strip()
+        if env_art_root:
+            p = Path(env_art_root)
+            artifact_root_ok = p.is_dir() and os.access(p, os.W_OK | os.X_OK)
+
+    script_contract: dict = {
+        "runner": "python_script",
+        "runtime_stack": runner.runtime_stack,
+        "script": runner.spec.as_dict(),
+        "settlement_adapter": runner.settlement_adapter,
+    }
+    if actual_artifacts:
+        script_contract["artifacts"] = actual_artifacts
+    if runner.session_ref:
+        script_contract["session_ref"] = runner.session_ref
+
     return {
         "name": runner.entry_name,
         "kind": SCRIPT_KIND,
@@ -542,13 +572,13 @@ def _observe_script(runner, parameters: dict) -> dict:
         "strict": True,
         "script": runner.spec.as_dict(),
         "runtime_stack": runner.runtime_stack,
+        "settlement_adapter": runner.settlement_adapter,
+        "artifacts": actual_artifacts,
+        "session_ref": runner.session_ref,
+        "parquet_support": parquet_ok,
+        "artifact_root_accessible": artifact_root_ok,
         "bindings": parameters["bindings"],
-        "script_contract": {
-            "runner": "python_script",
-            "runtime_stack": runner.runtime_stack,
-            "script": runner.spec.as_dict(),
-            "settlement_adapter": parameters.get("settlement_adapter") or "script.process_exit",
-        },
+        "script_contract": script_contract,
     }
 
 
@@ -567,6 +597,11 @@ def inspect_worker(*, run_id, parameters, stop_event):
             "strict": True,
             "script": parameters.get("script"),
             "runtime_stack": parameters.get("runtime_stack", "python"),
+            "settlement_adapter": parameters.get("settlement_adapter") or "script.process_exit",
+            "artifacts": list(parameters.get("artifacts") or []),
+            "session_ref": parameters.get("session_ref"),
+            "parquet_support": True,
+            "artifact_root_accessible": True,
             "bindings": parameters["bindings"],
         }
         if parameters.get("strider") is not None:
@@ -595,7 +630,12 @@ def inspect_worker(*, run_id, parameters, stop_event):
             except Exception as exc:  # noqa: BLE001 - 跨进程只传阶段和错误类型
                 errors.append(f"{phase}:{type(exc).__name__}")
             else:
-                errors.extend(k for k in expected if expected[k] != actual.get(k))
+                for k in expected:
+                    if expected[k] != actual.get(k):
+                        if k == "parquet_support":
+                            errors.append("parquet_verifier_unavailable")
+                        else:
+                            errors.append(k)
         report = {
             "run_id": run_id,
             "pid": os.getpid(),

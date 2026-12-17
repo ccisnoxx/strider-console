@@ -138,6 +138,8 @@ def overview(
     # KPI 汇总
     total_runs = len(runs)
     passed_runs = sum(1 for x in runs if x.acceptance_status == "PASSED")
+    not_configured_runs = sum(1 for x in runs if x.acceptance_status == "NOT_CONFIGURED")
+    not_instrumented_runs = sum(1 for x in runs if x.telemetry_completeness == "not_instrumented")
     failed_runs = sum(
         1 for x in runs if x.acceptance_status == "FAILED" or x.control_status == "failed"
     )
@@ -181,6 +183,7 @@ def overview(
                 "job_id": x.job_id,
                 "job_label": jlabel,
                 "entry": x.entry,
+                "spider_kind": x.spider_kind,
                 "release_id": x.release_id,
                 "git_sha": x.git_sha,
                 "started_at": started_iso,
@@ -196,6 +199,11 @@ def overview(
                 "p95_latency_ms": x.p95_latency_ms,
                 "acceptance_status": x.acceptance_status,
                 "control_status": x.control_status,
+                "telemetry_completeness": x.telemetry_completeness,
+                "current_stage": x.current_stage,
+                "script_processed": x.script_processed,
+                "script_written": x.script_written,
+                "script_errors": x.script_errors,
                 "field_anomaly_count": x.field_anomaly_count,
             }
         )
@@ -332,6 +340,11 @@ def overview(
                 "duration_seconds": x.duration_seconds,
                 "control_status": x.control_status,
                 "acceptance_status": x.acceptance_status,
+                "telemetry_completeness": x.telemetry_completeness,
+                "current_stage": x.current_stage,
+                "script_processed": x.script_processed,
+                "script_written": x.script_written,
+                "script_errors": x.script_errors,
                 "finalized": bool(x.finalized),
                 "work_total": x.work_total,
                 "work_done": x.work_done,
@@ -406,6 +419,8 @@ def overview(
         "kpi": {
             "total_runs": total_runs,
             "passed_runs": passed_runs,
+            "not_configured_runs": not_configured_runs,
+            "not_instrumented_runs": not_instrumented_runs,
             "failed_runs": failed_runs,
             "active_runs": active_runs,
             "stalled_runs": stalled_runs,
@@ -560,6 +575,12 @@ def run_quality(conn, actor: access.Session, run_id: str) -> dict[str, Any]:
     diff = {"release_changed": False, "config_changed": False, "params_changed": False, "changed_param_keys": []}
     if jid:
         rbm = run_business_metrics.c
+        settle_adapter = (snap.get("settlement") or {}).get("adapter_id")
+        healthy_statuses = (
+            ("PASSED", "NOT_CONFIGURED")
+            if settle_adapter == "script.process_exit"
+            else ("PASSED",)
+        )
         prev_row = conn.execute(
             sa.select(rbm.crawl_run_id, rbm.started_at)
             .where(
@@ -567,7 +588,7 @@ def run_quality(conn, actor: access.Session, run_id: str) -> dict[str, Any]:
                 rbm.environment == env,
                 rbm.crawl_run_id != run_id,
                 rbm.started_at < run.created_at,
-                rbm.acceptance_status == "PASSED",
+                rbm.acceptance_status.in_(healthy_statuses),
                 rbm.field_anomaly_count == 0,
             )
             .order_by(rbm.started_at.desc(), rbm.crawl_run_id.desc())

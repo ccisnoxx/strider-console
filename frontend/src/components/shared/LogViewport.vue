@@ -21,6 +21,7 @@ const effectiveLogCap = computed(() => props.logCapabilities ?? props.run.capabi
 
 const records = ref<LogEvent[]>([])
 const metric = ref<Extract<LogEvent, { type: 'metric' }>>()
+const scriptMetric = ref<Extract<LogEvent, { type: 'script_metric' }>>()
 const lastMetricAt = ref<number | null>(null)
 const nowSec = ref(Date.now() / 1000)
 const closed = ref(false)
@@ -235,6 +236,18 @@ function recordGap(reason: string, metricsLost = false) {
   }
 }
 
+function formatScriptMetricLine(item: Extract<LogEvent, { type: 'script_metric' }>) {
+  const parts = [`脚本采样 #${item.sample}`]
+  if (item.stage) parts.push(item.stage_status ? `阶段 ${item.stage}（${item.stage_status}）` : `阶段 ${item.stage}`)
+  if (item.processed !== undefined) parts.push(`已处理 ${item.processed}`)
+  if (item.written !== undefined) parts.push(`已写入 ${item.written}`)
+  if (item.errors !== undefined) parts.push(`错误 ${item.errors}`)
+  if (item.custom && Object.keys(item.custom).length) {
+    parts.push(Object.entries(item.custom).map(([k, v]) => `${k}=${v}`).join(' '))
+  }
+  return parts.join(' · ')
+}
+
 function formatFields(fields?: Record<string, string | number | boolean>) {
   if (!fields) return ''
   return Object.entries(fields).map(([k, v]) => `${k}=${v}`).join(' ')
@@ -287,6 +300,9 @@ async function follow() {
       records.value.push(event)
       if (event.type === 'metric') {
         metric.value = event
+        lastMetricAt.value = event.observed_at ?? event.at ?? Date.now() / 1000
+      } else if (event.type === 'script_metric') {
+        scriptMetric.value = event
         lastMetricAt.value = event.observed_at ?? event.at ?? Date.now() / 1000
       } else if (event.type === 'gap') {
         if (isPermanentGapEvent(event)) {
@@ -488,6 +504,22 @@ onUnmounted(() => {
       </span>
     </div>
 
+    <div v-else-if="scriptMetric" class="log-metric-strip" :class="{ stale: metricStale }">
+      <span>脚本采样 <b>#{{ scriptMetric.sample }}</b></span>
+      <span v-if="scriptMetric.stage">
+        阶段 <b>{{ scriptMetric.stage }}<template v-if="scriptMetric.stage_status"> ({{ scriptMetric.stage_status }})</template></b>
+      </span>
+      <span v-if="scriptMetric.processed !== undefined">已处理 <b>{{ scriptMetric.processed }}</b></span>
+      <span v-if="scriptMetric.written !== undefined">已写入 <b>{{ scriptMetric.written }}</b></span>
+      <span v-if="scriptMetric.errors !== undefined">错误 <b>{{ scriptMetric.errors }}</b></span>
+      <template v-if="scriptMetric.custom && Object.keys(scriptMetric.custom).length">
+        <span v-for="(val, key) in scriptMetric.custom" :key="key">{{ key }} <b>{{ val }}</b></span>
+      </template>
+      <span v-if="metricFreshnessLabel" class="metric-freshness" :class="{ expired: metricStale }">
+        {{ metricFreshnessLabel }}<template v-if="hasMetricGaps">（含缺样/中断）</template>
+      </span>
+    </div>
+
     <p v-if="trimmed" class="muted" style="margin-top: 8px; font-size: 12.5px">
       此窗口仅保留最近 500 条（完整性缺口摘要保持累计）。重新打开此页签可从最早保留段读取。
     </p>
@@ -501,6 +533,9 @@ onUnmounted(() => {
         </span>
         <span v-else-if="item.type === 'metric'">
           采样 #{{ item.sample }} · 成功 {{ item.succeeded }} · 失败 {{ item.failed }} · 就绪 {{ item.ready }}
+        </span>
+        <span v-else-if="item.type === 'script_metric'">
+          {{ formatScriptMetricLine(item) }}
         </span>
         <span v-else-if="item.type === 'gap'">
           <template v-if="item.permanent">永久缺口</template><template v-else>缺口</template> · {{ gaps[item.reason] ?? item.reason }}

@@ -1,7 +1,7 @@
 # RFC-002：统一任务执行与多运行时扩展契约（程序入口、脚本运行器、结果与监控能力）
 
 > **基线提交**：`strider-console@8a7913d`（Alembic 修订 `0015`，已完成 [RFC-001](./rfc-001-roadmap.md) P1–P4；联合发布清单 [release-manifest.json](../release-manifest.json) 固定 `strider==1.0.0a2+st402.1` / `6f96104d`）  
-> **文档状态**：Phase 1 Implemented（WP1–WP6 已在单仓交付并通过全量回归与独立安全审计，保持 Alembic `0015` 零 DDL 迁移；Phase 2 待启动，预计推进至 `0016`）  
+> **文档状态**：Phase 1 & Phase 2 Implemented（WP1–WP13 已在单仓交付并通过全量回归、交付校验及独立安全审计；Alembic 修订推进至 `0016`）  
 > **适用范围**：在现有 `Job → Run → Execution` 权威内核上，统一承载 Strider 原生爬虫、零改造普通 Python 脚本以及 Python + Node.js / Browser 混合采集任务
 
 ---

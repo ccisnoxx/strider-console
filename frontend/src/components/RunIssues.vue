@@ -71,9 +71,40 @@ const risks: Record<string, string> = {
   pending_events: '仍有待投事件',
   failed_events: '存在失败事件',
   receipt_conflict: '回执与控制证据冲突',
+  artifact_verifier_unavailable: '产物核验服务或节点代理暂不可达，占用保持锁定等待复核',
+  artifact_root_unconfigured: '平台或节点未配置产物隔离根目录 CONSOLE_ARTIFACT_ROOT',
+  artifact_root_unavailable: '单运行产物隔离目录不可读或尚未创建',
+  artifact_unobserved: '尚未取得独立只读产物核验结果',
+  missing_receipt: '缺少声明产物的独立核验回执',
+  invalid_artifact_contract: '冻结的产物验收契约无效或损坏',
+  parquet_verifier_unavailable: '当前运行环境缺少 pyarrow，无法核验 Parquet 产物',
+}
+
+const artifactErrorLabels: Record<string, string> = {
+  artifact_missing: '声明的产物文件缺失',
+  min_records_not_met: '产物记录数未达到最低阈值',
+  missing_required_fields: '产物存在缺少必需字段的记录',
+  path_escape: '产物路径越界或命中符号链接',
+  not_regular_file: '产物目标不是普通只读文件',
+  max_bytes_exceeded: '产物文件大小超出声明上限',
+  json_too_large: 'JSON 产物超过单文件解析内存上限',
+  invalid_jsonl: 'JSONL 产物格式不合法',
+  invalid_csv: 'CSV 产物格式或列结构不合法',
+  invalid_json: 'JSON 产物格式不合法',
+  invalid_parquet: 'Parquet 产物格式或元数据不合法',
+  verify_timeout: '产物独立核验超出时间预算',
+  artifact_read_error: '读取产物文件时发生 I/O 错误',
+  parquet_verifier_unavailable: '运行环境缺少 pyarrow，无法核验 Parquet 产物',
+  missing_receipt: '缺少该产物的独立核验回执',
 }
 
 function explain(reason: string) {
+  if (reason.startsWith('artifact.')) {
+    const parts = reason.split('.')
+    const code = parts[parts.length - 1]
+    if (code && artifactErrorLabels[code]) return artifactErrorLabels[code]
+    return '核对产物独立核验明细'
+  }
   if (reason.endsWith('.coverage')) return '核对目标端收据覆盖缺口'
   if (reason.endsWith('.inserted_unknown')) return '缺少精确新增证据'
   if (reason.endsWith('.min_inserted')) return '未达最低新增量'

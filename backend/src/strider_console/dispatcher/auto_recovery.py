@@ -772,6 +772,9 @@ def _validate_auto_platform(conn, run, ar_row):
             kind=entry.kind,
             resource_policy=entry.resource_policy,
             parameters=snapshot["parameters"],
+            project_id=snapshot["project_id"],
+            environment=target.environment,
+            capabilities=entry.capabilities,
         )
         != _business_keys(snapshot["resource_keys"])
     ):

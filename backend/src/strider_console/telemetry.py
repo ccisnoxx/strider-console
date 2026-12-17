@@ -21,17 +21,25 @@ from typing import Any, Callable, TextIO
 
 EVENT_PREFIX = "strider.event "
 METRIC_PREFIX = "strider.metric.json "
+SCRIPT_METRIC_PREFIX = "strider.script_metric.json "
 METRIC_END_PREFIX = "strider.metrics.end "
 METRIC_UNAVAILABLE = "strider.metrics.unavailable"
 FIELD_QUALITY_PREFIX = "strider.field_quality.json "
 QUALITY_SAMPLE_PREFIX = "strider.quality_sample.json "
 VALID_LEVELS = frozenset({"DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"})
+SCRIPT_STAGE_STATUSES = frozenset({"running", "ok", "degraded", "failed"})
 FIELD_TYPES = frozenset({"string", "integer", "number", "boolean", "array", "object", "any"})
 QUALITY_STAGES = frozenset({"extract", "validate", "commit"})
 SAMPLE_ERROR_CODES = frozenset(
     {"missing", "null_value", "empty_value", "type_mismatch", "rule_failed", "parse_exception"}
 )
 _SAFE_TOKEN_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,63}")
+_SAFE_STAGE_RE = re.compile(r"[a-zA-Z][a-zA-Z0-9_.-]{0,47}")
+_CUSTOM_SENSITIVE_KEY_RE = re.compile(
+    r"(?:pass|pwd|secret|token|cookie|cred|dsn|private|cert|signature"
+    r"|api[_-]?key|apikey|access[_-]?key|accesskey|authorization|auth[_-]|[_-]auth$|^auth$)",
+    re.IGNORECASE,
+)
 _HINT_SECRET_RE = re.compile(
     r"(?:"
     r"[a-zA-Z][a-zA-Z0-9+.-]*://\S+"
@@ -239,6 +247,83 @@ class TelemetryEmitter:
             if clean_parsers:
                 payload["parsers"] = clean_parsers
         line = METRIC_PREFIX + json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+        self._write_line(line)
+        return payload
+
+    def emit_script_metric(
+        self,
+        *,
+        stage: str | None = None,
+        stage_status: str | None = None,
+        processed: int | None = None,
+        written: int | None = None,
+        errors: int | None = None,
+        last_progress_at: float | None = None,
+        custom: dict[str, int | float] | None = None,
+        artifact_reports: list[dict[str, Any]] | None = None,
+    ) -> dict[str, Any]:
+        """无队列普通脚本轻量进度发射：仅 sample 必填，未上报项保持省略绝不补 0。"""
+        with self._lock:
+            self._sample_seq += 1
+            sample = self._sample_seq
+            self._metrics_started = True
+        payload: dict[str, Any] = {"sample": sample}
+        if isinstance(stage, str) and _SAFE_STAGE_RE.fullmatch(stage):
+            payload["stage"] = stage
+        if isinstance(stage_status, str) and stage_status in SCRIPT_STAGE_STATUSES:
+            payload["stage_status"] = stage_status
+        for name, val in (
+            ("processed", processed),
+            ("written", written),
+            ("errors", errors),
+        ):
+            if val is not None and type(val) is int and 0 <= val <= 9223372036854775807:
+                payload[name] = val
+        if (
+            last_progress_at is not None
+            and type(last_progress_at) in (int, float)
+            and math.isfinite(float(last_progress_at))
+            and 0.0 < float(last_progress_at) < 253402300799.0
+        ):
+            payload["last_progress_at"] = round(float(last_progress_at), 3)
+        if isinstance(custom, dict) and custom:
+            clean_custom: dict[str, int | float] = {}
+            for k, v in custom.items():
+                if len(clean_custom) >= 16:
+                    break
+                if (
+                    isinstance(k, str)
+                    and _SAFE_STAGE_RE.fullmatch(k)
+                    and not _CUSTOM_SENSITIVE_KEY_RE.search(k)
+                    and type(v) in (int, float)
+                    and math.isfinite(float(v))
+                    and float(v) >= 0.0
+                ):
+                    clean_custom[k] = v
+            if clean_custom:
+                payload["custom"] = clean_custom
+        if isinstance(artifact_reports, list) and artifact_reports:
+            clean_reports: list[dict[str, Any]] = []
+            seen_ids: set[str] = set()
+            for item in artifact_reports:
+                if len(clean_reports) >= 8:
+                    break
+                if not isinstance(item, dict):
+                    continue
+                aid = item.get("id")
+                cnt = item.get("reported_records")
+                if (
+                    isinstance(aid, str)
+                    and _SAFE_TOKEN_RE.fullmatch(aid)
+                    and aid not in seen_ids
+                    and type(cnt) is int
+                    and 0 <= cnt <= 9223372036854775807
+                ):
+                    seen_ids.add(aid)
+                    clean_reports.append({"id": aid, "reported_records": cnt})
+            if clean_reports:
+                payload["artifact_reports"] = clean_reports
+        line = SCRIPT_METRIC_PREFIX + json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
         self._write_line(line)
         return payload
 

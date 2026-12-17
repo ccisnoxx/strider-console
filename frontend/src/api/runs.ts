@@ -1,5 +1,11 @@
 import { request } from './index'
-import type { AutoRecoveryPolicy, EntryCapabilities, Scope } from './jobs'
+import type {
+  AutoRecoveryPolicy,
+  EntryCapabilities,
+  RuntimeAttestation,
+  Scope,
+  SessionBindingMeta,
+} from './jobs'
 import type { BusinessSummary } from './monitoring'
 
 export const states = {
@@ -159,10 +165,38 @@ export type AutoRecoveryAttempt = {
   created_at: string
   updated_at: string
 }
+export type FrozenArtifactItem = {
+  id: string
+  resolved_relative_path: string
+  format: string
+  required_fields: string[]
+  min_records: number
+  max_bytes: number
+}
+export type FrozenArtifactContract = {
+  root_ref: string
+  artifacts: FrozenArtifactItem[]
+}
+export type ArtifactVerdict = {
+  id: string
+  resolved_relative_path: string
+  format: string
+  status: 'passed' | 'failed' | 'gap' | string
+  sha256: string | null
+  size_bytes: number | null
+  record_count: number | null
+  min_records: number
+  missing_fields_count: number
+  error_code: string | null
+}
 export type Detail = Run & {
   capabilities?: BackendCapabilities
   runtime_stack?: string
   entry_capabilities?: EntryCapabilities
+  runtime_attestation?: RuntimeAttestation
+  session_binding?: SessionBindingMeta
+  artifact_contract?: FrozenArtifactContract
+  artifact_verdicts?: ArtifactVerdict[]
   cooperation?: CooperationSummary
   business_summary?: BusinessSummary
   local_operations: ('diagnostics' | 'recovery' | 'rerun')[]
@@ -213,6 +247,7 @@ export type LogEvent = {
   | { type: 'gap'; reason: string; count?: number; metrics_lost?: boolean; source?: string; exit_code?: number; permanent?: boolean; lost_seq_from?: number; lost_seq_to?: number }
   | { type: 'metric'; sample: number; succeeded: number; failed: number; ready: number; processing?: number
       success_ratio: number | null; sink_pending?: number; events_pending?: number; custom?: Record<string, number> }
+  | { type: 'script_metric'; sample: number; stage?: string; stage_status?: string; processed?: number; written?: number; errors?: number; custom?: Record<string, number> }
   | { type: 'end' }
 )
 

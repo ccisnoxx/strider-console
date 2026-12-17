@@ -246,7 +246,9 @@ def _read_instance(run_id, *, metrics):
     headers = {"Cache-Control": "private, no-store"}
     if metrics:
         # 与日志共用物理游标；即使整页只有日志也要向前推进。
-        page["events"] = [e for e in page["events"] if e["type"] in ("metric", "gap", "end")]
+        page["events"] = [
+            e for e in page["events"] if e["type"] in ("metric", "script_metric", "gap", "end")
+        ]
     if not subscribe:
         return page, 200, headers
     if page["closed"] and not page["events"]:

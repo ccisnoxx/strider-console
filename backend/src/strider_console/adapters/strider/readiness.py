@@ -1,15 +1,19 @@
 """运行于部署镜像的就绪探针。Supervisor 只在预检成功后接收新命令。"""
 
+import hashlib
 import json
 import os
 import platform
+import re
+import shutil
+import stat
 import subprocess
 import time
 from importlib.metadata import distributions, version
 from pathlib import Path
 
 from strider_console.adapters.strider.preflight import PreflightError, preflight
-from strider_console.manifest import parse_manifest
+from strider_console.manifest import parse_manifest, validate_runtime_attestation
 from strider_console.services.publications import Rejected, identity
 from strider_console.services.snapshots import request_digest
 
@@ -18,7 +22,138 @@ def installed_lock():
     return "sha256:" + request_digest({d.name: d.version for d in distributions()})
 
 
-def inspect(plan, build, *, image_id, baked, registry, env):
+_BROWSER_CANDIDATE_BINS = {
+    "chromium": ("chromium", "chromium-browser", "google-chrome", "chrome"),
+    "firefox": ("firefox",),
+    "webkit": ("webkit", "MiniBrowser"),
+}
+
+
+def _run_probe_cmd(argv: list[str], *, env: dict | None, command_runner=None):
+    if callable(command_runner):
+        return command_runner(argv, env)
+    return subprocess.run(
+        argv,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=5.0,
+        check=False,
+    )
+
+
+def _find_browser_binary(engine: str, env: dict | None) -> str | None:
+    env_map = env or {}
+    explicit = env_map.get("STRIDER_BROWSER_BIN", "").strip()
+    if explicit:
+        return explicit
+    pw_root = env_map.get("PLAYWRIGHT_BROWSERS_PATH", "").strip()
+    if pw_root and Path(pw_root).is_dir():
+        root = Path(pw_root)
+        # 在 Playwright 浏览器目录中定位对应引擎可执行文件（不启动 GUI）
+        patterns = {
+            "chromium": ("chromium-*/chrome-linux*/chrome", "chromium-*/chrome-mac*/Chromium.app/Contents/MacOS/Chromium"),
+            "firefox": ("firefox-*/firefox/firefox",),
+            "webkit": ("webkit-*/pw_run.sh", "webkit-*/minibrowser-gtk/MiniBrowser"),
+        }.get(engine, ())
+        for pat in patterns:
+            for match in sorted(root.glob(pat)):
+                if match.is_file() and os.access(match, os.X_OK):
+                    return str(match)
+    path_val = env_map.get("PATH")
+    for candidate in _BROWSER_CANDIDATE_BINS.get(engine, ()):
+        found = shutil.which(candidate, path=path_val)
+        if found:
+            return found
+    return None
+
+
+def probe_runtime_environment(
+    expected_attestation: dict,
+    *,
+    env: dict | None = None,
+    baked: dict | None = None,
+    command_runner=None,
+) -> None:
+    """实测校验镜像内 Node.js 与 Browser 运行时版本及锁摘要与 runtime_attestation 一致。"""
+    stacks = set(expected_attestation.get("stacks") or ())
+    needs_node = any("node" in s for s in stacks)
+    needs_browser = any("browser" in s for s in stacks)
+
+    if needs_node:
+        try:
+            proc = _run_probe_cmd(["node", "--version"], env=env, command_runner=command_runner)
+        except (OSError, subprocess.SubprocessError) as exc:
+            raise Rejected("runtime_mismatch") from exc
+        if getattr(proc, "returncode", 1) != 0:
+            raise Rejected("runtime_mismatch")
+        actual_node = str(getattr(proc, "stdout", "") or "").strip().lstrip("v")
+        if actual_node != expected_attestation["node_version"]:
+            raise Rejected("runtime_mismatch")
+        # 必须实测镜像内 package-lock.json SHA-256（防 symlink、防超限、异常转为 runtime_mismatch）
+        lock_path = (baked or {}).get("npm_lock_path")
+        if not isinstance(lock_path, str) or not lock_path.strip():
+            raise Rejected("runtime_mismatch")
+        actual_digest = _hash_regular_file(lock_path, max_bytes=64 * 1024 * 1024)
+        if actual_digest != expected_attestation["npm_lock_digest"]:
+            raise Rejected("runtime_mismatch")
+
+    if needs_browser:
+        engine = expected_attestation["browser_engine"]
+        expected_ver = expected_attestation["browser_version"]
+        if callable(command_runner):
+            browser_bin = (env or {}).get("STRIDER_BROWSER_BIN") or engine
+        else:
+            browser_bin = _find_browser_binary(engine, env)
+        if not browser_bin:
+            raise Rejected("runtime_mismatch")
+        try:
+            proc = _run_probe_cmd([browser_bin, "--version"], env=env, command_runner=command_runner)
+        except (OSError, subprocess.SubprocessError) as exc:
+            raise Rejected("runtime_mismatch") from exc
+        if getattr(proc, "returncode", 1) != 0:
+            raise Rejected("runtime_mismatch")
+        out = (
+            f"{getattr(proc, 'stdout', '') or ''} {getattr(proc, 'stderr', '') or ''}"
+        ).strip()
+        if not re.search(rf"(?<![0-9.]){re.escape(expected_ver)}(?![0-9])", out):
+            raise Rejected("runtime_mismatch")
+
+
+def _hash_regular_file(path_str: str, *, max_bytes: int) -> str:
+    """只读安全哈希单个本地文件：拒绝 symlink/FIFO/目录，限制体积并将任何 IO 异常映射为 runtime_mismatch。"""
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    try:
+        fd = os.open(path_str, flags)
+    except OSError as exc:
+        raise Rejected("runtime_mismatch") from exc
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_size > max_bytes:
+            raise Rejected("runtime_mismatch")
+        h = hashlib.sha256()
+        total = 0
+        while True:
+            chunk = os.read(fd, 65536)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > max_bytes:
+                raise Rejected("runtime_mismatch")
+            h.update(chunk)
+        return "sha256:" + h.hexdigest()
+    except Rejected:
+        raise
+    except OSError as exc:
+        raise Rejected("runtime_mismatch") from exc
+    finally:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+
+
+def inspect(plan, build, *, image_id, baked, registry, env, runtime_command_runner=None):
     """image_id 由部署控制器读取实际容器提供；baked 和 registry 来自镜像内。"""
     validation = build["validation"]
     if image_id != validation["image_id"] or baked["id"] != build["id"]:
@@ -38,6 +173,28 @@ def inspect(plan, build, *, image_id, baked, registry, env):
     entries = parse_manifest(
         build["manifest"], framework_version=build["framework_version"]
     ).spiders
+    non_python_stacks = {
+        entry.runtime_stack for entry in entries.values() if entry.runtime_stack != "python"
+    }
+    expected_att = validation.get("runtime_attestation")
+    if non_python_stacks and expected_att is None:
+        raise Rejected("runtime_mismatch")
+    if expected_att is not None:
+        try:
+            expected_att = validate_runtime_attestation(
+                expected_att, required_stacks=non_python_stacks
+            )
+        except ValueError as exc:
+            raise Rejected("runtime_mismatch") from exc
+        if baked.get("runtime_attestation") != expected_att:
+            raise Rejected("runtime_mismatch")
+        probe_runtime_environment(
+            expected_att,
+            env=env,
+            baked=baked,
+            command_runner=runtime_command_runner,
+        )
+
     kinds = {name: entry.kind for name, entry in entries.items()}
     results = {}
     for name, entry in entries.items():
@@ -57,6 +214,8 @@ def inspect(plan, build, *, image_id, baked, registry, env):
                 reason = "binding_mismatch"
             elif "sink_isolation" in errs:
                 reason = "isolation_unverified"
+            elif "parquet_verifier_unavailable" in errs:
+                reason = "parquet_verifier_unavailable"
             else:
                 reason = "preflight_failed"
             raise Rejected(reason) from exc
@@ -146,6 +305,7 @@ def inspect(plan, build, *, image_id, baked, registry, env):
 
     report = {
         **capabilities,
+        **({"runtime_attestation": expected_att} if expected_att is not None else {}),
         "image_id": image_id,
         "python": first_actual["python_version"],
         "strider": first_actual["strider"],

@@ -106,6 +106,11 @@ def job_slot(job_id: str) -> str:
     return _key("job", job_id)
 
 
+def session_slot(project_id: str, environment: str, session_ref: str) -> str:
+    """外部受控会话（allow_concurrent=false）互斥锁键，防止多任务并发覆盖同一会话。"""
+    return _key("session", _name(project_id), _name(environment), _name(session_ref))
+
+
 def resource_keys(
     job_id,
     entry_name,
@@ -117,6 +122,9 @@ def resource_keys(
     kind="Spider",
     resource_policy=None,
     parameters=None,
+    project_id: str | None = None,
+    environment: str | None = None,
+    capabilities=None,
 ) -> list[str]:
     if not isinstance(readiness, dict) or readiness.get("ready") is not True:
         raise NotReady
@@ -132,6 +140,19 @@ def resource_keys(
     isolation = readiness.get("sink_isolation") or {}
 
     keys = {job_slot(job_id)}
+    if (
+        capabilities is not None
+        and getattr(capabilities, "session_mode", None) == "shared_ref"
+        and getattr(capabilities, "session_ref", None)
+    ):
+        sref = capabilities.session_ref
+        sb_map = readiness.get("session_bindings")
+        if not isinstance(sb_map, dict) or not isinstance(sb_map.get(sref), dict):
+            raise NotReady
+        if sb_map[sref].get("allow_concurrent") is False:
+            if not project_id or not environment:
+                raise NotReady
+            keys.add(session_slot(project_id, environment, sref))
     if kind == "PythonScript":
         for alias in aliases:
             value = resources[alias]

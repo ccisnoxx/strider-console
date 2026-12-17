@@ -349,6 +349,9 @@ def _materialize_rerun_snapshot(conn, run, target, entry, runtime_id: str):
         kind=entry.kind,
         resource_policy=entry.resource_policy,
         parameters=snapshot["parameters"],
+        project_id=snapshot["project_id"],
+        environment=target.environment,
+        capabilities=entry.capabilities,
     )
     exec_id = "exec_" + uuid4().hex
     ctrl_id = runtime_id
@@ -475,6 +478,9 @@ def _decide(conn, control, run, operation):
             kind=entry.kind,
             resource_policy=entry.resource_policy,
             parameters=snapshot["parameters"],
+            project_id=snapshot["project_id"],
+            environment=target.environment,
+            capabilities=entry.capabilities,
         )
         != _business_keys(snapshot["resource_keys"])
     ):
@@ -543,6 +549,9 @@ def _validate_recovery_platform(conn, run, operation):
             kind=entry.kind,
             resource_policy=entry.resource_policy,
             parameters=snapshot["parameters"],
+            project_id=snapshot["project_id"],
+            environment=target.environment,
+            capabilities=entry.capabilities,
         )
         != _business_keys(snapshot["resource_keys"])
     ):
@@ -598,6 +607,9 @@ def _build_rerun_snapshot(run, target, entry, runtime_id: str):
         kind=entry.kind,
         resource_policy=entry.resource_policy,
         parameters=snapshot["parameters"],
+        project_id=snapshot["project_id"],
+        environment=target.environment,
+        capabilities=entry.capabilities,
     )
     snapshot.update(
         parent_run_id=run.id,

@@ -335,6 +335,8 @@ def describe(conn, actor, deployment_id):
                 "sink_targets",
                 "entry_sink_targets",
                 "entry_contracts",
+                "runtime_attestation",
+                "session_bindings",
                 "recovery",
                 "entries",
                 "task_tables",

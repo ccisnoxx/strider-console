@@ -31,6 +31,20 @@ STRING_FORMATS = ("date",)
 DATE_RE = re.compile(r"\d{4}-\d{2}-\d{2}")
 SCRIPT_PATH_SEGMENT_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}")
 SCRIPT_MODULE_RE = re.compile(r"[a-zA-Z_][a-zA-Z0-9_]*(?:\.[a-zA-Z_][a-zA-Z0-9_]*)*")
+ARTIFACT_FORMATS = ("jsonl", "csv", "json", "parquet", "file")
+ARTIFACT_MAX_ITEMS = 8
+ARTIFACT_MAX_FIELDS = 32
+ARTIFACT_DEFAULT_MAX_BYTES = 512 * 1024 * 1024
+ARTIFACT_MAX_BYTES_LIMIT = 4 * 1024 * 1024 * 1024
+ARTIFACT_PLACEHOLDER_RE = re.compile(r"\{([a-zA-Z][a-zA-Z0-9_]*)\}")
+ARTIFACT_SAFE_PARAM_VAL_RE = re.compile(r"[A-Za-z0-9_.-]{1,64}")
+ARTIFACT_FIELD_NAME_RE = re.compile(r"[A-Za-z0-9_.-]{1,64}")
+BROWSER_ENGINES = ("chromium", "firefox", "webkit")
+NODE_VERSION_RE = re.compile(r"\d+\.\d+\.\d+")
+BROWSER_VERSION_RE = re.compile(r"[0-9][0-9A-Za-z._-]{0,63}")
+SHA256_DIGEST_RE = re.compile(r"sha256:[0-9a-f]{64}")
+SESSION_SCOPES = ("project_env", "job", "deployment")
+SESSION_REFRESH_OWNERS = ("single_refresher", "external_cron", "manual")
 RECOVERY_MODES = ("checkpoint", "consume_only", "deterministic_reseed")
 RESOURCE_LOCK_MODES = ("exclusive_table", "partition_mutex", "concurrent_write")
 CONCURRENT_WRITE_POLICIES = ("upsert", "ignore_duplicate")
@@ -412,6 +426,56 @@ class ScriptSpec:
 
 
 @dataclass(frozen=True)
+class ArtifactSpec:
+    """不可变脚本输出产物验收声明（路径模板仅允许引用已声明的安全参数）。"""
+
+    id: str
+    relative_path: str
+    format: str
+    required_fields: tuple[str, ...] = ()
+    min_records: int = 1
+    max_bytes: int = ARTIFACT_DEFAULT_MAX_BYTES
+
+    def as_dict(self) -> dict:
+        return {
+            "id": self.id,
+            "relative_path": self.relative_path,
+            "format": self.format,
+            "required_fields": list(self.required_fields),
+            "min_records": self.min_records,
+            "max_bytes": self.max_bytes,
+        }
+
+    def resolve_path(self, parameters: dict[str, ParamValue]) -> str:
+        """按冻结后的运行参数渲染产物相对路径，并再次执行防穿越与字符白名单校验。"""
+        if not isinstance(parameters, dict):
+            raise ManifestError(f"产物 {self.id} 路径渲染缺少有效参数")
+
+        def _sub(match: re.Match[str]) -> str:
+            key = match.group(1)
+            if key not in parameters:
+                raise ManifestError(f"产物 {self.id} 引用的参数 {key} 缺失")
+            raw_val = parameters[key]
+            if type(raw_val) is bool or not isinstance(raw_val, (str, int)):
+                raise ManifestError(f"产物 {self.id} 参数 {key} 类型不允许参与路径渲染")
+            rendered_val = str(raw_val)
+            if (
+                not ARTIFACT_SAFE_PARAM_VAL_RE.fullmatch(rendered_val)
+                or ".." in rendered_val
+                or rendered_val in (".", "..")
+            ):
+                raise ManifestError(f"产物 {self.id} 参数 {key} 包含非法路径字符")
+            return rendered_val
+
+        rendered = ARTIFACT_PLACEHOLDER_RE.sub(_sub, self.relative_path)
+        if "{" in rendered or "}" in rendered:
+            raise ManifestError(f"产物 {self.id} 路径模板包含未解析占位符")
+        return _validate_relative_path(
+            rendered, require_py=False, allow_dot=False, label=f"artifact.{self.id}.relative_path"
+        )
+
+
+@dataclass(frozen=True)
 class EntryCapabilities:
     """入口声明的能力元数据，用于预检核验、快照冻结与界面动态裁剪。"""
 
@@ -455,6 +519,7 @@ class Spider:
     script: ScriptSpec | None = None
     runtime_stack: str = "python"
     capabilities: EntryCapabilities = EntryCapabilities()
+    artifacts: tuple[ArtifactSpec, ...] = ()
 
     @property
     def cooperative(self) -> bool:
@@ -471,10 +536,13 @@ class Spider:
     def resolve(self, supplied: dict) -> dict[str, ParamValue]:
         if not isinstance(supplied, dict) or supplied.keys() - self.properties.keys():
             raise ManifestError("参数必须是对象且不能包含未声明的字段")
-        return {
+        resolved = {
             key: rule.check(key, supplied.get(key, rule.default))
             for key, rule in self.properties.items()
         }
+        for art in self.artifacts:
+            art.resolve_path(resolved)
+        return resolved
 
 
 Entry = Spider
@@ -809,15 +877,244 @@ def _resolve_resource_profile(raw_profile, *, runtime_stack: str, entry_name: st
     return validated
 
 
-def _parse_settlement_decl(obj):
+def _validate_artifact_template(
+    raw, *, label: str, properties: dict[str, ParamRule]
+) -> str:
+    if (
+        type(raw) is not str
+        or not 1 <= len(raw) <= 256
+        or "\r" in raw
+        or "\n" in raw
+        or "\x00" in raw
+        or "\\" in raw
+        or not raw.isprintable()
+        or raw.startswith("/")
+    ):
+        raise ManifestError(f"{label} 必须为受控相对路径模板")
+
+    placeholders = ARTIFACT_PLACEHOLDER_RE.findall(raw)
+    substituted = ARTIFACT_PLACEHOLDER_RE.sub("p", raw)
+    if "{" in substituted or "}" in substituted:
+        raise ManifestError(f"{label} 包含非法占位符语法")
+    parts = substituted.split("/")
+    if any(not seg or seg in (".", "..") or not SCRIPT_PATH_SEGMENT_RE.fullmatch(seg) for seg in parts):
+        raise ManifestError(f"{label} 包含非法路径段或目录穿越")
+
+    for param_name in placeholders:
+        rule = properties.get(param_name)
+        if rule is None:
+            raise ManifestError(f"{label} 引用了未声明的参数 {param_name}")
+        if isinstance(rule, Integer):
+            continue
+        if isinstance(rule, Enum):
+            if any(
+                not ARTIFACT_SAFE_PARAM_VAL_RE.fullmatch(v) or ".." in v or v in (".", "..")
+                for v in rule.values
+            ):
+                raise ManifestError(f"{label} 引用的枚举参数 {param_name} 包含非法路径字符")
+            continue
+        if isinstance(rule, BoundedString):
+            if rule.format == "date":
+                continue
+            if (
+                rule.min_length < 1
+                or rule.max_length > 64
+                or not ARTIFACT_SAFE_PARAM_VAL_RE.fullmatch(rule.default)
+                or ".." in rule.default
+                or rule.default in (".", "..")
+            ):
+                raise ManifestError(
+                    f"{label} 引用的字符串参数 {param_name} 必须为非空安全短串（长度 1..64 且无路径字符）"
+                )
+            continue
+        raise ManifestError(f"{label} 仅允许引用整数、安全枚举或安全字符串/日期参数")
+    return raw
+
+
+def _parse_artifact_specs(
+    raw, *, entry_name: str, properties: dict[str, ParamRule]
+) -> tuple[ArtifactSpec, ...]:
+    if not isinstance(raw, list) or not 1 <= len(raw) <= ARTIFACT_MAX_ITEMS:
+        raise ManifestError(f"{entry_name}.settlement.artifacts 必须为 1～{ARTIFACT_MAX_ITEMS} 项列表")
+    allowed = {"id", "relative_path", "format", "required_fields", "min_records", "max_bytes"}
+    specs: list[ArtifactSpec] = []
+    seen_ids: set[str] = set()
+    for idx, item in enumerate(raw):
+        path_prefix = f"{entry_name}.settlement.artifacts[{idx}]"
+        if not isinstance(item, dict) or not {"id", "relative_path", "format"} <= item.keys() or item.keys() - allowed:
+            raise ManifestError(f"{path_prefix} 字段无效")
+        aid = item["id"]
+        if (
+            type(aid) is not str
+            or not SAFE_ID_RE.fullmatch(aid)
+            or PARAM_SENSITIVE_KEY_RE.search(aid)
+            or aid in seen_ids
+        ):
+            raise ManifestError(f"{path_prefix}.id 无效或重复")
+        seen_ids.add(aid)
+        fmt = item["format"]
+        if fmt not in ARTIFACT_FORMATS:
+            raise ManifestError(f"{path_prefix}.format 不受支持")
+        rel_path = _validate_artifact_template(
+            item["relative_path"], label=f"{path_prefix}.relative_path", properties=properties
+        )
+        raw_fields = item.get("required_fields", [])
+        if raw_fields is None:
+            raw_fields = []
+        if (
+            not isinstance(raw_fields, list)
+            or len(raw_fields) > ARTIFACT_MAX_FIELDS
+            or any(type(f) is not str or not ARTIFACT_FIELD_NAME_RE.fullmatch(f) for f in raw_fields)
+            or len(set(raw_fields)) != len(raw_fields)
+        ):
+            raise ManifestError(f"{path_prefix}.required_fields 无效")
+        if fmt == "file" and raw_fields:
+            raise ManifestError(f"{path_prefix} format=file 不支持声明 required_fields")
+        min_records = item.get("min_records", 1)
+        if type(min_records) is not int or not 0 <= min_records <= MAX_SAFE_INT:
+            raise ManifestError(f"{path_prefix}.min_records 须为非负安全整数")
+        max_bytes = item.get("max_bytes", ARTIFACT_DEFAULT_MAX_BYTES)
+        if type(max_bytes) is not int or not 1 <= max_bytes <= ARTIFACT_MAX_BYTES_LIMIT:
+            raise ManifestError(f"{path_prefix}.max_bytes 须在 1..{ARTIFACT_MAX_BYTES_LIMIT} 字节之间")
+        spec = ArtifactSpec(
+            id=aid,
+            relative_path=rel_path,
+            format=fmt,
+            required_fields=tuple(raw_fields),
+            min_records=min_records,
+            max_bytes=max_bytes,
+        )
+        # 用声明默认参数验证模板可渲染为合法相对路径
+        spec.resolve_path({k: rule.default for k, rule in properties.items()})
+        specs.append(spec)
+    return tuple(specs)
+
+
+def validate_runtime_attestation(
+    raw, *, required_stacks: set[str] | frozenset[str] = frozenset()
+) -> dict:
+    """校验不可变制品中的 Node.js / Browser 运行时环境证明。"""
+    if not isinstance(raw, dict):
+        raise ValueError("runtime_attestation 必须为对象")
+    allowed = {"stacks", "node_version", "npm_lock_digest", "browser_engine", "browser_version"}
+    if "stacks" not in raw or raw.keys() - allowed:
+        raise ValueError("runtime_attestation 字段无效")
+    stacks = raw["stacks"]
+    if (
+        not isinstance(stacks, list)
+        or not stacks
+        or len(stacks) > len(RUNTIME_STACKS)
+        or any(type(s) is not str or s not in RUNTIME_STACKS for s in stacks)
+        or len(set(stacks)) != len(stacks)
+    ):
+        raise ValueError("runtime_attestation.stacks 无效")
+    stack_set = set(stacks)
+    if not set(required_stacks) <= stack_set:
+        raise ValueError("runtime_attestation.stacks 未覆盖清单声明的运行时栈")
+
+    needs_node = any("node" in s for s in stack_set)
+    needs_browser = any("browser" in s for s in stack_set)
+    normalized: dict = {"stacks": list(stacks)}
+
+    if needs_node:
+        nv = raw.get("node_version")
+        nld = raw.get("npm_lock_digest")
+        if type(nv) is not str or not NODE_VERSION_RE.fullmatch(nv):
+            raise ValueError("runtime_attestation.node_version 格式无效")
+        if type(nld) is not str or not SHA256_DIGEST_RE.fullmatch(nld):
+            raise ValueError("runtime_attestation.npm_lock_digest 格式无效")
+        normalized["node_version"] = nv
+        normalized["npm_lock_digest"] = nld
+    elif raw.get("node_version") is not None or raw.get("npm_lock_digest") is not None:
+        raise ValueError("未声明 node 运行时栈时不能提供 node_version 或 npm_lock_digest")
+
+    if needs_browser:
+        be = raw.get("browser_engine")
+        bv = raw.get("browser_version")
+        if type(be) is not str or be not in BROWSER_ENGINES:
+            raise ValueError("runtime_attestation.browser_engine 不受支持")
+        if type(bv) is not str or not BROWSER_VERSION_RE.fullmatch(bv):
+            raise ValueError("runtime_attestation.browser_version 格式无效")
+        normalized["browser_engine"] = be
+        normalized["browser_version"] = bv
+    elif raw.get("browser_engine") is not None or raw.get("browser_version") is not None:
+        raise ValueError("未声明 browser 运行时栈时不能提供 browser_engine 或 browser_version")
+
+    return normalized
+
+
+def validate_session_bindings(
+    raw, *, required_refs: set[str] | frozenset[str] = frozenset()
+) -> dict:
+    """校验 targets.json 中的外部会话绑定元信息（严格白名单，绝不允许明文凭据/Cookie/Token）。"""
+    if not isinstance(raw, dict):
+        raise ValueError("session_bindings 必须为对象")
+    allowed = {
+        "provider",
+        "scope",
+        "allow_concurrent",
+        "refresh_owner",
+        "version_cas",
+        "requires_manual_intervention",
+    }
+    required = {"provider", "scope", "allow_concurrent", "refresh_owner"}
+    normalized: dict = {}
+    for ref, spec in raw.items():
+        if (
+            type(ref) is not str
+            or not SAFE_ID_RE.fullmatch(ref)
+            or PARAM_SECRET_VALUE_RE.search(ref)
+        ):
+            raise ValueError(f"无效的 session_ref: {ref!r}")
+        if not isinstance(spec, dict) or not required <= spec.keys() or spec.keys() - allowed:
+            raise ValueError(f"session_bindings[{ref}] 包含缺失或未允许字段")
+        provider = spec["provider"]
+        scope = spec["scope"]
+        allow_concurrent = spec["allow_concurrent"]
+        refresh_owner = spec["refresh_owner"]
+        version_cas = spec.get("version_cas", False)
+        requires_manual = spec.get("requires_manual_intervention", False)
+        if (
+            type(provider) is not str
+            or not SAFE_ID_RE.fullmatch(provider)
+            or PARAM_SECRET_VALUE_RE.search(provider)
+            or scope not in SESSION_SCOPES
+            or type(allow_concurrent) is not bool
+            or refresh_owner not in SESSION_REFRESH_OWNERS
+            or type(version_cas) is not bool
+            or type(requires_manual) is not bool
+        ):
+            raise ValueError(f"session_bindings[{ref}] 字段值无效")
+        normalized[ref] = {
+            "provider": provider,
+            "scope": scope,
+            "allow_concurrent": allow_concurrent,
+            "refresh_owner": refresh_owner,
+            "version_cas": version_cas,
+            "requires_manual_intervention": requires_manual,
+        }
+    if not set(required_refs) <= set(normalized):
+        raise ValueError("targets.json 缺少清单声明的 shared_ref 会话绑定")
+    return normalized
+
+
+def _parse_settlement_decl(
+    obj,
+    *,
+    allow_artifacts: bool = False,
+    entry_name: str = "",
+    properties: dict[str, ParamRule] | None = None,
+):
     settlement_adapter = None
     settlement_version = None
+    artifacts: tuple[ArtifactSpec, ...] = ()
     if "settlement" in obj and obj["settlement"] is not None:
         settlement_decl = obj["settlement"]
+        allowed_keys = {"adapter", "version", "artifacts"} if allow_artifacts else {"adapter", "version"}
         if (
             not isinstance(settlement_decl, dict)
             or "adapter" not in settlement_decl
-            or settlement_decl.keys() - {"adapter", "version"}
+            or settlement_decl.keys() - allowed_keys
             or not isinstance(settlement_decl["adapter"], str)
             or not SAFE_ID_RE.fullmatch(settlement_decl["adapter"])
             or (
@@ -831,7 +1128,16 @@ def _parse_settlement_decl(obj):
             raise ManifestError("结算适配器声明无效")
         settlement_adapter = settlement_decl["adapter"]
         settlement_version = settlement_decl.get("version")
-    return settlement_adapter, settlement_version
+        raw_artifacts = settlement_decl.get("artifacts")
+        if settlement_adapter == "script.artifact_check":
+            if not allow_artifacts:
+                raise ManifestError("仅 PythonScript 入口允许使用 script.artifact_check")
+            artifacts = _parse_artifact_specs(
+                raw_artifacts, entry_name=entry_name or "entry", properties=properties or {}
+            )
+        elif raw_artifacts is not None:
+            raise ManifestError("仅 script.artifact_check 允许声明 artifacts")
+    return settlement_adapter, settlement_version, artifacts
 
 
 def _script_entry(obj):
@@ -873,12 +1179,16 @@ def _script_entry(obj):
     if len(set(connections)) != len(connections):
         raise ManifestError("连接别名重复")
 
-    settlement_adapter, settlement_version = _parse_settlement_decl(obj)
+    properties = _parameters(obj["parameters"])
+    settlement_adapter, settlement_version, artifacts = _parse_settlement_decl(
+        obj, allow_artifacts=True, entry_name=name, properties=properties
+    )
     if settlement_adapter is None:
         settlement_adapter = "script.process_exit"
         settlement_version = "1"
+    elif settlement_version is None:
+        settlement_version = "1"
 
-    properties = _parameters(obj["parameters"])
     monitoring = _monitoring_config(obj.get("monitoring"))
     runtime_stack = _runtime_stack(obj.get("runtime"), entry_name=name)
     capabilities = _capabilities(obj.get("capabilities"), kind=SCRIPT_KIND, entry_name=name)
@@ -901,6 +1211,7 @@ def _script_entry(obj):
         script=script,
         runtime_stack=runtime_stack,
         capabilities=capabilities,
+        artifacts=artifacts,
     )
 
 
@@ -932,7 +1243,7 @@ def _entry(obj, *, allow_script: bool = False):
     if kind not in SUPPORTED_KINDS:
         raise ManifestError(f"{name} 使用了不受支持的爬虫类型")
 
-    settlement_adapter, settlement_version = _parse_settlement_decl(obj)
+    settlement_adapter, settlement_version, _ = _parse_settlement_decl(obj, allow_artifacts=False)
 
     modes = ()
     recovery = obj["recovery"]

@@ -42,7 +42,7 @@ from strider_console.profiles import (
     validate_profile_overrides,
 )
 from strider_console.release_manifest import IncompatibleStriderError, probe_installed_strider
-from strider_console.services import logs, publications
+from strider_console.services import artifact_verifier, logs, publications
 
 LOG = logging.getLogger(__name__)
 
@@ -126,6 +126,7 @@ class NodeConfig:
     metrics_refresh_interval_sec: float = 0.0
     labels: tuple[str, ...] = ()
     profile_overrides: dict[str, dict[str, Any]] = field(default_factory=dict)
+    artifact_root: str | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.node_id, str) or not logs.NODE_ID_RE.fullmatch(self.node_id):
@@ -223,6 +224,7 @@ class NodeConfig:
             ),
             labels=tuple(data.get("labels") or ()),
             profile_overrides=dict(data.get("profile_overrides") or {}),
+            artifact_root=data.get("artifact_root") or os.environ.get("CONSOLE_ARTIFACT_ROOT") or None,
         )
 
     @classmethod
@@ -237,6 +239,8 @@ class NodeConfig:
             merged["publications_root"] = os.environ["CONSOLE_PUBLICATIONS"]
         if os.environ.get("CONSOLE_LOG_ROOT"):
             merged["log_root"] = os.environ["CONSOLE_LOG_ROOT"]
+        if os.environ.get("CONSOLE_ARTIFACT_ROOT"):
+            merged["artifact_root"] = os.environ["CONSOLE_ARTIFACT_ROOT"]
         if os.environ.get("CONSOLE_NODE_HEALTH_FILE"):
             merged["health_file"] = os.environ["CONSOLE_NODE_HEALTH_FILE"]
         if os.environ.get("CONSOLE_NODE_LOG_PROXY_TOKEN"):
@@ -414,9 +418,11 @@ class NodeLogProxyServer:
         node_id: str,
         health_provider=None,
         metrics_provider=None,
+        artifact_root: str | Path | None = None,
     ):
         self._token = _validate_token(token)
         self._log_root = Path(log_root)
+        self._artifact_root = Path(artifact_root) if artifact_root else None
         self._node_id = node_id
         self._health_provider = health_provider
         self._metrics_provider = metrics_provider
@@ -445,6 +451,7 @@ class NodeLogProxyServer:
     def _build_server(self, host: str, port: int) -> ThreadingHTTPServer:
         expected_auth = f"Bearer {self._token}"
         log_root = self._log_root
+        artifact_root = self._artifact_root
         node_id = self._node_id
         health_provider = self._health_provider
         metrics_provider = self._metrics_provider
@@ -560,7 +567,64 @@ class NodeLogProxyServer:
                 self._write_json(200, page)
 
             def do_POST(self) -> None:
-                self._write_json(405, {"error": "method_not_allowed"})
+                parsed = urllib.parse.urlsplit(self.path)
+                if parsed.path != "/internal/artifacts/verify":
+                    self._write_json(405, {"error": "method_not_allowed"})
+                    return
+                auth = self.headers.get("Authorization") or ""
+                if not hmac.compare_digest(auth, expected_auth):
+                    self._write_json(401, {"error": "unauthorized"})
+                    return
+                if artifact_root is None:
+                    self._write_json(503, {"error": "artifact_root_unconfigured"})
+                    return
+                raw_len = self.headers.get("Content-Length")
+                if raw_len is None or not raw_len.isdecimal():
+                    self._write_json(400, {"error": "invalid_request"})
+                    return
+                content_len = int(raw_len)
+                if content_len <= 0 or content_len > 65536:
+                    self._write_json(413, {"error": "payload_too_large"})
+                    return
+                try:
+                    body = json.loads(self.rfile.read(content_len).decode("utf-8"))
+                except (UnicodeDecodeError, ValueError, RecursionError):
+                    self._write_json(400, {"error": "invalid_json"})
+                    return
+                if not isinstance(body, dict) or body.keys() - {
+                    "control_run_id",
+                    "owner_epoch",
+                    "artifact_contract",
+                    "time_budget_sec",
+                }:
+                    self._write_json(400, {"error": "invalid_request"})
+                    return
+                control_run_id = body.get("control_run_id")
+                owner_epoch = body.get("owner_epoch")
+                contract = body.get("artifact_contract")
+                budget = body.get("time_budget_sec", 8.0)
+                if (
+                    not isinstance(control_run_id, str)
+                    or not _CONTROL_RUN_ID_RE.fullmatch(control_run_id)
+                    or type(owner_epoch) is not int
+                    or not 1 <= owner_epoch <= artifact_verifier.MAX_OWNER_EPOCH
+                    or type(budget) not in (int, float)
+                    or not 0.2 <= float(budget) <= 15.0
+                ):
+                    self._write_json(400, {"error": "invalid_request"})
+                    return
+                try:
+                    artifact_verifier.validate_frozen_artifact_contract(contract)
+                    run_dir = artifact_verifier.artifact_run_directory(
+                        artifact_root, control_run_id, owner_epoch, node_id=node_id
+                    )
+                except ValueError:
+                    self._write_json(400, {"error": "invalid_request"})
+                    return
+                report = artifact_verifier.verify_run_artifacts(
+                    run_dir, contract, time_budget_sec=float(budget)
+                )
+                self._write_json(200, report)
 
             def do_PUT(self) -> None:
                 self._write_json(405, {"error": "method_not_allowed"})
@@ -666,6 +730,7 @@ class NodeAgent:
                     baked=spec["baked"],
                     registry=spec.get("registry", self.context.registry),
                     env=spec.get("env", os.environ),
+                    runtime_command_runner=spec.get("runtime_command_runner"),
                 )
             except publications.Rejected as exc:
                 self.reporter.publish(
@@ -788,6 +853,8 @@ class NodeAgent:
 
     def _init_runtime(self, *, with_proxy: bool = True) -> None:
         self._manifest_profile_by_factory: dict[str, str] = {}
+        artifact_targets: set[str] = set()
+        init_targets: set[str] = set()
         max_script_grace = 0
         try:
             parsed_manifest = parse_manifest(
@@ -795,12 +862,17 @@ class NodeAgent:
                 framework_version=self.context.build["framework_version"],
             )
             for sp in parsed_manifest.entries.values():
-                if sp.resource_profile:
-                    target_spec = self.context.registry.get(sp.name) if sp.is_script else sp.factory
-                    if target_spec:
-                        self._manifest_profile_by_factory[target_spec] = sp.resource_profile
+                target_spec = self.context.registry.get(sp.name) if sp.is_script else sp.factory
+                if sp.resource_profile and target_spec:
+                    self._manifest_profile_by_factory[target_spec] = sp.resource_profile
                 if sp.is_script and sp.script is not None:
                     max_script_grace = max(max_script_grace, int(sp.script.grace_period_seconds))
+                    if target_spec:
+                        init_targets.add(target_spec)
+                        if sp.settlement_adapter == "script.artifact_check":
+                            artifact_targets.add(target_spec)
+                elif sp.runtime_stack != "python" and target_spec:
+                    init_targets.add(target_spec)
         except (ManifestError, KeyError):
             self._manifest_profile_by_factory = {}
         self._effective_grace_period_seconds = max(
@@ -875,6 +947,9 @@ class NodeAgent:
             verify_container_image=self.config.verify_docker,
             profile_resolver=self._resolve_run_profile,
             profile_overrides=self.config.profile_overrides,
+            artifact_root=self.config.artifact_root,
+            artifact_targets=artifact_targets,
+            init_targets=init_targets,
         )
         self.supervisor = WorkerSupervisor(
             self.store,
@@ -908,6 +983,7 @@ class NodeAgent:
                 node_id=self.config.node_id,
                 health_provider=self.health_status,
                 metrics_provider=metrics_provider,
+                artifact_root=self.config.artifact_root,
             )
         else:
             self._metrics_cache = None

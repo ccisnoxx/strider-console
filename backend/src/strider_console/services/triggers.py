@@ -196,6 +196,9 @@ def _prepare(conn, current, target, supplied, runtime_id):
         kind=entry.kind,
         resource_policy=entry.resource_policy,
         parameters=parameters,
+        project_id=current.project_id,
+        environment=target.environment,
+        capabilities=entry.capabilities,
     )
     return parameters, keys, profile
 

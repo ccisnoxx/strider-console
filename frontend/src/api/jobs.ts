@@ -85,6 +85,31 @@ export type PendingTrigger = {
   deadline_at: string
   created_at: string
 }
+export type ArtifactSpec = {
+  id: string
+  relative_path: string
+  format: 'jsonl' | 'csv' | 'json' | 'parquet' | 'file' | string
+  required_fields: string[]
+  min_records: number
+  max_bytes: number
+}
+export type RuntimeAttestation = {
+  stacks: string[]
+  node_version?: string
+  npm_lock_digest?: string
+  browser_engine?: string
+  browser_version?: string
+}
+export type SessionBindingMeta = {
+  ref: string
+  restore_strategy?: string | null
+  provider: string
+  scope: string
+  allow_concurrent: boolean
+  refresh_owner: string
+  version_cas?: boolean
+  requires_manual_intervention?: boolean
+}
 export type EntryCapabilities = {
   data_sources?: string[]
   transport?: string
@@ -110,6 +135,7 @@ export type ParamRule =
 export type Creation = {
   default_revision: number
   deployment_id: string
+  runtime_attestation?: RuntimeAttestation
   entries: {
     name: string
     kind: string
@@ -118,6 +144,8 @@ export type Creation = {
     settlement_adapter?: string
     script_log_mode?: 'structured_only' | 'redacted_lines'
     capabilities?: EntryCapabilities
+    artifacts?: ArtifactSpec[]
+    session_binding?: SessionBindingMeta
     recovery_modes: string[]
     default_resource_profile?: string
     sink_ids?: string[]
@@ -185,6 +213,10 @@ export type Job = {
   entry_kind?: string
   runner_type?: 'strider' | 'python_script' | string
   runtime_stack?: string
+  settlement_adapter?: string
+  artifacts?: ArtifactSpec[]
+  session_binding?: SessionBindingMeta
+  runtime_attestation?: RuntimeAttestation
   display_name: string | null
   description: string | null
   owner_account_id: string | null
@@ -202,6 +234,7 @@ export type Job = {
   parameters: Record<string, ParamValue> | null
   parameter_schema?: Record<string, ParamRule> | null
   min_inserted: Record<string, string>
+  min_records?: Record<string, string>
   schedule: Schedule | null
   active_run: ActiveRunSummary | null
   last_run: LastRunSummary | null
@@ -283,6 +316,7 @@ export function create(
   mutexRules?: MutexRules,
   resourceProfile?: string | null,
   autoRecoveryPolicy?: AutoRecoveryPolicy | null,
+  minRecords?: Record<string, unknown>,
 ) {
   return request<{ job_id: string }>('jobs', {
     project_id: scope.projectId,
@@ -295,6 +329,7 @@ export function create(
     ...(resourceProfile ? { resource_profile: resourceProfile } : {}),
     ...(autoRecoveryPolicy ? { auto_recovery_policy: autoRecoveryPolicy } : {}),
     ...(Object.keys(minimum).length && { min_inserted: minimum }),
+    ...(minRecords && Object.keys(minRecords).length ? { min_records: minRecords } : {}),
     ...(metadata ?? {}),
   })
 }
@@ -323,6 +358,7 @@ export type PolicyPatch = {
   mutex_rules?: MutexRules
   resource_profile?: string | null
   auto_recovery_policy?: AutoRecoveryPolicy | null
+  min_records?: Record<string, unknown> | null
 }
 export const updatePolicy = (job: Job, patch: PolicyPatch) =>
   request<{
@@ -331,6 +367,7 @@ export const updatePolicy = (job: Job, patch: PolicyPatch) =>
     mutex_rules: MutexRules
     resource_profile: string | null
     auto_recovery_policy: AutoRecoveryPolicy | null
+    min_records?: Record<string, string>
   }>(
     jobPath(job) + '/policy',
     { expected_revision: job.revision, ...patch },

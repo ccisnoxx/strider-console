@@ -530,6 +530,11 @@ def _assess_and_release(log, projection, snapshot, receipt, settlement, conflict
             **({"task_monitor": assessment["task_monitor"]} if "task_monitor" in assessment else {}),
             **({"batch_monitor": assessment["batch_monitor"]} if "batch_monitor" in assessment else {}),
             **(
+                {"artifact_verdicts": assessment["artifact_verdicts"]}
+                if "artifact_verdicts" in assessment
+                else {}
+            ),
+            **(
                 {"delivery_revisions": {s["sink_id"]: s["revision"] for s in summaries}}
                 if summaries
                 else {}
