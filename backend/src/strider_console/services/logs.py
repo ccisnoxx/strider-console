@@ -1662,3 +1662,119 @@ def read_proxy_checkpoint(
             return data
     except (urllib.error.URLError, TimeoutError, OSError, ValueError, RecursionError):
         return None
+
+
+def fetch_proxy_artifact_preview(
+    proxy_cfg: dict,
+    control_id: str,
+    epoch: int,
+    artifact_spec: dict,
+    *,
+    max_rows: int = 20,
+    timeout: float = 5.0,
+) -> tuple[dict | None, int]:
+    """通过受控节点代理读取单个冻结产物的脱敏预览（返回 (body_or_error_dict, http_status)）。"""
+    if not isinstance(proxy_cfg, dict) or not isinstance(proxy_cfg.get("base_url"), str):
+        return None, 503
+    base_url = proxy_cfg["base_url"].strip()
+    parsed = urllib.parse.urlparse(base_url)
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        return None, 503
+    if not re.fullmatch(r"run_[0-9a-f]{32}", control_id) or type(epoch) is not int or epoch < 1:
+        return None, 400
+    payload = json.dumps(
+        {
+            "control_run_id": control_id,
+            "owner_epoch": epoch,
+            "artifact_spec": artifact_spec,
+            "max_rows": max(1, min(50, int(max_rows))),
+        },
+        ensure_ascii=False,
+        separators=(",", ":"),
+    ).encode("utf-8")
+    url = f"{base_url.rstrip('/')}/internal/artifacts/preview"
+    headers = {"Accept": "application/json", "Content-Type": "application/json; charset=utf-8"}
+    if proxy_cfg.get("token"):
+        headers["Authorization"] = f"Bearer {proxy_cfg['token']}"
+    req = urllib.request.Request(url, data=payload, headers=headers, method="POST")
+    resp_cap = 512 * 1024
+    try:
+        with _NO_REDIRECT_OPENER.open(req, timeout=max(0.5, min(15.0, float(timeout)))) as resp:
+            raw = resp.read(resp_cap + 1)
+            if len(raw) > resp_cap:
+                return {"error": "preview_too_large"}, 502
+            data = json.loads(raw.decode("utf-8"))
+            return (data if isinstance(data, dict) else None), resp.status
+    except urllib.error.HTTPError as exc:
+        try:
+            err_body = json.loads(exc.read(4096).decode("utf-8"))
+            if isinstance(err_body, dict) and isinstance(err_body.get("error"), str):
+                return err_body, int(exc.code)
+        except Exception:
+            pass
+        return {"error": "artifact_proxy_error"}, int(exc.code)
+    except (urllib.error.URLError, TimeoutError, OSError, ValueError, RecursionError):
+        return None, 503
+
+
+def fetch_proxy_artifact_download(
+    proxy_cfg: dict,
+    control_id: str,
+    epoch: int,
+    artifact_spec: dict,
+    *,
+    max_bytes: int = 16 * 1024 * 1024,
+    timeout: float = 15.0,
+) -> dict:
+    """通过受控节点代理读取有界产物原始字节流及 SHA-256 摘要。"""
+    if not isinstance(proxy_cfg, dict) or not isinstance(proxy_cfg.get("base_url"), str):
+        return {"ok": False, "status_code": 503, "error": "artifact_proxy_unavailable"}
+    base_url = proxy_cfg["base_url"].strip()
+    parsed = urllib.parse.urlparse(base_url)
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        return {"ok": False, "status_code": 503, "error": "artifact_proxy_unavailable"}
+    if not re.fullmatch(r"run_[0-9a-f]{32}", control_id) or type(epoch) is not int or epoch < 1:
+        return {"ok": False, "status_code": 400, "error": "invalid_request"}
+    payload = json.dumps(
+        {
+            "control_run_id": control_id,
+            "owner_epoch": epoch,
+            "artifact_spec": artifact_spec,
+        },
+        ensure_ascii=False,
+        separators=(",", ":"),
+    ).encode("utf-8")
+    url = f"{base_url.rstrip('/')}/internal/artifacts/download"
+    headers = {"Accept": "application/octet-stream", "Content-Type": "application/json; charset=utf-8"}
+    if proxy_cfg.get("token"):
+        headers["Authorization"] = f"Bearer {proxy_cfg['token']}"
+    req = urllib.request.Request(url, data=payload, headers=headers, method="POST")
+    cap = max(1, int(max_bytes))
+    try:
+        with _NO_REDIRECT_OPENER.open(req, timeout=max(1.0, min(30.0, float(timeout)))) as resp:
+            if resp.status != 200:
+                return {"ok": False, "status_code": resp.status, "error": "artifact_proxy_error"}
+            raw = resp.read(cap + 1)
+            if len(raw) > cap:
+                return {
+                    "ok": False,
+                    "status_code": 413,
+                    "error": "artifact_too_large_for_download",
+                }
+            return {
+                "ok": True,
+                "content": raw,
+                "sha256": str(resp.headers.get("X-Artifact-SHA256") or ""),
+                "size_bytes": len(raw),
+                "filename": str(resp.headers.get("X-Artifact-Filename") or ""),
+            }
+    except urllib.error.HTTPError as exc:
+        try:
+            err_body = json.loads(exc.read(4096).decode("utf-8"))
+            if isinstance(err_body, dict) and isinstance(err_body.get("error"), str):
+                return {"ok": False, "status_code": int(exc.code), "error": err_body["error"]}
+        except Exception:
+            pass
+        return {"ok": False, "status_code": int(exc.code), "error": "artifact_proxy_error"}
+    except (urllib.error.URLError, TimeoutError, OSError, ValueError):
+        return {"ok": False, "status_code": 503, "error": "artifact_proxy_unavailable"}

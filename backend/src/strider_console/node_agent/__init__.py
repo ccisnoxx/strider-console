@@ -615,9 +615,32 @@ class NodeLogProxyServer:
                     return
                 self._write_json(200, page)
 
+            def _write_bytes(
+                self,
+                status: int,
+                raw: bytes,
+                *,
+                content_type: str = "application/octet-stream",
+                extra_headers: dict[str, str] | None = None,
+            ) -> None:
+                self.send_response(status)
+                self.send_header("Content-Type", content_type)
+                self.send_header("Content-Length", str(len(raw)))
+                self.send_header("Cache-Control", "private, no-store")
+                self.send_header("X-Content-Type-Options", "nosniff")
+                for hk, hv in (extra_headers or {}).items():
+                    self.send_header(hk, hv)
+                self.end_headers()
+                self.wfile.write(raw)
+
             def do_POST(self) -> None:
                 parsed = urllib.parse.urlsplit(self.path)
-                if parsed.path not in ("/internal/artifacts/verify", "/internal/checkpoints/read"):
+                if parsed.path not in (
+                    "/internal/artifacts/verify",
+                    "/internal/artifacts/preview",
+                    "/internal/artifacts/download",
+                    "/internal/checkpoints/read",
+                ):
                     self._write_json(405, {"error": "method_not_allowed"})
                     return
                 auth = self.headers.get("Authorization") or ""
@@ -680,6 +703,70 @@ class NodeLogProxyServer:
                 if artifact_root is None:
                     self._write_json(503, {"error": "artifact_root_unconfigured"})
                     return
+
+                if parsed.path in ("/internal/artifacts/preview", "/internal/artifacts/download"):
+                    allowed_keys = (
+                        {"control_run_id", "owner_epoch", "artifact_spec", "max_rows"}
+                        if parsed.path == "/internal/artifacts/preview"
+                        else {"control_run_id", "owner_epoch", "artifact_spec"}
+                    )
+                    if not isinstance(body, dict) or body.keys() - allowed_keys:
+                        self._write_json(400, {"error": "invalid_request"})
+                        return
+                    control_run_id = body.get("control_run_id")
+                    owner_epoch = body.get("owner_epoch")
+                    spec = body.get("artifact_spec")
+                    if (
+                        not isinstance(control_run_id, str)
+                        or not _CONTROL_RUN_ID_RE.fullmatch(control_run_id)
+                        or type(owner_epoch) is not int
+                        or not 1 <= owner_epoch <= artifact_verifier.MAX_OWNER_EPOCH
+                        or not isinstance(spec, dict)
+                    ):
+                        self._write_json(400, {"error": "invalid_request"})
+                        return
+                    try:
+                        artifact_verifier.validate_frozen_artifact_contract({"artifacts": [spec]})
+                        run_dir = artifact_verifier.artifact_run_directory(
+                            artifact_root, control_run_id, owner_epoch, node_id=node_id
+                        )
+                    except ValueError:
+                        self._write_json(400, {"error": "invalid_request"})
+                        return
+                    if parsed.path == "/internal/artifacts/preview":
+                        max_rows = body.get("max_rows", artifact_verifier.PREVIEW_MAX_ROWS_DEFAULT)
+                        if type(max_rows) is not int or not 1 <= max_rows <= artifact_verifier.PREVIEW_MAX_ROWS_LIMIT:
+                            self._write_json(400, {"error": "invalid_request"})
+                            return
+                        res = artifact_verifier.preview_run_artifact(
+                            run_dir, spec, max_rows=max_rows
+                        )
+                        if not res.get("ok"):
+                            self._write_json(
+                                int(res.get("status_code") or 400),
+                                {"error": res.get("error") or "artifact_preview_failed"},
+                            )
+                            return
+                        self._write_json(200, res)
+                        return
+                    dl = artifact_verifier.read_run_artifact_bytes(run_dir, spec)
+                    if not dl.get("ok"):
+                        self._write_json(
+                            int(dl.get("status_code") or 400),
+                            {"error": dl.get("error") or "artifact_download_failed"},
+                        )
+                        return
+                    self._write_bytes(
+                        200,
+                        dl["content"],
+                        extra_headers={
+                            "X-Artifact-SHA256": str(dl["sha256"]),
+                            "X-Artifact-Size": str(dl["size_bytes"]),
+                            "X-Artifact-Filename": str(dl["filename"]),
+                        },
+                    )
+                    return
+
                 if not isinstance(body, dict) or body.keys() - {
                     "control_run_id",
                     "owner_epoch",

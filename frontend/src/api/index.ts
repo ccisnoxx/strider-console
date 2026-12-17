@@ -129,6 +129,13 @@ const errors: Record<string, string> = {
   metadata_changed: '作业业务信息已被其他人修改，请刷新后重试。',
   invalid_owner: '所选负责人不是当前项目环境的有效成员。',
   invalid_metadata: '业务元数据格式或长度不符合要求（最多 10 个标签，单标签不超过 32 字符）。',
+  artifact_not_found: '产物文件已清理或不存在。',
+  artifact_not_passed: '仅已通过独立验收的产物允许下载。',
+  artifact_not_declared: '当前运行快照未声明该产物。',
+  artifact_proxy_unavailable: '节点产物代理暂不可达，无法读取产物。',
+  artifact_too_large_for_download: '产物超出控制台单次 16 MiB 下载上限，请通过节点持久化存储获取。',
+  artifact_digest_mismatch: '磁盘产物 SHA-256 摘要与验收归档不一致，已阻止下载。',
+  execution_not_verified: '仅退出已核实的运行允许预览或下载产物。',
 }
 
 export function reason(code: string) {
@@ -172,6 +179,41 @@ export async function request<T>(
   const data = await response.json()
   if (!response.ok) throw new RequestError(reason(data.error), data.error, response.status)
   return data
+}
+
+export async function requestBlob(
+  path: string,
+): Promise<{ blob: Blob; filename: string; sha256: string | null }> {
+  const actor = session.value
+  const response = await fetch('/api/v1/' + path, {
+    method: 'GET',
+    headers: {
+      ...(actor && { Authorization: 'Bearer ' + actor.token }),
+    },
+    signal: AbortSignal.timeout(30000),
+  })
+  if (response.status === 401 && actor && actor === session.value) {
+    session.value = undefined
+    expired.value = true
+  }
+  if (!response.ok) {
+    let code = ''
+    try {
+      const errData = await response.json()
+      if (errData && typeof errData.error === 'string') code = errData.error
+    } catch {
+      // ignore non-json error body
+    }
+    throw new RequestError(reason(code), code || undefined, response.status)
+  }
+  const cd = response.headers.get('content-disposition') ?? ''
+  const m = /filename="([^"]+)"/.exec(cd)
+  const filename = m?.[1] || 'artifact.bin'
+  return {
+    blob: await response.blob(),
+    filename,
+    sha256: response.headers.get('x-artifact-sha256'),
+  }
 }
 
 export function message(error: unknown) {

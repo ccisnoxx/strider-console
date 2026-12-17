@@ -166,7 +166,11 @@ onUnmounted(() => {
       </button>
     </nav>
     <div ref="panel" tabindex="-1">
-      <DeliveryEvidence v-if="tab === 'delivery'" :run="run" />
+      <DeliveryEvidence
+        v-if="tab === 'delivery'"
+        :run="run"
+        :can-download="role === 'operator' || (role === 'developer' && run.environment === 'test')"
+      />
       <AnomalyDrilldown v-else-if="tab === 'quality'" :run-id="run.crawl_run_id" inline />
       <ExecutionEvents
         v-else-if="tab === 'execution'"

@@ -755,6 +755,108 @@ def _record(conn, worker, run, verdicts, *, members=None):
         conn.execute(alert_state.update().filter_by(**key).values(conditions=conditions))
 
 
+SCRIPT_STAGE_ALERT_REASONS = (
+    "session_manual_intervention_required",
+    "node_helper_errors",
+    "silent_zero_write",
+)
+
+
+def sync_script_stage_alerts(
+    conn,
+    *,
+    run_id: str,
+    rbm_values: dict,
+    checked_at: datetime,
+    preserve_prior_telemetry: bool = False,
+    sampled_execution_id: str | None = None,
+) -> dict[str, bool]:
+    """基于已落库的 PythonScript 业务监控指标同步阶段异常告警（firing / resolved）。
+
+    安全边界：
+    - 严格排除 dry_run 运行（绝不写 alert_state / alert_notification）；
+    - 若采样期间已有新 attempt 替代执行，则校验 sampled_execution_id 避免跨代错归属；
+    - silent_zero_write 仅在快照与数据库均确认 VERIFIED 成功终态时触发，避免运行中尚未 flush 误报；
+    - 自动消警严格要求快照与数据库同为 VERIFIED 成功且具备完整/部分可观测遥测，绝不因遥测缺失误消警。
+    """
+    if rbm_values.get("spider_kind") != "PythonScript" or rbm_values.get("is_dry_run") is True:
+        return {}
+    if preserve_prior_telemetry:
+        return {}
+
+    run = conn.execute(sa.select(crawl_run).where(crawl_run.c.id == run_id)).one_or_none()
+    if run is None or not isinstance(run.snapshot, dict) or run.snapshot.get("dry_run") is True:
+        return {}
+    if run.snapshot.get("spider_kind") != "PythonScript":
+        return {}
+
+    worker = conn.execute(
+        sa.select(execution, sa.literal(checked_at).label("checked_at"))
+        .where(execution.c.crawl_run_id == run_id, ~execution.c.superseded)
+        .order_by(execution.c.attempt.desc(), execution.c.id.desc())
+        .limit(1)
+    ).one_or_none()
+    if worker is None:
+        return {}
+    if sampled_execution_id is not None and worker.id != sampled_execution_id:
+        return {}
+
+    custom = rbm_values.get("custom_metrics")
+    custom_map = custom if isinstance(custom, dict) else {}
+    manual_cnt = custom_map.get("session_manual_intervention")
+    node_fail = custom_map.get("node_helper_failures")
+    processed = rbm_values.get("script_processed")
+    written = rbm_values.get("script_written")
+    completeness = rbm_values.get("telemetry_completeness")
+    has_observed_telemetry = completeness in ("complete", "partial_gaps")
+    succeeded_verified = (
+        rbm_values.get("control_status") == "succeeded"
+        and worker.control_status == "succeeded"
+        and worker.exit_status == "VERIFIED"
+    )
+    can_resolve = succeeded_verified and has_observed_telemetry
+
+    verdicts: dict[str, bool] = {}
+    if type(manual_cnt) in (int, float) and manual_cnt > 0:
+        verdicts["session_manual_intervention_required"] = True
+    elif can_resolve:
+        verdicts["session_manual_intervention_required"] = False
+
+    if type(node_fail) in (int, float) and node_fail > 0:
+        verdicts["node_helper_errors"] = True
+    elif can_resolve:
+        verdicts["node_helper_errors"] = False
+
+    if succeeded_verified:
+        if type(processed) is int and processed > 0 and type(written) is int and written == 0:
+            verdicts["silent_zero_write"] = True
+        elif can_resolve and (
+            (type(written) is int and written > 0)
+            or (type(processed) is int and processed == 0)
+        ):
+            verdicts["silent_zero_write"] = False
+
+    if not verdicts:
+        return {}
+
+    has_firing = any(v is True for v in verdicts.values())
+    if not has_firing:
+        existing_conds = conn.scalar(
+            sa.select(alert_state.c.conditions).where(
+                alert_state.c.job_id == run.snapshot["job_id"],
+                alert_state.c.environment == run.environment,
+            )
+        )
+        if not isinstance(existing_conds, dict) or not any(
+            isinstance(existing_conds.get(r), dict) and existing_conds[r].get("active") is True
+            for r in verdicts
+        ):
+            return {}
+
+    _record(conn, worker, run, verdicts)
+    return verdicts
+
+
 def scan(engine, limit=32):
     ex = execution.c
     for _ in range(limit):
@@ -843,6 +945,9 @@ _ALERT_STAGE = {
     "auto_recovery_exhausted": "auto_recovery",
     "auto_recovery_blocked": "auto_recovery",
     "replace_aborted": "overlap_policy",
+    "session_manual_intervention_required": "session_prepare",
+    "node_helper_errors": "request_processor",
+    "silent_zero_write": "data_output",
 }
 _ALERT_STAGE_ZH = {
     "dispatch_activation": "派发激活阶段",
@@ -851,6 +956,9 @@ _ALERT_STAGE_ZH = {
     "delivery_settlement": "交付结算阶段",
     "auto_recovery": "自动恢复策略",
     "overlap_policy": "停旧启新策略",
+    "session_prepare": "会话准备阶段",
+    "request_processor": "请求处理阶段",
+    "data_output": "数据产出阶段",
 }
 _RUNBOOK_SECRET_RE = re.compile(
     r"(?:"
@@ -871,6 +979,9 @@ _ALERT_NEXT_STEPS = {
     "auto_recovery_exhausted": "自动恢复预算已耗尽；请打开运行详情排查根因，修复后再手动恢复或重跑。",
     "auto_recovery_blocked": "自动恢复因安全闸门或资源条件被阻止；请先人工核实后再决定恢复动作。",
     "replace_aborted": "旧运行进入未核验、证据冲突、人工核对或停旧超时，已保守中止停旧启新且未强抢资源；请先打开旧运行详情人工核实。",
+    "session_manual_intervention_required": "共享会话触发风控/人工验证闸门；请通过受控流程完成验证并更新外部会话存储后，再触发恢复或重跑。",
+    "node_helper_errors": "脚本调用本地 Node.js Helper 出现异常或超时；请打开运行详情检查 component=node 日志与输入输出协议。",
+    "silent_zero_write": "脚本正常退出且已处理上游记录，但有效写入量为 0；请排查目标站结构变更、过滤条件或下游写入路径。",
 }
 _ALERT_SEVERITY = {
     "start_overdue": "warning",
@@ -880,6 +991,9 @@ _ALERT_SEVERITY = {
     "auto_recovery_exhausted": "critical",
     "auto_recovery_blocked": "warning",
     "replace_aborted": "warning",
+    "session_manual_intervention_required": "critical",
+    "node_helper_errors": "warning",
+    "silent_zero_write": "warning",
 }
 
 

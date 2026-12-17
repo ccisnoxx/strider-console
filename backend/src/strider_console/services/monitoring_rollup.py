@@ -778,6 +778,7 @@ def rollup_runs(
                     "acceptance_status": row.acceptance_status,
                     "created_at": _to_naive_utc(row.created_at),
                     "exec_rows": exec_rows,
+                    "primary_execution_id": primary_exec.id if primary_exec is not None else None,
                     "control_status": ctrl_status,
                     "exit_status": ex_status,
                     "finished_at": _to_naive_utc(finished_at) if finished_at else None,
@@ -800,7 +801,7 @@ def rollup_runs(
     # 2. 事务外读取本地或远程节点代理的有界遥测摘要（严格总预算与同轮失联节点短路）
     deadline = time.monotonic() + max(0.5, float(time_budget_sec))
     failed_nodes: set[str] = set()
-    prepared: list[tuple[dict[str, Any], list[dict[str, Any]], list[dict[str, Any]], dict[str, bool]]] = []
+    prepared: list[tuple[dict[str, Any], list[dict[str, Any]], list[dict[str, Any]], dict[str, Any]]] = []
     for item in candidates:
         snap = item["snapshot"]
         dep = snap.get("deployment") or {}
@@ -1114,6 +1115,7 @@ def rollup_runs(
             "status_changed": item["status_changed"],
             "has_telemetry": merged["has_telemetry"],
             "preserve_prior_telemetry": proxy_transient_failure,
+            "primary_execution_id": item["primary_execution_id"],
         }
         prepared.append((rbm_values, fq_rows, sample_rows, meta))
 
@@ -1209,6 +1211,29 @@ def rollup_runs(
                             run_quality_samples.delete().where(run_quality_samples.c.crawl_run_id == run_id)
                         )
             written += 1
+            if (
+                rbm_values.get("spider_kind") == "PythonScript"
+                and rbm_values.get("is_dry_run") is not True
+                and not meta["preserve_prior_telemetry"]
+            ):
+                try:
+                    from strider_console.services import alerts
+
+                    with engine_db_lock(engine), engine.begin() as alert_conn:
+                        alerts.sync_script_stage_alerts(
+                            alert_conn,
+                            run_id=run_id,
+                            rbm_values=rbm_values,
+                            checked_at=now_dt,
+                            preserve_prior_telemetry=False,
+                            sampled_execution_id=meta["primary_execution_id"],
+                        )
+                except Exception as exc:
+                    LOG.warning(
+                        "同步脚本运行 %s 阶段异常告警失败（不影响监控落库）: %s",
+                        run_id,
+                        type(exc).__name__,
+                    )
         except sa.exc.OperationalError as exc:
             LOG.warning("写入运行 %s 业务监控汇总遇到瞬时数据库争用，已延后重试: %s", run_id, type(exc).__name__)
     return written

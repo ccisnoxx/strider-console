@@ -170,9 +170,11 @@ python -m strider_console.adapters.strider.redis_identity \
 - **提交明细分页**：`delivery_summary` 仅保留前 50 条提交编号预览及 `commit_range` / `commit_digest` / `watermark`；全量明细通过 `GET /api/v1/runs/<run_id>/commits` 按 `(sink_id, commit_id)` 游标分页读取（传入 `sink_id` 过滤时会校验游标归属，跨 `sink_id` 游标返回 HTTP 400）。
 - **已结算明细清理**：定期维护可调用 `strider_console.services.commits.prune_settled_evidence(conn, older_than_days=30, batch_limit=200)` 分批清理过期原始 `delivery_commit` 行并完整保留 `delivery_summary` 审计摘要。清理严格要求目标运行同时满足 5 项前置条件：无存活 `resource_claim`、所有非替代执行均为终态、无未结案 `manual` 事件、无 `PENDING` 运维工单、且不存在仍持锁的子运行（`parent_run_id`）。
 
-## 7. 版本升级与回滚
+## 7. 版本升级、产物只读访问与 E2E 门禁
 
 1. 按 `docs/delivery.md` 准备并核验新版本 `release-manifest.json` 对应的 Strider wheel。
-2. 备份平台 MySQL，构建新镜像并运行一次性 `migrate`。
-3. 滚动重建 `web` 与 `dispatcher`，确认 `/healthz` 返回 `200` 且 `dispatcher` 心跳文件持续刷新。
-4. 若新部署与旧版本共享业务存储且发生协议切换，遵循平台 `cold_cutover_required` 保护：先排空并结算旧版本运行，再隔离存储完成冷切换。
+2. 备份平台 MySQL，构建新镜像并运行一次性 `migrate`（或先在测试库执行 `CONSOLE_MYSQL_HOST=... CONSOLE_MYSQL_PORT=3306 CONSOLE_MYSQL_USER=... CONSOLE_MYSQL_PASSWORD=... CONSOLE_MYSQL_DATABASE=... ./scripts/verify-mysql-migrations` 验证实机往返）。
+3. 滚动重建 `web` 与 `dispatcher`，确认 `/healthz` 返回 `200`（`revision: "0017"`）且 `dispatcher` 心跳文件持续刷新。
+4. 若本地部署需通过控制台提供已验收脚本产物的脱敏预览与审计下载，为 `web` 进程配置只读可访问的 `CONSOLE_ARTIFACT_ROOT`；Docker 节点池模式自动经 `CONSOLE_NODE_LOG_PROXIES` 访问节点代理的 `/internal/artifacts/{preview,download}` 端点。多节点共享外部会话使用 `RedisCasSessionStore` 时，必须对接独立业务会话 Redis，严禁复用 Console 控制 Redis。
+5. 上线前可运行 `./scripts/verify-e2e-live --mode local-smoke`（可按需追加 `--mysql-url <dsn> --redis-url <url>`）执行交付兼容、三类代表任务与实机往返一站式门禁核验。
+6. 若新部署与旧版本共享业务存储且发生协议切换，遵循平台 `cold_cutover_required` 保护：先排空并结算旧版本运行，再隔离存储完成冷切换。

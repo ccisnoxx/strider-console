@@ -527,18 +527,39 @@ class PeriodicMetricSampler:
             succeeded = int(data["succeeded"])
             failed = int(data["failed"])
             ready = int(data["ready"])
+            reserved = {
+                "succeeded",
+                "failed",
+                "ready",
+                "custom",
+                "parse_errors",
+                "retries",
+                "avg_latency_ms",
+                "p95_latency_ms",
+                "items_extracted",
+                "items_validated",
+                "parsers",
+            }
             extra = {
                 k: v
                 for k, v in data.items()
-                if k not in ("succeeded", "failed", "ready", "custom") and type(v) is int and v >= 0
+                if k not in reserved and type(v) is int and v >= 0
             }
             custom = data.get("custom") if isinstance(data.get("custom"), dict) else None
+            parsers = data.get("parsers") if isinstance(data.get("parsers"), dict) else None
             self.emitter.emit_metric(
                 succeeded=succeeded,
                 failed=failed,
                 ready=ready,
                 extra_counts=extra or None,
                 custom=custom,
+                parse_errors=data.get("parse_errors"),
+                retries=data.get("retries"),
+                avg_latency_ms=data.get("avg_latency_ms"),
+                p95_latency_ms=data.get("p95_latency_ms"),
+                items_extracted=data.get("items_extracted"),
+                items_validated=data.get("items_validated"),
+                parsers=parsers,
             )
             return True
         except Exception:

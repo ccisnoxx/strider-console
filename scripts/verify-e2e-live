@@ -1,0 +1,511 @@
+#!/usr/bin/env python3
+"""RFC-002 统一任务执行端到端验收门禁脚本（本地烟测 + 可选实机 MySQL 8 / Redis 核验）。
+
+覆盖 RFC-002 §5.3 三类代表性任务与 8 条硬门禁：
+1. 交付版本与协议兼容校验（verify-delivery --installed --require-exact-version）
+2. MySQL 8 Alembic 迁移校验（离线 DDL 校验；传入 --mysql-url 时执行实机 0001->0017->0016->0017 往返）
+3. 代表任务 A（Strider Runtime V2 自动遥测适配器）：构造期零副作用、stats/HookEvent/字段质量桥接
+4. 代表任务 B（零改造普通 Python 脚本 pure-python-script）：真实 worker_entry 退出码 0/非零映射与构建解耦
+5. 代表任务 C（检查点断点恢复 + 浏览器会话模板 + 产物独立核验/脱敏预览/摘要下载）
+6. 可选实机 Redis 门禁（--redis-url）：验证 RedisCasSessionStore 原子 Lua 租约/CAS/人工风控标记
+"""
+
+from __future__ import annotations
+
+import argparse
+import contextlib
+import io
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from pathlib import Path
+from types import SimpleNamespace
+from uuid import uuid4
+
+ROOT = Path(__file__).resolve().parents[1]
+BACKEND_SRC = ROOT / "backend" / "src"
+if str(BACKEND_SRC) not in sys.path:
+    sys.path.insert(0, str(BACKEND_SRC))
+
+
+def _run_subprocess(cmd: list[str], *, env: dict[str, str] | None = None, timeout: int = 90) -> tuple[int, str, str]:
+    proc = subprocess.run(
+        cmd,
+        cwd=str(ROOT),
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=timeout,
+    )
+    return proc.returncode, proc.stdout, proc.stderr
+
+
+def _check_delivery() -> dict:
+    rc, out, err = _run_subprocess(
+        [sys.executable, str(ROOT / "scripts" / "verify-delivery"), "--installed", "--require-exact-version"]
+    )
+    if rc != 0:
+        raise RuntimeError(f"verify-delivery failed (rc={rc}): {err or out}")
+    data = json.loads(out)
+    if not data.get("installed_probe", {}).get("compatible"):
+        raise RuntimeError("strider installed_probe not compatible")
+    return {
+        "schema_revision": data["console"]["schema_revision"],
+        "strider_version": data["strider"]["version"],
+        "published": data["strider"].get("published"),
+    }
+
+
+def _redact_dsn_text(text: str) -> str:
+    import re
+
+    return re.sub(r"([a-zA-Z][a-zA-Z0-9+.-]*://)[^/\s@]+@", r"\1[redacted]@", text)
+
+
+def _check_migrations(mysql_url: str | None) -> dict:
+    rc, out, err = _run_subprocess(
+        [sys.executable, str(ROOT / "scripts" / "verify-mysql-migrations"), "--check-sql-offline"]
+    )
+    if rc != 0:
+        raise RuntimeError(f"offline mysql migration check failed: {_redact_dsn_text(err or out)}")
+    mode = "offline_sql"
+    if mysql_url:
+        from sqlalchemy.engine import make_url
+
+        try:
+            parsed = make_url(mysql_url)
+        except Exception:
+            raise RuntimeError("invalid --mysql-url format") from None
+        if not parsed.host or not parsed.username or not parsed.database:
+            raise RuntimeError("incomplete --mysql-url: host, username, and database are required")
+        child_env = dict(os.environ)
+        child_env["CONSOLE_MYSQL_HOST"] = str(parsed.host)
+        child_env["CONSOLE_MYSQL_PORT"] = str(parsed.port or 3306)
+        child_env["CONSOLE_MYSQL_USER"] = str(parsed.username)
+        child_env["CONSOLE_MYSQL_PASSWORD"] = str(parsed.password or "")
+        child_env["CONSOLE_MYSQL_DATABASE"] = str(parsed.database)
+        rc2, out2, err2 = _run_subprocess(
+            [sys.executable, str(ROOT / "scripts" / "verify-mysql-migrations")],
+            env=child_env,
+            timeout=180,
+        )
+        if rc2 != 0:
+            detail = _redact_dsn_text(err2 or out2)
+            if parsed.password:
+                detail = detail.replace(str(parsed.password), "[redacted]")
+            raise RuntimeError(f"live mysql 8 migration roundtrip failed (rc={rc2}): {detail}")
+        mode = "live_mysql8_and_offline"
+    return {"mode": mode}
+
+
+def _check_task_a_strider_v2_telemetry() -> dict:
+    from strider.core.runtime import HookEvent, RuntimeStats
+    from strider.queue import QueueStats
+
+    from strider_console.adapters.strider import output as strider_output
+    from strider_console.adapters.strider.output import RunTelemetrySummary
+    from strider_console.telemetry import FieldQualityTracker, FieldRule, TelemetryEmitter, TelemetryIdentity
+    from strider_console.telemetry_strider import attach_runtime_telemetry
+
+    buf = io.StringIO()
+    emitter = TelemetryEmitter(TelemetryIdentity(project="e2e_strider", control_run_id="run_e2e_a"), stream=buf)
+    tracker = FieldQualityTracker("items", [FieldRule("sku", field_type="string")])
+
+    class _Ctx:
+        _hook_event_sink = None
+
+    class _Exec:
+        def __init__(self, ctx):
+            self.context = ctx
+
+        def stats(self) -> RuntimeStats:
+            return RuntimeStats(
+                status="running",
+                worker_count=2,
+                alive_workers=2,
+                idle_workers=0,
+                seeding_done=True,
+                seeded_count=5,
+                succeeded=5,
+                failed=0,
+                stale=0,
+                uncertain=0,
+                queue=QueueStats(ready=0),
+            )
+
+    class _Worker:
+        def __init__(self):
+            self.context = _Ctx()
+            self.executor = _Exec(self.context)
+            self.result = SimpleNamespace(succeeded=5, failed=0, dead=0, uncertain=0, missing_evidence=[])
+
+        def run_blocking(self):
+            self.context._hook_event_sink(
+                HookEvent(
+                    event_id="e1",
+                    run_id="run_e2e_a",
+                    request_id="req1",
+                    parser_name="parse_list",
+                    hook_type="parse_callback",
+                    status="succeeded",
+                    timestamp=time.time(),
+                    details={"duration_ms": 18.5, "items": 5},
+                )
+            )
+            tracker.observe_record({"sku": "SKU-001"}, parser="parse_list", record_key="k1")
+
+        def close(self):
+            pass
+
+    w = _Worker()
+    attach_runtime_telemetry(w, emitter=emitter, interval_sec=0.5, field_tracker=tracker)
+    if buf.getvalue() != "":
+        raise RuntimeError("attach_runtime_telemetry violated zero-side-effect invariant")
+    w.run_blocking()
+    summary = RunTelemetrySummary()
+    for line in buf.getvalue().splitlines():
+        if line.startswith("strider.metric.json "):
+            pm = strider_output._parse_structured_metric(line)
+            if pm:
+                summary.record_metric(pm[1], time.time())
+        elif line.startswith("strider.field_quality.json "):
+            pf = strider_output._parse_field_quality(line)
+            if pf:
+                summary.record_field_quality(pf)
+    exported = summary.export(time.time())
+    if exported["metric"]["succeeded"] != 5 or not exported["field_quality"]:
+        raise RuntimeError("Strider V2 telemetry summary missing expected fields")
+    return {"succeeded": 5, "parsers": list(exported["metric"].get("parsers", {}).keys())}
+
+
+def _check_task_b_zero_mod_python_script(work_dir: Path) -> dict:
+    from strider.control import worker_entry
+
+    proj = work_dir / "pure-python-script"
+    shutil.copytree(ROOT / "examples" / "pure-python-script", proj)
+    pub = work_dir / "pub_b"
+    mod_name = f"_e2e_pure_{uuid4().hex[:8]}"
+    rc, out, err = _run_subprocess(
+        [
+            sys.executable,
+            str(ROOT / "scripts" / "build-script-release"),
+            "--project-dir",
+            str(proj),
+            "--module-name",
+            mod_name,
+            "--release-id",
+            "rel_e2e_pure",
+            "--repository",
+            "https://example.invalid/pure.git",
+            "--git-sha",
+            "1" * 40,
+            "--image-digest",
+            "sha256:" + "a" * 64,
+            "--image-id",
+            "sha256:" + "a" * 64,
+            "--framework-version",
+            "1.0.0a2+st402.1",
+            "--artifact-out",
+            str(pub / "artifacts.json"),
+            "--baked-out",
+            str(pub / "baked.json"),
+        ]
+    )
+    if rc != 0:
+        raise RuntimeError(f"build-script-release failed: {err or out}")
+    meta = json.loads(out)
+    run_id = "run_" + uuid4().hex
+    sys.path.insert(0, str(proj))
+    saved = {k: os.environ.get(k) for k in ("STRIDER_PROJECT_ROOT", "PYTHONPATH")}
+    try:
+        os.environ["STRIDER_PROJECT_ROOT"] = str(proj)
+        os.environ["PYTHONPATH"] = f"{proj}{os.pathsep}{BACKEND_SRC}"
+        with contextlib.redirect_stdout(io.StringIO()):
+            code, status, err_msg, _ = worker_entry._execute_worker_detailed(
+                meta["registry"]["daily_report"],
+                run_id,
+                {"biz_date": "2026-12-17", "region": "east", "dry_check": False},
+            )
+    finally:
+        sys.path.remove(str(proj))
+        sys.modules.pop(mod_name, None)
+        for k, v in saved.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+    if (code, status.value) != (0, "succeeded"):
+        raise RuntimeError(f"pure-python-script failed: code={code} status={status.value} err={err_msg}")
+    return {"entry": "daily_report", "exit_code": code, "status": status.value}
+
+
+def _check_task_c_checkpoint_and_browser_artifact(work_dir: Path) -> dict:
+    from strider.control import worker_entry
+    from strider.core.exceptions import SpiderRuntimeError
+
+    from strider_console.runners.python_script import make_script_factory
+    from strider_console.services import artifact_verifier, checkpoints
+
+    # 1. Opt-in 检查点断点续跑（Attempt 1 第 3 页失败 -> 回收游标 -> Attempt 2 接续跑完 5 页）
+    cp_root = work_dir / "_checkpoints"
+    factory = make_script_factory(
+        entry_name="resumable_sync",
+        script_path="scripts/resumable_sync.py",
+        arg_mode="cli_flags",
+        log_mode="redacted_lines",
+        timeout_seconds=120,
+        grace_period_seconds=3,
+        project_root=ROOT / "examples" / "python-checkpoint-script",
+        checkpoint_mode="file_cursor",
+        checkpoint_max_bytes=65536,
+    )
+    rid1 = "run_" + uuid4().hex
+    _, out1 = checkpoints.prepare_checkpoint_directories(cp_root, rid1, 1)
+    saved_env = dict(os.environ)
+    try:
+        os.environ["STRIDER_CHECKPOINT_OUT"] = str(out1 / "cursor.json")
+        os.environ["PYTHONPATH"] = str(BACKEND_SRC)
+        r1 = factory(
+            run_id=rid1,
+            parameters={"biz_date": "2026-12-17", "total_pages": 5, "fail_at_page": 3},
+            stop_event=threading.Event(),
+        )
+        failed_rc = None
+        with contextlib.redirect_stdout(io.StringIO()):
+            try:
+                r1.run_blocking()
+            except SpiderRuntimeError as exc:
+                failed_rc = exc.exit_code
+        if failed_rc != 2:
+            raise RuntimeError(f"expected checkpoint attempt 1 exit_code=2, got {failed_rc}")
+
+        cp_report = checkpoints.read_and_validate_checkpoint(out1.parent, max_bytes=65536)
+        if cp_report["state"] != "COMMITTED" or cp_report["payload_json"]["last_completed_page"] != 2:
+            raise RuntimeError(f"unexpected checkpoint report: {cp_report}")
+
+        rid2 = "run_" + uuid4().hex
+        in2, out2 = checkpoints.prepare_checkpoint_directories(
+            cp_root,
+            rid2,
+            1,
+            checkpoint_in={
+                "checkpoint_id": "cp_e2e_1",
+                "payload_sha256": cp_report["payload_sha256"],
+                "payload_json": cp_report["payload_json"],
+            },
+        )
+        os.environ["STRIDER_CHECKPOINT_IN"] = str(in2 / "cursor.json")
+        os.environ["STRIDER_CHECKPOINT_OUT"] = str(out2 / "cursor.json")
+        r2 = factory(
+            run_id=rid2,
+            parameters={"biz_date": "2026-12-17", "total_pages": 5, "fail_at_page": 3},
+            stop_event=threading.Event(),
+        )
+        with contextlib.redirect_stdout(io.StringIO()):
+            r2.run_blocking()
+        cp_final = checkpoints.read_and_validate_checkpoint(out2.parent, max_bytes=65536)
+        if cp_final["state"] != "COMMITTED" or cp_final["payload_json"]["last_completed_page"] != 5:
+            raise RuntimeError(f"checkpoint resume did not finish page 5: {cp_final}")
+    finally:
+        os.environ.clear()
+        os.environ.update(saved_env)
+
+    # 2. Browser 会话模板 + 独立产物验收 + 脱敏预览 + 原始字节摘要核验
+    b_proj = work_dir / "python-browser-session"
+    shutil.copytree(ROOT / "examples" / "python-browser-session", b_proj)
+    b_pub = work_dir / "pub_c"
+    b_mod = f"_e2e_browser_{uuid4().hex[:8]}"
+    rc, out, err = _run_subprocess(
+        [
+            sys.executable,
+            str(ROOT / "scripts" / "build-script-release"),
+            "--project-dir",
+            str(b_proj),
+            "--module-name",
+            b_mod,
+            "--release-id",
+            "rel_e2e_browser",
+            "--repository",
+            "https://example.invalid/browser.git",
+            "--git-sha",
+            "2" * 40,
+            "--image-digest",
+            "sha256:" + "b" * 64,
+            "--image-id",
+            "sha256:" + "b" * 64,
+            "--framework-version",
+            "1.0.0a2+st402.1",
+            "--browser-engine",
+            "chromium",
+            "--browser-version",
+            "134.0.6998.35",
+            "--artifact-out",
+            str(b_pub / "artifacts.json"),
+            "--baked-out",
+            str(b_pub / "baked.json"),
+        ]
+    )
+    if rc != 0:
+        raise RuntimeError(f"build browser script release failed: {err or out}")
+    b_meta = json.loads(out)
+    art_root = work_dir / "artifacts"
+    b_rid = "run_" + uuid4().hex
+    run_art_dir = artifact_verifier.prepare_artifact_run_directory(art_root, b_rid, 1)
+    sys.path.insert(0, str(b_proj))
+    saved_env2 = dict(os.environ)
+    try:
+        os.environ["STRIDER_PROJECT_ROOT"] = str(b_proj)
+        os.environ["STRIDER_ARTIFACT_DIR"] = str(run_art_dir)
+        os.environ["SESSION_STORE_DIR"] = str(work_dir / "demo_sessions")
+        os.environ["PYTHONPATH"] = f"{b_proj}{os.pathsep}{BACKEND_SRC}"
+        with contextlib.redirect_stdout(io.StringIO()):
+            code, status, err_msg, _ = worker_entry._execute_worker_detailed(
+                b_meta["registry"]["browser_collect"],
+                b_rid,
+                {"biz_date": "2026-12-17", "category": "books"},
+            )
+    finally:
+        sys.path.remove(str(b_proj))
+        sys.modules.pop(b_mod, None)
+        os.environ.clear()
+        os.environ.update(saved_env2)
+    if (code, status.value) != (0, "succeeded"):
+        raise RuntimeError(f"browser_collect failed: code={code} status={status.value} err={err_msg}")
+
+    spec = {
+        "id": "detail_csv",
+        "resolved_relative_path": "out/2026-12-17.csv",
+        "format": "csv",
+        "required_fields": ["sku_id", "price", "biz_date"],
+        "min_records": 1,
+        "max_bytes": 1024 * 1024,
+    }
+    ver = artifact_verifier.verify_run_artifacts(run_art_dir, {"artifacts": [spec]})
+    if ver["status"] != "passed":
+        raise RuntimeError(f"artifact verify failed: {ver}")
+    prev = artifact_verifier.preview_run_artifact(run_art_dir, spec, max_rows=5)
+    if not prev.get("ok") or len(prev.get("rows", [])) != 2:
+        raise RuntimeError(f"artifact preview failed: {prev}")
+    dl = artifact_verifier.read_run_artifact_bytes(run_art_dir, spec)
+    expected_sha = ver["artifacts"][0]["sha256"]
+    actual_sha = dl.get("sha256")
+    if (
+        not dl.get("ok")
+        or not isinstance(actual_sha, str)
+        or not actual_sha.startswith("sha256:")
+        or actual_sha.startswith("sha256:sha256:")
+        or actual_sha != expected_sha
+    ):
+        redacted_dl = {
+            k: dl.get(k) for k in ("ok", "status_code", "error", "sha256", "size_bytes", "filename")
+        }
+        raise RuntimeError(f"artifact download digest mismatch: expected={expected_sha} got={redacted_dl}")
+    return {
+        "checkpoint_final_page": cp_final["payload_json"]["last_completed_page"],
+        "artifact_records": ver["artifacts"][0]["record_count"],
+        "artifact_sha256": dl["sha256"],
+    }
+
+
+def _check_live_redis_session_cas(redis_url: str) -> dict:
+    from redis import Redis
+
+    from strider_console.runners.session_client import (
+        RedisCasSessionStore,
+        SessionCoordinator,
+        SessionManualInterventionRequired,
+    )
+
+    prefix = f"e2e_sess_{uuid4().hex[:10]}"
+    client = Redis.from_url(redis_url)
+    store = RedisCasSessionStore(client, key_prefix=prefix, record_grace_ttl_seconds=120)
+    coord = SessionCoordinator(store, owner_id="e2e_live_node")
+    rec_key, lease_key = store._keys("live_pool")
+    try:
+        r1 = coord.get_valid_session(
+            "live_pool",
+            refresher=lambda _p: ({"cookies": [{"name": "sid", "value": "v1"}]}, time.time() + 600.0),
+            min_ttl_seconds=30.0,
+        )
+        if r1.version != 1:
+            raise RuntimeError(f"unexpected version {r1.version}")
+        if not store.flag_manual_intervention("live_pool", "e2e_check", expected_version=1):
+            raise RuntimeError("flag_manual_intervention failed")
+        blocked = False
+        try:
+            coord.get_valid_session("live_pool", refresher=lambda _p: ({}, 0.0))
+        except SessionManualInterventionRequired:
+            blocked = True
+        if not blocked:
+            raise RuntimeError("expected SessionManualInterventionRequired")
+        r2 = store.clear_manual_intervention(
+            "live_pool", {"cookies": [{"name": "sid", "value": "v2"}]}, time.time() + 600.0
+        )
+        if r2.version != 2 or r2.requires_manual_intervention:
+            raise RuntimeError(f"clear_manual_intervention failed: {r2}")
+        return {"redis_lua_cas_version": r2.version}
+    finally:
+        try:
+            client.delete(rec_key, lease_key)
+        except Exception:
+            pass
+        client.close()
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="RFC-002 E2E acceptance gate")
+    parser.add_argument(
+        "--mode",
+        choices=("local-smoke",),
+        default="local-smoke",
+        help="执行模式（默认 local-smoke；叠加 --mysql-url / --redis-url 自动开启实机门禁）",
+    )
+    parser.add_argument("--mysql-url", default="", help="可选：实机 MySQL 8 SQLAlchemy DSN")
+    parser.add_argument("--redis-url", default="", help="可选：实机业务 Redis URL（校验 Lua CAS 会话）")
+    parser.add_argument("--json", action="store_true", help="输出紧凑 JSON 报告")
+    args = parser.parse_args(argv)
+
+    started = time.monotonic()
+    results: dict[str, dict] = {}
+    with tempfile.TemporaryDirectory(prefix="strider_e2e_") as tmp:
+        work_dir = Path(tmp)
+        steps = [
+            ("delivery_compatibility", lambda: _check_delivery()),
+            ("mysql_migrations", lambda: _check_migrations(args.mysql_url.strip() or None)),
+            ("task_a_strider_v2_telemetry", lambda: _check_task_a_strider_v2_telemetry()),
+            ("task_b_zero_mod_python_script", lambda: _check_task_b_zero_mod_python_script(work_dir)),
+            ("task_c_checkpoint_and_artifact_pipeline", lambda: _check_task_c_checkpoint_and_browser_artifact(work_dir)),
+        ]
+        if args.redis_url.strip():
+            steps.append(
+                ("live_redis_session_cas", lambda: _check_live_redis_session_cas(args.redis_url.strip()))
+            )
+        for name, fn in steps:
+            t0 = time.monotonic()
+            detail = fn()
+            results[name] = {
+                "passed": True,
+                "duration_ms": int((time.monotonic() - t0) * 1000),
+                "detail": detail,
+            }
+
+    report = {
+        "passed": True,
+        "mode": args.mode,
+        "duration_sec": round(time.monotonic() - started, 3),
+        "checks": results,
+    }
+    if args.json:
+        print(json.dumps(report, ensure_ascii=False, separators=(",", ":")))
+    else:
+        print(json.dumps(report, ensure_ascii=False, indent=2))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

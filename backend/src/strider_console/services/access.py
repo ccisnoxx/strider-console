@@ -28,6 +28,7 @@ READ = {
     "logs.read",
     "metrics.read",
     "logs.subscribe",
+    "artifact.read",
     "deployment.read",
     "project.read",
     "job.list",
@@ -35,7 +36,7 @@ READ = {
     "schedule.preview",
     "member.list",
 }
-CONTROL = {"run.start", "run.dry_run", "run.stop"}
+CONTROL = {"run.start", "run.dry_run", "run.stop", "artifact.download"}
 COMPENSATE = {
     "command": "command.replay",
     "request": "request.requeue",

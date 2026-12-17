@@ -14,8 +14,15 @@ from strider_console.runners.python_script import (
     resolve_script_paths,
 )
 
+from strider_console.runners.browser_session import (
+    RedactedBrowserSessionSummary,
+    capture_browser_session_state,
+    open_restored_browser_context,
+    summarize_browser_session,
+)
 from strider_console.runners.session_client import (
     FileCasSessionStore,
+    RedisCasSessionStore,
     SessionCoordinator,
     SessionError,
     SessionManualInterventionRequired,
@@ -31,12 +38,17 @@ __all__ = [
     "NodeHelperProtocolError",
     "NodeHelperTimeoutError",
     "PythonScriptRunner",
+    "RedactedBrowserSessionSummary",
+    "RedisCasSessionStore",
     "ScriptRuntimeConfig",
     "SessionCoordinator",
     "SessionError",
     "SessionManualInterventionRequired",
     "SessionRecord",
     "SessionStoreAdapter",
+    "capture_browser_session_state",
     "make_script_factory",
+    "open_restored_browser_context",
     "resolve_script_paths",
+    "summarize_browser_session",
 ]

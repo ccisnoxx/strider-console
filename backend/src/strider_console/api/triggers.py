@@ -1,12 +1,24 @@
 """运行接口。认证、拒绝审计和缓存策略由父蓝图统一处理。"""
 
+import hashlib
+import os
 import re
 
+import sqlalchemy as sa
 from flask import Blueprint, Response, current_app, g, request
 
 from strider_console.api.access import body_object, engine, record_denial
-from strider_console.manifest import ManifestError
-from strider_console.services import access, details, history, logs, stops, triggers
+from strider_console.manifest import ManifestError, SAFE_ID_RE
+from strider_console.models import crawl_run, execution, run_event
+from strider_console.services import (
+    access,
+    artifact_verifier,
+    details,
+    history,
+    logs,
+    stops,
+    triggers,
+)
 
 api = Blueprint("triggers", __name__)
 
@@ -139,6 +151,240 @@ def read_logs(run_id):
 @api.get("/runs/<run_id>/metrics")
 def read_metrics(run_id):
     return _read_instance(run_id, metrics=True)
+
+
+def _resolve_artifact_request(run_id: str, artifact_id: str, *, action: str):
+    if not SAFE_ID_RE.fullmatch(artifact_id):
+        return None, ({"error": "invalid_artifact_id"}, 400)
+    req_exec_id = request.args.get("execution_id")
+    if req_exec_id is not None and (not req_exec_id or len(req_exec_id) > 64):
+        return None, ({"error": "invalid_request"}, 400)
+
+    with engine().begin() as conn:
+        run_row = conn.execute(
+            sa.select(crawl_run).where(crawl_run.c.id == run_id)
+        ).one_or_none()
+        if run_row is None:
+            raise access.NotFound
+        grant = triggers.authorize_run(conn, g.operator, run_row, action)
+        exec_q = sa.select(execution).where(execution.c.crawl_run_id == run_id)
+        if req_exec_id is not None:
+            exec_q = exec_q.where(execution.c.id == req_exec_id)
+        else:
+            exec_q = exec_q.where(~execution.c.superseded).order_by(
+                execution.c.attempt.desc(), execution.c.id.desc()
+            )
+        exec_row = conn.execute(exec_q.limit(1)).one_or_none()
+        if exec_row is None:
+            return None, ({"error": "execution_not_found"}, 404)
+
+        snapshot = run_row.snapshot if isinstance(run_row.snapshot, dict) else {}
+        contract = snapshot.get("artifact_contract")
+        specs = contract.get("artifacts") if isinstance(contract, dict) else None
+        spec = (
+            next(
+                (s for s in specs if isinstance(s, dict) and s.get("id") == artifact_id),
+                None,
+            )
+            if isinstance(specs, list)
+            else None
+        )
+        if spec is None:
+            return None, ({"error": "artifact_not_declared"}, 404)
+        if exec_row.exit_status != "VERIFIED" or not exec_row.owner_epoch or exec_row.owner_epoch < 1:
+            return None, ({"error": "execution_not_verified"}, 409)
+
+        expected_sha256 = None
+        assess_payload = conn.scalar(
+            sa.select(run_event.c.payload)
+            .where(
+                run_event.c.execution_id == exec_row.id,
+                run_event.c.owner_epoch == exec_row.owner_epoch,
+                run_event.c.source == "assessment",
+            )
+            .order_by(
+                run_event.c.observed_at.desc(),
+                run_event.c.event_key.desc(),
+                run_event.c.id.desc(),
+            )
+            .limit(1)
+        )
+        if isinstance(assess_payload, dict) and isinstance(assess_payload.get("artifact_verdicts"), list):
+            for v in assess_payload["artifact_verdicts"]:
+                if (
+                    isinstance(v, dict)
+                    and v.get("id") == artifact_id
+                    and v.get("status") == "passed"
+                    and isinstance(v.get("sha256"), str)
+                ):
+                    raw_sha = v["sha256"].strip()
+                    m_sha = re.fullmatch(r"(?:sha256:)?([0-9a-fA-F]{64})", raw_sha)
+                    if m_sha:
+                        expected_sha256 = "sha256:" + m_sha.group(1).lower()
+                        break
+
+        if action == "artifact.download" and not expected_sha256:
+            return None, ({"error": "artifact_not_passed"}, 409)
+
+        if action == "artifact.read":
+            grant.record(conn, "read")
+        dep = snapshot.get("deployment") or {}
+        backend = dep.get("backend", "docker" if dep.get("node") else "local")
+        roster = {m["execution_id"]: m for m in snapshot.get("members", []) if isinstance(m, dict)}
+        node = (
+            roster[exec_row.id]["node"]
+            if exec_row.id in roster
+            else (
+                exec_row.recovery.get("node")
+                if isinstance(exec_row.recovery, dict)
+                and isinstance(exec_row.recovery.get("node"), dict)
+                else dep.get("node")
+            )
+        )
+        return (
+            {
+                "control_run_id": exec_row.control_run_id,
+                "owner_epoch": int(exec_row.owner_epoch),
+                "backend": backend,
+                "node_id": (node or {}).get("id"),
+                "spec": spec,
+                "expected_sha256": expected_sha256,
+                "grant": grant,
+            },
+            None,
+        )
+
+
+@api.get("/runs/<run_id>/artifacts/<artifact_id>/preview")
+def preview_artifact(run_id, artifact_id):
+    args = request.args
+    if args.keys() - {"max_rows", "execution_id"} or any(len(args.getlist(k)) != 1 for k in args):
+        return {"error": "invalid_request"}, 400
+    raw_rows = args.get("max_rows", str(artifact_verifier.PREVIEW_MAX_ROWS_DEFAULT))
+    if not re.fullmatch(r"[1-9][0-9]{0,1}", raw_rows) or int(raw_rows) > artifact_verifier.PREVIEW_MAX_ROWS_LIMIT:
+        return {"error": "invalid_request"}, 400
+    max_rows = int(raw_rows)
+
+    ctx, err = _resolve_artifact_request(run_id, artifact_id, action="artifact.read")
+    if err is not None:
+        return err
+
+    art_root = current_app.config.get("CONSOLE_ARTIFACT_ROOT") or os.environ.get("CONSOLE_ARTIFACT_ROOT")
+    proxies = logs.parse_node_proxies(
+        current_app.config.get("CONSOLE_NODE_LOG_PROXIES") or os.environ.get("CONSOLE_NODE_LOG_PROXIES")
+    )
+    if ctx["backend"] == "docker":
+        node_id = ctx["node_id"]
+        if node_id and node_id in proxies:
+            body, status = logs.fetch_proxy_artifact_preview(
+                proxies[node_id],
+                ctx["control_run_id"],
+                ctx["owner_epoch"],
+                ctx["spec"],
+                max_rows=max_rows,
+            )
+            if body is None or status in (401, 403):
+                return {"error": "artifact_proxy_unavailable"}, 503
+            return body, status, {"Cache-Control": "private, no-store"}
+        if not art_root:
+            return {"error": "artifact_proxy_unavailable"}, 503
+        run_dir = artifact_verifier.artifact_run_directory(
+            art_root, ctx["control_run_id"], ctx["owner_epoch"], node_id=node_id
+        )
+    else:
+        if not art_root:
+            return {"error": "artifact_root_unconfigured"}, 503
+        run_dir = artifact_verifier.artifact_run_directory(
+            art_root, ctx["control_run_id"], ctx["owner_epoch"]
+        )
+
+    res = artifact_verifier.preview_run_artifact(run_dir, ctx["spec"], max_rows=max_rows)
+    if not res.get("ok"):
+        return {"error": res.get("error") or "artifact_preview_failed"}, int(res.get("status_code") or 400)
+    return res, 200, {"Cache-Control": "private, no-store"}
+
+
+@api.get("/runs/<run_id>/artifacts/<artifact_id>/download")
+def download_artifact(run_id, artifact_id):
+    args = request.args
+    if args.keys() - {"execution_id"} or any(len(args.getlist(k)) != 1 for k in args):
+        return {"error": "invalid_request"}, 400
+
+    ctx, err = _resolve_artifact_request(run_id, artifact_id, action="artifact.download")
+    if err is not None:
+        return err
+
+    art_root = current_app.config.get("CONSOLE_ARTIFACT_ROOT") or os.environ.get("CONSOLE_ARTIFACT_ROOT")
+    proxies = logs.parse_node_proxies(
+        current_app.config.get("CONSOLE_NODE_LOG_PROXIES") or os.environ.get("CONSOLE_NODE_LOG_PROXIES")
+    )
+    if ctx["backend"] == "docker":
+        node_id = ctx["node_id"]
+        if node_id and node_id in proxies:
+            dl = logs.fetch_proxy_artifact_download(
+                proxies[node_id],
+                ctx["control_run_id"],
+                ctx["owner_epoch"],
+                ctx["spec"],
+            )
+        elif art_root:
+            run_dir = artifact_verifier.artifact_run_directory(
+                art_root, ctx["control_run_id"], ctx["owner_epoch"], node_id=node_id
+            )
+            dl = artifact_verifier.read_run_artifact_bytes(run_dir, ctx["spec"])
+        else:
+            return {"error": "artifact_proxy_unavailable"}, 503
+    else:
+        if not art_root:
+            return {"error": "artifact_root_unconfigured"}, 503
+        run_dir = artifact_verifier.artifact_run_directory(
+            art_root, ctx["control_run_id"], ctx["owner_epoch"]
+        )
+        dl = artifact_verifier.read_run_artifact_bytes(run_dir, ctx["spec"])
+
+    if not dl.get("ok"):
+        status_code = int(dl.get("status_code") or 400)
+        if status_code in (401, 403):
+            return {"error": "artifact_proxy_unavailable"}, 503
+        return {"error": dl.get("error") or "artifact_download_failed"}, status_code
+
+    content: bytes = dl["content"]
+    actual_sha = "sha256:" + hashlib.sha256(content).hexdigest()
+    grant = ctx["grant"]
+    if not ctx["expected_sha256"] or actual_sha != ctx["expected_sha256"]:
+        with engine().begin() as conn:
+            access.audit(
+                conn,
+                grant.action,
+                grant.actor.caller,
+                decision="DENY",
+                reason="artifact_digest_mismatch",
+                result="rejected",
+                project_id=grant.project_id,
+                environment=grant.environment,
+                object_id=grant.object_id,
+                role=grant.role,
+            )
+        return {"error": "artifact_digest_mismatch"}, 409
+
+    with engine().begin() as conn:
+        grant.record(conn, "download")
+
+    safe_name = artifact_verifier.safe_artifact_filename(
+        ctx["spec"]["resolved_relative_path"], artifact_id
+    )
+    return Response(
+        content,
+        status=200,
+        mimetype="application/octet-stream",
+        headers={
+            "Content-Disposition": f'attachment; filename="{safe_name}"',
+            "X-Content-Type-Options": "nosniff",
+            "Cache-Control": "private, no-store",
+            "X-Artifact-SHA256": actual_sha,
+            "X-Artifact-Size": str(len(content)),
+        },
+    )
 
 
 def _read_instance(run_id, *, metrics):

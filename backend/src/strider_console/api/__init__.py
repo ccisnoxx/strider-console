@@ -43,6 +43,7 @@ def create_app() -> Flask:
 
         app.add_url_rule("/runs/<run_id>", "ui_run", _ui_run)
     app.config["CONSOLE_LOG_ROOT"] = os.environ.get("CONSOLE_LOG_ROOT")
+    app.config["CONSOLE_ARTIFACT_ROOT"] = os.environ.get("CONSOLE_ARTIFACT_ROOT")
     app.config["CONSOLE_NODE_LOG_PROXIES"] = os.environ.get("CONSOLE_NODE_LOG_PROXIES")
     app.config["CONSOLE_LOKI_URL"] = os.environ.get("CONSOLE_LOKI_URL")
     app.config["CONSOLE_LOKI_TOKEN"] = os.environ.get("CONSOLE_LOKI_TOKEN")

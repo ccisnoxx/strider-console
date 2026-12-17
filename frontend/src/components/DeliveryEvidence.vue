@@ -1,11 +1,21 @@
 <script setup lang="ts">
-import { computed } from 'vue'
+import { computed, ref } from 'vue'
+import { ElButton } from 'element-plus'
 import BatchMonitor from './BatchMonitor.vue'
 import TaskMonitor from './TaskMonitor.vue'
 import EvidenceTable from './shared/EvidenceTable.vue'
-import { exits, states, verdicts, type Detail } from '../api/runs'
+import { message } from '../api'
+import {
+  downloadArtifact,
+  exits,
+  previewArtifact,
+  states,
+  verdicts,
+  type ArtifactPreview,
+  type Detail,
+} from '../api/runs'
 
-const props = defineProps<{ run: Detail }>()
+const props = defineProps<{ run: Detail; canDownload?: boolean }>()
 const isArtifactCheck = computed(() => props.run.settlement_adapter === 'script.artifact_check')
 const isProcessExit = computed(
   () =>
@@ -19,6 +29,44 @@ const artifactStatusLabels: Record<string, string> = {
   passed: '通过',
   failed: '失败',
   gap: '待核对',
+}
+
+const previewData = ref<ArtifactPreview | null>(null)
+const previewBusyId = ref<string | null>(null)
+const downloadBusyId = ref<string | null>(null)
+const artifactNotice = ref('')
+
+async function openPreview(artifactId: string) {
+  artifactNotice.value = ''
+  previewBusyId.value = artifactId
+  try {
+    previewData.value = await previewArtifact(props.run.crawl_run_id, artifactId, 20)
+  } catch (e) {
+    previewData.value = null
+    artifactNotice.value = message(e)
+  } finally {
+    previewBusyId.value = null
+  }
+}
+
+async function triggerDownload(artifactId: string) {
+  artifactNotice.value = ''
+  downloadBusyId.value = artifactId
+  try {
+    const { blob, filename } = await downloadArtifact(props.run.crawl_run_id, artifactId)
+    const url = URL.createObjectURL(blob)
+    const a = document.createElement('a')
+    a.href = url
+    a.download = filename
+    document.body.appendChild(a)
+    a.click()
+    a.remove()
+    URL.revokeObjectURL(url)
+  } catch (e) {
+    artifactNotice.value = message(e)
+  } finally {
+    downloadBusyId.value = null
+  }
 }
 
 function formatBytes(n: number | null): string {
@@ -56,6 +104,7 @@ function formatBytes(n: number | null): string {
           <th>文件大小</th>
           <th>SHA-256 摘要</th>
           <th>平台独立结论</th>
+          <th>受控操作</th>
         </tr>
       </thead>
       <tbody>
@@ -86,6 +135,28 @@ function formatBytes(n: number | null): string {
               {{ item.error_code }}
             </div>
           </td>
+          <td>
+            <div style="display: flex; gap: 6px; flex-wrap: wrap">
+              <ElButton
+                v-if="run.exit_status === 'VERIFIED' && ['jsonl', 'csv', 'json'].includes(item.format)"
+                size="small"
+                :loading="previewBusyId === item.id"
+                @click="openPreview(item.id)"
+              >
+                脱敏预览
+              </ElButton>
+              <ElButton
+                v-if="canDownload && run.exit_status === 'VERIFIED' && item.status === 'passed'"
+                size="small"
+                type="primary"
+                plain
+                :loading="downloadBusyId === item.id"
+                @click="triggerDownload(item.id)"
+              >
+                下载
+              </ElButton>
+            </div>
+          </td>
         </tr>
       </tbody>
     </table>
@@ -103,6 +174,24 @@ function formatBytes(n: number | null): string {
         已冻结 {{ run.artifact_contract.artifacts.length }} 项待核验产物；等待退出确认与独立只读核验完成后展示明细。
       </template>
     </p>
+    <p v-if="artifactNotice" class="stale" style="margin-top: 8px">{{ artifactNotice }}</p>
+    <div v-if="previewData" class="run-note" style="margin-top: 12px">
+      <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 6px">
+        <strong>
+          脱敏预览 · {{ previewData.id }}（{{ previewData.format }} · {{ formatBytes(previewData.size_bytes) }}）
+        </strong>
+        <ElButton size="small" text @click="previewData = null">关闭</ElButton>
+      </div>
+      <p v-if="!previewData.preview_supported" class="muted">
+        当前产物不支持在线预览（{{ previewData.reason ?? 'binary' }}）。
+      </p>
+      <template v-else>
+        <p class="muted" style="font-size: 12px; margin-bottom: 6px">
+          展示前 {{ previewData.rows.length }} 条脱敏样例{{ previewData.truncated ? '（已截断）' : '' }}；敏感字段与凭据特征已自动脱敏。
+        </p>
+        <pre class="mono" style="max-height: 280px; overflow: auto; font-size: 12px; margin: 0">{{ JSON.stringify(previewData.rows, null, 2) }}</pre>
+      </template>
+    </div>
 
     <template v-if="selfReports.length">
       <h3>脚本自报产物参考（非平台验收依据）</h3>

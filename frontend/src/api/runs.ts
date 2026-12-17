@@ -1,4 +1,4 @@
-import { request } from './index'
+import { request, requestBlob } from './index'
 import type {
   AutoRecoveryPolicy,
   EntryCapabilities,
@@ -382,6 +382,28 @@ export type PermanentLogGap = {
   from_seq?: number
   to_seq?: number
   count: number
+}
+
+export type ArtifactPreview = {
+  id: string
+  format: string
+  resolved_relative_path: string
+  size_bytes: number
+  preview_supported: boolean
+  reason?: string
+  rows: unknown[]
+  truncated: boolean
+  redacted: boolean
+}
+
+export function previewArtifact(runId: string, artifactId: string, maxRows = 20) {
+  return request<ArtifactPreview>(
+    `${path(runId)}/artifacts/${encodeURIComponent(artifactId)}/preview?max_rows=${maxRows}`,
+  )
+}
+
+export function downloadArtifact(runId: string, artifactId: string) {
+  return requestBlob(`${path(runId)}/artifacts/${encodeURIComponent(artifactId)}/download`)
 }
 
 export function readLogs(
