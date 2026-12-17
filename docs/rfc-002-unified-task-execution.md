@@ -1,7 +1,7 @@
 # RFC-002：统一任务执行与多运行时扩展契约（程序入口、脚本运行器、结果与监控能力）
 
 > **基线提交**：`strider-console@8a7913d`（Alembic 修订 `0015`，已完成 [RFC-001](./rfc-001-roadmap.md) P1–P4；联合发布清单 [release-manifest.json](../release-manifest.json) 固定 `strider==1.0.0a2+st402.1` / `6f96104d`）  
-> **文档状态**：Phase 1 & Phase 2 Implemented（WP1–WP13 已在单仓交付并通过全量回归、交付校验及独立安全审计；Alembic 修订推进至 `0016`）  
+> **文档状态**：Phase 1–Phase 3 (Track A / Track B / Track C) Implemented（WP1–WP27 已在单仓交付并通过全量回归、交付校验与安全审计；Alembic 修订推进至 `0017`）  
 > **适用范围**：在现有 `Job → Run → Execution` 权威内核上，统一承载 Strider 原生爬虫、零改造普通 Python 脚本以及 Python + Node.js / Browser 混合采集任务
 
 ---
@@ -700,3 +700,25 @@ flowchart LR
 2. `.venv/bin/python scripts/verify-delivery --installed --require-exact-version` 通过（Alembic 保持 `0015`、`release-manifest.json` 校验一致）；
 3. `npm --prefix frontend run build` 零错误通过；
 4. 独立安全与并发复核：验证路径穿越防逃逸、子进程凭据环境过滤、`structured_only`/`redacted_lines` 脱敏边界、进程组整树清理、以及既有 Strider 事务交付与资源锁零回归。
+
+---
+
+## 7. Phase 3 增量交付契约（Track A / Track B / Track C，Alembic `0017`）
+
+### 7.1 Track A（WP14–WP17）：产物目录 GC、生产编排与 CI 模板体系
+- `artifact_verifier.prune_artifact_directories()` 引入目录共享/排他锁、`min_grace_seconds`、fail-closed `active_checker` 与 `.gc-deleting-*` 原子墓碑，接入 `NodeAgent.prune_artifacts()` 与低基数 Prometheus 指标（`strider_artifact_storage_*`、`strider_artifact_pruned_*`、`strider_session_claims_held`）。
+- 补齐生产 Compose、可选 Parquet 镜像参数（`ARG INSTALL_PARQUET=0`）、Alertmanager 规则与 `./scripts/build-script-release` CI 打包脚手架。
+
+### 7.2 Track B（WP18–WP21）：Node.js Helper 轻协议、会话作用域与阶段异常诊断
+- 新增 `runners/node_helper.py` + `runners/node_helper_host.mjs`（NDJSON 有界帧、单调用超时与整树回收、严格 Node 环境变量白名单与脱敏限流）。
+- 新增 `runners/session_client.py`（进程外单刷新者 + CAS 版本锁 + `flag_manual_intervention` 人工风控闸门）并扩展 `session_slot` 支持 `project_env` / `deployment` / `job` 三类作用域。
+- `services/monitoring.py` 新增脚本阶段级异常识别（`session_manual_intervention_required`、`session_refresh_failed`、`node_helper_errors`、`silent_zero_write`、`script_stage_errors`）并贯通监控大盘与异常下钻页。
+
+### 7.3 Track C（WP22–WP27，Alembic `0017`）：受控样本试运行与 Opt-in 脚本检查点
+- **受控样本试运行（`POST /api/v1/jobs/<job_id>/dry-run`）**：
+  - 锚定既有 `Job`（权限 `run.dry_run` 与 `run.start` 同级，`trigger_record.source = "dry_run"`），强制 `allow_queue=False, allow_replace=False`，绝不进入等待槽或替换运行中的正式任务。
+  - 五重隔离：`run_business_metrics.is_dry_run` 默认排除于监控 KPI / SLA / 字段趋势与健康基线对比；`services/alerts.py` 清空 `alert_due_at` 不写告警；`auto_recovery` 与 `snapshots.py` 跳过自动恢复与 `recover`；`services/jobs.py` 独立展示 `last_dry_run`；通过控制 Redis 绑定 `request_digest` 的运行指令下发 `STRIDER_DRY_RUN=1` 及仅允许收紧的 `STRIDER_DRY_RUN_TIMEOUT_SECONDS`。
+- **Opt-in 脚本检查点（`capabilities.checkpoint.mode: "file_cursor"`）**：
+  - `manifest.py` 允许 `PythonScript` 声明 `checkpoint: {mode: file_cursor, max_bytes: 1024..262144, format: json}`，在 Local 与 Docker 双后端同时放行 `recovery_mode = "file_cursor"`（不依赖上游 `strider` 的本地 `RunContext`）。
+  - 权威状态落盘至 MySQL `run_checkpoint` 表（零凭据强校验：拒收敏感键名/值特征并标记 `INVALID / checkpoint_contains_secret`；深度 ≤ 8、节点 ≤ 256、有界字节上限），节点代理提供 Bearer 鉴权只读端点 `POST /internal/checkpoints/read`，Docker 模式挂载只读输入目录 `:ro`（`STRIDER_CHECKPOINT_IN`）与可写输出目录 `:rw`（`STRIDER_CHECKPOINT_OUT`）。
+  - 恢复引擎（`dispatcher/recovery.py` 与 `dispatcher/auto_recovery.py`）支持跨节点漂移分配、缺失时回溯同运行最近有效 `COMMITTED` 游标、前序 `INVALID` 时 fail-closed 阻断，并同步扩展可运行模板 `examples/python-checkpoint-script/` 与 `./scripts/verify-mysql-migrations`（`0016 <-> 0017`）。

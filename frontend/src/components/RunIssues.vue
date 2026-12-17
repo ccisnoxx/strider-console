@@ -78,6 +78,10 @@ const risks: Record<string, string> = {
   missing_receipt: '缺少声明产物的独立核验回执',
   invalid_artifact_contract: '冻结的产物验收契约无效或损坏',
   parquet_verifier_unavailable: '当前运行环境缺少 pyarrow，无法核验 Parquet 产物',
+  session_manual_intervention_required: '外部共享会话需要人工介入处理（如账号验证或二次确认）',
+  session_refresh_failed: '外部受控会话刷新失败，请核对会话存储与刷新器状态',
+  node_helper_timeout: 'Node.js Helper 单次调用超时并已强制回收重启',
+  node_helper_errors: 'Node.js Helper 调用发生错误，请核对组件为 node 的实例日志',
 }
 
 const artifactErrorLabels: Record<string, string> = {

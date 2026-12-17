@@ -28,6 +28,23 @@ def submit(job_id):
     return response, 202 if response["decision"] in ("ACCEPTED", "QUEUED") else 200
 
 
+@api.post("/jobs/<job_id>/dry-run")
+def submit_dry_run(job_id):
+    key = request.headers.get("Idempotency-Key", "")
+    if not re.fullmatch(r"[!-~]{1,128}", key) or "," in key:
+        return {"error": "invalid_idempotency_key"}, 400
+    if not request.is_json:
+        return {"error": "json_required"}, 415
+    body = body_object()
+    if body is None:
+        return {"error": "invalid_request"}, 400
+    try:
+        response = triggers.submit_dry_run(engine(), g.operator, job_id, key, body)
+    except ManifestError:
+        return {"error": "invalid_request"}, 400
+    return response, 202 if response["decision"] in ("ACCEPTED", "QUEUED") else 200
+
+
 @api.get("/runs")
 def runs():
     if any(len(request.args.getlist(key)) != 1 for key in request.args):
@@ -156,7 +173,15 @@ def _read_instance(run_id, *, metrics):
     dep = snapshot.get("deployment") or {}
     backend = dep.get("backend", "docker" if dep.get("node") else "local")
     roster = {m["execution_id"]: m for m in snapshot.get("members", [])}
-    node = roster[row.execution_id]["node"] if row.execution_id in roster else dep.get("node")
+    node = (
+        roster[row.execution_id]["node"]
+        if row.execution_id in roster
+        else (
+            row.recovery.get("node")
+            if isinstance(row.recovery, dict) and isinstance(row.recovery.get("node"), dict)
+            else dep.get("node")
+        )
+    )
     node_id = (node or {}).get("id")
 
     limit = int(args.get("limit", "100"))

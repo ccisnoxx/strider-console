@@ -14,6 +14,13 @@ from strider_console.manifest import uses_nodes
 from strider_console.profiles import BUILTIN_PROFILES, DEFAULT_PROFILE_NAME, profile_redis_key
 from strider_console.release_manifest import IncompatibleStriderError, probe_installed_strider
 from strider_console.services.publications import live, node_namespace
+from strider_console.services.run_directives import (
+    DIRECTIVE_TTL_SECONDS,
+    assert_required_directives,
+    build_run_directives,
+    canonical_json_bytes,
+    run_directive_redis_key,
+)
 from strider_console.services.snapshots import request_digest
 
 
@@ -150,7 +157,14 @@ class Control:
             raise Conflict from exc
 
     @staticmethod
-    def observe(service: control.RunService, snapshot: dict, digest: str, *, sending: bool) -> dict:
+    def observe(
+        service: control.RunService,
+        snapshot: dict,
+        digest: str,
+        *,
+        sending: bool,
+        checkpoint_in: dict | None = None,
+    ) -> dict:
         run_id = snapshot["control_run_id"]
         try:
             if sending:
@@ -182,6 +196,16 @@ class Control:
                         profile_redis_key(dep["namespace"], run_id),
                         json.dumps({"profile": effective_prof_name, "digest": digest}, separators=(",", ":")),
                         ex=7 * 86400,
+                    )
+                directives = build_run_directives(
+                    snapshot, digest=digest, checkpoint_in=checkpoint_in
+                )
+                assert_required_directives(run_id, directives)
+                if directives is not None:
+                    service.store.redis_client.set(
+                        run_directive_redis_key(dep["namespace"], run_id),
+                        canonical_json_bytes(directives),
+                        ex=DIRECTIVE_TTL_SECONDS,
                     )
                 result = service.create_run_once(
                     run_id, snapshot["entry"], snapshot["parameters"], digest, **options

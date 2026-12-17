@@ -813,7 +813,15 @@ def rollup_runs(
         for e in item["exec_rows"]:
             if not e.owner_epoch or e.owner_epoch < 1:
                 continue
-            member_node = roster[e.id].get("node") if e.id in roster else dep.get("node")
+            member_node = (
+                roster[e.id].get("node")
+                if e.id in roster
+                else (
+                    e.recovery.get("node")
+                    if isinstance(e.recovery, dict) and isinstance(e.recovery.get("node"), dict)
+                    else dep.get("node")
+                )
+            )
             node_id = member_node.get("id") if isinstance(member_node, dict) else None
             summary = None
             if resolved_log_root:
@@ -1079,6 +1087,7 @@ def rollup_runs(
             "script_written": script_written,
             "script_errors": script_errors,
             "script_artifact_reports": script_artifact_reports,
+            "is_dry_run": bool(snap.get("dry_run") is True),
             **prog,
             "finalized": finalized,
             "updated_at": now_dt,
@@ -1256,5 +1265,6 @@ def read_run_business_summary(conn, run_id: str) -> dict | None:
         "script_written": row.script_written,
         "script_errors": row.script_errors,
         "script_artifact_reports": row.script_artifact_reports or [],
+        "is_dry_run": bool(row.is_dry_run),
         "updated_at": utc_text(row.updated_at),
     }

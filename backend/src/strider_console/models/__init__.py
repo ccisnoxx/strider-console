@@ -493,6 +493,7 @@ run_business_metrics = table(
     sa.Column("script_written", sa.BigInteger()),
     sa.Column("script_errors", sa.BigInteger()),
     sa.Column("script_artifact_reports", sa.JSON(none_as_null=True)),
+    sa.Column("is_dry_run", sa.Boolean(), nullable=False, server_default="0"),
     sa.Column("finalized", sa.Boolean(), nullable=False, server_default="0"),
     sa.Column("updated_at", TIME, nullable=False, server_default=NOW),
     sa.CheckConstraint(
@@ -515,6 +516,7 @@ run_business_metrics = table(
         name="ck_rbm_sample_rate",
     ),
     sa.Index("ix_rbm_scope_time", "project_id", "environment", "started_at", "crawl_run_id"),
+    sa.Index("ix_rbm_scope_dry_time", "project_id", "environment", "is_dry_run", "started_at", "crawl_run_id"),
     sa.Index("ix_rbm_job_time", "job_id", "environment", "started_at", "crawl_run_id"),
     sa.Index("ix_rbm_finalized_updated", "finalized", "updated_at"),
 )
@@ -627,4 +629,32 @@ auto_recovery_attempt = table(
     sa.Index("ix_ar_due", "state", "scheduled_at", "id"),
     sa.Index("ix_ar_job_window", "job_id", "environment", "created_at", "id"),
     sa.Index("ix_ar_root", "root_crawl_run_id", "attempt_no"),
+)
+
+run_checkpoint = table(
+    "run_checkpoint",
+    sa.Column("id", ID, primary_key=True),
+    sa.Column("crawl_run_id", ID, sa.ForeignKey("crawl_run.id"), nullable=False),
+    sa.Column("execution_id", ID, sa.ForeignKey("execution.id"), nullable=False),
+    sa.Column("attempt", sa.Integer(), nullable=False),
+    sa.Column("owner_epoch", sa.BigInteger(), nullable=False),
+    sa.Column("mode", sa.String(24), nullable=False),
+    sa.Column("state", sa.String(16), nullable=False),
+    sa.Column("payload_json", sa.JSON(none_as_null=True)),
+    sa.Column("payload_sha256", sa.String(72)),
+    sa.Column("payload_bytes", sa.Integer()),
+    sa.Column("cursor_summary", sa.JSON(none_as_null=True)),
+    sa.Column("error_code", sa.String(64)),
+    sa.Column("verified_at", TIME, nullable=False, server_default=NOW),
+    created_at(),
+    sa.UniqueConstraint("execution_id", "owner_epoch", name="uq_cp_exec_epoch"),
+    sa.CheckConstraint("attempt >= 1", name="ck_cp_attempt"),
+    sa.CheckConstraint("owner_epoch >= 1", name="ck_cp_epoch"),
+    sa.CheckConstraint("mode IN ('file_cursor')", name="ck_cp_mode"),
+    sa.CheckConstraint("state IN ('COMMITTED', 'INVALID', 'MISSING')", name="ck_cp_state"),
+    sa.CheckConstraint(
+        "payload_bytes IS NULL OR (payload_bytes >= 0 AND payload_bytes <= 262144)",
+        name="ck_cp_bytes",
+    ),
+    sa.Index("ix_cp_run_attempt", "crawl_run_id", "attempt", "owner_epoch", "id"),
 )

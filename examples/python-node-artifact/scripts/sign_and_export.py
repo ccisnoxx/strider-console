@@ -5,11 +5,10 @@ from __future__ import annotations
 
 import json
 import os
-import subprocess
-import sys
 import time
 from pathlib import Path
 
+from strider_console.runners.node_helper import NodeHelperClient
 from strider_console.telemetry import TelemetryEmitter, TelemetryIdentity
 
 
@@ -18,31 +17,6 @@ def _load_params() -> dict:
     if not params_file:
         raise RuntimeError("缺少 STRIDER_PARAMS_FILE")
     return json.loads(Path(params_file).read_text(encoding="utf-8"))
-
-
-def _sign_via_node(helper_path: Path, requests: list[dict]) -> list[str]:
-    ndjson_in = "\n".join(json.dumps(req, separators=(",", ":")) for req in requests) + "\n"
-    proc = subprocess.run(
-        ["node", str(helper_path)],
-        input=ndjson_in,
-        capture_output=True,
-        text=True,
-        timeout=15.0,
-        check=False,
-    )
-    if proc.returncode != 0:
-        raise RuntimeError(f"node_helper_failed:{proc.returncode}")
-    signatures: list[str] = []
-    for line in proc.stdout.splitlines():
-        if not line.strip():
-            continue
-        resp = json.loads(line)
-        if not resp.get("ok") or not isinstance(resp.get("signature"), str):
-            raise RuntimeError("node_helper_bad_response")
-        signatures.append(resp["signature"])
-    if len(signatures) != len(requests):
-        raise RuntimeError("node_helper_count_mismatch")
-    return signatures
 
 
 def main() -> int:
@@ -58,17 +32,18 @@ def main() -> int:
     emitter.emit_script_metric(stage="sign_prepare", stage_status="running", processed=0)
 
     helper_path = Path(__file__).resolve().parent.parent / "node" / "sign_helper.mjs"
-    reqs = [{"id": idx, "sku_id": f"SKU-{idx:04d}", "biz_date": biz_date} for idx in range(1, limit + 1)]
-    signatures = _sign_via_node(helper_path, reqs)
-
+    reqs = [{"sku_id": f"SKU-{idx:04d}", "biz_date": biz_date} for idx in range(1, limit + 1)]
     out_file = Path(art_dir) / "out" / biz_date / "items.jsonl"
     out_file.parent.mkdir(parents=True, exist_ok=True)
     written = 0
-    with out_file.open("w", encoding="utf-8") as fh:
-        for req, sig in zip(reqs, signatures):
-            row = {"sku_id": req["sku_id"], "biz_date": biz_date, "signature": sig}
-            fh.write(json.dumps(row, ensure_ascii=False, separators=(",", ":")) + "\n")
-            written += 1
+    with NodeHelperClient(handler_module=helper_path, call_timeout_sec=10.0, emitter=emitter) as helper:
+        with out_file.open("w", encoding="utf-8") as fh:
+            for req in reqs:
+                res = helper.call("sign", req)
+                row = {"sku_id": req["sku_id"], "biz_date": biz_date, "signature": res["signature"]}
+                fh.write(json.dumps(row, ensure_ascii=False, separators=(",", ":")) + "\n")
+                written += 1
+        helper_metrics = helper.metrics_dict()
 
     emitter.emit_script_metric(
         stage="finalize",
@@ -77,7 +52,7 @@ def main() -> int:
         written=written,
         errors=0,
         last_progress_at=time.time(),
-        custom={"js_sign_calls": len(reqs)},
+        custom=helper_metrics,
         artifact_reports=[{"id": "signed_items", "reported_records": written}],
     )
     emitter.end_metrics()

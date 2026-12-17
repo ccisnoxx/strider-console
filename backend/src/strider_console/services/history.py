@@ -149,6 +149,7 @@ def summary(row, role):
             "reason": row.reason,
             "scheduled_at": utc_text(row.scheduled_at),
         },
+        "is_dry_run": bool(snapshot.get("dry_run") is True or row.source == "dry_run"),
         "crawl_run_id": row.id,
         "runtime_run_id": row.runtime_run_id,
         "parent_run_id": row.parent_run_id,
@@ -204,6 +205,22 @@ def summary(row, role):
     }
 
 
+def is_dry_run_clause(t_cols=t, r_cols=r):
+    """统一干跑筛选谓词：兼容原生 dry_run 触发及基于 dry_run 快照的 rerun，与 summary().is_dry_run 口径一致。"""
+    return sa.or_(
+        t_cols.source == "dry_run",
+        sa.func.coalesce(r_cols.snapshot["dry_run"].as_boolean(), sa.false()) == sa.true(),
+    )
+
+
+def is_formal_run_clause(t_cols=t, r_cols=r):
+    """统一正式运行筛选谓词：排除 dry_run 触发以及 snapshot.dry_run=true 的衍生重跑。"""
+    return sa.and_(
+        t_cols.source != "dry_run",
+        sa.func.coalesce(r_cols.snapshot["dry_run"].as_boolean(), sa.false()) == sa.false(),
+    )
+
+
 def page(conn, actor, args):
     project_id, env = args.get("project_id", ""), args.get("environment", "")
     if not access.VALID_NAME.fullmatch(project_id) or not access.VALID_NAME.fullmatch(env):
@@ -217,6 +234,8 @@ def page(conn, actor, args):
         "to",
         "status",
         "acceptance_status",
+        "source",
+        "include_dry_run",
         "cursor",
         "limit",
     }:
@@ -231,21 +250,28 @@ def page(conn, actor, args):
         raise InvalidQuery("invalid_time")
     status = args.get("status")
     acceptance = args.get("acceptance_status")
-    if status not in (
-        None,
-        "unobserved",
-        "queued",
-        "running",
-        "stopping",
-        *TERMINAL,
-    ) or acceptance not in (
-        None,
-        "PENDING",
-        "NOT_APPLICABLE",
-        "NOT_CONFIGURED",
-        "FAILED",
-        "PASSED",
-        "UNKNOWN",
+    source = args.get("source")
+    raw_include_dry = args.get("include_dry_run")
+    if (
+        status not in (
+            None,
+            "unobserved",
+            "queued",
+            "running",
+            "stopping",
+            *TERMINAL,
+        )
+        or acceptance not in (
+            None,
+            "PENDING",
+            "NOT_APPLICABLE",
+            "NOT_CONFIGURED",
+            "FAILED",
+            "PASSED",
+            "UNKNOWN",
+        )
+        or source not in (None, "manual", "schedule", "rerun", "dry_run")
+        or raw_include_dry not in (None, "0", "1")
     ):
         raise InvalidQuery("invalid_status")
     scope = {
@@ -255,6 +281,8 @@ def page(conn, actor, args):
         "to": utc_text(stop),
         "status": status,
         "acceptance_status": acceptance,
+        **({"source": source} if source is not None else {}),
+        **({"include_dry_run": raw_include_dry} if raw_include_dry is not None else {}),
     }
 
     query = projection().where(r.project_id == project_id, r.environment == env)
@@ -268,6 +296,10 @@ def page(conn, actor, args):
         )
     if acceptance:
         query = query.where(r.acceptance_status == acceptance)
+    if source:
+        query = query.where(t.source == source)
+    if raw_include_dry == "0":
+        query = query.where(is_formal_run_clause(t, r))
     if "cursor" in args:
         moment, run_id = _position(args["cursor"], scope)
         query = query.where(

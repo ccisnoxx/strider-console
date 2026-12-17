@@ -779,6 +779,9 @@ def scan(engine, limit=32):
             run = conn.execute(
                 sa.select(crawl_run).where(crawl_run.c.id == worker.crawl_run_id)
             ).one()
+            if isinstance(run.snapshot, dict) and run.snapshot.get("dry_run") is True:
+                conn.execute(execution.update().where(ex.id == worker.id).values(alert_due_at=None))
+                continue
             verdicts, due = _verdicts(conn, worker, run.acceptance_status)
             if "members" in run.snapshot:
                 if len(others) + 1 != len(run.snapshot["members"]):

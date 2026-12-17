@@ -35,7 +35,7 @@ READ = {
     "schedule.preview",
     "member.list",
 }
-CONTROL = {"run.start", "run.stop"}
+CONTROL = {"run.start", "run.dry_run", "run.stop"}
 COMPENSATE = {
     "command": "command.replay",
     "request": "request.requeue",

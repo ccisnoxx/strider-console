@@ -145,6 +145,7 @@ def instance(conn, operator, run_id, execution_id, *, subscribe=False, metrics=F
             execution.c.id.label("execution_id"),
             execution.c.control_run_id,
             execution.c.owner_epoch,
+            execution.c.recovery,
         )
         .select_from(
             crawl_run.outerjoin(
@@ -1603,4 +1604,61 @@ def verify_proxy_artifacts(
                 return None
             return data
     except (urllib.error.URLError, TimeoutError, OSError, ValueError):
+        return None
+
+
+def read_proxy_checkpoint(
+    proxy_cfg: dict,
+    control_id: str,
+    epoch: int,
+    *,
+    max_bytes: int = 65536,
+    timeout: float = 4.0,
+) -> dict | None:
+    """通过受控节点代理只读读取并校验单次执行的脚本检查点（Bearer 鉴权、短超时、禁重定向）。"""
+    if not isinstance(proxy_cfg, dict) or not isinstance(proxy_cfg.get("base_url"), str):
+        return None
+    base_url = proxy_cfg["base_url"].strip()
+    parsed = urllib.parse.urlparse(base_url)
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        return None
+    if not re.fullmatch(r"run_[0-9a-f]{32}", control_id) or type(epoch) is not int or epoch < 1:
+        return None
+    eff_timeout = max(0.2, min(10.0, float(timeout)))
+    eff_max = max(1024, min(262144, int(max_bytes)))
+    payload = json.dumps(
+        {
+            "control_run_id": control_id,
+            "owner_epoch": epoch,
+            "max_bytes": eff_max,
+        },
+        ensure_ascii=False,
+        separators=(",", ":"),
+    ).encode("utf-8")
+    url = f"{base_url.rstrip('/')}/internal/checkpoints/read"
+    headers = {
+        "Accept": "application/json",
+        "Content-Type": "application/json; charset=utf-8",
+    }
+    if proxy_cfg.get("token"):
+        headers["Authorization"] = f"Bearer {proxy_cfg['token']}"
+    req = urllib.request.Request(url, data=payload, headers=headers, method="POST")
+    # 响应体包含最大 256 KiB 的 JSON 检查点 + 元信息包装，限制读取上限为 384 KiB。
+    resp_cap = 384 * 1024
+    try:
+        with _NO_REDIRECT_OPENER.open(req, timeout=eff_timeout) as resp:
+            if resp.status != 200:
+                return None
+            raw = resp.read(resp_cap + 1)
+            if len(raw) > resp_cap:
+                return None
+            data = json.loads(raw.decode("utf-8"))
+            if not isinstance(data, dict) or data.get("state") not in (
+                "COMMITTED",
+                "INVALID",
+                "MISSING",
+            ):
+                return None
+            return data
+    except (urllib.error.URLError, TimeoutError, OSError, ValueError, RecursionError):
         return None

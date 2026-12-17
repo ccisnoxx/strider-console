@@ -37,6 +37,15 @@ def supports_operation(snapshot: dict, kind: str) -> bool:
     if kind == "diagnostics":
         return "diagnostics" in ops
     if kind == "recover":
+        if snapshot.get("dry_run") is True:
+            return False
+        if snapshot.get("spider_kind") == "PythonScript":
+            caps = snapshot.get("capabilities") or {}
+            return (
+                "recovery" in ops
+                and caps.get("checkpoint_mode") == "file_cursor"
+                and snapshot.get("recovery_mode") == "file_cursor"
+            )
         return (
             "recovery" in ops
             and snapshot["deployment"].get("backend") != "docker"
@@ -61,6 +70,8 @@ def record_initial_run(
     resource_keys: list[str],
     node=None,
     resource_profile: dict | None = None,
+    dry_run: bool = False,
+    dry_run_options: dict | None = None,
 ) -> None:
     """只接受已决触发及已解析的实际参数；不自行提交、不联系控制层。"""
     row = conn.execute(
@@ -142,11 +153,22 @@ def record_initial_run(
         "execution_id": execution_id,
         "control_run_id": control_run_id,
     }
+    if dry_run:
+        snapshot["dry_run"] = True
+        if dry_run_options:
+            snapshot["dry_run_options"] = dict(dry_run_options)
     if entry.is_script:
-        snapshot["deployment"]["local_operations"] = ["rerun"]
+        if (
+            not dry_run
+            and entry.capabilities.checkpoint_mode == "file_cursor"
+            and row.recovery_mode == "file_cursor"
+        ):
+            snapshot["deployment"]["local_operations"] = ["recovery", "rerun"]
+        else:
+            snapshot["deployment"]["local_operations"] = ["rerun"]
     elif backend == "local":
         operations = ["diagnostics"]
-        if entry.kind in ("Spider", "AirSpider"):
+        if not dry_run and entry.kind in ("Spider", "AirSpider"):
             operations.append("recovery")
         else:
             operations.append("rerun")
@@ -165,11 +187,15 @@ def record_initial_run(
             namespace=node_namespace(row.namespace, primary["id"]),
         )
         if len(node) > 1:
+            from strider_console.services.run_directives import new_control_run_id
+
             coop = row.readiness["cooperation"]
             members = [
                 {
                     "execution_id": execution_id if i == 0 else f"exec_{uuid4().hex}",
-                    "control_run_id": f"run_{uuid4().hex}",
+                    "control_run_id": new_control_run_id(
+                        directive_kind="dry_run" if dry_run else None
+                    ),
                     "role": "seeder" if i == 0 else "consumer",
                     "slot": max(0, i - 1),
                     "node": placement,
@@ -277,7 +303,11 @@ def record_initial_run(
         snapshot["resource_profile"] = get_profile(
             row.resource_profile or entry.resource_profile
         ).as_frozen()
-    if isinstance(row.auto_recovery_policy, dict) and row.auto_recovery_policy.get("enabled"):
+    if (
+        not dry_run
+        and isinstance(row.auto_recovery_policy, dict)
+        and row.auto_recovery_policy.get("enabled")
+    ):
         snapshot["auto_recovery_policy"] = {
             **row.auto_recovery_policy,
             "policy_revision": row.revision,
@@ -286,7 +316,7 @@ def record_initial_run(
         snapshot["deployment"]["identity"] = row.readiness["identity"]
     if row.validation.get("kind") == "external_ci":
         snapshot["release"]["git_ref"] = row.validation["git_ref"]
-    if row.recovery_mode != "none":
+    if row.recovery_mode != "none" and not entry.is_script:
         entry_recovery = (row.readiness.get("recovery") or {})[row.entry]
         snapshot["recovery_plan"] = {"mode": row.recovery_mode, **entry_recovery["plan"]}
     persist_start(conn, snapshot, intent_id)
@@ -321,10 +351,17 @@ def effective(snapshot, execution_id, control_id, recovery):
     keys = snapshot["resource_keys"]
     if isinstance(recovery.get("node"), dict):
         from strider_console.profiles import placement_slots
+        from strider_console.services.publications import node_namespace
         from strider_console.services.resources import node_slot
 
         new_node = recovery["node"]
-        dep = dict(dep, node=new_node)
+        base_ns = dep.get("base_namespace") or dep["namespace"]
+        dep = dict(
+            dep,
+            node=new_node,
+            base_namespace=base_ns,
+            namespace=node_namespace(base_ns, new_node["id"]),
+        )
         biz_keys = [k for k in keys if json.loads(k)[0] != "node"]
         node_keys = [
             node_slot(snapshot["project_id"], dep["environment"], dep["pool"], new_node["id"], s_idx)

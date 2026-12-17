@@ -4,6 +4,7 @@ import { ElButton, ElInput } from 'element-plus'
 import {
   Box,
   CalendarDays,
+  FlaskConical,
   Pause,
   Pencil,
   Play,
@@ -21,6 +22,7 @@ import { session } from '../stores/session'
 import {
   autoRecoveryStrategyLabels,
   cancelPending,
+  dryRun,
   explanation,
   formatProfileLimits,
   formatScheduleLabel,
@@ -47,11 +49,12 @@ const emit = defineEmits<{ role: [role: JobPage['role']]; run: [id: string] }>()
 const data = ref<JobPage>()
 const current = computed(() => data.value?.jobs.find(item => item.job_id === data.value?.selected_job_id))
 const modal = ref<
-  'create' | 'schedule' | 'metadata' | 'policy' | 'pause' | 'stop' | 'manual_start' | 'cancel_pending'
+  'create' | 'schedule' | 'metadata' | 'policy' | 'pause' | 'stop' | 'manual_start' | 'dry_run' | 'cancel_pending'
 >()
 const pauseReasonInput = ref('')
 const manualParamFields = ref<RawParamMap>({})
 const manualParamError = ref('')
+const dryRunTimeout = ref('')
 const pending = ref(false)
 const error = ref('')
 const notice = ref('')
@@ -179,18 +182,18 @@ function formatUtcShort(iso: string) {
 }
 
 function open(
-  type: 'create' | 'schedule' | 'metadata' | 'policy' | 'pause' | 'stop' | 'manual_start' | 'cancel_pending',
+  type: 'create' | 'schedule' | 'metadata' | 'policy' | 'pause' | 'stop' | 'manual_start' | 'dry_run' | 'cancel_pending',
 ) {
   invalidate()
   notice.value = error.value = ''
   if (type === 'pause') {
     pauseReasonInput.value = current.value?.schedule?.pause_reason ?? ''
-  } else if (type === 'manual_start' && current.value?.parameter_schema) {
-    manualParamFields.value = initialRawParams(
-      current.value.parameter_schema,
-      current.value.parameters,
-    )
+  } else if ((type === 'manual_start' || type === 'dry_run') && current.value) {
+    manualParamFields.value = current.value.parameter_schema
+      ? initialRawParams(current.value.parameter_schema, current.value.parameters)
+      : {}
     manualParamError.value = ''
+    dryRunTimeout.value = ''
   }
   modal.value = type
 }
@@ -219,6 +222,39 @@ function confirmManualStart(job: Job) {
   }
 }
 
+function confirmDryRun(job: Job) {
+  manualParamError.value = ''
+  try {
+    const parsed = job.parameter_schema
+      ? validateRawParams(job.parameter_schema, manualParamFields.value)
+      : undefined
+    let timeoutSeconds: number | undefined
+    const rawTimeout = dryRunTimeout.value.trim()
+    if (rawTimeout) {
+      if (!/^\d+$/.test(rawTimeout)) {
+        throw new RequestError('试运行超时上限须为 10～86400 之间的整数秒。')
+      }
+      const n = Number(rawTimeout)
+      if (!Number.isSafeInteger(n) || n < 10 || n > 86400) {
+        throw new RequestError('试运行超时上限须在 10～86400 秒之间。')
+      }
+      timeoutSeconds = n
+    }
+    dispatch(job, 'dry_run', parsed, timeoutSeconds)
+  } catch (e) {
+    manualParamError.value = message(e)
+  }
+}
+
+async function handleCreateClosed(jobId?: string, dryRunId?: string, dryRunNotice?: string) {
+  if (dryRunId) {
+    modal.value = undefined
+    emit('run', dryRunId)
+    return
+  }
+  await refresh(dryRunNotice || (jobId ? '作业已创建。' : ''), jobId)
+}
+
 function cancelModal() {
   if (pending.value) return
   modal.value = undefined
@@ -237,8 +273,9 @@ async function refresh(info = '', id?: string) {
 // 丢失 HTTP 响应时按原调用键核对，不再产生新的手动决定。
 async function dispatch(
   job: Job,
-  action: 'start' | 'resume' | 'pause' | 'stop' | 'cancel_pending',
+  action: 'start' | 'dry_run' | 'resume' | 'pause' | 'stop' | 'cancel_pending',
   suppliedParams?: Record<string, ParamValue>,
+  dryRunTimeoutSec?: number,
 ) {
   if (pending.value) return
   invalidate()
@@ -255,6 +292,15 @@ async function dispatch(
       modal.value = undefined
       const feedback = `手动触发${labels[result.decision]} · ${explanation(result)}`
       if (result.decision === 'ACCEPTED' || result.decision === 'QUEUED') notice.value = feedback
+      else error.value = feedback
+    } else if (action === 'dry_run') {
+      const result = await dryRun(job, crypto.randomUUID(), {
+        ...(suppliedParams ? { parameters: suppliedParams } : {}),
+        ...(dryRunTimeoutSec !== undefined ? { timeout_seconds: dryRunTimeoutSec } : {}),
+      })
+      modal.value = undefined
+      const feedback = `样本试运行${labels[result.decision]} · ${explanation(result)}`
+      if (result.decision === 'ACCEPTED') notice.value = feedback
       else error.value = feedback
     } else if (action === 'cancel_pending') {
       const res = await cancelPending(job)
@@ -496,6 +542,9 @@ onUnmounted(() => {
           >
             <Square :size="14" />停止当前运行
           </ElButton>
+          <ElButton v-if="data.can_start" :disabled="pending" @click="open('dry_run')">
+            <FlaskConical :size="15" />样本试运行
+          </ElButton>
           <ElButton v-if="data.can_start" :disabled="pending" type="primary" @click="handleStartClick(current)">
             <Play :size="16" />{{ retry.has(current.job_id) ? '核对上次启动' : '立即执行' }}
           </ElButton>
@@ -504,7 +553,8 @@ onUnmounted(() => {
 
       <div v-if="current.active_run" class="active-run-banner">
         <div>
-          <strong>当前活跃运行：</strong>
+          <strong>{{ current.active_run.is_dry_run ? '当前活跃试运行：' : '当前活跃运行：' }}</strong>
+          <span v-if="current.active_run.is_dry_run" class="badge warn" style="margin-right: 6px">样本试运行</span>
           <span class="status" :class="{ ready: current.active_run.control_status === 'running' }">
             {{ activeRunLabel(current.active_run) }}
           </span>
@@ -613,6 +663,18 @@ onUnmounted(() => {
               </span>
             </dd>
           </template>
+          <template v-if="current.last_dry_run">
+            <dt>最近试运行</dt>
+            <dd>
+              <span class="badge warn" style="margin-right: 6px">样本试运行</span>
+              <button type="button" class="run-link" @click="emit('run', current.last_dry_run.crawl_run_id)">
+                <code>{{ current.last_dry_run.crawl_run_id }}</code>
+              </button>
+              <span class="muted" style="margin-left: 6px">
+                {{ states[current.last_dry_run.control_status ?? 'unobserved'] }} · 验收 {{ verdicts[current.last_dry_run.acceptance_status] }}
+              </span>
+            </dd>
+          </template>
           <template v-if="current.source_summary || current.sink_summary">
             <dt>来源 / 输出</dt>
             <dd>{{ current.source_summary || '—' }} → {{ current.sink_summary || '—' }}</dd>
@@ -642,13 +704,15 @@ onUnmounted(() => {
             </time><span class="mobile"> UTC</span></td>
             <td>
               {{
-                record.source === 'auto_recovery'
-                  ? '自动恢复'
-                  : record.source === 'rerun'
-                    ? '重跑'
-                    : record.source === 'schedule'
-                      ? '计划'
-                      : '手动'
+                record.source === 'dry_run'
+                  ? '样本试运行'
+                  : record.source === 'auto_recovery'
+                    ? '自动恢复'
+                    : record.source === 'rerun'
+                      ? '重跑'
+                      : record.source === 'schedule'
+                        ? '计划'
+                        : '手动'
               }}
             </td>
             <td>
@@ -674,7 +738,7 @@ onUnmounted(() => {
     </section>
 
     <CreateJob v-if="modal === 'create' && data.creation && 'entries' in data.creation"
-      :scope="props" :options="data.creation" @close="id => refresh(id ? '作业已创建。' : '', id)" />
+      :scope="props" :options="data.creation" :can-start="data.can_start" @close="handleCreateClosed" />
     <ScheduleEditor v-if="modal === 'schedule' && current" :scope="props" :job="current"
       :writable="data.can_schedule" @close="saved => refresh(saved ? '计划已保存。' : '')" />
     <EditJobMetadata v-if="modal === 'metadata' && current" :scope="props" :job="current"
@@ -769,6 +833,43 @@ onUnmounted(() => {
       <template #footer>
         <ElButton :disabled="pending" @click="cancelModal">取消</ElButton>
         <ElButton type="primary" :loading="pending" form="manual-start-form" native-type="submit">确认立即执行</ElButton>
+      </template>
+    </ActionDialog>
+    <ActionDialog
+      v-if="modal === 'dry_run' && current"
+      title="受控样本试运行"
+      :scope="`${props.projectId} / ${props.environment} · 部署 ${current.deployment_id}`"
+      :identifier="`${current.display_name || current.entry} · 修订 #${current.revision}`"
+      consequence="试运行不进入等待槽、绝不替换正在运行的正式任务，且结果严格隔离于正式 SLA 统计、自动恢复与告警通知（退出码与产物契约照常独立核验）。"
+      tone="info"
+      width="520px"
+      :busy="pending"
+      :error="manualParamError"
+      @close="cancelModal"
+    >
+      <form id="dry-run-form" @submit.prevent="confirmDryRun(current)" @input="manualParamError = ''">
+        <ParameterFields
+          v-if="current.parameter_schema && Object.keys(current.parameter_schema).length"
+          v-model="manualParamFields"
+          :schema="current.parameter_schema"
+          :disabled="pending"
+        />
+        <label v-if="current.runner_type === 'python_script' || current.entry_kind === 'PythonScript'">
+          试运行超时上限（可选，仅允许收紧，默认 ≤ 300 秒）
+          <ElInput
+            v-model="dryRunTimeout"
+            inputmode="numeric"
+            placeholder="留空按默认安全上限（min(脚本超时, 300s)）"
+            :disabled="pending"
+          />
+        </label>
+        <p class="muted" style="margin-top: 8px; font-size: 12.5px">
+          PythonScript 运行时将自动注入受控环境变量 <code>STRIDER_DRY_RUN=1</code>，脚本可据此主动缩减样本量。
+        </p>
+      </form>
+      <template #footer>
+        <ElButton :disabled="pending" @click="cancelModal">取消</ElButton>
+        <ElButton type="primary" :loading="pending" form="dry-run-form" native-type="submit">发起样本试运行</ElButton>
       </template>
     </ActionDialog>
   </template>

@@ -1,12 +1,13 @@
 # RFC-002 脚本与多运行时项目模板
 
-本目录提供三类代表性 `PythonScript` 工程模板，直接对接 `./scripts/build-script-release` 完成不可变 CI 绑定打包与 Console 发布交接：
+本目录提供四类代表性 `PythonScript` 工程模板，直接对接 `./scripts/build-script-release` 完成不可变 CI 绑定打包与 Console 发布交接：
 
 | 模板目录 | 展示能力 | 验收契约 |
 |---|---|---|
 | `examples/pure-python-script` | 零改造纯 Python 脚本、`cli_flags`、`format: date` 参数、`redacted_lines` 脱敏日志 | `script.process_exit`（`NOT_CONFIGURED`） |
 | `examples/python-node-artifact` | Python + Node.js NDJSON Helper、`json_file` 参数、`runtime_attestation`、`TelemetryEmitter.emit_script_metric` | `script.artifact_check`（`jsonl` 独立只读验收） |
 | `examples/python-browser-session` | Python + Browser、`browser-medium` 资源标签、零凭据 `session_bindings` 独占会话互斥锁 | `script.artifact_check`（`csv` 独立只读验收） |
+| `examples/python-checkpoint-script` | Opt-in `file_cursor` 检查点原子读写（`STRIDER_CHECKPOINT_IN/OUT`）与 `STRIDER_DRY_RUN=1` 受控样本试运行 | `script.process_exit` + `file_cursor` 断点续跑 |
 
 ## CI 打包示例
 

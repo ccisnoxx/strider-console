@@ -32,6 +32,7 @@ type Verdict = keyof typeof verdicts
 export type Run = {
   project_id: string; environment: string; created_at: string
   trigger_id: string; trigger: { source: string; scheduled_at: string | null }
+  is_dry_run?: boolean
   crawl_run_id: string; parent_run_id: string | null; job_id: string; job_revision: number; entry: string
   spider_kind?: string; runner_type?: 'strider' | 'python_script' | string; settlement_adapter?: string
   queue_backend?: string; recovery_mode?: string
@@ -62,6 +63,8 @@ type RecordEvent = {
   action?: string; status?: string; reason?: string; exit_code?: number | null; backend?: string
   activation_stage?: string; acceptance_status?: Verdict; released?: Claim[]
   delivery_revisions?: Record<string, number>
+  checkpoint_id?: string; state?: string; mode?: string; attempt?: number
+  payload_sha256?: string; payload_bytes?: number; cursor_summary?: CheckpointCursorSummary; error_code?: string
   operator_id?: string; evidence_ref?: string; outcome?: string
 }
 export type ManualReviewTicket = {
@@ -96,6 +99,33 @@ export type BackendCapabilities = {
   metrics: { available: boolean; mode: string; structured: boolean; reason: string | null }
   cooperation: boolean; recovery: boolean
 }
+export type CheckpointCursorSummary = {
+  key_count: number
+  keys: string[]
+  preview: Record<string, string | number | boolean | null>
+}
+export type AttemptCheckpoint = {
+  checkpoint_id: string
+  state: 'COMMITTED' | 'INVALID' | 'MISSING' | string
+  payload_sha256: string | null
+  payload_bytes: number | null
+  cursor_summary: CheckpointCursorSummary | null
+  error_code: string | null
+  verified_at: string | null
+}
+export type RunCheckpointOverview = {
+  mode: 'file_cursor' | string
+  recoverable: boolean
+  state: 'COMMITTED' | 'INVALID' | 'MISSING' | 'UNOBSERVED' | string
+  checkpoint_id: string | null
+  source_execution_id: string | null
+  source_attempt: number | null
+  payload_sha256: string | null
+  payload_bytes: number | null
+  cursor_summary: CheckpointCursorSummary | null
+  verified_at: string | null
+  error_code: string | null
+}
 export type Attempt = {
   attempt: number
   execution_id: string
@@ -115,6 +145,8 @@ export type Attempt = {
   log_capabilities?: LogCapability
   resume_from: number | null
   prior_keys: string[]
+  checkpoint_id?: string
+  checkpoint?: AttemptCheckpoint
 }
 export type CooperationSummary = {
   expected_size: number
@@ -197,6 +229,8 @@ export type Detail = Run & {
   session_binding?: SessionBindingMeta
   artifact_contract?: FrozenArtifactContract
   artifact_verdicts?: ArtifactVerdict[]
+  dry_run_options?: { timeout_seconds?: number }
+  checkpoint?: RunCheckpointOverview
   cooperation?: CooperationSummary
   business_summary?: BusinessSummary
   local_operations: ('diagnostics' | 'recovery' | 'rerun')[]
@@ -260,7 +294,15 @@ export function control(run: Run) {
   return run.freshness === 'stale' ? '上次：' + state : state
 }
 
-export type Filters = { status: string; acceptance_status: string; from: string; to: string; limit: number }
+export type Filters = {
+  status: string
+  acceptance_status: string
+  source?: string
+  include_dry_run?: '' | '0' | '1'
+  from: string
+  to: string
+  limit: number
+}
 export function listRuns(scope: Scope, filters: Filters, cursor?: string) {
   const args = new URLSearchParams({
     project_id: scope.projectId, environment: scope.environment, limit: String(filters.limit),
@@ -270,6 +312,8 @@ export function listRuns(scope: Scope, filters: Filters, cursor?: string) {
   }
   if (filters.status) args.set('status', filters.status)
   if (filters.acceptance_status) args.set('acceptance_status', filters.acceptance_status)
+  if (filters.source) args.set('source', filters.source)
+  if (filters.include_dry_run) args.set('include_dry_run', filters.include_dry_run)
   if (cursor) args.set('cursor', cursor)
   return request<{ items: Run[]; next_cursor: string | null }>('runs?' + args)
 }

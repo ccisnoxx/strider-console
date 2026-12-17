@@ -10,7 +10,7 @@ import './runs.css'
 
 const props = defineProps<Scope & { initial?: string; role: Detail['role'] }>()
 const selected = ref(props.initial)
-const empty: Filters = { status: '', acceptance_status: '', from: '', to: '', limit: 20 }
+const empty: Filters = { status: '', acceptance_status: '', source: '', include_dry_run: '', from: '', to: '', limit: 20 }
 const filters = ref({ ...empty })
 const applied = ref({ ...empty })
 const keyword = ref('')
@@ -61,6 +61,30 @@ async function load(stack = cursors.value) {
   } finally {
     if (request === sequence) busy.value = false
   }
+}
+
+const sourceFilter = computed({
+  get() {
+    if (filters.value.include_dry_run === '0') return 'exclude_dry_run'
+    return filters.value.source
+  },
+  set(val: string) {
+    if (val === 'exclude_dry_run') {
+      filters.value.source = ''
+      filters.value.include_dry_run = '0'
+    } else {
+      filters.value.source = val
+      filters.value.include_dry_run = ''
+    }
+  },
+})
+
+function sourceLabel(source: string): string {
+  if (source === 'dry_run') return '样本试运行'
+  if (source === 'auto_recovery') return '自动恢复'
+  if (source === 'rerun') return '独立重跑'
+  if (source === 'manual') return '手动'
+  return '计划'
 }
 
 function search(reset = false) {
@@ -131,6 +155,17 @@ onUnmounted(invalidate)
           <option v-for="(name, value) in verdicts" :key="value" :value="value">{{ name }}</option>
         </select>
       </label>
+      <label>
+        触发来源
+        <select v-model="sourceFilter">
+          <option value="">全部来源（含试运行）</option>
+          <option value="exclude_dry_run">仅正式运行（隐藏试运行）</option>
+          <option value="dry_run">仅样本试运行</option>
+          <option value="manual">手动触发</option>
+          <option value="schedule">计划触发</option>
+          <option value="rerun">独立重跑</option>
+        </select>
+      </label>
       <label>起始时间<input type="datetime-local" step="1" v-model="filters.from" /></label>
       <label>结束时间（不含）<input type="datetime-local" step="1" v-model="filters.to" /></label>
       <label>每页<input type="number" min="1" max="100" required v-model="filters.limit" /></label>
@@ -154,13 +189,14 @@ onUnmounted(invalidate)
           <td>
             <button type="button" class="run-link" :title="item.crawl_run_id">
               <b>{{ item.entry }}</b>
+              <span v-if="item.is_dry_run" class="badge warn" style="margin-left: 6px">试运行</span>
               <code class="sub">{{ item.crawl_run_id.slice(0, 12) }}</code>
             </button>
           </td>
           <td>
             <time :datetime="item.created_at">{{ utc(item.created_at) }}<span class="mobile"> UTC</span></time>
             <span class="sub">
-              {{ item.trigger.source === 'rerun' ? '重跑' : item.trigger.source === 'manual' ? '手动' : '计划' }}
+              {{ sourceLabel(item.trigger.source) }}
               · {{ item.deployment_id }}
             </span>
           </td>

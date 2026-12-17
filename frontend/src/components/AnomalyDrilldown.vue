@@ -10,6 +10,7 @@ import {
   formatEtaText,
   formatRatio,
   getRunQuality,
+  stageAnomalyLabels,
   stageLabels,
   type RunQualityDetail,
 } from '../api/monitoring'
@@ -171,6 +172,27 @@ watch(
               }}（自报参考，非验收依据）
             </dd>
           </dl>
+          <div
+            v-if="detail.script_stage_anomalies?.length"
+            class="warning"
+            style="margin-top: 10px"
+            role="status"
+          >
+            <strong>阶段级异常诊断：</strong>
+            <ul style="margin: 6px 0 0; padding-left: 18px">
+              <li v-for="anom in detail.script_stage_anomalies" :key="`${anom.code}:${anom.stage ?? ''}`">
+                <span class="badge" :class="anom.severity === 'critical' ? 'danger' : 'warn'">
+                  {{ anom.severity === 'critical' ? '需人工处理' : '告警' }}
+                </span>
+                {{ stageAnomalyLabels[anom.code] ?? anom.code }}
+                <template v-if="anom.stage"> · 阶段 <code>{{ anom.stage }}</code></template>
+                <template v-if="anom.count !== undefined"> · 次数 <span class="mono">{{ anom.count }}</span></template>
+                <template v-else-if="anom.processed !== undefined">
+                  · 已处理 <span class="mono">{{ anom.processed }}</span> / 已写入 <span class="mono">{{ anom.written ?? 0 }}</span>
+                </template>
+              </li>
+            </ul>
+          </div>
         </div>
       </div>
 

@@ -61,6 +61,7 @@ const deliverySummaryText = computed(() => {
 
 const triggerLabel = computed(() => {
   const source = props.run?.trigger.source
+  if (source === 'dry_run') return '样本试运行'
   if (source === 'auto_recovery') return '自动恢复'
   if (source === 'rerun') return '独立重跑'
   if (source === 'manual') return '手动触发'
@@ -78,6 +79,7 @@ const triggerLabel = computed(() => {
         <h2>{{ run.entry }}</h2>
         <code :title="run.crawl_run_id">{{ run.crawl_run_id.slice(0, 12) }}</code>
         <span v-if="run.spider_kind" class="badge">{{ run.spider_kind }}</span>
+        <span v-if="run.is_dry_run" class="badge warn">样本试运行 · 隔离正式 SLA/告警</span>
         <span v-if="run.runtime_stack && run.runtime_stack !== 'python'" class="badge mono">
           {{ run.runtime_stack }}
         </span>
@@ -121,6 +123,9 @@ const triggerLabel = computed(() => {
           规格 {{ run.resource_profile.name }} · {{ run.resource_profile.slots }} 槽 ({{ run.resource_profile.cpus }}C/{{ run.resource_profile.memory_mb }}MiB)
         </span>
         <span v-if="run.owner_epoch !== null">Owner <code>#{{ run.owner_epoch }}</code></span>
+        <span v-if="run.dry_run_options?.timeout_seconds" class="badge mono">
+          试运行超时上限 {{ run.dry_run_options.timeout_seconds }}s
+        </span>
         <span v-if="run.runtime_attestation?.node_version" class="badge mono">
           Node {{ run.runtime_attestation.node_version }}
         </span>

@@ -26,6 +26,14 @@ from strider_console.services.artifact_verifier import (
     CONTAINER_ARTIFACT_MOUNT,
     prepare_artifact_run_directory,
 )
+from strider_console.services.run_directives import assert_required_directives
+from strider_console.services.checkpoints import (
+    CHECKPOINT_FILENAME,
+    CONTAINER_CHECKPOINT_IN_MOUNT,
+    CONTAINER_CHECKPOINT_OUT_MOUNT,
+    prepare_checkpoint_directories,
+    resolve_checkpoint_root,
+)
 from strider_console.services.logs import (
     Journal,
     directory,
@@ -1129,6 +1137,9 @@ class LoggingBackend(LocalProcessExecutionBackend):
         python_executable=None,
         artifact_root=None,
         artifact_targets=None,
+        checkpoint_root=None,
+        checkpoint_targets=None,
+        directive_resolver=None,
     ):
         super().__init__(python_executable=python_executable)
         if segment_bytes < 512 or keep < 1 or capacity < 1:
@@ -1139,6 +1150,9 @@ class LoggingBackend(LocalProcessExecutionBackend):
         self.capacity = capacity
         self.artifact_root = artifact_root
         self._artifact_targets = frozenset(artifact_targets or ())
+        self.checkpoint_root = checkpoint_root
+        self._checkpoint_targets = frozenset(checkpoint_targets or ())
+        self._directive_resolver = directive_resolver
         self._lock = Lock()
         self._writers = set()
 
@@ -1154,6 +1168,55 @@ class LoggingBackend(LocalProcessExecutionBackend):
                 self._writers.discard(capture)
 
     def spawn(self, *, run_id, owner_epoch, **kwargs):
+        spawn_kwargs = dict(kwargs)
+        art_root = self.artifact_root or os.environ.get("CONSOLE_ARTIFACT_ROOT")
+        target_spec = spawn_kwargs.get("target")
+        merged_env = dict(spawn_kwargs.get("env") or {})
+        env_changed = False
+        directives = (
+            self._directive_resolver(run_id, target_spec)
+            if callable(self._directive_resolver)
+            else None
+        )
+        assert_required_directives(run_id, directives)
+        if isinstance(directives, dict):
+            if directives.get("dry_run") is True:
+                merged_env["STRIDER_DRY_RUN"] = "1"
+                env_changed = True
+                if type(directives.get("timeout_seconds")) is int:
+                    merged_env["STRIDER_DRY_RUN_TIMEOUT_SECONDS"] = str(
+                        directives["timeout_seconds"]
+                    )
+        if art_root and target_spec in self._artifact_targets:
+            run_art_dir = prepare_artifact_run_directory(art_root, run_id, int(owner_epoch))
+            merged_env["STRIDER_ARTIFACT_DIR"] = str(run_art_dir)
+            env_changed = True
+        cp_in = (
+            directives.get("checkpoint_in")
+            if isinstance(directives, dict)
+            else None
+        )
+        if target_spec in self._checkpoint_targets or cp_in is not None:
+            cp_root = resolve_checkpoint_root(
+                self.checkpoint_root, artifact_root=art_root
+            )
+            if cp_root is None:
+                if cp_in is not None:
+                    raise RuntimeError("checkpoint_root_unconfigured")
+            else:
+                in_dir, out_dir = prepare_checkpoint_directories(
+                    cp_root,
+                    run_id,
+                    int(owner_epoch),
+                    checkpoint_in=cp_in,
+                )
+                merged_env["STRIDER_CHECKPOINT_OUT"] = str(out_dir / CHECKPOINT_FILENAME)
+                if in_dir is not None:
+                    merged_env["STRIDER_CHECKPOINT_IN"] = str(in_dir / CHECKPOINT_FILENAME)
+                env_changed = True
+        if env_changed:
+            spawn_kwargs["env"] = merged_env
+
         path = directory(self.root, run_id, owner_epoch)
         journal = Journal(path, self.segment_bytes, self.keep)
         journal.reserve()
@@ -1182,15 +1245,6 @@ class LoggingBackend(LocalProcessExecutionBackend):
                     if (rid, epoch) != (run_id, owner_epoch):
                         raise ValueError("实例身份不匹配")
                     return sinks[channel]
-
-                spawn_kwargs = dict(kwargs)
-                art_root = self.artifact_root or os.environ.get("CONSOLE_ARTIFACT_ROOT")
-                target_spec = spawn_kwargs.get("target")
-                if art_root and target_spec in self._artifact_targets:
-                    run_art_dir = prepare_artifact_run_directory(art_root, run_id, int(owner_epoch))
-                    merged_env = dict(spawn_kwargs.get("env") or {})
-                    merged_env["STRIDER_ARTIFACT_DIR"] = str(run_art_dir)
-                    spawn_kwargs["env"] = merged_env
 
                 backend = LocalProcessExecutionBackend(
                     python_executable=self.python_executable, output_factory=output
@@ -1264,6 +1318,9 @@ class DockerLoggingBackend(DockerExecutionBackend):
         profile_overrides: dict | None = None,
         artifact_root=None,
         artifact_targets=None,
+        checkpoint_root=None,
+        checkpoint_targets=None,
+        directive_resolver=None,
         init_targets=None,
         **kwargs,
     ):
@@ -1289,6 +1346,9 @@ class DockerLoggingBackend(DockerExecutionBackend):
         self._profile_overrides = validate_profile_overrides(profile_overrides)
         self.artifact_root = artifact_root
         self._artifact_targets = frozenset(artifact_targets or ())
+        self.checkpoint_root = checkpoint_root
+        self._checkpoint_targets = frozenset(checkpoint_targets or ())
+        self._directive_resolver = directive_resolver
         self._init_targets = frozenset(init_targets or ())
         self._lock = Lock()
         self._writers: set[Capture] = set()
@@ -1544,6 +1604,18 @@ class DockerLoggingBackend(DockerExecutionBackend):
                     extra_args = list(merge_docker_args(self._base_extra_run_args, res_args))
             except Exception as exc:
                 LOG.warning("解析或渲染运行 %s 资源模板失败，沿用节点默认参数: %s", run_id, type(exc).__name__)
+        directives = (
+            self._directive_resolver(run_id, target_spec)
+            if callable(self._directive_resolver)
+            else None
+        )
+        assert_required_directives(run_id, directives)
+        if isinstance(directives, dict) and directives.get("dry_run") is True:
+            extra_args.extend(["-e", "STRIDER_DRY_RUN=1"])
+            if type(directives.get("timeout_seconds")) is int:
+                extra_args.extend(
+                    ["-e", f"STRIDER_DRY_RUN_TIMEOUT_SECONDS={directives['timeout_seconds']}"]
+                )
         if target_spec in self._init_targets and "--init" not in extra_args:
             extra_args.append("--init")
         if self.artifact_root and target_spec in self._artifact_targets:
@@ -1558,6 +1630,39 @@ class DockerLoggingBackend(DockerExecutionBackend):
                     f"STRIDER_ARTIFACT_DIR={CONTAINER_ARTIFACT_MOUNT}",
                 ]
             )
+        cp_in = directives.get("checkpoint_in") if isinstance(directives, dict) else None
+        if target_spec in self._checkpoint_targets or cp_in is not None:
+            cp_root = resolve_checkpoint_root(
+                self.checkpoint_root, artifact_root=self.artifact_root
+            )
+            if cp_root is None:
+                if cp_in is not None:
+                    raise RuntimeError("checkpoint_root_unconfigured")
+            else:
+                in_dir, out_dir = prepare_checkpoint_directories(
+                    cp_root,
+                    run_id,
+                    int(owner_epoch),
+                    node_id=self.node_id,
+                    checkpoint_in=cp_in,
+                )
+                extra_args.extend(
+                    [
+                        "-v",
+                        f"{out_dir}:{CONTAINER_CHECKPOINT_OUT_MOUNT}:rw",
+                        "-e",
+                        f"STRIDER_CHECKPOINT_OUT={CONTAINER_CHECKPOINT_OUT_MOUNT}/{CHECKPOINT_FILENAME}",
+                    ]
+                )
+                if in_dir is not None:
+                    extra_args.extend(
+                        [
+                            "-v",
+                            f"{in_dir}:{CONTAINER_CHECKPOINT_IN_MOUNT}:ro",
+                            "-e",
+                            f"STRIDER_CHECKPOINT_IN={CONTAINER_CHECKPOINT_IN_MOUNT}/{CHECKPOINT_FILENAME}",
+                        ]
+                    )
         self._tls_extra_args.value = tuple(extra_args) if extra_args != list(self._base_extra_run_args) else None
         try:
             spawned = super().spawn(run_id=run_id, owner_epoch=owner_epoch, **kwargs)

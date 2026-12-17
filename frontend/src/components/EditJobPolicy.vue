@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue'
+import { computed, onMounted, ref, watch } from 'vue'
 import { ElButton, ElInput } from 'element-plus'
 import { message, RequestError } from '../api'
 import {
@@ -7,6 +7,7 @@ import {
   autoRecoveryTriggerLabels,
   formatProfileLimits,
   listResourceProfiles,
+  modes,
   overlapLabels,
   updatePolicy,
   type AutoRecoveryPolicy,
@@ -35,6 +36,22 @@ const existingAr = props.job.auto_recovery_policy
 const isScript = computed(
   () => props.job.runner_type === 'python_script' || props.job.entry_kind === 'PythonScript',
 )
+const availableRecoveryModes = computed(() => props.job.recovery_modes ?? [])
+const supportsScriptCheckpoint = computed(
+  () =>
+    isScript.value &&
+    props.job.capabilities?.checkpoint_mode === 'file_cursor' &&
+    availableRecoveryModes.value.includes('file_cursor'),
+)
+const recoveryMode = ref<string>(props.job.recovery_mode ?? 'none')
+const canRecoverStrategy = computed(
+  () => (!isScript.value || supportsScriptCheckpoint.value) && recoveryMode.value !== 'none',
+)
+watch(canRecoverStrategy, allowed => {
+  if (!allowed && autoStrategy.value === 'recover_only') {
+    autoStrategy.value = isScript.value ? 'rerun_only' : 'recover_then_rerun'
+  }
+})
 const isArtifactCheck = computed(
   () => props.job.settlement_adapter === 'script.artifact_check' && Boolean(props.job.artifacts?.length),
 )
@@ -47,7 +64,7 @@ const artifactThresholds = ref<Record<string, string>>(
 const needsBrowser = computed(() => (props.job.runtime_stack ?? '').includes('browser'))
 const autoEnabled = ref<boolean>(Boolean(existingAr?.enabled))
 const autoStrategy = ref<AutoRecoveryStrategy>(
-  existingAr?.strategy ?? (isScript.value ? 'rerun_only' : 'recover_then_rerun'),
+  existingAr?.strategy ?? (isScript.value && !supportsScriptCheckpoint.value ? 'rerun_only' : 'recover_then_rerun'),
 )
 const autoTriggers = ref<AutoRecoveryTrigger[]>(
   (() => {
@@ -151,7 +168,13 @@ async function submit() {
         window_max_restarts: winMax,
       }
     } else if (existingAr) {
-      autoPolicy = { ...existingAr, enabled: false }
+      const normalizedStrategy: AutoRecoveryStrategy =
+        !canRecoverStrategy.value && existingAr.strategy === 'recover_only'
+          ? isScript.value
+            ? 'rerun_only'
+            : 'recover_then_rerun'
+          : existingAr.strategy
+      autoPolicy = { ...existingAr, enabled: false, strategy: normalizedStrategy }
     }
 
     let minRecordsPatch: Record<string, unknown> | undefined
@@ -180,6 +203,7 @@ async function submit() {
     await updatePolicy(props.job, {
       mutex_rules: rules,
       resource_profile: resourceProfile.value || null,
+      ...(availableRecoveryModes.value.length ? { recovery_mode: recoveryMode.value } : {}),
       auto_recovery_policy: autoPolicy,
       ...(isArtifactCheck.value ? { min_records: minRecordsPatch ?? {} } : {}),
     })
@@ -272,7 +296,15 @@ async function submit() {
       </fieldset>
 
       <fieldset class="policy-section">
-        <legend>3. 受控自动恢复策略</legend>
+        <legend>3. 中断恢复与受控自动恢复策略</legend>
+        <label v-if="availableRecoveryModes.length" style="margin-top: 0; margin-bottom: 10px">
+          中断恢复方式
+          <select v-model="recoveryMode" :disabled="busy" @change="recoveryMode === 'none' && autoStrategy === 'recover_only' && (autoStrategy = 'rerun_only')">
+            <option v-for="key in ['none', ...availableRecoveryModes]" :key="key" :value="key">
+              {{ modes[key] ?? key }}
+            </option>
+          </select>
+        </label>
         <label class="checkbox-row" style="margin-top: 0">
           <input v-model="autoEnabled" type="checkbox" :disabled="busy" />
           <span>启用受控异常自动恢复（带退避、单链次数与滑动窗口预算上限）</span>
@@ -282,11 +314,11 @@ async function submit() {
           <label>
             恢复动作策略
             <select v-model="autoStrategy" :disabled="busy">
-              <option value="recover_then_rerun" :disabled="isScript">
+              <option value="recover_then_rerun" :disabled="isScript && !supportsScriptCheckpoint">
                 {{ autoRecoveryStrategyLabels.recover_then_rerun }}
               </option>
-              <option value="recover_only" :disabled="isScript || job.recovery_mode === 'none'">
-                {{ autoRecoveryStrategyLabels.recover_only }}{{ isScript || job.recovery_mode === 'none' ? '（当前作业不支持中断恢复）' : '' }}
+              <option value="recover_only" :disabled="!canRecoverStrategy">
+                {{ autoRecoveryStrategyLabels.recover_only }}{{ !canRecoverStrategy ? '（当前作业不支持中断恢复）' : '' }}
               </option>
               <option value="rerun_only">{{ autoRecoveryStrategyLabels.rerun_only }}</option>
             </select>

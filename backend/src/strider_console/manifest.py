@@ -26,7 +26,12 @@ CAP_SESSION_RESTORE_STRATEGIES = (
     "custom",
 )
 CAP_TELEMETRY_MODES = ("none", "sdk", "strider")
-CAP_CHECKPOINT_MODES = ("none",)
+CAP_CHECKPOINT_MODES = ("none", "file_cursor")
+SCRIPT_RECOVERY_MODES = ("file_cursor",)
+CHECKPOINT_DEFAULT_MAX_BYTES = 65536
+CHECKPOINT_MIN_MAX_BYTES = 1024
+CHECKPOINT_MAX_BYTES_LIMIT = 262144
+CHECKPOINT_FORMATS = ("json",)
 STRING_FORMATS = ("date",)
 DATE_RE = re.compile(r"\d{4}-\d{2}-\d{2}")
 SCRIPT_PATH_SEGMENT_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}")
@@ -487,12 +492,14 @@ class EntryCapabilities:
     session_restore_strategy: str | None = None
     telemetry_mode: str = "strider"
     checkpoint_mode: str = "none"
+    checkpoint_max_bytes: int | None = None
+    checkpoint_format: str | None = None
 
     def as_dict(self) -> dict:
         session: dict = {"mode": self.session_mode, "ref": self.session_ref}
         if self.session_restore_strategy is not None:
             session["restore_strategy"] = self.session_restore_strategy
-        return {
+        out = {
             "data_sources": list(self.data_sources),
             "transport": self.transport,
             "request_processor": self.request_processor,
@@ -500,6 +507,14 @@ class EntryCapabilities:
             "telemetry_mode": self.telemetry_mode,
             "checkpoint_mode": self.checkpoint_mode,
         }
+        if self.checkpoint_mode == "file_cursor":
+            out["checkpoint_max_bytes"] = (
+                self.checkpoint_max_bytes
+                if self.checkpoint_max_bytes is not None
+                else CHECKPOINT_DEFAULT_MAX_BYTES
+            )
+            out["checkpoint_format"] = self.checkpoint_format or "json"
+        return out
 
 
 @dataclass(frozen=True)
@@ -842,11 +857,39 @@ def _capabilities(raw, *, kind: str, entry_name: str) -> EntryCapabilities:
             raise ManifestError(f"{entry_name}.capabilities.telemetry.mode 不受支持")
 
     checkpoint_mode = "none"
+    checkpoint_max_bytes = None
+    checkpoint_format = None
     if "checkpoint" in raw and raw["checkpoint"] is not None:
         chk = raw["checkpoint"]
-        if not isinstance(chk, dict) or chk.keys() != {"mode"} or chk["mode"] not in CAP_CHECKPOINT_MODES:
-            raise ManifestError(f"{entry_name}.capabilities.checkpoint 一期只支持 mode=none")
-        checkpoint_mode = chk["mode"]
+        if not isinstance(chk, dict) or not chk.get("mode"):
+            raise ManifestError(f"{entry_name}.capabilities.checkpoint 必须包含 mode")
+        chk_mode = chk["mode"]
+        if kind != SCRIPT_KIND:
+            if chk.keys() != {"mode"} or chk_mode != "none":
+                raise ManifestError(f"{entry_name}.capabilities.checkpoint 在 Strider 入口仅支持 mode=none")
+            checkpoint_mode = "none"
+        else:
+            if chk_mode == "none":
+                if chk.keys() != {"mode"}:
+                    raise ManifestError(f"{entry_name}.capabilities.checkpoint mode=none 时不允许附加字段")
+                checkpoint_mode = "none"
+            elif chk_mode == "file_cursor":
+                if chk.keys() - {"mode", "max_bytes", "format"}:
+                    raise ManifestError(f"{entry_name}.capabilities.checkpoint 包含未允许字段")
+                raw_max = chk.get("max_bytes", CHECKPOINT_DEFAULT_MAX_BYTES)
+                if type(raw_max) is not int or not CHECKPOINT_MIN_MAX_BYTES <= raw_max <= CHECKPOINT_MAX_BYTES_LIMIT:
+                    raise ManifestError(
+                        f"{entry_name}.capabilities.checkpoint.max_bytes 须为 "
+                        f"{CHECKPOINT_MIN_MAX_BYTES}..{CHECKPOINT_MAX_BYTES_LIMIT} 之间的整数"
+                    )
+                raw_fmt = chk.get("format", "json")
+                if raw_fmt not in CHECKPOINT_FORMATS:
+                    raise ManifestError(f"{entry_name}.capabilities.checkpoint.format 仅支持 json")
+                checkpoint_mode = "file_cursor"
+                checkpoint_max_bytes = raw_max
+                checkpoint_format = raw_fmt
+            else:
+                raise ManifestError(f"{entry_name}.capabilities.checkpoint.mode 不受支持")
 
     return EntryCapabilities(
         data_sources=data_sources,
@@ -857,6 +900,8 @@ def _capabilities(raw, *, kind: str, entry_name: str) -> EntryCapabilities:
         session_restore_strategy=session_restore,
         telemetry_mode=telemetry_mode,
         checkpoint_mode=checkpoint_mode,
+        checkpoint_max_bytes=checkpoint_max_bytes,
+        checkpoint_format=checkpoint_format,
     )
 
 
@@ -1201,7 +1246,7 @@ def _script_entry(obj):
         connections=connections,
         properties=properties,
         kind=SCRIPT_KIND,
-        recovery_modes=(),
+        recovery_modes=("file_cursor",) if capabilities.checkpoint_mode == "file_cursor" else (),
         cooperative_consumers=0,
         settlement_adapter=settlement_adapter,
         settlement_version=settlement_version,

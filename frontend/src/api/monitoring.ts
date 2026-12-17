@@ -43,6 +43,7 @@ export type BusinessSummary = {
   script_written?: number | null
   script_errors?: number | null
   script_artifact_reports?: { id: string; reported_records: number }[]
+  is_dry_run?: boolean
   updated_at: string
 }
 
@@ -143,6 +144,7 @@ export type ProgressBoardItem = {
   script_processed?: number | null
   script_written?: number | null
   script_errors?: number | null
+  stage_anomaly_codes?: string[]
   finalized: boolean
   work_total: number | null
   work_done: number | null
@@ -189,6 +191,7 @@ export type MonitoringOverview = {
   environment: string
   job_id: string | null
   window: MonitoringWindow
+  include_dry_run?: boolean
   generated_at: string
   jobs: { job_id: string; entry: string; display_name: string | null }[]
   kpi: {
@@ -200,6 +203,8 @@ export type MonitoringOverview = {
     active_runs: number
     stalled_runs: number
     anomaly_runs: number
+    stage_anomaly_runs?: number
+    dry_run_runs?: number
     total_committed: number
     avg_success_ratio: number | null
   }
@@ -246,6 +251,29 @@ export type FieldTrendResponse = {
   points: FieldTrendPoint[]
 }
 
+export type ScriptStageAnomaly = {
+  code:
+    | 'session_manual_intervention_required'
+    | 'session_refresh_failed'
+    | 'node_helper_errors'
+    | 'silent_zero_write'
+    | 'script_stage_errors'
+    | string
+  severity: 'critical' | 'warning'
+  stage: string | null
+  count?: number
+  processed?: number
+  written?: number
+}
+
+export const stageAnomalyLabels: Record<string, string> = {
+  session_manual_intervention_required: '外部共享会话需要人工介入（如验证/风控确认）',
+  session_refresh_failed: '外部会话刷新失败',
+  node_helper_errors: 'Node.js Helper 调用出现异常',
+  silent_zero_write: '已处理数据但写入为 0（疑似静默空采）',
+  script_stage_errors: '脚本阶段上报业务错误',
+}
+
 export type RunQualityDetail = {
   crawl_run_id: string
   project_id: string
@@ -253,6 +281,7 @@ export type RunQualityDetail = {
   job_id: string
   entry: string
   spider_kind: string
+  is_dry_run?: boolean
   acceptance_status: string
   created_at: string
   version: {
@@ -279,6 +308,7 @@ export type RunQualityDetail = {
     changed_param_keys: string[]
   }
   summary: BusinessSummary | null
+  script_stage_anomalies?: ScriptStageAnomaly[]
   parsers: {
     name: string
     succeeded?: number

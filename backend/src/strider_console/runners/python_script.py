@@ -30,6 +30,10 @@ from typing import Any, Callable, TextIO
 from strider.core.exceptions import SpiderRuntimeError
 
 from strider_console.manifest import (
+    CAP_CHECKPOINT_MODES,
+    CHECKPOINT_DEFAULT_MAX_BYTES,
+    CHECKPOINT_MAX_BYTES_LIMIT,
+    CHECKPOINT_MIN_MAX_BYTES,
     RUNTIME_STACKS,
     SCRIPT_ARG_MODES,
     SCRIPT_LOG_MODES,
@@ -288,6 +292,8 @@ class ScriptRuntimeConfig:
     artifact_specs: tuple[dict[str, Any], ...] = ()
     session_ref: str | None = None
     session_restore_strategy: str | None = None
+    checkpoint_mode: str = "none"
+    checkpoint_max_bytes: int | None = None
 
     def resolved_root(self) -> Path:
         if self.project_root is not None:
@@ -323,6 +329,12 @@ class PythonScriptRunner:
         self.artifact_specs = config.artifact_specs
         self.session_ref = config.session_ref
         self.session_restore_strategy = config.session_restore_strategy
+        self.checkpoint_mode = config.checkpoint_mode
+        self.checkpoint_max_bytes = (
+            config.checkpoint_max_bytes
+            if config.checkpoint_mode == "file_cursor"
+            else None
+        )
         self.run_id = run_id
         self.parameters = params
         self.stop_event = stop_event if stop_event is not None else threading.Event()
@@ -364,6 +376,20 @@ class PythonScriptRunner:
                 pass
         return grace
 
+    def _is_dry_run_env(self) -> bool:
+        return os.environ.get("STRIDER_DRY_RUN", "").strip() == "1"
+
+    def _effective_timeout_seconds(self) -> int:
+        base = int(self.spec.timeout_seconds)
+        if not self._is_dry_run_env():
+            return base
+        raw_cap = os.environ.get("STRIDER_DRY_RUN_TIMEOUT_SECONDS", "").strip()
+        if raw_cap and raw_cap.isdigit():
+            cap = int(raw_cap)
+            if 10 <= cap <= base:
+                return cap
+        return base
+
     def _write_passthrough(self, line: str) -> None:
         # 复用 TelemetryEmitter 的输出锁，防止直通行与 emit_event 并发交错损坏 stdout。
         self._emitter._write_line(line)
@@ -389,10 +415,19 @@ class PythonScriptRunner:
         env["STRIDER_ENTRY_NAME"] = self.entry_name
         env["STRIDER_RUN_ID"] = self.run_id
         env["STRIDER_RUNTIME_RUN_ID"] = self.run_id
+        if self._is_dry_run_env():
+            env["STRIDER_DRY_RUN"] = "1"
         if self.config.settlement_adapter == "script.artifact_check":
             art_dir = os.environ.get("STRIDER_ARTIFACT_DIR", "").strip()
             if art_dir:
                 env["STRIDER_ARTIFACT_DIR"] = art_dir
+        if self.config.checkpoint_mode == "file_cursor":
+            cp_in = os.environ.get("STRIDER_CHECKPOINT_IN", "").strip()
+            if cp_in:
+                env["STRIDER_CHECKPOINT_IN"] = cp_in
+            cp_out = os.environ.get("STRIDER_CHECKPOINT_OUT", "").strip()
+            if cp_out:
+                env["STRIDER_CHECKPOINT_OUT"] = cp_out
         if self.config.session_ref:
             env["STRIDER_SESSION_REF"] = self.config.session_ref
         if self.config.session_restore_strategy:
@@ -657,6 +692,8 @@ class PythonScriptRunner:
             argv = self._build_argv(script_file)
             child_env = self._build_child_env(workdir, root, params_file)
 
+            effective_timeout = self._effective_timeout_seconds()
+            is_dry_run = self._is_dry_run_env()
             self._emitter.emit_event(
                 "script.started",
                 f"starting python script entry {self.entry_name}",
@@ -666,7 +703,8 @@ class PythonScriptRunner:
                     "arg_mode": self.spec.arg_mode,
                     "log_mode": self.spec.log_mode,
                     "runtime_stack": self.runtime_stack,
-                    "timeout_seconds": self.spec.timeout_seconds,
+                    "timeout_seconds": effective_timeout,
+                    **({"dry_run": True} if is_dry_run else {}),
                 },
             )
 
@@ -718,7 +756,7 @@ class PythonScriptRunner:
             stdout_thread.start()
             stderr_thread.start()
 
-            deadline = started_at + float(self.spec.timeout_seconds)
+            deadline = started_at + float(effective_timeout)
             while True:
                 rc = proc.poll()
                 if rc is not None:
@@ -764,10 +802,14 @@ class PythonScriptRunner:
             self.termination_reason = "timeout"
             self._emitter.emit_event(
                 "script.timeout",
-                f"script exceeded timeout {self.spec.timeout_seconds}s",
+                f"script exceeded timeout {effective_timeout}s",
                 level="ERROR",
                 component="runner",
-                fields={"exit_code": 124, "duration_ms": duration_ms},
+                fields={
+                    "exit_code": 124,
+                    "duration_ms": duration_ms,
+                    "timeout_seconds": effective_timeout,
+                },
             )
             raise SpiderRuntimeError("script_timeout", exit_code=124)
 
@@ -834,6 +876,8 @@ def make_script_factory(
     artifact_specs: tuple[dict[str, Any], ...] | list[dict[str, Any]] = (),
     session_ref: str | None = None,
     session_restore_strategy: str | None = None,
+    checkpoint_mode: str = "none",
+    checkpoint_max_bytes: int | None = None,
 ) -> Callable[..., PythonScriptRunner]:
     """供 CI 生成不可变入口绑定模块调用，产出兼容 worker_entry 的无副作用工厂函数。"""
     if runtime_stack not in RUNTIME_STACKS:
@@ -842,6 +886,22 @@ def make_script_factory(
         raise ValueError(f"不受支持的 arg_mode: {arg_mode!r}")
     if log_mode not in SCRIPT_LOG_MODES:
         raise ValueError(f"不受支持的 log_mode: {log_mode!r}")
+    if checkpoint_mode not in CAP_CHECKPOINT_MODES:
+        raise ValueError(f"不受支持的 checkpoint_mode: {checkpoint_mode!r}")
+    resolved_cp_max: int | None = None
+    if checkpoint_mode == "file_cursor":
+        resolved_cp_max = (
+            CHECKPOINT_DEFAULT_MAX_BYTES
+            if checkpoint_max_bytes is None
+            else checkpoint_max_bytes
+        )
+        if (
+            type(resolved_cp_max) is not int
+            or not CHECKPOINT_MIN_MAX_BYTES <= resolved_cp_max <= CHECKPOINT_MAX_BYTES_LIMIT
+        ):
+            raise ValueError(f"不受支持的 checkpoint_max_bytes: {checkpoint_max_bytes!r}")
+    elif checkpoint_max_bytes is not None:
+        raise ValueError("checkpoint_mode=none 时不得设置 checkpoint_max_bytes")
 
     raw_spec: dict[str, Any] = {
         "workdir": workdir,
@@ -867,6 +927,8 @@ def make_script_factory(
         artifact_specs=normalized_artifacts,
         session_ref=session_ref,
         session_restore_strategy=session_restore_strategy,
+        checkpoint_mode=checkpoint_mode,
+        checkpoint_max_bytes=resolved_cp_max,
     )
 
     def _factory(*, run_id: str, parameters: dict[str, Any], stop_event: threading.Event):
@@ -884,4 +946,6 @@ def make_script_factory(
     _factory.__strider_settlement_adapter__ = settlement_adapter
     _factory.__strider_artifact_specs__ = normalized_artifacts
     _factory.__strider_session_ref__ = session_ref
+    _factory.__strider_checkpoint_mode__ = checkpoint_mode
+    _factory.__strider_checkpoint_max_bytes__ = resolved_cp_max
     return _factory

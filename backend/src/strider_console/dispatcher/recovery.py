@@ -25,6 +25,7 @@ from strider_console.services import access, nodes, resources
 from strider_console.services.commits import valid_commit
 from strider_console.services.delivery import delivery_summaries
 from strider_console.services.publications import node_namespace
+from strider_console.services.run_directives import new_control_run_id
 from strider_console.services.settlement import (
     UnsupportedSettlement,
     resolve_settlement,
@@ -351,6 +352,7 @@ def _materialize_rerun_snapshot(conn, run, target, entry, runtime_id: str):
         parameters=snapshot["parameters"],
         project_id=snapshot["project_id"],
         environment=target.environment,
+        deployment_id=target.id,
         capabilities=entry.capabilities,
     )
     exec_id = "exec_" + uuid4().hex
@@ -374,10 +376,13 @@ def _materialize_rerun_snapshot(conn, run, target, entry, runtime_id: str):
             namespace=node_namespace(base_ns, primary["id"]),
         )
         if len(placements) > 1:
+            is_dry = run.snapshot.get("dry_run") is True
             members = [
                 {
                     "execution_id": exec_id if i == 0 else f"exec_{uuid4().hex}",
-                    "control_run_id": f"run_{uuid4().hex}",
+                    "control_run_id": new_control_run_id(
+                        directive_kind="dry_run" if is_dry else None
+                    ),
                     "role": "seeder" if i == 0 else "consumer",
                     "slot": max(0, i - 1),
                     "node": placement,
@@ -410,7 +415,9 @@ def _materialize_rerun_snapshot(conn, run, target, entry, runtime_id: str):
 
 
 def _rerun(conn, control, run, operation, target, entry):
-    runtime_id = "run_" + uuid4().hex
+    runtime_id = new_control_run_id(
+        directive_kind="dry_run" if run.snapshot.get("dry_run") is True else None
+    )
     snapshot, keys = _materialize_rerun_snapshot(conn, run, target, entry, runtime_id)
     generations = resources.reserve(conn, snapshot["job_id"], keys)
     _business(conn, control.routes[target.id], snapshot, fresh=True)
@@ -480,12 +487,15 @@ def _decide(conn, control, run, operation):
             parameters=snapshot["parameters"],
             project_id=snapshot["project_id"],
             environment=target.environment,
+            deployment_id=target.id,
             capabilities=entry.capabilities,
         )
         != _business_keys(snapshot["resource_keys"])
     ):
         raise Blocked("resource_changed")
     if operation.kind == "recover":
+        if snapshot.get("spider_kind") == "PythonScript":
+            raise Blocked("unsupported_recovery")
         new, generations = _recover(conn, control, run, worker, start, entry)
         attempt = worker.attempt + 1
     else:
@@ -551,6 +561,7 @@ def _validate_recovery_platform(conn, run, operation):
             parameters=snapshot["parameters"],
             project_id=snapshot["project_id"],
             environment=target.environment,
+            deployment_id=target.id,
             capabilities=entry.capabilities,
         )
         != _business_keys(snapshot["resource_keys"])
@@ -582,6 +593,35 @@ def _validate_recovery_platform(conn, run, operation):
         )
         if request_digest(prev_snapshot) != prev_start.request_digest:
             raise Blocked("previous_unverified")
+        if prev_snapshot.get("spider_kind") == "PythonScript":
+            if previous.control_status not in ("failed", "stopped"):
+                raise Blocked("not_interrupted")
+            if previous.evidence_status != "CONFIRMED":
+                raise Blocked("previous_unverified")
+            mode = prev_snapshot.get("recovery_mode", "none")
+            caps = prev_snapshot.get("capabilities") or {}
+            if (
+                mode != "file_cursor"
+                or mode not in entry.recovery_modes
+                or caps.get("checkpoint_mode") != "file_cursor"
+            ):
+                raise Blocked("unsupported_recovery")
+            from strider_console.services import checkpoints
+
+            cp, cp_err = checkpoints.resolve_recoverable_checkpoint(
+                conn, run.id, up_to_attempt=previous.attempt
+            )
+            if cp is None and cp_err != "checkpoint_unobserved":
+                raise Blocked(cp_err or "checkpoint_invalid")
+            ctx.update(
+                previous=previous,
+                prev_start=prev_start,
+                prev_snapshot=prev_snapshot,
+                is_script_checkpoint=True,
+                script_checkpoint=cp,
+                needs_live_checkpoint_probe=(cp_err == "checkpoint_unobserved"),
+            )
+            return ctx
         mode = prev_snapshot["recovery_mode"]
         plan = prev_snapshot.get("recovery_plan")
         if mode not in entry.recovery_modes or not valid_recovery_plan(plan) or plan["mode"] != mode:
@@ -590,6 +630,7 @@ def _validate_recovery_platform(conn, run, operation):
             previous=previous,
             prev_start=prev_start,
             prev_snapshot=prev_snapshot,
+            is_script_checkpoint=False,
         )
     return ctx
 
@@ -609,6 +650,7 @@ def _build_rerun_snapshot(run, target, entry, runtime_id: str):
         parameters=snapshot["parameters"],
         project_id=snapshot["project_id"],
         environment=target.environment,
+        deployment_id=target.id,
         capabilities=entry.capabilities,
     )
     snapshot.update(
@@ -711,11 +753,17 @@ def process_recovery(engine, control):
             plan.update(
                 previous_id=ctx["previous"].id,
                 previous_control_run_id=ctx["previous"].control_run_id,
+                previous_attempt=ctx["previous"].attempt,
+                previous_owner_epoch=ctx["previous"].owner_epoch,
                 previous_start_digest=ctx["prev_start"].request_digest,
                 prev_snapshot=ctx["prev_snapshot"],
+                is_script_checkpoint=bool(ctx.get("is_script_checkpoint")),
+                needs_live_checkpoint_probe=bool(ctx.get("needs_live_checkpoint_probe")),
             )
         else:
-            runtime_id = "run_" + uuid4().hex
+            runtime_id = new_control_run_id(
+                directive_kind="dry_run" if run.snapshot.get("dry_run") is True else None
+            )
             rerun_snapshot, _ = _build_rerun_snapshot(run, ctx["target"], ctx["entry"], runtime_id)
             plan.update(
                 rerun_runtime_id=runtime_id,
@@ -730,18 +778,42 @@ def process_recovery(engine, control):
         if route is None:
             raise Unavailable("route_unavailable")
         if plan["kind"] == "recover":
-            prev_record, prev_current = _read_previous_control(
-                control,
-                plan["prev_snapshot"],
-                plan["previous_control_run_id"],
-                plan["previous_start_digest"],
-            )
-            facts = _fetch_business_facts(route, plan["prev_snapshot"])
-            external_data = {
-                "prev_record": prev_record,
-                "prev_current": prev_current,
-                "facts": facts,
-            }
+            if plan.get("is_script_checkpoint"):
+                control.bind(plan["prev_snapshot"], sending=True).store.redis_client.close()
+                live_cp = None
+                if plan.get("needs_live_checkpoint_probe"):
+                    from strider_console.adapters.strider.evidence import _observe_script_checkpoint
+
+                    live_cp = _observe_script_checkpoint(
+                        route,
+                        plan["prev_snapshot"],
+                        owner_epoch=plan.get("previous_owner_epoch"),
+                        time_budget_sec=4.0,
+                        node_proxies=None,
+                        artifact_root=None,
+                    )
+                    if not isinstance(live_cp, dict) or live_cp.get("state") not in (
+                        "COMMITTED",
+                        "INVALID",
+                        "MISSING",
+                    ):
+                        raise Blocked(
+                            (live_cp or {}).get("error_code") or "checkpoint_reader_unavailable"
+                        )
+                external_data = {"live_checkpoint": live_cp}
+            else:
+                prev_record, prev_current = _read_previous_control(
+                    control,
+                    plan["prev_snapshot"],
+                    plan["previous_control_run_id"],
+                    plan["previous_start_digest"],
+                )
+                facts = _fetch_business_facts(route, plan["prev_snapshot"])
+                external_data = {
+                    "prev_record": prev_record,
+                    "prev_current": prev_current,
+                    "facts": facts,
+                }
         else:
             control.bind(plan["rerun_snapshot"], sending=True).store.redis_client.close()
             facts = _fetch_business_facts(route, plan["rerun_snapshot"])
@@ -800,62 +872,131 @@ def process_recovery(engine, control):
                         or prev_start.request_digest != plan["previous_start_digest"]
                     ):
                         raise Blocked("stale_execution")
-                    cursor = _validate_previous_control(
-                        conn,
-                        prev_snapshot,
-                        previous,
-                        external_data["prev_record"],
-                        external_data["prev_current"],
-                    )
-                    new_placement = None
-                    new_node_keys = None
-                    if uses_nodes(ctx["target"].readiness):
-                        orig_node = prev_snapshot["deployment"].get("node") or {}
-                        orig_node_id = orig_node.get("id")
-                        if not orig_node_id:
-                            raise Blocked("deployment_not_ready")
-                        prof = get_profile((prev_snapshot.get("resource_profile") or {}).get("name"))
-                        try:
-                            new_placement, new_node_keys = nodes.allocate_on_node(
+                    if ctx.get("is_script_checkpoint"):
+                        from strider_console.services import checkpoints
+
+                        live_cp = external_data.get("live_checkpoint")
+                        if (
+                            isinstance(live_cp, dict)
+                            and live_cp.get("state") in ("COMMITTED", "INVALID", "MISSING")
+                            and previous.owner_epoch is not None
+                            and previous.owner_epoch >= 1
+                        ):
+                            checkpoints.record_execution_checkpoint(
                                 conn,
-                                ctx["target"],
-                                orig_node_id,
-                                prof.slots,
-                                required_labels=prof.required_labels,
+                                crawl_run_id=run.id,
+                                execution_id=previous.id,
+                                attempt=previous.attempt,
+                                owner_epoch=int(previous.owner_epoch),
+                                mode="file_cursor",
+                                report=live_cp,
                             )
-                        except nodes.NoCapacity as exc:
-                            raise Blocked(exc.reason) from exc
-                    try:
-                        generations = resources.inherit(
-                            conn, worker, prev_snapshot, new_node_keys=new_node_keys
+                        cp, cp_err = checkpoints.resolve_recoverable_checkpoint(
+                            conn, run.id, up_to_attempt=previous.attempt
                         )
-                    except resources.NotReady as exc:
-                        raise Blocked("resource_changed") from exc
-                    prior = _validate_business_facts(
-                        conn, prev_snapshot, external_data["facts"], cursor=cursor
-                    )
-                    mode = prev_snapshot["recovery_mode"]
-                    recovery = {
-                        "previous_control_run_id": previous.control_run_id,
-                        "previous_execution_id": previous.id,
-                        "resume_from": cursor if mode == "checkpoint" else 0,
-                        **({"node": new_placement} if new_placement is not None else {}),
-                        **prior,
-                    }
-                    conn.execute(
-                        execution.update()
-                        .where(execution.c.id == worker.id)
-                        .values(superseded=True, alert_due_at=None)
-                    )
-                    conn.execute(
-                        crawl_run.update()
-                        .where(crawl_run.c.id == worker.crawl_run_id)
-                        .values(acceptance_status="PENDING")
-                    )
-                    new = effective(
-                        prev_snapshot, "exec_" + uuid4().hex, "run_" + uuid4().hex, recovery
-                    )
-                    attempt = worker.attempt + 1
+                        if cp is None:
+                            raise Blocked(cp_err or "checkpoint_missing")
+                        new_placement = None
+                        biz_keys = _business_keys(prev_snapshot["resource_keys"])
+                        all_keys = biz_keys
+                        if uses_nodes(ctx["target"].readiness):
+                            prof = get_profile(
+                                (prev_snapshot.get("resource_profile") or {}).get("name")
+                            )
+                            try:
+                                placements, slot_keys = nodes.allocate(
+                                    conn, ctx["target"], 1, profile=prof
+                                )
+                            except nodes.NoCapacity as exc:
+                                raise Blocked(exc.reason) from exc
+                            new_placement = placements[0]
+                            all_keys = sorted([*biz_keys, *slot_keys])
+                        generations = resources.reserve(conn, prev_snapshot["job_id"], all_keys)
+                        recovery = {
+                            "kind": "script_checkpoint",
+                            "previous_control_run_id": previous.control_run_id,
+                            "previous_execution_id": previous.id,
+                            "checkpoint_id": cp["checkpoint_id"],
+                            "checkpoint_sha256": cp["payload_sha256"],
+                            "checkpoint_bytes": cp["payload_bytes"],
+                            **({"node": new_placement} if new_placement is not None else {}),
+                        }
+                        conn.execute(
+                            execution.update()
+                            .where(execution.c.id == worker.id)
+                            .values(superseded=True, alert_due_at=None)
+                        )
+                        conn.execute(
+                            crawl_run.update()
+                            .where(crawl_run.c.id == worker.crawl_run_id)
+                            .values(acceptance_status="PENDING")
+                        )
+                        new = effective(
+                            prev_snapshot,
+                            "exec_" + uuid4().hex,
+                            new_control_run_id(directive_kind="checkpoint"),
+                            recovery,
+                        )
+                        attempt = worker.attempt + 1
+                    else:
+                        cursor = _validate_previous_control(
+                            conn,
+                            prev_snapshot,
+                            previous,
+                            external_data["prev_record"],
+                            external_data["prev_current"],
+                        )
+                        new_placement = None
+                        new_node_keys = None
+                        if uses_nodes(ctx["target"].readiness):
+                            orig_node = prev_snapshot["deployment"].get("node") or {}
+                            orig_node_id = orig_node.get("id")
+                            if not orig_node_id:
+                                raise Blocked("deployment_not_ready")
+                            prof = get_profile(
+                                (prev_snapshot.get("resource_profile") or {}).get("name")
+                            )
+                            try:
+                                new_placement, new_node_keys = nodes.allocate_on_node(
+                                    conn,
+                                    ctx["target"],
+                                    orig_node_id,
+                                    prof.slots,
+                                    required_labels=prof.required_labels,
+                                )
+                            except nodes.NoCapacity as exc:
+                                raise Blocked(exc.reason) from exc
+                        try:
+                            generations = resources.inherit(
+                                conn, worker, prev_snapshot, new_node_keys=new_node_keys
+                            )
+                        except resources.NotReady as exc:
+                            raise Blocked("resource_changed") from exc
+                        prior = _validate_business_facts(
+                            conn, prev_snapshot, external_data["facts"], cursor=cursor
+                        )
+                        mode = prev_snapshot["recovery_mode"]
+                        recovery = {
+                            "previous_control_run_id": previous.control_run_id,
+                            "previous_execution_id": previous.id,
+                            "resume_from": cursor if mode == "checkpoint" else 0,
+                            **({"node": new_placement} if new_placement is not None else {}),
+                            **prior,
+                        }
+                        conn.execute(
+                            execution.update()
+                            .where(execution.c.id == worker.id)
+                            .values(superseded=True, alert_due_at=None)
+                        )
+                        conn.execute(
+                            crawl_run.update()
+                            .where(crawl_run.c.id == worker.crawl_run_id)
+                            .values(acceptance_status="PENDING")
+                        )
+                        new = effective(
+                            prev_snapshot, "exec_" + uuid4().hex, "run_" + uuid4().hex, recovery
+                        )
+                        attempt = worker.attempt + 1
                 else:
                     new, all_keys = _materialize_rerun_snapshot(
                         conn, run, ctx["target"], ctx["entry"], plan["rerun_runtime_id"]

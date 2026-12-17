@@ -106,6 +106,9 @@ def preflight(
             payload["artifacts"] = [a.as_dict() for a in entry.artifacts]
         if entry.capabilities.session_mode == "shared_ref" and entry.capabilities.session_ref:
             payload["session_ref"] = entry.capabilities.session_ref
+        if entry.capabilities.checkpoint_mode == "file_cursor":
+            payload["checkpoint_mode"] = "file_cursor"
+            payload["checkpoint_max_bytes"] = entry.capabilities.checkpoint_max_bytes or 65536
     proc = subprocess.run(
         [
             python,
@@ -563,6 +566,9 @@ def _observe_script(runner, parameters: dict) -> dict:
         script_contract["artifacts"] = actual_artifacts
     if runner.session_ref:
         script_contract["session_ref"] = runner.session_ref
+    if runner.checkpoint_mode == "file_cursor":
+        script_contract["checkpoint_mode"] = "file_cursor"
+        script_contract["checkpoint_max_bytes"] = runner.checkpoint_max_bytes or 65536
 
     return {
         "name": runner.entry_name,
@@ -575,6 +581,8 @@ def _observe_script(runner, parameters: dict) -> dict:
         "settlement_adapter": runner.settlement_adapter,
         "artifacts": actual_artifacts,
         "session_ref": runner.session_ref,
+        "checkpoint_mode": runner.checkpoint_mode,
+        "checkpoint_max_bytes": runner.checkpoint_max_bytes,
         "parquet_support": parquet_ok,
         "artifact_root_accessible": artifact_root_ok,
         "bindings": parameters["bindings"],
@@ -600,6 +608,8 @@ def inspect_worker(*, run_id, parameters, stop_event):
             "settlement_adapter": parameters.get("settlement_adapter") or "script.process_exit",
             "artifacts": list(parameters.get("artifacts") or []),
             "session_ref": parameters.get("session_ref"),
+            "checkpoint_mode": parameters.get("checkpoint_mode", "none"),
+            "checkpoint_max_bytes": parameters.get("checkpoint_max_bytes"),
             "parquet_support": True,
             "artifact_root_accessible": True,
             "bindings": parameters["bindings"],

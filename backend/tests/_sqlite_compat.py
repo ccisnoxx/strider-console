@@ -94,6 +94,9 @@ def _json_array(*args):
     return json.dumps(list(args))
 
 
+_SQLITE_NOW_6 = "(strftime('%Y-%m-%d %H:%M:%f', 'now') || '000')"
+
+
 def _rewrite_sql(sql: str) -> str:
     # 将 MySQL 特有时间间隔与 timestampadd/timestampdiff 语法转换为保序 SQLite UDF，严禁对调 ? 占位符顺序。
     sql = re.sub(
@@ -114,7 +117,7 @@ def _rewrite_sql(sql: str) -> str:
         sql,
         flags=re.IGNORECASE,
     )
-    sql = sql.replace("CURRENT_TIMESTAMP(6)", "CURRENT_TIMESTAMP")
+    sql = sql.replace("CURRENT_TIMESTAMP(6)", _SQLITE_NOW_6)
     return sql
 
 
@@ -184,7 +187,7 @@ def make_sqlite_engine(db_path: Path | None = None) -> sa.Engine:
                 if server_default is not None and "CURRENT_TIMESTAMP(6)" in str(
                     getattr(server_default, "arg", "")
                 ):
-                    server_default = sa.text("CURRENT_TIMESTAMP")
+                    server_default = sa.text(_SQLITE_NOW_6)
                 cols.append(
                     sa.Column(
                         col.name,

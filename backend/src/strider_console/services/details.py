@@ -148,6 +148,20 @@ def _format_event(event, task_tables: set[str]) -> dict:
                 item[key] = payload[key]
         if "evidence_summary" in payload:
             item["evidence_summary"] = payload["evidence_summary"]
+    elif event.source == "checkpoint":
+        if "id" in payload:
+            item["checkpoint_id"] = payload["id"]
+        for key in (
+            "state",
+            "mode",
+            "attempt",
+            "payload_sha256",
+            "payload_bytes",
+            "cursor_summary",
+            "error_code",
+        ):
+            if key in payload and payload[key] is not None:
+                item[key] = payload[key]
     elif event.source == "console":
         item["action"] = event.event_key
         if "reason" in payload:
@@ -297,6 +311,18 @@ def detail(conn, operator, run_id, *, log_root=None, node_proxies=None, loki_url
             else None
         ) or snapshot["deployment"].get("node")
     attempts = []
+    cp_overview = None
+    cp_by_exec: dict[str, dict] = {}
+    if (
+        snapshot.get("spider_kind") == "PythonScript"
+        and (snapshot.get("capabilities") or {}).get("checkpoint_mode") == "file_cursor"
+    ):
+        from strider_console.services import checkpoints
+
+        max_attempt = max((int(e.attempt) for e in exec_rows), default=int(run.attempt or 1))
+        cp_overview, cp_by_exec = checkpoints.read_run_checkpoint_overview(
+            conn, run_id, latest_attempt=max_attempt
+        )
     for e in exec_rows:
         member_meta = roster.get(e.id)
         member_node = member_meta.get("node") if member_meta else None
@@ -338,8 +364,14 @@ def detail(conn, operator, run_id, *, log_root=None, node_proxies=None, loki_url
             "owner_epoch": e.owner_epoch,
             "observed_at": utc_text(e.observed_at),
             "observation_failed_at": utc_text(e.observation_failed_at),
-            "resume_from": e.recovery["resume_from"] if e.recovery else None,
-            "prior_keys": e.recovery["prior_keys"] if e.recovery else [],
+            "resume_from": e.recovery.get("resume_from") if isinstance(e.recovery, dict) else None,
+            "prior_keys": e.recovery.get("prior_keys", []) if isinstance(e.recovery, dict) else [],
+            **(
+                {"checkpoint_id": e.recovery.get("checkpoint_id")}
+                if isinstance(e.recovery, dict) and e.recovery.get("checkpoint_id")
+                else {}
+            ),
+            **({"checkpoint": cp_by_exec[e.id]} if e.id in cp_by_exec else {}),
         }
         attempts.append(item)
     cooperation = (
@@ -397,6 +429,11 @@ def detail(conn, operator, run_id, *, log_root=None, node_proxies=None, loki_url
         ),
         "parameters": snapshot["parameters"],
         **(
+            {"dry_run_options": snapshot["dry_run_options"]}
+            if isinstance(snapshot.get("dry_run_options"), dict)
+            else {}
+        ),
+        **(
             {"runtime_stack": snapshot["runtime_stack"]}
             if "runtime_stack" in snapshot
             else {}
@@ -426,6 +463,7 @@ def detail(conn, operator, run_id, *, log_root=None, node_proxies=None, loki_url
             if isinstance(assessment.get("artifact_verdicts"), list)
             else {}
         ),
+        **({"checkpoint": cp_overview} if cp_overview is not None else {}),
         "attempts": attempts,
         **({"cooperation": cooperation} if cooperation is not None else {}),
         "local_operations": local_operations(snapshot),

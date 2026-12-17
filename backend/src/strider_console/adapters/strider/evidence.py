@@ -20,7 +20,7 @@ from strider_console.adapters.strider.redis_identity import (
     read_redis_identity,
 )
 from strider_console.io_deadline import IoDeadlineExceeded, remaining_io_timeout
-from strider_console.services import artifact_verifier, logs
+from strider_console.services import artifact_verifier, checkpoints, logs
 from strider_console.services.delivery import DELIVERY, storage_observation
 from strider_console.services.settlement import verify_snapshot_settlement
 
@@ -310,6 +310,77 @@ def _observe_script_artifacts(
     }
 
 
+def _observe_script_checkpoint(
+    route: dict,
+    snapshot: dict,
+    *,
+    owner_epoch: int | None,
+    time_budget_sec: float | None,
+    node_proxies: dict | None,
+    artifact_root: str | None,
+    checkpoint_root: str | None = None,
+) -> dict | None:
+    """在脚本进入 VERIFIED 终态后只读采集并核验其写出的 file_cursor 检查点。"""
+    caps = snapshot.get("capabilities") or {}
+    if snapshot.get("spider_kind") != "PythonScript" or caps.get("checkpoint_mode") != "file_cursor":
+        return None
+    if type(owner_epoch) is not int or owner_epoch < 1:
+        return {"state": "UNAVAILABLE", "error_code": "checkpoint_reader_unavailable"}
+    max_bytes = int(caps.get("checkpoint_max_bytes") or 65536)
+    dep = snapshot.get("deployment") or {}
+    backend = dep.get("backend", "docker" if dep.get("node") else "local")
+    control_run_id = snapshot["control_run_id"]
+    try:
+        budget = remaining_io_timeout(
+            float(time_budget_sec) if time_budget_sec is not None else 4.0
+        )
+    except IoDeadlineExceeded:
+        return {"state": "UNAVAILABLE", "error_code": "checkpoint_reader_unavailable"}
+
+    if backend == "docker":
+        node_info = dep.get("node") or {}
+        node_id = node_info.get("id")
+        proxies = (
+            node_proxies
+            if node_proxies is not None
+            else (
+                route.get("node_proxies")
+                if isinstance(route.get("node_proxies"), dict)
+                else logs.parse_node_proxies(os.environ.get("CONSOLE_NODE_LOG_PROXIES"))
+            )
+        )
+        proxy_cfg = proxies.get(node_id) if isinstance(proxies, dict) and node_id else None
+        if not proxy_cfg:
+            return {"state": "UNAVAILABLE", "error_code": "checkpoint_reader_unavailable"}
+        report = logs.read_proxy_checkpoint(
+            proxy_cfg,
+            control_run_id,
+            owner_epoch,
+            max_bytes=max_bytes,
+            timeout=budget,
+        )
+        if report is None:
+            return {"state": "UNAVAILABLE", "error_code": "checkpoint_reader_unavailable"}
+        return report
+
+    art_root = (
+        artifact_root
+        or route.get("artifact_root")
+        or os.environ.get("CONSOLE_ARTIFACT_ROOT")
+    )
+    cp_root = checkpoints.resolve_checkpoint_root(
+        checkpoint_root or route.get("checkpoint_root"),
+        artifact_root=art_root,
+    )
+    if cp_root is None:
+        return {"state": "UNAVAILABLE", "error_code": "checkpoint_root_unconfigured"}
+    try:
+        run_dir = checkpoints.checkpoint_run_directory(cp_root, control_run_id, owner_epoch)
+    except ValueError:
+        return {"state": "INVALID", "error_code": "checkpoint_unsafe_path"}
+    return checkpoints.read_and_validate_checkpoint(run_dir, max_bytes=max_bytes)
+
+
 def settlement(
     route,
     snapshot,
@@ -324,6 +395,7 @@ def settlement(
     control_status: str | None = None,
     node_proxies: dict | None = None,
     artifact_root: str | None = None,
+    checkpoint_root: str | None = None,
 ):
     """按冻结部署只读观察队列、事件与业务存储结算；后台非准入路径默认启用每轮有界增量扫描。"""
     config = route.get("business") or {}
@@ -331,8 +403,19 @@ def settlement(
     if adapter is None:
         return {"inventory": None, "check": None, "gaps": ["unsupported_settlement"]}
     if not adapter.requires_redis and not adapter.requires_mysql:
+        cp_report = None
+        if not admission:
+            cp_report = _observe_script_checkpoint(
+                route,
+                snapshot,
+                owner_epoch=owner_epoch,
+                time_budget_sec=time_budget_sec,
+                node_proxies=node_proxies,
+                artifact_root=artifact_root,
+                checkpoint_root=checkpoint_root,
+            )
         if adapter.requires_artifact_check and not admission:
-            return _observe_script_artifacts(
+            res = _observe_script_artifacts(
                 route,
                 snapshot,
                 owner_epoch=owner_epoch,
@@ -342,11 +425,17 @@ def settlement(
                 node_proxies=node_proxies,
                 artifact_root=artifact_root,
             )
-        return {
+            if cp_report is not None:
+                res["checkpoint"] = cp_report
+            return res
+        out: dict = {
             "inventory": None,
             "check": {"tasks": None, "inputs": {}, "failures": [], "gaps": []},
             "gaps": [],
         }
+        if cp_report is not None:
+            out["checkpoint"] = cp_report
+        return out
     kind = snapshot.get("spider_kind", "Spider")
     if not adapter.requires_redis:
         # 退出后内存队列已不存在。只采信同代回执中的末次统计，不借用 Redis 或补零。

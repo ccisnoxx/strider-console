@@ -1,0 +1,53 @@
+apiVersion: strider.console/v1
+project: demo_checkpoint_script
+framework:
+  name: strider
+  version: "1.0.0a2+st402.1"
+entries:
+  - name: resumable_sync
+    kind: PythonScript
+    script:
+      path: scripts/resumable_sync.py
+      arg_mode: cli_flags
+      log_mode: redacted_lines
+      timeout_seconds: 1800
+      grace_period_seconds: 5
+    execution:
+      mode: oneshot
+      replicas: 1
+    runtime:
+      stack: python
+    capabilities:
+      data_sources: [json_api]
+      transport: http
+      request_processor: python
+      session:
+        mode: none
+      telemetry:
+        mode: sdk
+      checkpoint:
+        mode: file_cursor
+        max_bytes: 65536
+        format: json
+    settlement:
+      adapter: script.process_exit
+      version: "1"
+    connections: []
+    parameters:
+      type: object
+      additionalProperties: false
+      properties:
+        biz_date:
+          type: string
+          format: date
+          default: "2026-12-17"
+        total_pages:
+          type: integer
+          minimum: 1
+          maximum: 500
+          default: 10
+        fail_at_page:
+          type: integer
+          minimum: 0
+          maximum: 500
+          default: 0

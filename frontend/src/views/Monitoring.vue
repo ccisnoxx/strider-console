@@ -18,6 +18,7 @@ import {
   formatRatio,
   getFieldTrend,
   getMonitoringOverview,
+  stageAnomalyLabels,
   stageLabels,
   type CustomMetricSeries,
   type FieldQualitySummaryItem,
@@ -391,6 +392,9 @@ onUnmounted(() => {
 
       <div class="mon-meta-actions">
         <span v-if="data" class="badge" :class="completenessBadge.tone">{{ completenessBadge.text }}</span>
+        <span v-if="(data?.kpi.dry_run_runs ?? 0) > 0 && !data?.include_dry_run" class="badge neutral">
+          已隔离 {{ data?.kpi.dry_run_runs }} 次样本试运行
+        </span>
         <span v-if="data" class="muted mono" style="font-size: 12px">
           更新于 {{ utc(data.generated_at) }} UTC
         </span>
@@ -425,10 +429,15 @@ onUnmounted(() => {
           <span class="muted">窗口内已观测请求的平均值</span>
         </div>
 
-        <div class="panel mon-kpi" :class="{ alert: data.kpi.anomaly_runs > 0 }">
-          <span class="kpi-label">字段质量异常运行</span>
-          <strong class="kpi-val mono">{{ data.kpi.anomaly_runs }}</strong>
-          <span class="muted">点击异常点位可 6 步定位版本与样本</span>
+        <div class="panel mon-kpi" :class="{ alert: data.kpi.anomaly_runs > 0 || (data.kpi.stage_anomaly_runs ?? 0) > 0 }">
+          <span class="kpi-label">质量与阶段异常运行</span>
+          <strong class="kpi-val mono">{{ data.kpi.anomaly_runs + (data.kpi.stage_anomaly_runs ?? 0) }}</strong>
+          <span class="muted">
+            字段异常 {{ data.kpi.anomaly_runs }}
+            <template v-if="(data.kpi.stage_anomaly_runs ?? 0) > 0">
+              · 脚本阶段异常 {{ data.kpi.stage_anomaly_runs }}
+            </template>
+          </span>
         </div>
 
         <div class="panel mon-kpi" :class="{ alert: data.kpi.stalled_runs > 0 }">
@@ -728,6 +737,16 @@ onUnmounted(() => {
                       <div v-else class="mono" style="font-size: 12.5px">
                         <span v-if="item.current_stage" class="badge" style="margin-right: 6px">{{ item.current_stage }}</span>
                         处理 {{ item.script_processed ?? '—' }} · 写 {{ item.script_written ?? '—' }} · 错 {{ item.script_errors ?? '—' }}
+                        <div v-if="item.stage_anomaly_codes?.length" style="margin-top: 4px; display: flex; flex-wrap: wrap; gap: 4px">
+                          <span
+                            v-for="code in item.stage_anomaly_codes"
+                            :key="code"
+                            class="badge"
+                            :class="code === 'session_manual_intervention_required' ? 'danger' : 'warn'"
+                          >
+                            {{ stageAnomalyLabels[code] ?? code }}
+                          </span>
+                        </div>
                       </div>
                     </template>
                     <template v-else-if="item.work_total !== null && item.work_done !== null">

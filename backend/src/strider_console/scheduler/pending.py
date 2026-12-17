@@ -213,6 +213,7 @@ def _advance_one(conn, pending_id: str, job_id: str) -> dict | None:
             caller=row.caller,
             supplied=row.supplied_parameters or {},
             allow_queue=False,
+            respect_pending=False,
             source_override=row.source,
         )
     except ManifestError:

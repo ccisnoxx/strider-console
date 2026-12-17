@@ -184,8 +184,9 @@ def validate_auto_recovery_policy(
     strategy = raw.get("strategy", AUTO_RECOVERY_DEFAULTS["strategy"])
     if strategy not in AUTO_RECOVERY_STRATEGIES:
         raise _InvalidMetadata("invalid_auto_recovery_policy")
-    if strategy == "recover_only" and (
-        recovery_mode == "none" or spider_kind not in ("Spider", "AirSpider")
+    if enabled and strategy == "recover_only" and not (
+        (spider_kind in ("Spider", "AirSpider") and recovery_mode != "none")
+        or (spider_kind == "PythonScript" and recovery_mode == "file_cursor")
     ):
         raise _InvalidMetadata("invalid_auto_recovery_policy")
 
@@ -339,7 +340,7 @@ def create_job(conn, actor, body):
         return {"error": "invalid_resource_profile"}, 400
     mode = body.get("recovery_mode", "none")
     if mode not in ("none", *entry.recovery_modes) or (
-        mode != "none" and uses_nodes(target.readiness)
+        mode != "none" and not entry.is_script and uses_nodes(target.readiness)
     ):
         grant.record(conn, "rejected", reason="unsupported_recovery")
         return {"error": "unsupported_recovery"}, 400
@@ -517,7 +518,13 @@ def update_job_policy(conn, actor, job_id: str, body: dict):
     )
     expected = body.get("expected_revision")
     supplied = set(body) - {"expected_revision"}
-    allowed_policy_fields = {"mutex_rules", "resource_profile", "auto_recovery_policy", "min_records"}
+    allowed_policy_fields = {
+        "mutex_rules",
+        "resource_profile",
+        "auto_recovery_policy",
+        "min_records",
+        "recovery_mode",
+    }
     if (
         type(expected) is not int
         or expected < 1
@@ -531,7 +538,12 @@ def update_job_policy(conn, actor, job_id: str, body: dict):
         return {"error": "job_changed"}, 409
     updates: dict = {}
     entry_obj = None
-    if "resource_profile" in body or "auto_recovery_policy" in body or "min_records" in body:
+    if (
+        "resource_profile" in body
+        or "auto_recovery_policy" in body
+        or "min_records" in body
+        or "recovery_mode" in body
+    ):
         rel = conn.execute(
             sa.select(release.c.manifest, release.c.framework_version).where(
                 release.c.id == target.release_id
@@ -562,11 +574,39 @@ def update_job_policy(conn, actor, job_id: str, body: dict):
                 ):
                     raise _InvalidMetadata("invalid_resource_profile")
                 updates["resource_profile"] = validated_prof
+        if "recovery_mode" in body:
+            raw_rm = body["recovery_mode"]
+            if (
+                not isinstance(raw_rm, str)
+                or entry_obj is None
+                or raw_rm not in ("none", *entry_obj.recovery_modes)
+                or (raw_rm != "none" and not entry_obj.is_script and uses_nodes(target.readiness))
+            ):
+                raise _InvalidMetadata("unsupported_recovery")
+            updates["recovery_mode"] = raw_rm
+        eff_recovery_mode = updates.get("recovery_mode", current.recovery_mode)
         if "auto_recovery_policy" in body:
             spider_kind = entry_obj.kind if entry_obj is not None else "Spider"
+            effective_rm_for_ar = (
+                eff_recovery_mode
+                if spider_kind == "PythonScript"
+                else ("none" if uses_nodes(target.readiness) else eff_recovery_mode)
+            )
             updates["auto_recovery_policy"] = validate_auto_recovery_policy(
                 body["auto_recovery_policy"],
-                recovery_mode="none" if uses_nodes(target.readiness) else current.recovery_mode,
+                recovery_mode=effective_rm_for_ar,
+                spider_kind=spider_kind,
+            )
+        elif "recovery_mode" in updates and isinstance(current.auto_recovery_policy, dict):
+            spider_kind = entry_obj.kind if entry_obj is not None else "Spider"
+            effective_rm_for_ar = (
+                eff_recovery_mode
+                if spider_kind == "PythonScript"
+                else ("none" if uses_nodes(target.readiness) else eff_recovery_mode)
+            )
+            validate_auto_recovery_policy(
+                current.auto_recovery_policy,
+                recovery_mode=effective_rm_for_ar,
                 spider_kind=spider_kind,
             )
         if "min_records" in body:
@@ -608,11 +648,13 @@ def update_job_policy(conn, actor, job_id: str, body: dict):
         else current.auto_recovery_policy
     )
     new_rules = updates.get("acceptance_rules", current.acceptance_rules)
+    new_recovery_mode = updates.get("recovery_mode", current.recovery_mode)
     if (
         new_mutex == current.mutex_rules
         and new_prof == current.resource_profile
         and new_auto == current.auto_recovery_policy
         and new_rules == current.acceptance_rules
+        and new_recovery_mode == current.recovery_mode
     ):
         grant.record(conn, "unchanged")
         return {
@@ -620,6 +662,7 @@ def update_job_policy(conn, actor, job_id: str, body: dict):
             "revision": current.revision,
             "mutex_rules": new_mutex,
             "resource_profile": new_prof,
+            "recovery_mode": new_recovery_mode,
             "auto_recovery_policy": new_auto,
             "min_records": {
                 k: str(v) for k, v in (new_rules or {}).get("min_records", {}).items()
@@ -635,6 +678,7 @@ def update_job_policy(conn, actor, job_id: str, body: dict):
         "revision": next_rev,
         "mutex_rules": new_mutex,
         "resource_profile": new_prof,
+        "recovery_mode": new_recovery_mode,
         "auto_recovery_policy": new_auto,
         "min_records": {
             k: str(v) for k, v in (new_rules or {}).get("min_records", {}).items()

@@ -17,9 +17,11 @@ def overview(project_id):
     args = request.args
     env = args.get("environment", "")
     job_id = args.get("job_id")
+    raw_inc = args.get("include_dry_run", "0")
     if (
-        args.keys() - {"environment", "job_id", "window"}
+        args.keys() - {"environment", "job_id", "window", "include_dry_run"}
         or any(len(args.getlist(k)) != 1 for k in args)
+        or raw_inc not in ("0", "1")
         or not access.VALID_NAME.fullmatch(project_id)
         or not access.VALID_NAME.fullmatch(env)
         or (job_id is not None and not access.VALID_NAME.fullmatch(job_id))
@@ -34,6 +36,7 @@ def overview(project_id):
                 env,
                 job_id=job_id,
                 window=args.get("window"),
+                include_dry_run=(raw_inc == "1"),
             )
     except InvalidMonitoringQuery as exc:
         return {"error": str(exc)}, 400

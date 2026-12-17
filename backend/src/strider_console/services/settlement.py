@@ -196,6 +196,9 @@ def expected_script_contract(entry, *, adapter_id: str | None = None) -> dict | 
     caps = getattr(entry, "capabilities", None)
     if caps is not None and caps.session_mode == "shared_ref" and caps.session_ref:
         contract["session_ref"] = caps.session_ref
+    if caps is not None and caps.checkpoint_mode == "file_cursor":
+        contract["checkpoint_mode"] = "file_cursor"
+        contract["checkpoint_max_bytes"] = caps.checkpoint_max_bytes or 65536
     return contract
 
 

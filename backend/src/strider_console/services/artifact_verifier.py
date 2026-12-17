@@ -748,7 +748,7 @@ def _iter_artifact_run_dirs(root: str | Path, *, node_id: str | None = None) -> 
 
     try:
         for entry in base.iterdir():
-            if entry.is_symlink() or not entry.is_dir():
+            if entry.is_symlink() or not entry.is_dir() or entry.name == "_checkpoints":
                 continue
             if _CONTROL_RUN_ID_RE.fullmatch(entry.name):
                 run_dirs.append(entry)

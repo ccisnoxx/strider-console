@@ -106,9 +106,41 @@ def job_slot(job_id: str) -> str:
     return _key("job", job_id)
 
 
-def session_slot(project_id: str, environment: str, session_ref: str) -> str:
-    """外部受控会话（allow_concurrent=false）互斥锁键，防止多任务并发覆盖同一会话。"""
-    return _key("session", _name(project_id), _name(environment), _name(session_ref))
+def session_slot(
+    project_id: str,
+    environment: str,
+    session_ref: str,
+    *,
+    scope: str = "project_env",
+    deployment_id: str | None = None,
+    job_id: str | None = None,
+) -> str:
+    """外部受控会话（allow_concurrent=false）互斥锁键，按声明 scope 精确隔离。"""
+    if scope == "project_env":
+        return _key("session", _name(project_id), _name(environment), _name(session_ref))
+    if scope == "deployment":
+        if not deployment_id:
+            raise NotReady
+        return _key(
+            "session",
+            "deployment",
+            _name(project_id),
+            _name(environment),
+            _name(deployment_id),
+            _name(session_ref),
+        )
+    if scope == "job":
+        if not job_id:
+            raise NotReady
+        return _key(
+            "session",
+            "job",
+            _name(project_id),
+            _name(environment),
+            _name(job_id),
+            _name(session_ref),
+        )
+    raise NotReady
 
 
 def resource_keys(
@@ -124,6 +156,7 @@ def resource_keys(
     parameters=None,
     project_id: str | None = None,
     environment: str | None = None,
+    deployment_id: str | None = None,
     capabilities=None,
 ) -> list[str]:
     if not isinstance(readiness, dict) or readiness.get("ready") is not True:
@@ -152,7 +185,17 @@ def resource_keys(
         if sb_map[sref].get("allow_concurrent") is False:
             if not project_id or not environment:
                 raise NotReady
-            keys.add(session_slot(project_id, environment, sref))
+            scope = sb_map[sref].get("scope") or "project_env"
+            keys.add(
+                session_slot(
+                    project_id,
+                    environment,
+                    sref,
+                    scope=scope,
+                    deployment_id=deployment_id,
+                    job_id=job_id,
+                )
+            )
     if kind == "PythonScript":
         for alias in aliases:
             value = resources[alias]
@@ -439,8 +482,12 @@ def unstarted_claims(conn, worker):
         # 仅确认一个成员未启动不能撤销其他成员的占用。
         return {}
     claims = original_claims(conn, worker.id)
-    # 本次没有启动不等于前序留下的业务已结算；仅释放计算槽（job 与 node 槽位）。
-    if worker.recovery:
+    # 传统 Strider 恢复继承了前序未结算的业务占用，本次未启动仅能释放计算槽（job 与 node 槽位）；
+    # script_checkpoint 恢复是在前序已结算释放后通过 reserve() 重新预占的全部资源（含非并发 session_slot），
+    # 若本次未启动必须整组释放，避免 session_slot 永久泄漏并导致死锁。
+    if worker.recovery and not (
+        isinstance(worker.recovery, dict) and worker.recovery.get("kind") == "script_checkpoint"
+    ):
         return {key: gen for key, gen in claims.items() if json.loads(key)[0] in ("job", "node")}
     return claims
 

@@ -625,8 +625,8 @@ spiders:
     agent._manifest_profile_by_factory = {"p4_coop.workers:build_books": "heavy-mem"}
     agent._redis = MagicMock()
     agent._redis.get.return_value = json.dumps({"profile": "heavy-mem", "digest": "wrong_digest"}).encode()
-    agent._store = MagicMock()
-    agent._store.get_run.return_value = SimpleNamespace(
+    agent.store = MagicMock()
+    agent.store.get_run.return_value = SimpleNamespace(
         request_digest="real_digest",
         cooperation=SimpleNamespace(seeder_id="run_seeder_1"),
     )

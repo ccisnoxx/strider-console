@@ -94,7 +94,11 @@ def _creation(conn, project_id, environment):
                     if entry.script is not None
                     else {}
                 ),
-                "recovery_modes": [] if uses_nodes(target.readiness) else entry.recovery_modes,
+                "recovery_modes": (
+                    list(entry.recovery_modes)
+                    if entry.is_script
+                    else ([] if uses_nodes(target.readiness) else list(entry.recovery_modes))
+                ),
                 "default_resource_profile": entry.resource_profile or DEFAULT_PROFILE_NAME,
                 "sink_ids": sorted(targets),
                 "parameters": {key: rule.to_schema() for key, rule in entry.properties.items()},
@@ -150,9 +154,9 @@ def _recent(conn, project_id, environment, job_id):
 
 def _run_snapshots(
     conn, project_id: str, environment: str, job_ids: list[str], role: str
-) -> tuple[dict[str, dict], dict[str, dict]]:
+) -> tuple[dict[str, dict], dict[str, dict], dict[str, dict]]:
     if not job_ids:
-        return {}, {}
+        return {}, {}, {}
     slot_to_job = {job_slot(jid): jid for jid in job_ids}
     active_by_job: dict[str, str] = {}
     for rkey, run_id in conn.execute(
@@ -176,6 +180,7 @@ def _run_snapshots(
         .where(
             t.job_id.in_(job_ids),
             t.decision == "ACCEPTED",
+            history.is_formal_run_clause(t, cr),
             cr.project_id == project_id,
             cr.environment == environment,
         )
@@ -189,9 +194,35 @@ def _run_snapshots(
         .all()
     )
 
-    needed_ids = set(active_by_job.values()) | set(last_by_job.values())
+    ranked_dry = (
+        sa.select(
+            t.job_id.label("job_id"),
+            cr.id.label("run_id"),
+            sa.func.row_number()
+            .over(partition_by=t.job_id, order_by=[t.created_at.desc(), t.id.desc()])
+            .label("rn"),
+        )
+        .select_from(trigger_record.join(crawl_run, cr.trigger_id == t.id))
+        .where(
+            t.job_id.in_(job_ids),
+            t.decision == "ACCEPTED",
+            history.is_dry_run_clause(t, cr),
+            cr.project_id == project_id,
+            cr.environment == environment,
+        )
+        .subquery()
+    )
+    last_dry_by_job: dict[str, str] = dict(
+        conn.execute(
+            sa.select(ranked_dry.c.job_id, ranked_dry.c.run_id).where(ranked_dry.c.rn == 1)
+        )
+        .tuples()
+        .all()
+    )
+
+    needed_ids = set(active_by_job.values()) | set(last_by_job.values()) | set(last_dry_by_job.values())
     if not needed_ids:
-        return {}, {}
+        return {}, {}, {}
     projected: dict[str, dict] = {}
     coop_run_ids: set[str] = set()
     for row in conn.execute(
@@ -232,6 +263,7 @@ def _run_snapshots(
         s = projected[rid]
         active_runs[jid] = {
             "crawl_run_id": rid,
+            "is_dry_run": bool(s.get("is_dry_run")),
             "control_status": s["control_status"],
             "desired_state": s["desired_state"],
             "exit_status": s["exit_status"],
@@ -255,7 +287,19 @@ def _run_snapshots(
             "acceptance_status": s["acceptance_status"],
             "created_at": s["created_at"],
         }
-    return active_runs, last_runs
+    last_dry_runs: dict[str, dict] = {}
+    for jid, rid in last_dry_by_job.items():
+        if rid not in projected:
+            continue
+        s = projected[rid]
+        last_dry_runs[jid] = {
+            "crawl_run_id": rid,
+            "control_status": s["control_status"],
+            "exit_status": s["exit_status"],
+            "acceptance_status": s["acceptance_status"],
+            "created_at": s["created_at"],
+        }
+    return active_runs, last_runs, last_dry_runs
 
 
 def _jobs(conn, project_id, environment, role):
@@ -327,7 +371,9 @@ def _jobs(conn, project_id, environment, role):
             ).all()
         )
 
-    active_runs, last_runs = _run_snapshots(conn, project_id, environment, job_ids, role)
+    active_runs, last_runs, last_dry_runs = _run_snapshots(
+        conn, project_id, environment, job_ids, role
+    )
 
     pending_by_job: dict[str, dict] = {}
     if job_ids:
@@ -358,6 +404,8 @@ def _jobs(conn, project_id, environment, role):
         settlement_adapter = None
         artifacts = None
         session_binding = None
+        capabilities = None
+        available_recovery_modes: list[str] = []
         dep_readiness = row.deployment_readiness if isinstance(row.deployment_readiness, dict) else {}
         runtime_attestation = (
             dep_readiness["runtime_attestation"]
@@ -377,6 +425,12 @@ def _jobs(conn, project_id, environment, role):
             runner_type = entry_obj.runner_type
             runtime_stack = entry_obj.runtime_stack
             settlement_adapter = entry_obj.settlement_adapter
+            capabilities = entry_obj.capabilities.as_dict()
+            available_recovery_modes = (
+                list(entry_obj.recovery_modes)
+                if entry_obj.is_script
+                else ([] if uses_nodes(dep_readiness) else list(entry_obj.recovery_modes))
+            )
             if entry_obj.artifacts:
                 artifacts = [a.as_dict() for a in entry_obj.artifacts]
             if (
@@ -410,6 +464,8 @@ def _jobs(conn, project_id, environment, role):
             **({"runner_type": runner_type} if runner_type is not None else {}),
             **({"runtime_stack": runtime_stack} if runtime_stack is not None else {}),
             **({"settlement_adapter": settlement_adapter} if settlement_adapter is not None else {}),
+            **({"capabilities": capabilities} if capabilities is not None else {}),
+            "recovery_modes": available_recovery_modes,
             **({"artifacts": artifacts} if artifacts is not None else {}),
             **({"session_binding": session_binding} if session_binding is not None else {}),
             **(
@@ -461,6 +517,7 @@ def _jobs(conn, project_id, environment, role):
             },
             "active_run": active_runs.get(row.id),
             "last_run": last_runs.get(row.id),
+            "last_dry_run": last_dry_runs.get(row.id),
             "pending_trigger": pending_by_job.get(row.id),
         }
 

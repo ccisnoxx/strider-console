@@ -493,6 +493,26 @@ def _assess_and_release(log, projection, snapshot, receipt, settlement, conflict
             if any(proc != current_proc for proc in prior_procs):
                 inventory = {**inventory, "identity": {**ident, "restarted": True}}
     compute = projection.control_status in TERMINAL and projection.exit_status == "VERIFIED"
+    if (
+        compute
+        and isinstance(facts.get("checkpoint"), dict)
+        and projection.owner_epoch is not None
+        and projection.owner_epoch >= 1
+    ):
+        cp_report = facts["checkpoint"]
+        if cp_report.get("state") in ("COMMITTED", "INVALID", "MISSING"):
+            from strider_console.services import checkpoints
+
+            cp_meta = checkpoints.record_execution_checkpoint(
+                log.conn,
+                crawl_run_id=projection.crawl_run_id,
+                execution_id=projection.id,
+                attempt=projection.attempt,
+                owner_epoch=int(projection.owner_epoch),
+                mode="file_cursor",
+                report=cp_report,
+            )
+            log.add("checkpoint", cp_meta)
     summaries = (
         delivery_summaries(log.conn, snapshot, facts["check"], persist=True) if compute else []
     )

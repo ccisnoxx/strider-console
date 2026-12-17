@@ -82,7 +82,7 @@ def _synthetic_manifest(wheel: Path, commit: str, version: str) -> dict:
 
 def test_release_manifest_is_valid_and_matches_installed_strider_capabilities():
     manifest = load_release_manifest(REPO_ROOT / "release-manifest.json")
-    assert manifest["console"]["schema_revision"] == "0016"
+    assert manifest["console"]["schema_revision"] == "0017"
     assert manifest["strider"]["commit"] == "6f96104d0bd863a8d477f34138f6746d617b8b1f"
     assert manifest["strider"]["version"] == "1.0.0a2+st402.1"
 
@@ -313,7 +313,7 @@ def test_verify_delivery_cli_and_evidence_generation(tmp_path):
     )
     assert proc.returncode == 0, proc.stderr
     report = json.loads(evidence_path.read_text(encoding="utf-8"))
-    assert report["console"]["schema_revision"] == "0016"
+    assert report["console"]["schema_revision"] == "0017"
     if (REPO_ROOT / ".git").exists():
         assert report["console"]["git_sha"]
     else:

@@ -93,7 +93,7 @@ docker compose -f deploy/production/compose.yaml --env-file deploy/production/.e
 curl -fsS http://127.0.0.1:8080/healthz
 ```
 
-预期返回 `{"database": "ok", "revision": "0016"}`。同时可通过 `docker compose -f deploy/production/compose.yaml ps` 确认 `mysql`、`web`、`dispatcher` 均为 `healthy`。
+预期返回 `{"database": "ok", "revision": "0017"}`。同时可通过 `docker compose -f deploy/production/compose.yaml ps` 确认 `mysql`、`web`、`dispatcher` 均为 `healthy`。
 
 ## 4. 新业务项目接入检查项
 

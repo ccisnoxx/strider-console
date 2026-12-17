@@ -42,7 +42,13 @@ from strider_console.profiles import (
     validate_profile_overrides,
 )
 from strider_console.release_manifest import IncompatibleStriderError, probe_installed_strider
-from strider_console.services import artifact_verifier, logs, publications
+from strider_console.services import artifact_verifier, checkpoints, logs, publications
+from strider_console.services.run_directives import (
+    assert_required_directives,
+    expected_directive_kind,
+    parse_and_verify_directives,
+    run_directive_redis_key,
+)
 
 LOG = logging.getLogger(__name__)
 
@@ -127,6 +133,7 @@ class NodeConfig:
     labels: tuple[str, ...] = ()
     profile_overrides: dict[str, dict[str, Any]] = field(default_factory=dict)
     artifact_root: str | None = None
+    checkpoint_root: str | None = None
     artifact_max_total_bytes: int | None = None
     artifact_max_age_seconds: float | None = None
     artifact_gc_interval_sec: float = 300.0
@@ -252,6 +259,12 @@ class NodeConfig:
             labels=tuple(data.get("labels") or ()),
             profile_overrides=dict(data.get("profile_overrides") or {}),
             artifact_root=data.get("artifact_root") or os.environ.get("CONSOLE_ARTIFACT_ROOT") or None,
+            checkpoint_root=(
+                data.get("checkpoint_root")
+                or art_cfg.get("checkpoint_root")
+                or os.environ.get("CONSOLE_CHECKPOINT_ROOT")
+                or None
+            ),
             artifact_max_total_bytes=(int(raw_art_max_bytes) if raw_art_max_bytes is not None else None),
             artifact_max_age_seconds=raw_art_max_age,
             artifact_gc_interval_sec=float(art_cfg.get("gc_interval_sec", 300.0)),
@@ -272,6 +285,8 @@ class NodeConfig:
             merged["log_root"] = os.environ["CONSOLE_LOG_ROOT"]
         if os.environ.get("CONSOLE_ARTIFACT_ROOT"):
             merged["artifact_root"] = os.environ["CONSOLE_ARTIFACT_ROOT"]
+        if os.environ.get("CONSOLE_CHECKPOINT_ROOT"):
+            merged["checkpoint_root"] = os.environ["CONSOLE_CHECKPOINT_ROOT"]
         if os.environ.get("CONSOLE_NODE_HEALTH_FILE"):
             merged["health_file"] = os.environ["CONSOLE_NODE_HEALTH_FILE"]
         if os.environ.get("CONSOLE_NODE_LOG_PROXY_TOKEN"):
@@ -450,10 +465,12 @@ class NodeLogProxyServer:
         health_provider=None,
         metrics_provider=None,
         artifact_root: str | Path | None = None,
+        checkpoint_root: str | Path | None = None,
     ):
         self._token = _validate_token(token)
         self._log_root = Path(log_root)
         self._artifact_root = Path(artifact_root) if artifact_root else None
+        self._checkpoint_root = Path(checkpoint_root) if checkpoint_root else None
         self._node_id = node_id
         self._health_provider = health_provider
         self._metrics_provider = metrics_provider
@@ -483,6 +500,7 @@ class NodeLogProxyServer:
         expected_auth = f"Bearer {self._token}"
         log_root = self._log_root
         artifact_root = self._artifact_root
+        checkpoint_root = self._checkpoint_root
         node_id = self._node_id
         health_provider = self._health_provider
         metrics_provider = self._metrics_provider
@@ -599,28 +617,68 @@ class NodeLogProxyServer:
 
             def do_POST(self) -> None:
                 parsed = urllib.parse.urlsplit(self.path)
-                if parsed.path != "/internal/artifacts/verify":
+                if parsed.path not in ("/internal/artifacts/verify", "/internal/checkpoints/read"):
                     self._write_json(405, {"error": "method_not_allowed"})
                     return
                 auth = self.headers.get("Authorization") or ""
                 if not hmac.compare_digest(auth, expected_auth):
                     self._write_json(401, {"error": "unauthorized"})
                     return
-                if artifact_root is None:
-                    self._write_json(503, {"error": "artifact_root_unconfigured"})
-                    return
                 raw_len = self.headers.get("Content-Length")
                 if raw_len is None or not raw_len.isdecimal():
                     self._write_json(400, {"error": "invalid_request"})
                     return
                 content_len = int(raw_len)
-                if content_len <= 0 or content_len > 65536:
+                max_req_len = 8192 if parsed.path == "/internal/checkpoints/read" else 65536
+                if content_len <= 0 or content_len > max_req_len:
                     self._write_json(413, {"error": "payload_too_large"})
                     return
                 try:
                     body = json.loads(self.rfile.read(content_len).decode("utf-8"))
                 except (UnicodeDecodeError, ValueError, RecursionError):
                     self._write_json(400, {"error": "invalid_json"})
+                    return
+
+                if parsed.path == "/internal/checkpoints/read":
+                    cp_root = checkpoints.resolve_checkpoint_root(
+                        checkpoint_root, artifact_root=artifact_root
+                    )
+                    if cp_root is None:
+                        self._write_json(503, {"error": "checkpoint_root_unconfigured"})
+                        return
+                    if not isinstance(body, dict) or body.keys() - {
+                        "control_run_id",
+                        "owner_epoch",
+                        "max_bytes",
+                    }:
+                        self._write_json(400, {"error": "invalid_request"})
+                        return
+                    control_run_id = body.get("control_run_id")
+                    owner_epoch = body.get("owner_epoch")
+                    max_bytes = body.get("max_bytes", 65536)
+                    if (
+                        not isinstance(control_run_id, str)
+                        or not _CONTROL_RUN_ID_RE.fullmatch(control_run_id)
+                        or type(owner_epoch) is not int
+                        or not 1 <= owner_epoch <= artifact_verifier.MAX_OWNER_EPOCH
+                        or type(max_bytes) is not int
+                        or not 1024 <= max_bytes <= 262144
+                    ):
+                        self._write_json(400, {"error": "invalid_request"})
+                        return
+                    try:
+                        run_dir = checkpoints.checkpoint_run_directory(
+                            cp_root, control_run_id, owner_epoch, node_id=node_id
+                        )
+                    except ValueError:
+                        self._write_json(400, {"error": "invalid_request"})
+                        return
+                    report = checkpoints.read_and_validate_checkpoint(run_dir, max_bytes=max_bytes)
+                    self._write_json(200, report)
+                    return
+
+                if artifact_root is None:
+                    self._write_json(503, {"error": "artifact_root_unconfigured"})
                     return
                 if not isinstance(body, dict) or body.keys() - {
                     "control_run_id",
@@ -864,9 +922,9 @@ class NodeAgent:
     def _resolve_run_profile(self, run_id: str, target: str | None = None) -> str:
         """优先读取并核验控制面写入的白名单模板名与摘要，缺失或不匹配时按角色回退默认模板。"""
         rec = None
-        if self._store is not None:
+        if self.store is not None:
             try:
-                rec = self._store.get_run(run_id)
+                rec = self.store.get_run(run_id)
             except Exception:
                 rec = None
         expected_digest = getattr(rec, "request_digest", None) if rec is not None else None
@@ -898,9 +956,32 @@ class NodeAgent:
                 return prof
         return DEFAULT_PROFILE_NAME
 
+    def _resolve_run_directives(self, run_id: str, target: str | None = None) -> dict[str, Any] | None:
+        """读取并严格核验控制面写入的运行指令（dry_run / timeout / checkpoint_in）；缺失或摘要不符一律 fail-closed。"""
+        required_kind = expected_directive_kind(run_id)
+        if self._redis is None:
+            if required_kind is not None:
+                raise RuntimeError("directive_store_unavailable")
+            return None
+        raw = self._redis.get(run_directive_redis_key(self.context.node_namespace, run_id))
+        if not raw:
+            if required_kind is not None:
+                raise RuntimeError("missing_required_run_directives")
+            return None
+        if self.store is None:
+            raise RuntimeError("directive_digest_unverifiable")
+        rec = self.store.get_run(run_id)
+        expected_digest = getattr(rec, "request_digest", None) if rec is not None else None
+        if not isinstance(expected_digest, str) or not expected_digest:
+            raise RuntimeError("directive_digest_unverifiable")
+        parsed = parse_and_verify_directives(raw, expected_digest=expected_digest)
+        assert_required_directives(run_id, parsed)
+        return parsed
+
     def _init_runtime(self, *, with_proxy: bool = True) -> None:
         self._manifest_profile_by_factory: dict[str, str] = {}
         artifact_targets: set[str] = set()
+        checkpoint_targets: set[str] = set()
         init_targets: set[str] = set()
         max_script_grace = 0
         try:
@@ -918,6 +999,8 @@ class NodeAgent:
                         init_targets.add(target_spec)
                         if sp.settlement_adapter == "script.artifact_check":
                             artifact_targets.add(target_spec)
+                        if sp.capabilities.checkpoint_mode == "file_cursor":
+                            checkpoint_targets.add(target_spec)
                 elif sp.runtime_stack != "python" and target_spec:
                     init_targets.add(target_spec)
         except (ManifestError, KeyError):
@@ -996,6 +1079,9 @@ class NodeAgent:
             profile_overrides=self.config.profile_overrides,
             artifact_root=self.config.artifact_root,
             artifact_targets=artifact_targets,
+            checkpoint_root=self.config.checkpoint_root,
+            checkpoint_targets=checkpoint_targets,
+            directive_resolver=self._resolve_run_directives,
             init_targets=init_targets,
         )
         self.supervisor = WorkerSupervisor(
@@ -1031,6 +1117,7 @@ class NodeAgent:
                 health_provider=self.health_status,
                 metrics_provider=metrics_provider,
                 artifact_root=self.config.artifact_root,
+                checkpoint_root=self.config.checkpoint_root,
             )
         else:
             self._metrics_cache = None
@@ -1071,7 +1158,10 @@ class NodeAgent:
         return False
 
     def prune_artifacts(self, *, now: float | None = None) -> dict[str, int]:
-        if not self.config.artifact_root or (
+        cp_root = checkpoints.resolve_checkpoint_root(
+            self.config.checkpoint_root, artifact_root=self.config.artifact_root
+        )
+        if (not self.config.artifact_root and cp_root is None) or (
             self.config.artifact_max_total_bytes is None
             and self.config.artifact_max_age_seconds is None
         ):
@@ -1082,15 +1172,49 @@ class NodeAgent:
                 "remaining_bytes": 0,
                 "skipped_protected": 0,
             }
-        result = artifact_verifier.prune_artifact_directories(
-            self.config.artifact_root,
-            node_id=self.config.node_id,
-            max_total_bytes=self.config.artifact_max_total_bytes,
-            max_age_seconds=self.config.artifact_max_age_seconds,
-            min_grace_seconds=self.config.artifact_min_grace_seconds,
-            active_checker=self._is_artifact_run_protected,
-            now=now,
-        )
+        if self.config.artifact_root:
+            result = artifact_verifier.prune_artifact_directories(
+                self.config.artifact_root,
+                node_id=self.config.node_id,
+                max_total_bytes=self.config.artifact_max_total_bytes,
+                max_age_seconds=self.config.artifact_max_age_seconds,
+                min_grace_seconds=self.config.artifact_min_grace_seconds,
+                active_checker=self._is_artifact_run_protected,
+                now=now,
+            )
+        else:
+            result = {
+                "removed_dirs": 0,
+                "freed_bytes": 0,
+                "remaining_dirs": 0,
+                "remaining_bytes": 0,
+                "skipped_protected": 0,
+            }
+        if cp_root is not None:
+            cp_result = checkpoints.prune_checkpoint_directories(
+                cp_root,
+                node_id=self.config.node_id,
+                max_total_bytes=self.config.artifact_max_total_bytes,
+                max_age_seconds=self.config.artifact_max_age_seconds,
+                min_grace_seconds=self.config.artifact_min_grace_seconds,
+                active_checker=self._is_artifact_run_protected,
+                now=now,
+            )
+            result["removed_dirs"] = int(result.get("removed_dirs", 0)) + int(
+                cp_result.get("removed_dirs", 0)
+            )
+            result["freed_bytes"] = int(result.get("freed_bytes", 0)) + int(
+                cp_result.get("freed_bytes", 0)
+            )
+            result["remaining_dirs"] = int(result.get("remaining_dirs", 0)) + int(
+                cp_result.get("remaining_dirs", 0)
+            )
+            result["remaining_bytes"] = int(result.get("remaining_bytes", 0)) + int(
+                cp_result.get("remaining_bytes", 0)
+            )
+            result["skipped_protected"] = int(result.get("skipped_protected", 0)) + int(
+                cp_result.get("skipped_protected", 0)
+            )
         self._artifact_pruned_dirs_total += int(result.get("removed_dirs", 0))
         self._artifact_pruned_bytes_total += int(result.get("freed_bytes", 0))
         self._artifact_gc_skipped_last = int(result.get("skipped_protected", 0))
@@ -1119,7 +1243,7 @@ class NodeAgent:
                 except Exception:
                     LOG.exception("节点历史日志清理失败 node_id=%s", self.config.node_id)
             if (
-                self.config.artifact_root
+                (self.config.artifact_root or self.config.checkpoint_root)
                 and (
                     self.config.artifact_max_total_bytes is not None
                     or self.config.artifact_max_age_seconds is not None

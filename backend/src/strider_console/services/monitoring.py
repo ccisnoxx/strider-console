@@ -37,6 +37,70 @@ class InvalidMonitoringQuery(ValueError):
     pass
 
 
+def _detect_script_stage_anomalies(row) -> list[dict[str, Any]]:
+    """基于 run_business_metrics 既有列识别普通脚本阶段级异常（零新 DDL）。"""
+    if row is None or getattr(row, "spider_kind", None) != "PythonScript":
+        return []
+    anomalies: list[dict[str, Any]] = []
+    stage = getattr(row, "current_stage", None)
+    custom = getattr(row, "custom_metrics", None)
+    custom_map = custom if isinstance(custom, dict) else {}
+
+    manual_cnt = custom_map.get("session_manual_intervention")
+    if type(manual_cnt) in (int, float) and manual_cnt > 0:
+        anomalies.append(
+            {
+                "code": "session_manual_intervention_required",
+                "severity": "critical",
+                "stage": stage or "session_prepare",
+                "count": int(manual_cnt),
+            }
+        )
+    sess_fail = custom_map.get("session_refresh_failures")
+    if type(sess_fail) in (int, float) and sess_fail > 0:
+        anomalies.append(
+            {
+                "code": "session_refresh_failed",
+                "severity": "warning",
+                "stage": stage or "session_prepare",
+                "count": int(sess_fail),
+            }
+        )
+    node_fail = custom_map.get("node_helper_failures")
+    if type(node_fail) in (int, float) and node_fail > 0:
+        anomalies.append(
+            {
+                "code": "node_helper_errors",
+                "severity": "warning",
+                "stage": stage,
+                "count": int(node_fail),
+            }
+        )
+    processed = getattr(row, "script_processed", None)
+    written = getattr(row, "script_written", None)
+    if type(processed) is int and processed > 0 and type(written) is int and written == 0:
+        anomalies.append(
+            {
+                "code": "silent_zero_write",
+                "severity": "warning",
+                "stage": stage,
+                "processed": processed,
+                "written": 0,
+            }
+        )
+    script_errors = getattr(row, "script_errors", None)
+    if type(script_errors) is int and script_errors > 0:
+        anomalies.append(
+            {
+                "code": "script_stage_errors",
+                "severity": "warning",
+                "stage": stage,
+                "count": script_errors,
+            }
+        )
+    return anomalies
+
+
 def _parse_window(raw: str | None) -> tuple[str, int]:
     key = (raw or "7d").strip()
     if key not in WINDOW_SECONDS:
@@ -77,6 +141,7 @@ def overview(
     *,
     job_id: str | None = None,
     window: str | None = "7d",
+    include_dry_run: bool = False,
 ) -> dict[str, Any]:
     win_key, win_sec = _parse_window(window)
     if (
@@ -113,13 +178,25 @@ def overview(
     since_dt = now_dt - timedelta(seconds=win_sec)
 
     rbm = run_business_metrics.c
-    conds = [
+    base_conds = [
         rbm.project_id == project_id,
         rbm.environment == environment,
         rbm.started_at >= since_dt,
     ]
     if job_id is not None:
-        conds.append(rbm.job_id == job_id)
+        base_conds.append(rbm.job_id == job_id)
+
+    dry_run_count = int(
+        conn.scalar(
+            sa.select(sa.func.count())
+            .select_from(run_business_metrics)
+            .where(*base_conds, rbm.is_dry_run.is_(True))
+        )
+        or 0
+    )
+    conds = list(base_conds)
+    if not include_dry_run:
+        conds.append(rbm.is_dry_run.is_(False))
 
     recent_desc = conn.execute(
         sa.select(run_business_metrics)
@@ -328,6 +405,7 @@ def overview(
             if ranked:
                 sp_name, sp_lat = max(ranked, key=lambda pair: pair[1])
                 slowest_parser = {"name": sp_name, "avg_latency_ms": sp_lat}
+        stage_anomalies = _detect_script_stage_anomalies(x)
         progress_board.append(
             {
                 "crawl_run_id": x.crawl_run_id,
@@ -345,6 +423,7 @@ def overview(
                 "script_processed": x.script_processed,
                 "script_written": x.script_written,
                 "script_errors": x.script_errors,
+                "stage_anomaly_codes": [a["code"] for a in stage_anomalies],
                 "finalized": bool(x.finalized),
                 "work_total": x.work_total,
                 "work_done": x.work_done,
@@ -401,12 +480,14 @@ def overview(
         if pts:
             custom_metrics.append({**meta, "points": pts})
 
+    stage_anomaly_runs = sum(1 for x in runs if _detect_script_stage_anomalies(x))
     grant.record(conn, "read")
     return {
         "project_id": project_id,
         "environment": environment,
         "job_id": job_id,
         "window": win_key,
+        "include_dry_run": include_dry_run,
         "generated_at": utc_text(now_dt),
         "jobs": [
             {
@@ -425,6 +506,8 @@ def overview(
             "active_runs": active_runs,
             "stalled_runs": stalled_runs,
             "anomaly_runs": anomaly_runs,
+            "stage_anomaly_runs": stage_anomaly_runs,
+            "dry_run_runs": dry_run_count,
             "total_committed": total_committed,
             "avg_success_ratio": avg_success_ratio,
         },
@@ -488,6 +571,7 @@ def field_trend(
         rfq.target_name == target_name,
         rfq.field_name == field_name,
         sort_ts >= since_dt,
+        sa.or_(rbm.is_dry_run.is_(False), rbm.crawl_run_id.is_(None)),
     ]
     if job_id is not None:
         conds.append(rfq.job_id == job_id)
@@ -586,6 +670,7 @@ def run_quality(conn, actor: access.Session, run_id: str) -> dict[str, Any]:
             .where(
                 rbm.job_id == jid,
                 rbm.environment == env,
+                rbm.is_dry_run.is_(False),
                 rbm.crawl_run_id != run_id,
                 rbm.started_at < run.created_at,
                 rbm.acceptance_status.in_(healthy_statuses),
@@ -683,6 +768,7 @@ def run_quality(conn, actor: access.Session, run_id: str) -> dict[str, Any]:
                 parsers.append({"name": pname, **pstat})
         parsers.sort(key=lambda item: float(item.get("avg_latency_ms") or 0.0), reverse=True)
 
+    script_stage_anomalies = _detect_script_stage_anomalies(rbm_row)
     grant.record(conn, "read")
     return {
         "crawl_run_id": run_id,
@@ -691,6 +777,7 @@ def run_quality(conn, actor: access.Session, run_id: str) -> dict[str, Any]:
         "job_id": jid,
         "entry": snap.get("entry"),
         "spider_kind": snap.get("spider_kind"),
+        "is_dry_run": bool(snap.get("dry_run") is True),
         "acceptance_status": run.acceptance_status,
         "created_at": utc_text(run.created_at),
         "version": {
@@ -705,6 +792,7 @@ def run_quality(conn, actor: access.Session, run_id: str) -> dict[str, Any]:
         "previous_healthy": prev_healthy,
         "diff": diff,
         "summary": summary,
+        "script_stage_anomalies": script_stage_anomalies,
         "parsers": parsers,
         "fields": fields,
         "samples": samples,

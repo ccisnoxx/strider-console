@@ -27,6 +27,7 @@ from strider_console.services import access as access_svc
 from strider_console.services.access import NotFound, Session, authorize
 from strider_console.services.nodes import NoCapacity, allocate
 from strider_console.services.publications import live
+from strider_console.services.run_directives import new_control_run_id
 from strider_console.services.resources import (
     Busy,
     NotReady,
@@ -89,12 +90,12 @@ def _digest(body):
         raise ManifestError("请求无法规范化") from exc
 
 
-def _replay(conn, operator, original, body):
+def _replay(conn, operator, original, body, *, action: str = "run.start"):
     response = original.response
     grant = authorize(
         conn,
         operator,
-        "run.start",
+        action,
         response["project_id"],
         response["environment"],
         response["job_id"],
@@ -198,12 +199,24 @@ def _prepare(conn, current, target, supplied, runtime_id):
         parameters=parameters,
         project_id=current.project_id,
         environment=target.environment,
+        deployment_id=target.id,
         capabilities=entry.capabilities,
     )
     return parameters, keys, profile
 
 
-def _record_start(conn, response, runtime_id, parameters, generations, node, resource_profile=None):
+def _record_start(
+    conn,
+    response,
+    runtime_id,
+    parameters,
+    generations,
+    node,
+    resource_profile=None,
+    *,
+    dry_run: bool = False,
+    dry_run_options: dict | None = None,
+):
     run_id = response["crawl_run_id"]
     execution_id = f"exec_{uuid4().hex}"
     record_initial_run(
@@ -218,6 +231,8 @@ def _record_start(conn, response, runtime_id, parameters, generations, node, res
         resource_keys=list(generations),
         node=node,
         resource_profile=resource_profile,
+        dry_run=dry_run,
+        dry_run_options=dry_run_options,
     )
     attach_claims(conn, run_id, execution_id, generations, 1)
 
@@ -321,6 +336,107 @@ def submit(
             raise
 
 
+DEFAULT_DRY_RUN_SCRIPT_TIMEOUT_SECONDS = 300
+
+
+def submit_dry_run(
+    engine: sa.Engine, operator: Session, job_id: str, key: str, body: dict
+) -> dict:
+    """发起受控样本试运行：不入等待槽、绝不 REPLACE 正式运行、隔离告警/自动恢复/SLA 基线。"""
+    trigger_key = "dry_run:" + request_digest({"caller": operator.caller, "key": key})
+    prior = sa.select(trigger_record.c.request_digest, trigger_record.c.response).where(
+        trigger_record.c.job_id == job_id, trigger_record.c.trigger_key == trigger_key
+    )
+    for attempt in range(4):
+        try:
+            with engine.execution_options(isolation_level="READ COMMITTED").begin() as conn:
+                current = conn.execute(
+                    sa.select(job).where(job.c.id == job_id).with_for_update()
+                ).one_or_none()
+                if current is None:
+                    raise NotFound
+                target = conn.execute(
+                    sa.select(deployment).where(deployment.c.id == current.deployment_id)
+                ).one()
+                original = conn.execute(prior).one_or_none()
+                if original:
+                    return _replay(conn, operator, original, body, action="run.dry_run")
+                grant = authorize(
+                    conn,
+                    operator,
+                    "run.dry_run",
+                    current.project_id,
+                    target.environment,
+                    current.id,
+                )
+                digest = _digest(body)
+                if body.keys() - {"parameters", "timeout_seconds"} or not isinstance(
+                    body.get("parameters", {}), dict
+                ):
+                    raise ManifestError("试运行只允许传入 parameters 和可选 timeout_seconds")
+                raw_timeout = body.get("timeout_seconds")
+                if raw_timeout is not None and (
+                    type(raw_timeout) is not int or not 10 <= raw_timeout <= 86400
+                ):
+                    raise ManifestError("试运行超时须为 10..86400 之间的整数秒")
+
+                dry_run_options: dict = {}
+                try:
+                    entry = verified_entry(conn, target, current.entry)
+                except NotReady:
+                    entry = None
+                if entry is not None:
+                    if entry.is_script and entry.script is not None:
+                        max_allowed = int(entry.script.timeout_seconds)
+                        if raw_timeout is not None:
+                            if raw_timeout > max_allowed:
+                                raise ManifestError("试运行超时不得超过脚本清单声明的 timeout_seconds")
+                            eff_timeout = raw_timeout
+                        else:
+                            eff_timeout = min(max_allowed, DEFAULT_DRY_RUN_SCRIPT_TIMEOUT_SECONDS)
+                        dry_run_options["timeout_seconds"] = eff_timeout
+                    elif raw_timeout is not None:
+                        raise ManifestError("仅 PythonScript 入口支持收紧试运行超时")
+                elif raw_timeout is not None:
+                    dry_run_options["timeout_seconds"] = raw_timeout
+
+                try:
+                    response = decide(
+                        conn,
+                        current,
+                        target,
+                        trigger_key=trigger_key,
+                        digest=digest,
+                        caller=operator.caller,
+                        supplied=body.get("parameters", {}),
+                        allow_queue=False,
+                        allow_replace=False,
+                        source_override="dry_run",
+                        dry_run=True,
+                        dry_run_options=dry_run_options or None,
+                    )
+                except sa.exc.IntegrityError as exc:
+                    if exc.orig.args[0] != 1062 or "uq_trigger_key" not in str(exc.orig):
+                        raise
+                    conn.rollback()
+                    with engine.begin() as reader:
+                        return _replay(
+                            reader, operator, reader.execute(prior).one(), body, action="run.dry_run"
+                        )
+                grant.record(
+                    conn,
+                    response["decision"],
+                    reason=response.get("reason", "role_permits"),
+                    trigger_id=response["trigger_id"],
+                )
+                return response
+        except sa.exc.OperationalError as exc:
+            if attempt < 3 and _is_mysql_deadlock(exc):
+                time.sleep(0.01 * (attempt + 1))
+                continue
+            raise
+
+
 def _utc_text(value) -> str:
     return value.replace(tzinfo=UTC).isoformat().replace("+00:00", "Z")
 
@@ -367,10 +483,13 @@ def decide(
     skip_reason=None,
     allow_queue=True,
     allow_replace=True,
+    respect_pending=True,
     source_override=None,
+    dry_run: bool = False,
+    dry_run_options: dict | None = None,
 ):
     """调用方持有作业锁，负责原键重放、授权和事务提交。跳过不占资源。"""
-    source = source_override or ("schedule" if schedule_info else "manual")
+    source = source_override or ("dry_run" if dry_run else ("schedule" if schedule_info else "manual"))
     response = {
         "project_id": current.project_id,
         "environment": target.environment,
@@ -378,6 +497,8 @@ def decide(
         "trigger_id": f"tr_{uuid4().hex}",
         "crawl_run_id": None,
     }
+    if dry_run:
+        response.update(source="dry_run", is_dry_run=True)
     if schedule_info:
         response.update(
             source="schedule", schedule=schedule_info, environment=schedule_info["environment"]
@@ -389,7 +510,7 @@ def decide(
     elif response["environment"] != target.environment:
         response.update(decision="BLOCKED", reason="schedule_scope_changed")
     else:
-        runtime_id = f"run_{uuid4().hex}"
+        runtime_id = new_control_run_id(directive_kind="dry_run" if dry_run else None)
         eff_profile = None
         try:
             parameters, keys, eff_profile = _prepare(conn, current, target, supplied, runtime_id)
@@ -401,9 +522,9 @@ def decide(
             )
             if owner:
                 raise Busy(owner, True)
-            # 作业槽已释放但尚存在活跃等待/停旧槽时，严禁新触发绕过等待槽插队或令 STOPPING_OLD 孤儿化。
+            # 作业槽已释放但尚存在活跃等待/停旧槽时，严禁新触发（含干跑）绕过等待槽插队或令 STOPPING_OLD 孤儿化。
             active_pending = None
-            if allow_queue:
+            if respect_pending:
                 pt = pending_trigger.c
                 active_pending = conn.execute(
                     sa.select(pending_trigger)
@@ -413,7 +534,9 @@ def decide(
             if active_pending is not None:
                 rules = current.mutex_rules if isinstance(current.mutex_rules, dict) else {}
                 overlap_mode = rules.get("overlap", "SKIP")
-                if active_pending.environment != target.environment:
+                if not allow_queue:
+                    response.update(decision="SKIPPED", reason="job_overlap")
+                elif active_pending.environment != target.environment:
                     response.update(decision="BLOCKED", reason="schedule_scope_changed")
                 elif overlap_mode == "SKIP":
                     response.update(decision="SKIPPED", reason="job_overlap")
@@ -675,5 +798,7 @@ def decide(
             generations,
             node,
             resource_profile=eff_profile.as_frozen() if eff_profile is not None else None,
+            dry_run=dry_run,
+            dry_run_options=dry_run_options,
         )
     return response

@@ -157,7 +157,9 @@ def _activate(conn, target, version, expected_revision):
                 entry = manifest.spiders[current.entry]
                 entry.resolve(current.parameters)
                 if current.recovery_mode not in ("none", *entry.recovery_modes) or (
-                    current.recovery_mode != "none" and uses_nodes(target.readiness)
+                    current.recovery_mode != "none"
+                    and not entry.is_script
+                    and uses_nodes(target.readiness)
                 ):
                     raise Rejected("incompatible_job", 409)
                 if (

@@ -41,6 +41,16 @@ const blocks: Record<string, string> = {
   project_quota_exceeded: '当前项目/环境的活跃并发槽位已达上限配额。',
   unsupported_recovery: '当前运行类型或模式不支持接续恢复。',
   unsupported_release: '当前部署版本不支持该恢复操作。',
+  not_interrupted: '仅中断（失败或已停止）的运行允许恢复原运行。',
+  checkpoint_missing: '未检测到脚本提交的有效检查点游标，不能按断点恢复（请使用独立重跑）。',
+  checkpoint_invalid: '脚本检查点文件格式损坏或校验失败，已保守阻断恢复。',
+  checkpoint_contains_secret: '脚本检查点包含敏感字段或凭据特征，已拒绝入库与恢复。',
+  checkpoint_too_large: '脚本检查点文件超出声明的字节上限。',
+  checkpoint_too_complex: '脚本检查点 JSON 嵌套深度或键数超出安全限制。',
+  checkpoint_unsafe_path: '脚本检查点路径不安全（符号链接或非常规文件），已拒绝读取。',
+  checkpoint_unreadable: '脚本检查点文件权限不可读，无法采集核验。',
+  checkpoint_unobserved: '最新执行检查点尚未采集入库，请发起恢复以触发在线核验。',
+  checkpoint_reader_unavailable: '节点检查点代理暂不可达，已保守阻止恢复以避免跳过未核验游标。',
 }
 
 const arStates: Record<AutoRecoveryAttempt['state'], { label: string; tone: string }> = {
@@ -58,12 +68,23 @@ const arTriggers: Record<AutoRecoveryAttempt['trigger_reason'], string> = {
   unsafe_state: '不安全状态闸门',
 }
 
-const supportsRecover = computed(
+const isScriptCheckpoint = computed(
   () =>
+    props.run.spider_kind === 'PythonScript' &&
+    props.run.entry_capabilities?.checkpoint_mode === 'file_cursor' &&
+    props.run.recovery_mode === 'file_cursor',
+)
+const supportsRecover = computed(() => {
+  if (props.run.is_dry_run) return false
+  if (isScriptCheckpoint.value) {
+    return props.run.local_operations.includes('recovery')
+  }
+  return (
     props.run.local_operations.includes('recovery') &&
     !props.run.cooperation &&
-    ['Spider', 'AirSpider'].includes(props.run.spider_kind ?? ''),
-)
+    ['Spider', 'AirSpider'].includes(props.run.spider_kind ?? '')
+  )
+})
 const supportsRerun = computed(
   () =>
     props.run.local_operations.includes('recovery') ||
@@ -84,8 +105,15 @@ const interrupted = computed(
   () => cancelled.value || ['failed', 'stopped'].includes(props.run.control_status ?? ''),
 )
 const canRecover = computed(() => {
-  const { exit_status, seeds, recovery_mode, held } = props.run
-  if (!interrupted.value || recovery_mode === 'none' || !held.length) return false
+  const { exit_status, seeds, recovery_mode, held, checkpoint } = props.run
+  if (!interrupted.value || recovery_mode === 'none') return false
+  if (isScriptCheckpoint.value) {
+    if (held.length) return false
+    if (cancelled.value) return true
+    if (exit_status !== 'VERIFIED') return false
+    return Boolean(checkpoint?.recoverable) || checkpoint?.state === 'UNOBSERVED'
+  }
+  if (!held.length) return false
   if (cancelled.value) return true
   return (
     exit_status === 'VERIFIED' &&
@@ -94,11 +122,28 @@ const canRecover = computed(() => {
   )
 })
 const progress = computed(() => {
-  const { seeds, recovery_mode } = props.run
+  const { seeds, recovery_mode, checkpoint } = props.run
   if (cancelled.value) return '上次未启动，重新核对前序'
+  if (isScriptCheckpoint.value) {
+    if (checkpoint?.recoverable) {
+      return `已确认检查点（第 ${checkpoint.source_attempt} 次执行 · ${checkpoint.payload_bytes ?? 0} B）`
+    }
+    if (checkpoint?.state === 'INVALID') {
+      return `检查点无效（${blocks[checkpoint.error_code ?? ''] ?? checkpoint.error_code ?? '校验失败'}）`
+    }
+    if (checkpoint?.state === 'UNOBSERVED') {
+      return '检查点尚未采集，点击恢复将在核验节点游标后决定是否接续'
+    }
+    return '尚未采集到有效检查点游标'
+  }
   if (seeds?.complete) return '投种已完成'
   if (seeds?.cursor == null) return '投种进度未知'
   return recovery_mode === 'checkpoint' ? '已确认游标 ' + seeds.cursor : '投种未完成'
+})
+const checkpointPreviewPairs = computed(() => {
+  const preview = props.run.checkpoint?.cursor_summary?.preview
+  if (!preview) return []
+  return Object.entries(preview).map(([k, v]) => `${k}=${v === null ? 'null' : String(v)}`)
 })
 
 const prompt = ref<{ kind: Kind; execution: string; key: string }>()
@@ -187,6 +232,39 @@ async function submit() {
     </div>
 
     <p v-if="notice && !prompt" role="status" class="warning">{{ notice }}</p>
+    <div
+      v-if="run.checkpoint && run.entry_capabilities?.checkpoint_mode === 'file_cursor'"
+      class="auto-recovery-box"
+      aria-label="脚本检查点状态"
+    >
+      <div class="auto-recovery-head">
+        <strong>文件游标检查点（file_cursor）</strong>
+        <span
+          class="badge"
+          :class="run.checkpoint.recoverable ? 'ok' : run.checkpoint.state === 'INVALID' ? 'danger' : 'neutral'"
+        >
+          {{
+            run.checkpoint.recoverable
+              ? '已确认可接续'
+              : run.checkpoint.state === 'INVALID'
+                ? '检查点无效'
+                : '未提交游标'
+          }}
+        </span>
+        <span v-if="run.checkpoint.payload_sha256" class="muted mono">
+          {{ run.checkpoint.payload_sha256.slice(0, 19) }}… · {{ run.checkpoint.payload_bytes }} B
+        </span>
+        <span v-if="run.checkpoint.verified_at" class="muted mono">
+          核验于 {{ utc(run.checkpoint.verified_at) }} UTC
+        </span>
+      </div>
+      <p v-if="checkpointPreviewPairs.length" class="muted mono" style="margin: 6px 0 0; font-size: 12px">
+        脱敏游标预览：{{ checkpointPreviewPairs.join(' · ') }}
+      </p>
+      <p v-else-if="run.checkpoint.error_code && !run.checkpoint.recoverable" class="muted" style="margin: 6px 0 0">
+        {{ blocks[run.checkpoint.error_code] ?? run.checkpoint.error_code }}
+      </p>
+    </div>
     <p v-else-if="interrupted && run.exit_status === 'VERIFIED' && run.held.length" class="muted">
       <template v-if="!supportsRecover">当前运行类型不支持接续恢复（仅支持释放占用后独立重跑）。</template>
       <template v-else-if="run.recovery_mode === 'none'">此作业未开启恢复。</template>
@@ -240,8 +318,10 @@ async function submit() {
       :identifier="`${run.crawl_run_id} · 执行 ${prompt.execution}`"
       :consequence="
         prompt.kind === 'recover'
-          ? `沿用原冻结版本、Runtime ID 与业务队列，按「${modes[run.recovery_mode!]}」接续现场。平台将核对退出证明、占用代次和提交记录。`
-          : '复用原冻结版本与参数，建立全新运行和独立队列现场。原运行作为父运行保留，两次交付结果分开验收。'
+          ? isScriptCheckpoint
+            ? '沿用原冻结版本、参数与逻辑运行 ID，将已核验的只读检查点游标（STRIDER_CHECKPOINT_IN）注入新执行实例并继续处理；失败或重启支持跨健康节点漂移。'
+            : `沿用原冻结版本、Runtime ID 与业务队列，按「${modes[run.recovery_mode!]}」接续现场。平台将核对退出证明、占用代次和提交记录。`
+          : '复用原冻结版本与参数，建立全新运行并从头执行（不加载历史检查点）。原运行作为父运行保留，两次结果分开验收。'
       "
       tone="info"
       width="500px"

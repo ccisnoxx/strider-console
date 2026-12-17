@@ -3,7 +3,11 @@ import type { Status } from './runs'
 
 export type Scope = { projectId: string; environment: string }
 export const modes: Record<string, string> = {
-  none: '不允许恢复', checkpoint: '检查点续投', consume_only: '只消费剩余请求', deterministic_reseed: '确定性重投',
+  none: '不允许恢复',
+  checkpoint: '检查点续投',
+  consume_only: '只消费剩余请求',
+  deterministic_reseed: '确定性重投',
+  file_cursor: '文件游标检查点（file_cursor）',
 }
 export type OverlapMode = 'SKIP' | 'COALESCE_ONE' | 'REPLACE'
 export type MutexRules = {
@@ -117,6 +121,8 @@ export type EntryCapabilities = {
   session?: { mode: string; ref: string | null; restore_strategy?: string }
   telemetry_mode?: string
   checkpoint_mode?: string
+  checkpoint_max_bytes?: number
+  checkpoint_format?: string
 }
 export type ParamValue = number | boolean | string
 export type ParamRule =
@@ -188,6 +194,7 @@ export type JobMetadataInput = {
 }
 export type ActiveRunSummary = {
   crawl_run_id: string
+  is_dry_run?: boolean
   control_status: Status | null
   desired_state: string
   exit_status: 'PENDING' | 'VERIFIED' | 'UNVERIFIED' | 'NOT_STARTED'
@@ -214,6 +221,8 @@ export type Job = {
   runner_type?: 'strider' | 'python_script' | string
   runtime_stack?: string
   settlement_adapter?: string
+  capabilities?: EntryCapabilities
+  recovery_modes?: string[]
   artifacts?: ArtifactSpec[]
   session_binding?: SessionBindingMeta
   runtime_attestation?: RuntimeAttestation
@@ -238,10 +247,13 @@ export type Job = {
   schedule: Schedule | null
   active_run: ActiveRunSummary | null
   last_run: LastRunSummary | null
+  last_dry_run?: LastRunSummary | null
   pending_trigger: PendingTrigger | null
 }
 export type Decision = {
   trigger_id: string
+  source?: string
+  is_dry_run?: boolean
   decision: 'ACCEPTED' | 'QUEUED' | 'SKIPPED' | 'BLOCKED'
   reason?: string
   crawl_run_id: string | null
@@ -263,7 +275,7 @@ export type JobPage = {
   recent: (Decision & {
     created_at: string
     scheduled_at: string | null
-    source: 'manual' | 'schedule' | 'rerun' | 'auto_recovery'
+    source: 'manual' | 'schedule' | 'rerun' | 'auto_recovery' | 'dry_run'
   })[]
 }
 export type Preview = {
@@ -357,6 +369,7 @@ export const updateMetadata = (job: Job, changes: JobMetadataInput) =>
 export type PolicyPatch = {
   mutex_rules?: MutexRules
   resource_profile?: string | null
+  recovery_mode?: string
   auto_recovery_policy?: AutoRecoveryPolicy | null
   min_records?: Record<string, unknown> | null
 }
@@ -366,6 +379,7 @@ export const updatePolicy = (job: Job, patch: PolicyPatch) =>
     revision: number
     mutex_rules: MutexRules
     resource_profile: string | null
+    recovery_mode?: string
     auto_recovery_policy: AutoRecoveryPolicy | null
     min_records?: Record<string, string>
   }>(
@@ -380,6 +394,19 @@ export const cancelPending = (job: Job) =>
   )
 export const start = (job: Job, key: string, parameters?: Record<string, ParamValue>) =>
   request<Decision>(jobPath(job) + '/runs', parameters ? { parameters } : {}, { key })
+export const dryRun = (
+  job: Pick<Job, 'job_id'>,
+  key: string,
+  options?: { parameters?: Record<string, ParamValue>; timeout_seconds?: number },
+) =>
+  request<Decision>(
+    'jobs/' + encodeURIComponent(job.job_id) + '/dry-run',
+    {
+      ...(options?.parameters ? { parameters: options.parameters } : {}),
+      ...(options?.timeout_seconds !== undefined ? { timeout_seconds: options.timeout_seconds } : {}),
+    },
+    { key },
+  )
 
 const reasons: Record<string, string> = {
   job_overlap: '上次运行尚未结束',

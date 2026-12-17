@@ -177,6 +177,8 @@ def send(engine: sa.Engine, control: Control, ticket: Claim, *, runtime_metrics=
 
     # 阶段 1：短事务校验本地状态、节点就绪与资源归属，收集发送前外部核对参数后释放行锁。
     prev_info = None
+    script_cp_in = None
+    is_script_cp_recovery = False
     with engine_db_lock(engine):
         with engine.begin() as conn:
             row = _intent(conn, ticket)
@@ -196,6 +198,10 @@ def send(engine: sa.Engine, control: Control, ticket: Claim, *, runtime_metrics=
                 if not may_send(conn, row.snapshot):
                     _write(conn, row, "PENDING", {"reason": "node_not_ready"})
                     return OUTCOME_NOOP
+            is_script_cp_recovery = bool(
+                isinstance(worker.recovery, dict)
+                and worker.recovery.get("kind") == "script_checkpoint"
+            )
             needs_check = bool(row.recovery or row.snapshot.get("parent_run_id"))
             needs_fresh_check = bool(
                 row.snapshot.get("parent_run_id")
@@ -206,7 +212,21 @@ def send(engine: sa.Engine, control: Control, ticket: Claim, *, runtime_metrics=
                 if not resource_service.owns_claims(conn, worker, row.snapshot):
                     cancel_unstarted(conn, worker, start, rejected=True, reason="resource_changed")
                     return OUTCOME_NOOP
-                if worker.recovery:
+                if is_script_cp_recovery:
+                    from strider_console.services import checkpoints
+
+                    script_cp_in = checkpoints.load_committed_checkpoint_by_id(
+                        conn,
+                        crawl_run_id=worker.crawl_run_id,
+                        checkpoint_id=str(worker.recovery.get("checkpoint_id") or ""),
+                        expected_sha256=str(worker.recovery.get("checkpoint_sha256") or ""),
+                    )
+                    if script_cp_in is None:
+                        cancel_unstarted(
+                            conn, worker, start, rejected=True, reason="checkpoint_invalid"
+                        )
+                        return OUTCOME_NOOP
+                elif worker.recovery:
                     previous, prev_start = lock_attempt(
                         conn, worker.recovery["previous_execution_id"]
                     )
@@ -300,7 +320,18 @@ def send(engine: sa.Engine, control: Control, ticket: Claim, *, runtime_metrics=
                 try:
                     if not resource_service.owns_claims(conn, worker, row.snapshot):
                         raise Blocked("resource_changed")
-                    if ext_payload is not None and ext_payload[0] == "recovery":
+                    if is_script_cp_recovery:
+                        from strider_console.services import checkpoints
+
+                        script_cp_in = checkpoints.load_committed_checkpoint_by_id(
+                            conn,
+                            crawl_run_id=worker.crawl_run_id,
+                            checkpoint_id=str(worker.recovery.get("checkpoint_id") or ""),
+                            expected_sha256=str(worker.recovery.get("checkpoint_sha256") or ""),
+                        )
+                        if script_cp_in is None:
+                            raise Blocked("checkpoint_invalid")
+                    elif ext_payload is not None and ext_payload[0] == "recovery":
                         _, prev_record, prev_current, facts = ext_payload
                         prev_id, prev_ctrl_id, prev_digest, source = prev_info
                         previous, prev_start = lock_attempt(
@@ -333,7 +364,15 @@ def send(engine: sa.Engine, control: Control, ticket: Claim, *, runtime_metrics=
             if not changed.rowcount:
                 service.store.redis_client.close()
                 return OUTCOME_NOOP
-    return _observe(engine, control, row, service, sending=True, runtime_metrics=runtime_metrics)
+    return _observe(
+        engine,
+        control,
+        row,
+        service,
+        sending=True,
+        runtime_metrics=runtime_metrics,
+        checkpoint_in=script_cp_in,
+    )
 
 
 def call_inspect_settlement(control, snapshot, result, *, watermarks=None):
@@ -365,7 +404,16 @@ def _inspect_settlement_with_watermarks(engine, control, snapshot, result, *, ph
     return call_inspect_settlement(control, snapshot, result, watermarks=watermarks)
 
 
-def _observe(engine, control, row, service, *, sending, runtime_metrics=None) -> str:
+def _observe(
+    engine,
+    control,
+    row,
+    service,
+    *,
+    sending,
+    runtime_metrics=None,
+    checkpoint_in: dict | None = None,
+) -> str:
     """执行单次观测并在锁内应用；返回显式路由三态 outcome。"""
     transport_failed = False
     remote_contacted = False
@@ -373,7 +421,16 @@ def _observe(engine, control, row, service, *, sending, runtime_metrics=None) ->
         if not sending:
             service = _bind(control, row, sending=False)
         remote_contacted = True
-        result = control.observe(service, row.snapshot, row.request_digest, sending=sending)
+        if checkpoint_in is not None:
+            result = control.observe(
+                service,
+                row.snapshot,
+                row.request_digest,
+                sending=sending,
+                checkpoint_in=checkpoint_in,
+            )
+        else:
+            result = control.observe(service, row.snapshot, row.request_digest, sending=sending)
         phase = "CONFIRMED"
     except RejectedRecovery:
         phase, result = "REJECTED", {"reason": "recovery_rejected"}

@@ -5,6 +5,7 @@ import { message, roles, RequestError } from '../api'
 import {
   autoRecoveryStrategyLabels,
   create,
+  dryRun,
   formatProfileLimits,
   listResourceProfiles,
   modes,
@@ -22,12 +23,18 @@ import { initialRawParams, validateRawParams } from '../utils/params'
 import ActionDialog from './shared/ActionDialog.vue'
 import ParameterFields, { type RawParamMap } from './shared/ParameterFields.vue'
 
-const props = defineProps<{ scope: Scope; options: Creation }>()
-const emit = defineEmits<{ close: [jobId?: string] }>()
+const props = defineProps<{ scope: Scope; options: Creation; canStart?: boolean }>()
+const emit = defineEmits<{ close: [jobId?: string, dryRunId?: string, dryRunNotice?: string] }>()
 
 const selected = ref(props.options.entries[0].name)
 const entry = computed(() => props.options.entries.find(e => e.name === selected.value)!)
 const isScript = computed(() => entry.value.runner_type === 'python_script' || entry.value.kind === 'PythonScript')
+const supportsScriptCheckpoint = computed(
+  () =>
+    isScript.value &&
+    entry.value.capabilities?.checkpoint_mode === 'file_cursor' &&
+    entry.value.recovery_modes.includes('file_cursor'),
+)
 const isArtifactCheck = computed(() => entry.value.settlement_adapter === 'script.artifact_check')
 const artifactSpecs = computed(() => (isArtifactCheck.value ? (entry.value.artifacts ?? []) : []))
 const needsBrowser = computed(() => (entry.value.runtime_stack ?? '').includes('browser'))
@@ -57,7 +64,10 @@ const entrySummaryText = computed(() => {
       entry.value.capabilities?.telemetry_mode === 'sdk'
         ? '已声明轻量脚本遥测 SDK'
         : '未接入业务进度遥测'
-    return `普通 Python 脚本（环境 ${stack}）：提供运行状态、真实退出码与日志（${logHint}）；${settleHint}；${telHint}；不支持断点恢复。`
+    const cpHint = supportsScriptCheckpoint.value
+      ? '支持 file_cursor 文件游标检查点续跑（可选开启）'
+      : '不支持断点恢复'
+    return `普通 Python 脚本（环境 ${stack}）：提供运行状态、真实退出码与日志（${logHint}）；${settleHint}；${telHint}；${cpHint}。`
   }
   return `Strider ${entry.value.kind}（环境 ${stack}）：按框架事务契约核验数据交付。`
 })
@@ -79,6 +89,7 @@ const tagsText = ref('')
 const sourceSummary = ref('')
 const sinkSummary = ref('')
 const description = ref('')
+const startDryRunAfterCreate = ref(false)
 const members = ref<MemberItem[]>([])
 const busy = ref(false)
 const error = ref('')
@@ -99,9 +110,13 @@ onMounted(async () => {
 watch(
   entry,
   current => {
-    mode.value = 'none'
     const scriptEntry = current.runner_type === 'python_script' || current.kind === 'PythonScript'
-    if (scriptEntry) {
+    const hasScriptCp =
+      scriptEntry &&
+      current.capabilities?.checkpoint_mode === 'file_cursor' &&
+      current.recovery_modes.includes('file_cursor')
+    mode.value = hasScriptCp ? 'file_cursor' : 'none'
+    if (scriptEntry && !hasScriptCp) {
       autoStrategy.value = 'rerun_only'
       thresholds.value = {}
       artifactThresholds.value = {}
@@ -222,7 +237,21 @@ async function submit() {
       autoPolicy,
       minRecords,
     )
-    emit('close', result.job_id)
+    let dryRunId: string | undefined
+    let dryRunNotice: string | undefined
+    if (startDryRunAfterCreate.value && props.canStart) {
+      try {
+        const dec = await dryRun({ job_id: result.job_id }, crypto.randomUUID(), { parameters })
+        if (dec.decision === 'ACCEPTED' && dec.crawl_run_id) {
+          dryRunId = dec.crawl_run_id
+        } else {
+          dryRunNotice = `作业已创建，但试运行未受理（${dec.decision}${dec.reason ? '：' + dec.reason : ''}）。`
+        }
+      } catch (dryErr) {
+        dryRunNotice = `作业已创建，但试运行触发失败：${message(dryErr)}`
+      }
+    }
+    emit('close', result.job_id, dryRunId, dryRunNotice)
   } catch (e) {
     error.value = message(e)
   } finally {
@@ -263,7 +292,7 @@ async function submit() {
         <span v-if="sessionBadgeText">{{ sessionBadgeText }}</span>
       </p>
       <ParameterFields v-model="fields" :schema="entry.parameters" :disabled="busy" />
-      <label v-if="!isScript && entry.recovery_modes.length">
+      <label v-if="entry.recovery_modes.length">
         中断恢复方式
         <select v-model="mode" :disabled="busy">
           <option v-for="key in ['none', ...entry.recovery_modes]" :key="key" :value="key">
@@ -318,10 +347,10 @@ async function submit() {
           <label>
             恢复动作策略
             <select v-model="autoStrategy" :disabled="busy">
-              <option value="recover_then_rerun" :disabled="isScript">
+              <option value="recover_then_rerun" :disabled="isScript && !supportsScriptCheckpoint">
                 {{ autoRecoveryStrategyLabels.recover_then_rerun }}
               </option>
-              <option value="recover_only" :disabled="isScript || mode === 'none'">
+              <option value="recover_only" :disabled="(isScript && !supportsScriptCheckpoint) || mode === 'none'">
                 {{ autoRecoveryStrategyLabels.recover_only }}
               </option>
               <option value="rerun_only">{{ autoRecoveryStrategyLabels.rerun_only }}</option>
@@ -393,11 +422,20 @@ async function submit() {
           <ElInput v-model="description" maxlength="512" placeholder="可选" :disabled="busy" />
         </label>
       </details>
+      <label
+        v-if="canStart"
+        style="display: flex; flex-direction: row; align-items: center; gap: 8px; margin-top: 12px"
+      >
+        <input v-model="startDryRunAfterCreate" type="checkbox" style="width: auto; margin: 0" :disabled="busy" />
+        <span>创建后立即发起一次受控样本试运行（暂不启定时，不计入正式 SLA 与告警）</span>
+      </label>
     </form>
 
     <template #footer>
       <ElButton :disabled="busy" @click="emit('close')">取消</ElButton>
-      <ElButton type="primary" :loading="busy" form="job-form" native-type="submit">创建</ElButton>
+      <ElButton type="primary" :loading="busy" form="job-form" native-type="submit">
+        {{ startDryRunAfterCreate && canStart ? '创建并试运行' : '创建' }}
+      </ElButton>
     </template>
   </ActionDialog>
 </template>
