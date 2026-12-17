@@ -52,6 +52,12 @@
 .job-detail table th:first-child { width: 27%; }
 .job-detail table th:nth-child(2) { width: 13%; }
 .job-detail table th:last-child { width: 40%; }
+.job-detail table.dry-run-compare-table th:first-child { width: 20%; }
+.job-detail table.dry-run-compare-table th:nth-child(2) { width: 17%; }
+.job-detail table.dry-run-compare-table th:nth-child(3) { width: 25%; }
+.job-detail table.dry-run-compare-table th:nth-child(4) { width: 20%; }
+.job-detail table.dry-run-compare-table th:last-child { width: 18%; }
+.dry-diff-list { display: flex; flex-wrap: wrap; gap: 4px; }
 .job-detail table td { padding-block: 11px; }
 .job-detail td code { font-size: 12.5px; }
 
@@ -134,6 +140,12 @@
   .job-actions .el-button { flex: auto; padding: 0 10px; font-size: 13px; }
   .job-detail tbody td:nth-child(3) { grid-column: 1; }
   .job-detail tbody td:last-child { grid-column: 1 / -1; }
+  .job-detail .dry-run-compare-table tbody td:nth-child(3),
+  .job-detail .dry-run-compare-table tbody td:nth-child(4),
+  .job-detail .dry-run-compare-table tbody td:last-child {
+    grid-column: 1 / -1;
+    text-align: left;
+  }
   .calendar-fields { grid-template-columns: 1fr; gap: 10px; }
   .time-pair { padding: 7px 10px; gap: 8px; font-size: 12px; grid-template-columns: 1fr 0.9fr; }
   .time-pair time { white-space: pre-line; overflow-wrap: normal; }

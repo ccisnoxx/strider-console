@@ -567,6 +567,47 @@ def record_execution_checkpoint(
     }
 
 
+def _resolve_from_rows(
+    rows: list[Any],
+    *,
+    up_to_attempt: int,
+) -> tuple[dict[str, Any] | None, Any | None, str | None]:
+    """基于已排序（attempt DESC, owner_epoch DESC, id DESC）检查点行做单次快照判定。"""
+    eligible = [row for row in rows if row.attempt <= up_to_attempt]
+    if not eligible or eligible[0].attempt < up_to_attempt:
+        return None, None, "checkpoint_unobserved"
+    latest = eligible[0]
+    if latest.state == "INVALID":
+        return None, latest, latest.error_code or "checkpoint_invalid"
+    for row in eligible:
+        if row.state == "INVALID":
+            return None, row, row.error_code or "checkpoint_invalid"
+        if row.state == "COMMITTED":
+            if (
+                not isinstance(row.payload_json, dict)
+                or not isinstance(row.payload_sha256, str)
+                or canonical_json_sha256(row.payload_json) != row.payload_sha256
+            ):
+                return None, row, "checkpoint_invalid"
+            return (
+                {
+                    "checkpoint_id": row.id,
+                    "execution_id": row.execution_id,
+                    "attempt": row.attempt,
+                    "owner_epoch": row.owner_epoch,
+                    "mode": row.mode,
+                    "payload_json": row.payload_json,
+                    "payload_sha256": row.payload_sha256,
+                    "payload_bytes": row.payload_bytes,
+                    "cursor_summary": row.cursor_summary,
+                    "verified_at": utc_text(row.verified_at),
+                },
+                row,
+                None,
+            )
+    return None, latest, "checkpoint_missing"
+
+
 def resolve_recoverable_checkpoint(
     conn: sa.Connection,
     crawl_run_id: str,
@@ -584,37 +625,8 @@ def resolve_recoverable_checkpoint(
         .where(cp.crawl_run_id == crawl_run_id, cp.attempt <= up_to_attempt)
         .order_by(cp.attempt.desc(), cp.owner_epoch.desc(), cp.id.desc())
     ).all()
-    if not rows or rows[0].attempt < up_to_attempt:
-        return None, "checkpoint_unobserved"
-    latest = rows[0]
-    if latest.state == "INVALID":
-        return None, latest.error_code or "checkpoint_invalid"
-    for row in rows:
-        if row.state == "INVALID":
-            return None, row.error_code or "checkpoint_invalid"
-        if row.state == "COMMITTED":
-            if (
-                not isinstance(row.payload_json, dict)
-                or not isinstance(row.payload_sha256, str)
-                or canonical_json_sha256(row.payload_json) != row.payload_sha256
-            ):
-                return None, "checkpoint_invalid"
-            return (
-                {
-                    "checkpoint_id": row.id,
-                    "execution_id": row.execution_id,
-                    "attempt": row.attempt,
-                    "owner_epoch": row.owner_epoch,
-                    "mode": row.mode,
-                    "payload_json": row.payload_json,
-                    "payload_sha256": row.payload_sha256,
-                    "payload_bytes": row.payload_bytes,
-                    "cursor_summary": row.cursor_summary,
-                    "verified_at": utc_text(row.verified_at),
-                },
-                None,
-            )
-    return None, "checkpoint_missing"
+    recoverable, _focus_row, err = _resolve_from_rows(rows, up_to_attempt=up_to_attempt)
+    return recoverable, err
 
 
 def load_committed_checkpoint_by_id(
@@ -671,9 +683,36 @@ def read_run_checkpoint_overview(
                 "error_code": row.error_code,
                 "verified_at": utc_text(row.verified_at),
             }
-    recoverable, err = resolve_recoverable_checkpoint(
-        conn, crawl_run_id, up_to_attempt=latest_attempt
-    )
+    recoverable, focus_row, err = _resolve_from_rows(rows, up_to_attempt=latest_attempt)
+    selected_cp_id = recoverable["checkpoint_id"] if recoverable is not None else None
+    # 按执行代次升序输出最近 50 条脱敏检查点时间线，严禁透出原始 payload_json；
+    # 若存在截断但生效锚点/阻断源早于最近 50 条，强制保留该关键行防止界面与顶层状态脱节。
+    max_history = 50
+    total_rows = len(rows)
+    history_truncated = total_rows > max_history
+    window = list(rows[:max_history])
+    if focus_row is not None and all(r.id != focus_row.id for r in window):
+        if len(window) >= max_history:
+            window[-1] = focus_row
+        else:
+            window.append(focus_row)
+    chronological = sorted(window, key=lambda r: (int(r.attempt), int(r.owner_epoch), r.id))
+    history = [
+        {
+            "checkpoint_id": row.id,
+            "execution_id": row.execution_id,
+            "attempt": int(row.attempt),
+            "owner_epoch": int(row.owner_epoch),
+            "state": row.state,
+            "payload_sha256": row.payload_sha256,
+            "payload_bytes": row.payload_bytes,
+            "cursor_summary": row.cursor_summary,
+            "error_code": row.error_code,
+            "verified_at": utc_text(row.verified_at),
+            "is_selected_recoverable": bool(selected_cp_id is not None and row.id == selected_cp_id),
+        }
+        for row in chronological
+    ]
     latest_row = rows[0] if rows else None
     if recoverable is not None:
         overview = {
@@ -688,33 +727,37 @@ def read_run_checkpoint_overview(
             "cursor_summary": recoverable["cursor_summary"],
             "verified_at": recoverable["verified_at"],
             "error_code": None,
+            "history": history,
+            "history_total": total_rows,
+            "history_truncated": history_truncated,
         }
     else:
         is_unobserved = err == "checkpoint_unobserved"
+        is_invalid_err = (not is_unobserved) and (err != "checkpoint_missing")
+        meta_row = None if is_unobserved else (focus_row if focus_row is not None else latest_row)
         overview = {
             "mode": "file_cursor",
             "recoverable": False,
             "state": (
                 "UNOBSERVED"
                 if is_unobserved
-                else (latest_row.state if latest_row is not None else "MISSING")
+                else (
+                    "INVALID"
+                    if is_invalid_err
+                    else (meta_row.state if meta_row is not None else "MISSING")
+                )
             ),
-            "checkpoint_id": None if is_unobserved else (latest_row.id if latest_row is not None else None),
-            "source_execution_id": (
-                None if is_unobserved else (latest_row.execution_id if latest_row is not None else None)
-            ),
-            "source_attempt": (
-                None if is_unobserved else (latest_row.attempt if latest_row is not None else None)
-            ),
+            "checkpoint_id": meta_row.id if meta_row is not None else None,
+            "source_execution_id": meta_row.execution_id if meta_row is not None else None,
+            "source_attempt": meta_row.attempt if meta_row is not None else None,
             "payload_sha256": None,
             "payload_bytes": None,
             "cursor_summary": None,
-            "verified_at": (
-                None
-                if is_unobserved
-                else (utc_text(latest_row.verified_at) if latest_row is not None else None)
-            ),
-            "error_code": err or (latest_row.error_code if latest_row is not None else "checkpoint_missing"),
+            "verified_at": utc_text(meta_row.verified_at) if meta_row is not None else None,
+            "error_code": err or (meta_row.error_code if meta_row is not None else "checkpoint_missing"),
+            "history": history,
+            "history_total": total_rows,
+            "history_truncated": history_truncated,
         }
     return overview, by_exec
 

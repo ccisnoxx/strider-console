@@ -9,6 +9,7 @@ import {
   ChevronRight,
   FastForward,
   Folder,
+  KeyRound,
   Layers,
   LayoutDashboard,
   LogOut,
@@ -26,6 +27,7 @@ export type WorkspaceSection =
   | 'jobs'
   | 'runs'
   | 'monitoring'
+  | 'sessions'
   | 'nodes'
   | 'members'
 
@@ -51,6 +53,7 @@ const navItems: { key: WorkspaceSection; label: string; icon: typeof Layers }[] 
   { key: 'jobs', label: '作业与计划', icon: CalendarDays },
   { key: 'runs', label: '运行中心', icon: Activity },
   { key: 'monitoring', label: '业务监控', icon: BarChart3 },
+  { key: 'sessions', label: '共享会话', icon: KeyRound },
   { key: 'nodes', label: '执行节点', icon: Server },
   { key: 'members', label: '成员与权限', icon: Users },
 ]

@@ -437,9 +437,9 @@ def test_p3_api_audit_regressions_endpoint_len_validation_ratio_and_metrics(tmp_
 
     with patch("strider_console.api.platform_engine", return_value=engine):
         app = create_app()
-        # 1. 监控端点名长度必须 <= 32 以满足 MySQL audit_log.action VARCHAR(32)
+        # 1. 监控及会话端点名长度必须 <= 32 以满足 MySQL audit_log.action VARCHAR(32)
         mon_endpoints = [r.endpoint for r in app.url_map.iter_rules() if ".monitoring." in r.endpoint]
-        assert len(mon_endpoints) == 3
+        assert len(mon_endpoints) == 4
         assert all(len(ep) <= 32 for ep in mon_endpoints), mon_endpoints
 
         client = app.test_client()

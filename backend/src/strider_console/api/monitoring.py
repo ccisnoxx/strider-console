@@ -5,7 +5,7 @@ import re
 from flask import Blueprint, g, request
 
 from strider_console.api.access import engine
-from strider_console.services import access, monitoring
+from strider_console.services import access, monitoring, sessions
 from strider_console.services.monitoring import InvalidMonitoringQuery
 
 api = Blueprint("monitoring", __name__)
@@ -84,4 +84,20 @@ def quality(run_id):
         return {"error": "invalid_request"}, 400
     with engine().begin() as conn:
         data = monitoring.run_quality(conn, g.operator, run_id)
+    return data, 200, {"Cache-Control": "private, no-store"}
+
+
+@api.get("/projects/<project_id>/sessions", endpoint="sessions")
+def list_project_sessions(project_id):
+    args = request.args
+    env = args.get("environment", "")
+    if (
+        args.keys() != {"environment"}
+        or any(len(args.getlist(k)) != 1 for k in args)
+        or not access.VALID_NAME.fullmatch(project_id)
+        or not access.VALID_NAME.fullmatch(env)
+    ):
+        return {"error": "invalid_request"}, 400
+    with engine().begin() as conn:
+        data = sessions.list_sessions(conn, g.operator, project_id, env)
     return data, 200, {"Cache-Control": "private, no-store"}

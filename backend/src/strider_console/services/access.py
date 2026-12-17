@@ -29,6 +29,7 @@ READ = {
     "metrics.read",
     "logs.subscribe",
     "artifact.read",
+    "session.read",
     "deployment.read",
     "project.read",
     "job.list",

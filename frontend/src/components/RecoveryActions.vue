@@ -10,8 +10,7 @@ import ActionDialog from './shared/ActionDialog.vue'
 const props = defineProps<{ run: Detail; operator: boolean }>()
 const emit = defineEmits<{ refresh: []; open: [id: string] }>()
 
-const actions = { recover: '恢复运行', rerun: '独立重跑' }
-type Kind = keyof typeof actions
+type Kind = 'recover' | 'rerun'
 type Operation = {
   id: string
   state: 'PENDING' | 'REJECTED' | 'ACCEPTED'
@@ -73,6 +72,11 @@ const isScriptCheckpoint = computed(
     props.run.spider_kind === 'PythonScript' &&
     props.run.entry_capabilities?.checkpoint_mode === 'file_cursor' &&
     props.run.recovery_mode === 'file_cursor',
+)
+const actions = computed(() =>
+  isScriptCheckpoint.value
+    ? { recover: '按检查点续跑', rerun: '忽略检查点重跑' }
+    : { recover: '恢复运行', rerun: '独立重跑' },
 )
 const supportsRecover = computed(() => {
   if (props.run.is_dry_run) return false
@@ -145,6 +149,24 @@ const checkpointPreviewPairs = computed(() => {
   if (!preview) return []
   return Object.entries(preview).map(([k, v]) => `${k}=${v === null ? 'null' : String(v)}`)
 })
+const injectedByExec = computed(() => {
+  const map: Record<string, string> = {}
+  for (const a of props.run.attempts) {
+    if (a.checkpoint_id) map[a.execution_id] = a.checkpoint_id
+  }
+  return map
+})
+function formatCursorPreview(summary?: { preview?: Record<string, string | number | boolean | null> } | null) {
+  if (!summary?.preview) return ''
+  return Object.entries(summary.preview)
+    .map(([k, v]) => `${k}=${v === null ? 'null' : String(v)}`)
+    .join(' · ')
+}
+const cpStateLabel: Record<string, string> = {
+  COMMITTED: '已提交',
+  INVALID: '无效阻断',
+  MISSING: '未提交',
+}
 
 const prompt = ref<{ kind: Kind; execution: string; key: string }>()
 const busy = ref(false)
@@ -218,7 +240,7 @@ async function submit() {
           :disabled="!canRecover || busy"
           @click="ask('recover')"
         >
-          <Play :size="14" />恢复运行
+          <Play :size="14" />{{ actions.recover }}
         </ElButton>
         <ElButton
           v-if="supportsRerun"
@@ -226,7 +248,7 @@ async function submit() {
           :disabled="!!run.held.length || busy"
           @click="ask('rerun')"
         >
-          <RotateCcw :size="14" />独立重跑
+          <RotateCcw :size="14" />{{ actions.rerun }}
         </ElButton>
       </div>
     </div>
@@ -241,14 +263,24 @@ async function submit() {
         <strong>文件游标检查点（file_cursor）</strong>
         <span
           class="badge"
-          :class="run.checkpoint.recoverable ? 'ok' : run.checkpoint.state === 'INVALID' ? 'danger' : 'neutral'"
+          :class="
+            run.checkpoint.recoverable
+              ? 'ok'
+              : run.checkpoint.state === 'INVALID'
+                ? 'danger'
+                : run.checkpoint.state === 'UNOBSERVED'
+                  ? 'info'
+                  : 'neutral'
+          "
         >
           {{
             run.checkpoint.recoverable
               ? '已确认可接续'
               : run.checkpoint.state === 'INVALID'
                 ? '检查点无效'
-                : '未提交游标'
+                : run.checkpoint.state === 'UNOBSERVED'
+                  ? '待在线核验'
+                  : '未提交游标'
           }}
         </span>
         <span v-if="run.checkpoint.payload_sha256" class="muted mono">
@@ -259,11 +291,71 @@ async function submit() {
         </span>
       </div>
       <p v-if="checkpointPreviewPairs.length" class="muted mono" style="margin: 6px 0 0; font-size: 12px">
-        脱敏游标预览：{{ checkpointPreviewPairs.join(' · ') }}
+        当前可接续游标预览：{{ checkpointPreviewPairs.join(' · ') }}
       </p>
       <p v-else-if="run.checkpoint.error_code && !run.checkpoint.recoverable" class="muted" style="margin: 6px 0 0">
         {{ blocks[run.checkpoint.error_code] ?? run.checkpoint.error_code }}
       </p>
+      <div v-if="run.checkpoint.history?.length" class="cp-timeline" aria-label="检查点演进时间线">
+        <div class="cp-timeline-title muted">
+          检查点演进时间线（按执行代次，仅展示脱敏游标摘要<template v-if="run.checkpoint.history_truncated">；已展示最近 {{ run.checkpoint.history.length }} / 共 {{ run.checkpoint.history_total }} 条并保留生效锚点</template>）
+        </div>
+        <table class="cp-table">
+          <thead>
+            <tr>
+              <th>尝试 / 代次</th>
+              <th>注入上游游标</th>
+              <th>产出检查点</th>
+              <th>摘要 / 大小</th>
+              <th>脱敏游标或阻断原因</th>
+              <th>核验时间（UTC）</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr v-for="cp in run.checkpoint.history" :key="cp.checkpoint_id">
+              <td class="mono">
+                #{{ cp.attempt }} · Owner #{{ cp.owner_epoch }}
+              </td>
+              <td class="mono" :title="injectedByExec[cp.execution_id] ?? ''">
+                {{
+                  injectedByExec[cp.execution_id]
+                    ? injectedByExec[cp.execution_id].slice(0, 14) + '…'
+                    : cp.attempt === 1
+                      ? '首次执行'
+                      : '未注入'
+                }}
+              </td>
+              <td>
+                <span
+                  class="badge"
+                  :class="cp.state === 'COMMITTED' ? 'ok' : cp.state === 'INVALID' ? 'danger' : 'neutral'"
+                >
+                  {{ cpStateLabel[cp.state] ?? cp.state }}
+                </span>
+                <span v-if="cp.is_selected_recoverable" class="badge info" style="margin-left: 4px">
+                  续跑锚点
+                </span>
+              </td>
+              <td class="mono" :title="cp.payload_sha256 ?? ''">
+                <template v-if="cp.payload_sha256">
+                  {{ cp.payload_sha256.slice(0, 17) }}… · {{ cp.payload_bytes ?? 0 }} B
+                </template>
+                <span v-else>—</span>
+              </td>
+              <td class="mono">
+                <span v-if="formatCursorPreview(cp.cursor_summary)">
+                  {{ formatCursorPreview(cp.cursor_summary) }}
+                </span>
+                <span v-else-if="cp.error_code" class="stale">
+                  {{ blocks[cp.error_code] ?? cp.error_code }}
+                </span>
+                <span v-else class="muted">—</span>
+              </td>
+              <td class="mono">{{ utc(cp.verified_at) }}</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
     </div>
     <p v-else-if="interrupted && run.exit_status === 'VERIFIED' && run.held.length" class="muted">
       <template v-if="!supportsRecover">当前运行类型不支持接续恢复（仅支持释放占用后独立重跑）。</template>
@@ -374,5 +466,55 @@ async function submit() {
   align-items: center;
   gap: 8px;
   font-size: 12.5px;
+}
+.cp-timeline {
+  margin-top: 10px;
+  padding-top: 8px;
+  border-top: 1px dashed var(--border-subtle);
+  overflow-x: auto;
+}
+.cp-timeline-title {
+  font-size: 12px;
+  margin-bottom: 6px;
+}
+.cp-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12px;
+}
+.cp-table th,
+.cp-table td {
+  padding: 6px 8px;
+  text-align: left;
+  border-bottom: 1px solid var(--border-subtle);
+  vertical-align: top;
+}
+.cp-table th {
+  color: var(--text-muted);
+  font-weight: 600;
+  white-space: nowrap;
+}
+@media (max-width: 660px) {
+  .cp-table {
+    display: table;
+    width: max-content;
+    min-width: 100%;
+  }
+  .cp-table thead {
+    display: table-header-group;
+  }
+  .cp-table tbody {
+    display: table-row-group;
+  }
+  .cp-table tr {
+    display: table-row;
+    border: 0;
+    padding: 0;
+  }
+  .cp-table th,
+  .cp-table td {
+    display: table-cell;
+    white-space: nowrap;
+  }
 }
 </style>

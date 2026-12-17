@@ -113,6 +113,19 @@ export type AttemptCheckpoint = {
   error_code: string | null
   verified_at: string | null
 }
+export type CheckpointHistoryItem = {
+  checkpoint_id: string
+  execution_id: string
+  attempt: number
+  owner_epoch: number
+  state: 'COMMITTED' | 'INVALID' | 'MISSING' | string
+  payload_sha256: string | null
+  payload_bytes: number | null
+  cursor_summary: CheckpointCursorSummary | null
+  error_code: string | null
+  verified_at: string | null
+  is_selected_recoverable: boolean
+}
 export type RunCheckpointOverview = {
   mode: 'file_cursor' | string
   recoverable: boolean
@@ -125,6 +138,9 @@ export type RunCheckpointOverview = {
   cursor_summary: CheckpointCursorSummary | null
   verified_at: string | null
   error_code: string | null
+  history?: CheckpointHistoryItem[]
+  history_total?: number
+  history_truncated?: boolean
 }
 export type Attempt = {
   attempt: number

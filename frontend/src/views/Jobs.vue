@@ -33,7 +33,7 @@ import {
   save,
   start,
 } from '../api/jobs'
-import type { ActiveRunSummary, AutoRecoveryPolicy, Job, JobPage, MutexRules, ParamValue, Schedule, Scope } from '../api/jobs'
+import type { ActiveRunSummary, AutoRecoveryPolicy, DryRunHistoryItem, Job, JobPage, MutexRules, ParamRule, ParamValue, Schedule, Scope } from '../api/jobs'
 import { states, stopRun, verdicts } from '../api/runs'
 import { initialRawParams, validateRawParams } from '../utils/params'
 import ActionDialog from '../components/shared/ActionDialog.vue'
@@ -54,6 +54,8 @@ const modal = ref<
 const pauseReasonInput = ref('')
 const manualParamFields = ref<RawParamMap>({})
 const manualParamError = ref('')
+const manualStartSourceRun = ref<string | null>(null)
+const manualStartDriftNotes = ref<string[]>([])
 const dryRunTimeout = ref('')
 const pending = ref(false)
 const error = ref('')
@@ -181,11 +183,106 @@ function formatUtcShort(iso: string) {
   return iso.slice(0, 19).replace('T', ' ') + ' UTC'
 }
 
+function formatDurationShort(sec: number | null) {
+  if (sec === null || sec === undefined) return '—'
+  const rounded = Math.max(0, Math.round(sec))
+  if (rounded < 60) return `${rounded}s`
+  const mins = Math.floor(rounded / 60)
+  const rem = rounded % 60
+  return `${mins}m ${rem}s`
+}
+
+function dryRunParamDiffs(
+  dryParams: Record<string, ParamValue>,
+  jobParams: Record<string, ParamValue> | null,
+): { key: string; value: string; baseline: string | null }[] {
+  const keys = new Set<string>([
+    ...Object.keys(dryParams ?? {}),
+    ...Object.keys(jobParams ?? {}),
+  ])
+  const diffs: { key: string; value: string; baseline: string | null }[] = []
+  for (const key of Array.from(keys).sort()) {
+    const hasDry = key in (dryParams ?? {})
+    const hasBase = jobParams !== null && key in jobParams
+    const dryVal = hasDry ? dryParams[key] : undefined
+    const baseVal = hasBase ? jobParams[key] : undefined
+    if (hasDry && hasBase && dryVal === baseVal) continue
+    diffs.push({
+      key,
+      value: hasDry ? String(dryVal) : '（未传入）',
+      baseline: hasBase ? String(baseVal) : null,
+    })
+  }
+  return diffs
+}
+
+const dryRunDiffsById = computed(() => {
+  const map: Record<string, { key: string; value: string; baseline: string | null }[]> = {}
+  const base = current.value?.parameters ?? null
+  for (const dr of data.value?.recent_dry_runs ?? []) {
+    map[dr.crawl_run_id] = dryRunParamDiffs(dr.parameters, base)
+  }
+  return map
+})
+
+function isCompatibleParamValue(rule: ParamRule, val: unknown): boolean {
+  const t = rule.type ?? 'integer'
+  if (t === 'boolean') return typeof val === 'boolean'
+  if (t === 'enum' && 'values' in rule) {
+    return typeof val === 'string' && rule.values.includes(val)
+  }
+  if (t === 'string') return typeof val === 'string'
+  if ('minimum' in rule) {
+    return (
+      typeof val === 'number' &&
+      Number.isSafeInteger(val) &&
+      val >= rule.minimum &&
+      val <= rule.maximum
+    )
+  }
+  return false
+}
+
+function prefillFromDryRun(
+  schema: Record<string, ParamRule>,
+  dryParams: Record<string, ParamValue>,
+  jobParams: Record<string, ParamValue> | null,
+): { fields: RawParamMap; notes: string[] } {
+  const fields: RawParamMap = {}
+  const notes: string[] = []
+  const safeDry = dryParams ?? {}
+  for (const [key, rule] of Object.entries(schema)) {
+    const t = rule.type ?? 'integer'
+    const fallback = jobParams && key in jobParams ? jobParams[key] : rule.default
+    if (key in safeDry) {
+      const val = safeDry[key]
+      if (isCompatibleParamValue(rule, val)) {
+        fields[key] = t === 'boolean' ? (val as boolean) : String(val)
+      } else {
+        fields[key] = t === 'boolean' ? Boolean(fallback) : String(fallback)
+        notes.push(
+          `参数 ${key}（原试运行值 ${String(val)}）与当前版本 Schema 不兼容，已回退为作业当前配置（${String(fallback)}）。`,
+        )
+      }
+    } else {
+      fields[key] = t === 'boolean' ? Boolean(fallback) : String(fallback)
+      notes.push(`当前版本新增参数 ${key}，试运行未包含，已沿用作业当前配置（${String(fallback)}）。`)
+    }
+  }
+  const extraKeys = Object.keys(safeDry).filter(k => !(k in schema)).sort()
+  if (extraKeys.length) {
+    notes.push(`历史试运行包含已从当前版本移除的参数（${extraKeys.join('、')}），已自动忽略。`)
+  }
+  return { fields, notes }
+}
+
 function open(
   type: 'create' | 'schedule' | 'metadata' | 'policy' | 'pause' | 'stop' | 'manual_start' | 'dry_run' | 'cancel_pending',
 ) {
   invalidate()
   notice.value = error.value = ''
+  manualStartSourceRun.value = null
+  manualStartDriftNotes.value = []
   if (type === 'pause') {
     pauseReasonInput.value = current.value?.schedule?.pause_reason ?? ''
   } else if ((type === 'manual_start' || type === 'dry_run') && current.value) {
@@ -196,6 +293,26 @@ function open(
     dryRunTimeout.value = ''
   }
   modal.value = type
+}
+
+function startFromDryRun(job: Job, item: DryRunHistoryItem) {
+  if (pending.value || retry.has(job.job_id) || job.parameters === null) return
+  invalidate()
+  notice.value = error.value = ''
+  manualParamError.value = ''
+  manualStartSourceRun.value = item.crawl_run_id
+  if (job.parameter_schema && Object.keys(job.parameter_schema).length) {
+    const { fields, notes } = prefillFromDryRun(job.parameter_schema, item.parameters, job.parameters)
+    manualParamFields.value = fields
+    manualStartDriftNotes.value = notes
+  } else {
+    manualParamFields.value = {}
+    const extraKeys = Object.keys(item.parameters ?? {}).sort()
+    manualStartDriftNotes.value = extraKeys.length
+      ? [`历史试运行包含已从当前版本移除的参数（${extraKeys.join('、')}），已自动忽略。`]
+      : []
+  }
+  modal.value = 'manual_start'
 }
 
 function handleStartClick(job: Job) {
@@ -212,10 +329,12 @@ function handleStartClick(job: Job) {
 }
 
 function confirmManualStart(job: Job) {
-  if (!job.parameter_schema) return
   manualParamError.value = ''
   try {
-    const parsed = validateRawParams(job.parameter_schema, manualParamFields.value)
+    const parsed =
+      job.parameter_schema && Object.keys(job.parameter_schema).length
+        ? validateRawParams(job.parameter_schema, manualParamFields.value)
+        : undefined
     dispatch(job, 'start', parsed)
   } catch (e) {
     manualParamError.value = message(e)
@@ -258,11 +377,15 @@ async function handleCreateClosed(jobId?: string, dryRunId?: string, dryRunNotic
 function cancelModal() {
   if (pending.value) return
   modal.value = undefined
+  manualStartSourceRun.value = null
+  manualStartDriftNotes.value = []
   load()
 }
 
 async function refresh(info = '', id?: string) {
   modal.value = undefined
+  manualStartSourceRun.value = null
+  manualStartDriftNotes.value = []
   pending.value = true
   error.value = ''
   notice.value = info
@@ -290,6 +413,8 @@ async function dispatch(
       const result = await start(job, key, payloadParams)
       if (!disposed && retry.get(job.job_id)?.key === key) retry.delete(job.job_id)
       modal.value = undefined
+      manualStartSourceRun.value = null
+      manualStartDriftNotes.value = []
       const feedback = `手动触发${labels[result.decision]} · ${explanation(result)}`
       if (result.decision === 'ACCEPTED' || result.decision === 'QUEUED') notice.value = feedback
       else error.value = feedback
@@ -347,6 +472,8 @@ async function dispatch(
     }
     error.value = message(e)
     modal.value = undefined
+    manualStartSourceRun.value = null
+    manualStartDriftNotes.value = []
   } finally {
     await load(job.job_id)
     pending.value = false
@@ -693,6 +820,84 @@ onUnmounted(() => {
       <p v-for="(value, sink) in current.min_inserted" :key="sink" class="minimum">{{ sink }} · 最低新增 {{ value }}</p>
       <p v-for="(value, artifactId) in current.min_records" :key="'art-' + artifactId" class="minimum">产物 {{ artifactId }} · 最低记录数 {{ value }}</p>
       <p v-if="notice" class="notice" role="status">{{ notice }}</p>
+
+      <template v-if="data.recent_dry_runs?.length">
+        <h3>近期样本试运行对比（最近 {{ data.recent_dry_runs.length }} 次）</h3>
+        <table class="dry-run-compare-table" aria-label="近期样本试运行对比">
+          <thead>
+            <tr>
+              <th>试运行 / 时间（UTC）</th>
+              <th>状态 / 验收</th>
+              <th>参数差异（相对默认）</th>
+              <th>耗时 / 脚本指标</th>
+              <th>操作</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr v-for="dr in data.recent_dry_runs" :key="dr.crawl_run_id">
+              <td>
+                <button type="button" class="run-link" @click="emit('run', dr.crawl_run_id)">
+                  <code>{{ dr.crawl_run_id.slice(0, 14) }}</code>
+                </button>
+                <time class="sub" :datetime="dr.created_at">
+                  {{ dr.created_at.slice(0, 19).replace('T', ' ') }}
+                </time>
+              </td>
+              <td>
+                <span
+                  class="status"
+                  :class="{ ready: dr.control_status === 'succeeded', neutral: !dr.control_status }"
+                >
+                  {{ states[dr.control_status ?? 'unobserved'] }}
+                </span>
+                <span class="sub">
+                  验收 {{ verdicts[dr.acceptance_status] }}
+                  <template v-if="dr.exit_code !== null"> · exit {{ dr.exit_code }}</template>
+                </span>
+              </td>
+              <td>
+                <div v-if="dryRunDiffsById[dr.crawl_run_id]?.length" class="dry-diff-list">
+                  <span
+                    v-for="diff in dryRunDiffsById[dr.crawl_run_id]"
+                    :key="diff.key"
+                    class="meta-chip mono"
+                    :title="diff.baseline !== null ? `默认：${diff.baseline}` : '作业默认无此键'"
+                  >
+                    {{ diff.key }}={{ diff.value }}
+                  </span>
+                </div>
+                <span v-else class="muted">与默认参数一致</span>
+                <span v-if="dr.dry_run_options?.timeout_seconds" class="sub mono">
+                  超时上限 {{ dr.dry_run_options.timeout_seconds }}s
+                </span>
+              </td>
+              <td class="mono">
+                <span>{{ formatDurationShort(dr.duration_seconds) }}</span>
+                <span
+                  v-if="dr.script_processed !== null || dr.script_written !== null || dr.script_errors !== null"
+                  class="sub"
+                >
+                  处理 {{ dr.script_processed ?? '—' }} · 写入 {{ dr.script_written ?? '—' }} · 错误 {{ dr.script_errors ?? '—' }}
+                </span>
+                <span v-else-if="dr.current_stage" class="sub">阶段 {{ dr.current_stage }}</span>
+              </td>
+              <td>
+                <ElButton
+                  v-if="data.can_start && current.parameters !== null"
+                  size="small"
+                  :disabled="pending || retry.has(current.job_id)"
+                  :title="retry.has(current.job_id) ? '请先核对上次启动状态' : '将该次试运行参数预填至正式执行确认弹窗'"
+                  @click="startFromDryRun(current, dr)"
+                >
+                  <Play :size="13" />用此参数正式执行
+                </ElButton>
+                <span v-else class="muted">—</span>
+              </td>
+            </tr>
+          </tbody>
+        </table>
+      </template>
+
       <h3>最近触发</h3>
       <p v-if="!data.recent.length" class="empty">暂无触发记录</p>
       <table v-else aria-label="最近触发">
@@ -817,7 +1022,7 @@ onUnmounted(() => {
     </ActionDialog>
 
     <ActionDialog
-      v-if="modal === 'manual_start' && current && current.parameter_schema"
+      v-if="modal === 'manual_start' && current"
       title="立即执行（确认本次参数）"
       :scope="`${props.projectId} / ${props.environment} · 部署 ${current.deployment_id}`"
       :identifier="`${current.display_name || current.entry} · 修订 #${current.revision}`"
@@ -827,8 +1032,25 @@ onUnmounted(() => {
       :error="manualParamError"
       @close="cancelModal"
     >
+      <p v-if="manualStartSourceRun" class="notice" style="margin: 0 0 12px; font-size: 12.5px">
+        已从样本试运行 <code>{{ manualStartSourceRun }}</code> 预填参数；确认后将发起正式运行（不改动默认参数）。
+      </p>
+      <div v-if="manualStartDriftNotes.length" class="warning" style="margin: 0 0 12px; font-size: 12.5px">
+        <strong>参数 Schema 漂移提示（请核对后提交）：</strong>
+        <ul style="margin: 4px 0 0; padding-left: 18px">
+          <li v-for="(note, idx) in manualStartDriftNotes" :key="idx">{{ note }}</li>
+        </ul>
+      </div>
       <form id="manual-start-form" @submit.prevent="confirmManualStart(current)" @input="manualParamError = ''">
-        <ParameterFields v-model="manualParamFields" :schema="current.parameter_schema" :disabled="pending" />
+        <ParameterFields
+          v-if="current.parameter_schema && Object.keys(current.parameter_schema).length"
+          v-model="manualParamFields"
+          :schema="current.parameter_schema"
+          :disabled="pending"
+        />
+        <p v-else class="muted" style="margin: 0; font-size: 13px">
+          当前入口无额外业务参数，确认后将直接按当前作业配置发起一次正式运行。
+        </p>
       </form>
       <template #footer>
         <ElButton :disabled="pending" @click="cancelModal">取消</ElButton>

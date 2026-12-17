@@ -263,6 +263,21 @@ export type Decision = {
   deadline_at?: string
   capacity_detail?: CapacityDetail
 }
+export type DryRunHistoryItem = {
+  crawl_run_id: string
+  created_at: string
+  control_status: Status | null
+  exit_status: 'PENDING' | 'VERIFIED' | 'UNVERIFIED' | 'NOT_STARTED'
+  exit_code: number | null
+  acceptance_status: 'PENDING' | 'PASSED' | 'FAILED' | 'UNKNOWN' | 'NOT_CONFIGURED' | 'NOT_APPLICABLE'
+  parameters: Record<string, ParamValue>
+  dry_run_options?: { timeout_seconds?: number }
+  duration_seconds: number | null
+  script_processed: number | null
+  script_written: number | null
+  script_errors: number | null
+  current_stage: string | null
+}
 export type JobPage = {
   role: Detail['role']
   can_start: boolean
@@ -277,6 +292,7 @@ export type JobPage = {
     scheduled_at: string | null
     source: 'manual' | 'schedule' | 'rerun' | 'auto_recovery' | 'dry_run'
   })[]
+  recent_dry_runs?: DryRunHistoryItem[]
 }
 export type Preview = {
   as_of: string

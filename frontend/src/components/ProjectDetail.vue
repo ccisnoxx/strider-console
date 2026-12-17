@@ -11,6 +11,7 @@ import Overview from '../views/Overview.vue'
 import Jobs from '../views/Jobs.vue'
 import Runs from '../views/Runs.vue'
 import Monitoring from '../views/Monitoring.vue'
+import Sessions from '../views/Sessions.vue'
 import Nodes from '../views/Nodes.vue'
 import Members from '../views/Members.vue'
 
@@ -193,6 +194,13 @@ onUnmounted(() => {
 
     <Monitoring
       v-else-if="section === 'monitoring'"
+      :scope="scope"
+      @open-run="showRun"
+      @open-jobs="section = 'jobs'"
+    />
+
+    <Sessions
+      v-else-if="section === 'sessions'"
       :scope="scope"
       @open-run="showRun"
       @open-jobs="section = 'jobs'"

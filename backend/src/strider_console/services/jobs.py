@@ -302,6 +302,75 @@ def _run_snapshots(
     return active_runs, last_runs, last_dry_runs
 
 
+def _recent_dry_runs(conn, project_id: str, environment: str, job_id: str, role: str, *, limit: int = 5) -> list[dict]:
+    """读取当前选中作业最近 5 次受控样本试运行（含冻结参数与业务汇总），供对比与一键转正式执行。"""
+    from strider_console.models import run_business_metrics
+
+    tr = trigger_record.c
+    cr = crawl_run.c
+    ids = conn.scalars(
+        sa.select(cr.id)
+        .select_from(crawl_run.join(trigger_record, cr.trigger_id == tr.id))
+        .where(
+            tr.job_id == job_id,
+            tr.decision == "ACCEPTED",
+            history.is_dry_run_clause(tr, cr),
+            cr.project_id == project_id,
+            cr.environment == environment,
+        )
+        .order_by(cr.created_at.desc(), cr.id.desc())
+        .limit(limit)
+    ).all()
+    if not ids:
+        return []
+
+    rbm = run_business_metrics.c
+    metrics_by_run = {
+        row.crawl_run_id: row
+        for row in conn.execute(
+            sa.select(
+                rbm.crawl_run_id,
+                rbm.duration_seconds,
+                rbm.script_processed,
+                rbm.script_written,
+                rbm.script_errors,
+                rbm.current_stage,
+            ).where(rbm.crawl_run_id.in_(ids))
+        ).all()
+    }
+    by_id: dict[str, dict] = {}
+    for row in conn.execute(
+        history.projection().where(
+            cr.id.in_(ids),
+            cr.project_id == project_id,
+            cr.environment == environment,
+        )
+    ):
+        s = history.summary(row, role)
+        snap = row.snapshot if isinstance(row.snapshot, dict) else {}
+        m = metrics_by_run.get(row.id)
+        by_id[row.id] = {
+            "crawl_run_id": row.id,
+            "created_at": s["created_at"],
+            "control_status": s["control_status"],
+            "exit_status": s["exit_status"],
+            "exit_code": s["exit_code"],
+            "acceptance_status": s["acceptance_status"],
+            "parameters": dict(snap.get("parameters") or {}),
+            **(
+                {"dry_run_options": snap["dry_run_options"]}
+                if isinstance(snap.get("dry_run_options"), dict)
+                else {}
+            ),
+            "duration_seconds": m.duration_seconds if m is not None else None,
+            "script_processed": m.script_processed if m is not None else None,
+            "script_written": m.script_written if m is not None else None,
+            "script_errors": m.script_errors if m is not None else None,
+            "current_stage": m.current_stage if m is not None else None,
+        }
+    return [by_id[rid] for rid in ids if rid in by_id]
+
+
 def _jobs(conn, project_id, environment, role):
     d, j, r, s = deployment.c, job.c, release.c, schedule.c
     rows = conn.execute(
@@ -543,6 +612,9 @@ def page(conn, actor, project_id, environment, selected):
         "jobs": jobs,
         "selected_job_id": selected,
         "recent": _recent(conn, project_id, environment, selected) if selected else [],
+        "recent_dry_runs": (
+            _recent_dry_runs(conn, project_id, environment, selected, grant.role) if selected else []
+        ),
     }
     grant.record(conn, "read")
     return result
