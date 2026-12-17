@@ -140,6 +140,7 @@ onUnmounted(() => {
           run &&
           (run.local_operations.includes('recovery') ||
             run.local_operations.includes('rerun') ||
+            Boolean(run.checkpoint) ||
             Boolean(run.auto_recovery_attempts?.length) ||
             Boolean(run.auto_recovery_policy?.enabled))
         "

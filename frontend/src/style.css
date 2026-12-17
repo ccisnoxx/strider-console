@@ -285,6 +285,7 @@ code, pre, time, .mono, .release strong {
 
 /* Shared Solid Panels & Glass Chrome */
 .panel {
+  min-width: 0;
   border-radius: var(--radius-panel);
   border: 1px solid var(--border-subtle);
   background: var(--surface-solid);
@@ -305,7 +306,7 @@ code, pre, time, .mono, .release strong {
 }
 
 /* Project workspace header inside AppShell main */
-.detail { min-width: 0; display: grid; gap: 18px; align-content: start; }
+.detail { min-width: 0; display: grid; grid-template-columns: minmax(0, 1fr); gap: 18px; align-content: start; }
 .project-heading { justify-content: space-between; gap: 14px; flex-wrap: wrap; padding: 2px 2px 0; }
 .project-heading-main { min-width: 0; }
 .repository { margin-top: 4px; color: var(--text-muted); gap: 7px; font-size: 13px; }

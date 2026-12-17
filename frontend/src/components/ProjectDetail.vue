@@ -1,19 +1,20 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
+import { computed, defineAsyncComponent, onMounted, onUnmounted, ref, watch } from 'vue'
 import { ElButton } from 'element-plus'
 import {
   BookMarked, Box, ChevronDown, GitBranch, Layers, Plus, RefreshCw, Server,
 } from 'lucide-vue-next'
 import { detail, message, reason, roles, type Detail, type Project } from '../api'
 import type { WorkspaceSection } from './shared/AppShell.vue'
-import VersionDialog from './VersionDialog.vue'
 import Overview from '../views/Overview.vue'
-import Jobs from '../views/Jobs.vue'
-import Runs from '../views/Runs.vue'
-import Monitoring from '../views/Monitoring.vue'
-import Sessions from '../views/Sessions.vue'
-import Nodes from '../views/Nodes.vue'
-import Members from '../views/Members.vue'
+
+const VersionDialog = defineAsyncComponent(() => import('./VersionDialog.vue'))
+const Jobs = defineAsyncComponent(() => import('../views/Jobs.vue'))
+const Runs = defineAsyncComponent(() => import('../views/Runs.vue'))
+const Monitoring = defineAsyncComponent(() => import('../views/Monitoring.vue'))
+const Sessions = defineAsyncComponent(() => import('../views/Sessions.vue'))
+const Nodes = defineAsyncComponent(() => import('../views/Nodes.vue'))
+const Members = defineAsyncComponent(() => import('../views/Members.vue'))
 
 const props = defineProps<{ project: Project; environment: string; initialRun?: string }>()
 const emit = defineEmits<{
@@ -24,6 +25,7 @@ const emit = defineEmits<{
 const section = defineModel<WorkspaceSection>('section', { required: true })
 const linkedRun = ref<string | undefined>(props.initialRun)
 const linkedDeploymentId = ref<string>()
+const linkedJobId = ref<string>()
 
 function showRun(id: string) {
   linkedRun.value = id
@@ -33,6 +35,11 @@ function showRun(id: string) {
 function openNodesFor(deploymentId?: string) {
   linkedDeploymentId.value = deploymentId
   section.value = 'nodes'
+}
+
+function openJob(jobId: string) {
+  linkedJobId.value = jobId
+  section.value = 'jobs'
 }
 
 const scope = ref<Detail>()
@@ -127,6 +134,9 @@ watch(section, active => {
       window.history.replaceState(null, '', '/')
     }
   }
+  if (active !== 'jobs') {
+    linkedJobId.value = undefined
+  }
   if (!scope.value) {
     if (!scopeLoading.value) loadScope()
     return
@@ -203,13 +213,14 @@ onUnmounted(() => {
       v-else-if="section === 'sessions'"
       :scope="scope"
       @open-run="showRun"
-      @open-jobs="section = 'jobs'"
+      @open-job="openJob"
     />
 
     <Jobs
       v-else-if="section === 'jobs'"
       :project-id="project.project_id"
       :environment="environment"
+      :initial-job-id="linkedJobId"
       @role="scope.role = $event"
       @run="showRun"
     />

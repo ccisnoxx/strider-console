@@ -1,0 +1,150 @@
+import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { flushPromises, mount } from '@vue/test-utils'
+import { session } from '../stores/session'
+import type { JobPage } from '../api/jobs'
+
+const jobsMock = vi.fn()
+const startMock = vi.fn()
+
+vi.mock('../api/jobs', async importOriginal => {
+  const actual = await importOriginal<typeof import('../api/jobs')>()
+  return {
+    ...actual,
+    jobs: (...args: unknown[]) => jobsMock(...args),
+    start: (...args: unknown[]) => startMock(...args),
+  }
+})
+
+import Jobs from '../views/Jobs.vue'
+
+const ActionDialogStub = {
+  template:
+    '<div class="action-dialog-stub"><div class="ad-title">{{ title }}</div><slot /><slot name="footer" /></div>',
+  props: ['title', 'scope', 'identifier', 'consequence', 'tone', 'width', 'busy', 'error'],
+  emits: ['close'],
+}
+
+function makeJobPage(): JobPage {
+  return {
+    role: 'operator',
+    can_start: true,
+    can_stop: true,
+    can_schedule: true,
+    can_edit_metadata: true,
+    creation: null,
+    selected_job_id: 'job_mall_a',
+    jobs: [
+      {
+        job_id: 'job_mall_a',
+        revision: 2,
+        metadata_revision: 1,
+        entry: 'resumable_script',
+        runner_type: 'python_script',
+        display_name: '华东商品同步',
+        description: null,
+        owner_account_id: null,
+        owner: null,
+        tags: [],
+        source_summary: null,
+        sink_summary: null,
+        runbook_note: null,
+        recovery_mode: 'file_cursor',
+        mutex_rules: { overlap: 'SKIP' },
+        deployment_id: 'dep_prod',
+        parameters: { limit: 50, dry_flag: false },
+        parameter_schema: {
+          limit: { type: 'integer', minimum: 1, maximum: 500, default: 50 },
+          dry_flag: { type: 'boolean', default: false },
+        },
+        min_inserted: {},
+        schedule: null,
+        active_run: null,
+        last_run: null,
+        pending_trigger: null,
+      },
+    ],
+    recent: [],
+    recent_dry_runs: [
+      {
+        crawl_run_id: 'run_dry_drift_1',
+        created_at: '2026-12-17T02:00:00Z',
+        control_status: 'succeeded',
+        exit_status: 'VERIFIED',
+        exit_code: 0,
+        acceptance_status: 'PASSED',
+        parameters: { limit: 15, dry_flag: 'false' as unknown as boolean, old_key: 'legacy' },
+        dry_run_options: { timeout_seconds: 90 },
+        duration_seconds: 12,
+        script_processed: 15,
+        script_written: 15,
+        script_errors: 0,
+        current_stage: 'export',
+      },
+    ],
+  }
+}
+
+describe('Jobs.vue dry-run promote, drift guard, idempotency, and initialJobId', () => {
+  beforeEach(() => {
+    jobsMock.mockReset()
+    startMock.mockReset()
+    session.value = {
+      name: 'op_user',
+      accountId: 'acc_1',
+      token: 'tok_test',
+      starts: new Map(),
+    }
+  })
+
+  it('loads initialJobId on mount, warns on schema drift, and submits safe formal params', async () => {
+    jobsMock.mockResolvedValue(makeJobPage())
+    startMock.mockResolvedValue({
+      trigger_id: 'tr_new',
+      decision: 'ACCEPTED',
+      crawl_run_id: 'run_formal_new',
+    })
+
+    const wrapper = mount(Jobs, {
+      props: { projectId: 'proj_d2', environment: 'prod', initialJobId: 'job_mall_a' },
+      global: { stubs: { ActionDialog: ActionDialogStub } },
+    })
+    await flushPromises()
+
+    expect(jobsMock).toHaveBeenCalledWith(
+      expect.objectContaining({ projectId: 'proj_d2', environment: 'prod' }),
+      'job_mall_a',
+    )
+    expect(wrapper.text()).toContain('近期样本试运行对比')
+    expect(wrapper.text()).toContain('run_dry_drift_')
+
+    // 点击「用此参数正式执行」打开确认弹窗，展示 Schema 漂移提示且不把 "false" 反转成 true
+    const promoteBtn = wrapper.find('.dry-run-compare-table button.el-button')
+    await promoteBtn.trigger('click')
+    await flushPromises()
+
+    expect(wrapper.text()).toContain('参数 Schema 漂移提示')
+    expect(wrapper.text()).toContain('dry_flag')
+    expect(wrapper.text()).toContain('old_key')
+
+    // 提交表单：验证向后端发送的 dry_flag 为安全的 false 且 limit 为试运行的 15
+    await wrapper.find('#manual-start-form').trigger('submit')
+    await flushPromises()
+
+    expect(startMock).toHaveBeenCalledTimes(1)
+    expect(startMock.mock.calls[0][2]).toEqual({ limit: 15, dry_flag: false })
+  })
+
+  it('disables dry-run promote button while a manual start idempotency key is pending', async () => {
+    session.value!.starts.set('job_mall_a', { key: 'idem-pending-1', parameters: { limit: 50, dry_flag: false } })
+    jobsMock.mockResolvedValue(makeJobPage())
+
+    const wrapper = mount(Jobs, {
+      props: { projectId: 'proj_d2', environment: 'prod' },
+      global: { stubs: { ActionDialog: ActionDialogStub } },
+    })
+    await flushPromises()
+
+    const promoteBtn = wrapper.find('.dry-run-compare-table button.el-button')
+    expect(promoteBtn.attributes('disabled')).toBeDefined()
+  })
+})

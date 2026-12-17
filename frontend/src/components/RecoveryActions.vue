@@ -433,6 +433,8 @@ async function submit() {
 
 <style scoped>
 .continuation {
+  min-width: 0;
+  max-width: 100%;
   margin-top: 16px;
   padding-top: 14px;
   border-top: 1px solid var(--border-subtle);
@@ -442,6 +444,8 @@ async function submit() {
 .run-tools { justify-content: start; gap: 10px; }
 .run-tools .el-button + .el-button { margin-left: 0; }
 .auto-recovery-box {
+  min-width: 0;
+  max-width: 100%;
   margin-top: 12px;
   padding: 10px 12px;
   border: 1px solid var(--border-subtle);

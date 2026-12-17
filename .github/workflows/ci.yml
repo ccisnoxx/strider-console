@@ -22,7 +22,7 @@ concurrency:
 
 jobs:
   frontend-build:
-    name: Frontend Build & Typecheck
+    name: Frontend Typecheck, Unit Tests & Build
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -36,10 +36,44 @@ jobs:
           cache: "npm"
           cache-dependency-path: "frontend/package-lock.json"
 
-      - name: Install dependencies and build
+      - name: Install dependencies, test, and build
         run: |
           npm --prefix frontend ci --no-audit --no-fund
+          npm --prefix frontend run test
           npm --prefix frontend run build
+
+  frontend-e2e:
+    name: Frontend Playwright E2E Smoke
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup pinned Strider environment
+        uses: ./.github/actions/setup-strider-env
+        with:
+          python-version: "3.12"
+          wheel-url: ${{ secrets.STRIDER_WHEEL_URL }}
+          wheel-auth-header: ${{ secrets.STRIDER_WHEEL_AUTH_HEADER }}
+          strider-repo-url: ${{ vars.STRIDER_REPO_URL }}
+          strider-repo-token: ${{ secrets.STRIDER_REPO_TOKEN }}
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: "frontend/package-lock.json"
+
+      - name: Install frontend dependencies, Chromium, and build UI
+        run: |
+          npm --prefix frontend ci --no-audit --no-fund
+          npx --prefix frontend playwright install --with-deps chromium
+          npm --prefix frontend run build
+
+      - name: Run Playwright browser E2E & mobile layout smoke tests
+        run: npm --prefix frontend run test:e2e
 
   backend-unit-and-offline-gates:
     name: Backend Unit Tests & Offline Gates

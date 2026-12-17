@@ -6,5 +6,7 @@ __pycache__/
 *.egg-info/
 frontend/node_modules/
 frontend/dist/
+frontend/test-results/
+frontend/playwright-report/
 .delivery/
 deploy/production/.env

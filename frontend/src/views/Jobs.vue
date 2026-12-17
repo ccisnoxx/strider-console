@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, ref } from 'vue'
+import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import { ElButton, ElInput } from 'element-plus'
 import {
   Box,
@@ -33,9 +33,9 @@ import {
   save,
   start,
 } from '../api/jobs'
-import type { ActiveRunSummary, AutoRecoveryPolicy, DryRunHistoryItem, Job, JobPage, MutexRules, ParamRule, ParamValue, Schedule, Scope } from '../api/jobs'
+import type { ActiveRunSummary, AutoRecoveryPolicy, DryRunHistoryItem, Job, JobPage, MutexRules, ParamValue, Schedule, Scope } from '../api/jobs'
 import { states, stopRun, verdicts } from '../api/runs'
-import { initialRawParams, validateRawParams } from '../utils/params'
+import { dryRunParamDiffs, initialRawParams, prefillFromDryRun, validateRawParams } from '../utils/params'
 import ActionDialog from '../components/shared/ActionDialog.vue'
 import ParameterFields, { type RawParamMap } from '../components/shared/ParameterFields.vue'
 import CreateJob from '../components/CreateJob.vue'
@@ -44,7 +44,7 @@ import EditJobPolicy from '../components/EditJobPolicy.vue'
 import ScheduleEditor from '../components/ScheduleEditor.vue'
 import './jobs.css'
 
-const props = defineProps<Scope>()
+const props = defineProps<Scope & { initialJobId?: string }>()
 const emit = defineEmits<{ role: [role: JobPage['role']]; run: [id: string] }>()
 const data = ref<JobPage>()
 const current = computed(() => data.value?.jobs.find(item => item.job_id === data.value?.selected_job_id))
@@ -192,30 +192,6 @@ function formatDurationShort(sec: number | null) {
   return `${mins}m ${rem}s`
 }
 
-function dryRunParamDiffs(
-  dryParams: Record<string, ParamValue>,
-  jobParams: Record<string, ParamValue> | null,
-): { key: string; value: string; baseline: string | null }[] {
-  const keys = new Set<string>([
-    ...Object.keys(dryParams ?? {}),
-    ...Object.keys(jobParams ?? {}),
-  ])
-  const diffs: { key: string; value: string; baseline: string | null }[] = []
-  for (const key of Array.from(keys).sort()) {
-    const hasDry = key in (dryParams ?? {})
-    const hasBase = jobParams !== null && key in jobParams
-    const dryVal = hasDry ? dryParams[key] : undefined
-    const baseVal = hasBase ? jobParams[key] : undefined
-    if (hasDry && hasBase && dryVal === baseVal) continue
-    diffs.push({
-      key,
-      value: hasDry ? String(dryVal) : '（未传入）',
-      baseline: hasBase ? String(baseVal) : null,
-    })
-  }
-  return diffs
-}
-
 const dryRunDiffsById = computed(() => {
   const map: Record<string, { key: string; value: string; baseline: string | null }[]> = {}
   const base = current.value?.parameters ?? null
@@ -224,57 +200,6 @@ const dryRunDiffsById = computed(() => {
   }
   return map
 })
-
-function isCompatibleParamValue(rule: ParamRule, val: unknown): boolean {
-  const t = rule.type ?? 'integer'
-  if (t === 'boolean') return typeof val === 'boolean'
-  if (t === 'enum' && 'values' in rule) {
-    return typeof val === 'string' && rule.values.includes(val)
-  }
-  if (t === 'string') return typeof val === 'string'
-  if ('minimum' in rule) {
-    return (
-      typeof val === 'number' &&
-      Number.isSafeInteger(val) &&
-      val >= rule.minimum &&
-      val <= rule.maximum
-    )
-  }
-  return false
-}
-
-function prefillFromDryRun(
-  schema: Record<string, ParamRule>,
-  dryParams: Record<string, ParamValue>,
-  jobParams: Record<string, ParamValue> | null,
-): { fields: RawParamMap; notes: string[] } {
-  const fields: RawParamMap = {}
-  const notes: string[] = []
-  const safeDry = dryParams ?? {}
-  for (const [key, rule] of Object.entries(schema)) {
-    const t = rule.type ?? 'integer'
-    const fallback = jobParams && key in jobParams ? jobParams[key] : rule.default
-    if (key in safeDry) {
-      const val = safeDry[key]
-      if (isCompatibleParamValue(rule, val)) {
-        fields[key] = t === 'boolean' ? (val as boolean) : String(val)
-      } else {
-        fields[key] = t === 'boolean' ? Boolean(fallback) : String(fallback)
-        notes.push(
-          `参数 ${key}（原试运行值 ${String(val)}）与当前版本 Schema 不兼容，已回退为作业当前配置（${String(fallback)}）。`,
-        )
-      }
-    } else {
-      fields[key] = t === 'boolean' ? Boolean(fallback) : String(fallback)
-      notes.push(`当前版本新增参数 ${key}，试运行未包含，已沿用作业当前配置（${String(fallback)}）。`)
-    }
-  }
-  const extraKeys = Object.keys(safeDry).filter(k => !(k in schema)).sort()
-  if (extraKeys.length) {
-    notes.push(`历史试运行包含已从当前版本移除的参数（${extraKeys.join('、')}），已自动忽略。`)
-  }
-  return { fields, notes }
-}
 
 function open(
   type: 'create' | 'schedule' | 'metadata' | 'policy' | 'pause' | 'stop' | 'manual_start' | 'dry_run' | 'cancel_pending',
@@ -479,7 +404,13 @@ async function dispatch(
     pending.value = false
   }
 }
-onMounted(() => load())
+watch(
+  () => props.initialJobId,
+  id => {
+    if (id && id !== current.value?.job_id && !pending.value) load(id)
+  },
+)
+onMounted(() => load(props.initialJobId))
 onUnmounted(() => {
   disposed = true
   invalidate()

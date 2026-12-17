@@ -35,7 +35,7 @@ def test_github_actions_ci_matches_release_manifest_and_security_invariants():
     assert ci["permissions"] == {"contents": "read"}
     assert "concurrency" in ci
     jobs = ci["jobs"]
-    assert {"frontend-build", "backend-unit-and-offline-gates", "live-mysql8-and-redis7-e2e"} <= set(jobs)
+    assert {"frontend-build", "frontend-e2e", "backend-unit-and-offline-gates", "live-mysql8-and-redis7-e2e"} <= set(jobs)
 
     # 校验实机双库镜像版本与 release-manifest.json 精确一致
     live_job = jobs["live-mysql8-and-redis7-e2e"]
@@ -60,7 +60,9 @@ def test_github_actions_ci_matches_release_manifest_and_security_invariants():
     # 校验关键门禁命令全部纳入 CI
     ci_text = (ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
     for required_cmd in (
+        "npm --prefix frontend run test",
         "npm --prefix frontend run build",
+        "npm --prefix frontend run test:e2e",
         "scripts/verify-mysql-migrations --check-sql-offline",
         "pytest backend/tests",
         "scripts/verify-e2e-live",

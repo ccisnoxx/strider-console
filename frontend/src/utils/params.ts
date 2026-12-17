@@ -79,3 +79,84 @@ export function validateRawParams(
   }
   return parsed
 }
+
+export type DryRunParamDiff = {
+  key: string
+  value: string
+  baseline: string | null
+}
+
+export function dryRunParamDiffs(
+  dryParams: Record<string, ParamValue>,
+  jobParams: Record<string, ParamValue> | null,
+): DryRunParamDiff[] {
+  const keys = new Set<string>([
+    ...Object.keys(dryParams ?? {}),
+    ...Object.keys(jobParams ?? {}),
+  ])
+  const diffs: DryRunParamDiff[] = []
+  for (const key of Array.from(keys).sort()) {
+    const hasDry = key in (dryParams ?? {})
+    const hasBase = jobParams !== null && key in jobParams
+    const dryVal = hasDry ? dryParams[key] : undefined
+    const baseVal = hasBase ? jobParams[key] : undefined
+    if (hasDry && hasBase && dryVal === baseVal) continue
+    diffs.push({
+      key,
+      value: hasDry ? String(dryVal) : '（未传入）',
+      baseline: hasBase ? String(baseVal) : null,
+    })
+  }
+  return diffs
+}
+
+export function isCompatibleParamValue(rule: ParamRule, val: unknown): boolean {
+  const t = rule.type ?? 'integer'
+  if (t === 'boolean') return typeof val === 'boolean'
+  if (t === 'enum' && 'values' in rule) {
+    return typeof val === 'string' && rule.values.includes(val)
+  }
+  if (t === 'string') return typeof val === 'string'
+  if ('minimum' in rule) {
+    return (
+      typeof val === 'number' &&
+      Number.isSafeInteger(val) &&
+      val >= rule.minimum &&
+      val <= rule.maximum
+    )
+  }
+  return false
+}
+
+export function prefillFromDryRun(
+  schema: Record<string, ParamRule>,
+  dryParams: Record<string, ParamValue>,
+  jobParams: Record<string, ParamValue> | null,
+): { fields: RawParamMap; notes: string[] } {
+  const fields: RawParamMap = {}
+  const notes: string[] = []
+  const safeDry = dryParams ?? {}
+  for (const [key, rule] of Object.entries(schema)) {
+    const t = rule.type ?? 'integer'
+    const fallback = jobParams && key in jobParams ? jobParams[key] : rule.default
+    if (key in safeDry) {
+      const val = safeDry[key]
+      if (isCompatibleParamValue(rule, val)) {
+        fields[key] = t === 'boolean' ? (val as boolean) : String(val)
+      } else {
+        fields[key] = t === 'boolean' ? Boolean(fallback) : String(fallback)
+        notes.push(
+          `参数 ${key}（原试运行值 ${String(val)}）与当前版本 Schema 不兼容，已回退为作业当前配置（${String(fallback)}）。`,
+        )
+      }
+    } else {
+      fields[key] = t === 'boolean' ? Boolean(fallback) : String(fallback)
+      notes.push(`当前版本新增参数 ${key}，试运行未包含，已沿用作业当前配置（${String(fallback)}）。`)
+    }
+  }
+  const extraKeys = Object.keys(safeDry).filter(k => !(k in schema)).sort()
+  if (extraKeys.length) {
+    notes.push(`历史试运行包含已从当前版本移除的参数（${extraKeys.join('、')}），已自动忽略。`)
+  }
+  return { fields, notes }
+}

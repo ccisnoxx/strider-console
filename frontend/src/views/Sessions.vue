@@ -7,7 +7,7 @@ import { listSessions, type SessionPoolItem, type SessionStatusPage } from '../a
 import { states, utc, verdicts } from '../api/runs'
 
 const props = defineProps<{ scope: ProjectDetail }>()
-const emit = defineEmits<{ 'open-run': [id: string]; 'open-jobs': [] }>()
+const emit = defineEmits<{ 'open-run': [id: string]; 'open-job': [jobId: string] }>()
 
 const page = ref<SessionStatusPage>()
 const loading = ref(false)
@@ -235,7 +235,7 @@ onUnmounted(() => {
                 type="button"
                 class="meta-chip job-link-chip"
                 :title="`${j.job_id} (${j.deployment_id})`"
-                @click="emit('open-jobs')"
+                @click="emit('open-job', j.job_id)"
               >
                 {{ j.display_name || j.entry }}
               </button>
