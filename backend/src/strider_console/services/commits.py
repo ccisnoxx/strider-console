@@ -1184,31 +1184,74 @@ def commits_page(conn, run_id: str, *, sink_id: str | None = None, cursor: str |
     }
 
 
-def prune_settled_evidence(conn, *, older_than_days: int = 30, batch_limit: int = 200) -> dict:
-    """受控证据清理：严格关联资源占用、人工核对、待处理运维操作与恢复依赖，只清理已安全完结运行的原始明细。"""
-    if older_than_days < 1 or batch_limit < 1:
-        raise ValueError("清理窗口与批次上限必须为正整数")
-    cutoff = datetime.now(UTC).replace(tzinfo=None) - timedelta(days=older_than_days)
-    r = crawl_run.c
+def settled_run_prunable_predicates(r, *, cutoff: datetime) -> tuple:
+    """统一的可安全清理运行前置谓词（单源定义，供 delivery_commit 与 run_checkpoint 共用）。
+
+    安全守卫：
+    1. 创建时间、全部执行最后活跃时间及全部 delivery_summary 创建时间均早于 cutoff；
+    2. 无存活 resource_claim、无未确认 dispatch_outbox；
+    3. 所有非替代执行均已核实退出/未启动、为终态且证据状态非 PENDING/INCOMPLETE/CONFLICT；
+    4. acceptance_status 非 PENDING，且为 UNKNOWN 时必须已存在 manual_close 结案事件；
+    5. 无未结案人工核对（显式带 ev.crawl_run_id 前导索引列避免全表扫描）、无 PENDING 运维单、无活跃自动恢复；
+    6. 不存在持锁、未终态、待验收或有未确认派发的子运行（parent_run_id）。
+    """
+    from strider_console.models import auto_recovery_attempt, dispatch_outbox
+
     ex = execution.c
     ev = run_event.c
     op = run_operation.c
-    child = crawl_run.alias("child_run").c
+    ar = auto_recovery_attempt.c
+    ds = delivery_summary.c
+    do = dispatch_outbox.c
+    child = crawl_run.alias("prune_child_run").c
+    child_ex = execution.alias("prune_child_exec").c
+    child_do_tbl = dispatch_outbox.alias("prune_child_outbox")
+    child_ex_do_tbl = execution.alias("prune_child_exec_do")
 
-    has_claims = sa.exists(sa.select(1).where(resource_claim.c.crawl_run_id == r.id))
-    has_non_terminal = sa.exists(
+    def _unsafe_exec_clause(exec_col):
+        return sa.or_(
+            exec_col.exit_status.not_in(("VERIFIED", "NOT_STARTED")),
+            sa.and_(
+                exec_col.exit_status != "NOT_STARTED",
+                sa.or_(
+                    exec_col.control_status.is_(None),
+                    exec_col.control_status.not_in(("succeeded", "failed", "stopped")),
+                    exec_col.evidence_status.in_(("PENDING", "INCOMPLETE", "CONFLICT")),
+                ),
+            ),
+        )
+
+    has_recent_exec_activity = sa.exists(
         sa.select(1).where(
             ex.crawl_run_id == r.id,
-            ~ex.superseded,
-            ex.exit_status != "NOT_STARTED",
-            sa.or_(ex.control_status.is_(None), ex.control_status.not_in(("succeeded", "failed", "stopped"))),
+            sa.func.coalesce(ex.exit_verified_at, ex.observed_at, ex.created_at) >= cutoff,
         )
+    )
+    has_recent_summary = sa.exists(
+        sa.select(1).where(ds.crawl_run_id == r.id, ds.created_at >= cutoff)
+    )
+    has_claims = sa.exists(sa.select(1).where(resource_claim.c.crawl_run_id == r.id))
+    has_unsafe_exec = sa.exists(
+        sa.select(1).where(ex.crawl_run_id == r.id, ~ex.superseded, _unsafe_exec_clause(ex))
+    )
+    has_unconfirmed_dispatch = sa.exists(
+        sa.select(1)
+        .select_from(dispatch_outbox.join(execution, do.execution_id == ex.id))
+        .where(ex.crawl_run_id == r.id, do.phase != "CONFIRMED")
+    )
+    acceptance_settled = sa.and_(
+        r.acceptance_status.in_(("PASSED", "FAILED", "NOT_CONFIGURED", "NOT_APPLICABLE", "UNKNOWN")),
+        sa.or_(
+            r.acceptance_status != "UNKNOWN",
+            sa.exists(sa.select(1).where(ev.crawl_run_id == r.id, ev.source == "manual_close")),
+        ),
     )
     has_open_manual = sa.exists(
         sa.select(1).where(
             ex.crawl_run_id == r.id,
             sa.exists(
                 sa.select(1).where(
+                    ev.crawl_run_id == ex.crawl_run_id,
                     ev.execution_id == ex.id,
                     ev.owner_epoch == ex.owner_epoch,
                     ev.source == "manual",
@@ -1216,6 +1259,7 @@ def prune_settled_evidence(conn, *, older_than_days: int = 30, batch_limit: int 
             ),
             ~sa.exists(
                 sa.select(1).where(
+                    ev.crawl_run_id == ex.crawl_run_id,
                     ev.execution_id == ex.id,
                     ev.owner_epoch == ex.owner_epoch,
                     ev.source == "manual_close",
@@ -1226,30 +1270,126 @@ def prune_settled_evidence(conn, *, older_than_days: int = 30, batch_limit: int 
     has_pending_ops = sa.exists(
         sa.select(1).where(op.crawl_run_id == r.id, op.state == "PENDING")
     )
+    has_active_auto_recovery = sa.exists(
+        sa.select(1).where(
+            ar.crawl_run_id == r.id,
+            ar.state.in_(("SCHEDULED", "EXECUTING")),
+        )
+    )
     has_active_child = sa.exists(
         sa.select(1).where(
             child.parent_run_id == r.id,
-            sa.exists(sa.select(1).where(resource_claim.c.crawl_run_id == child.id)),
+            sa.or_(
+                child.acceptance_status == "PENDING",
+                sa.exists(sa.select(1).where(resource_claim.c.crawl_run_id == child.id)),
+                sa.exists(
+                    sa.select(1).where(
+                        child_ex.crawl_run_id == child.id,
+                        ~child_ex.superseded,
+                        _unsafe_exec_clause(child_ex),
+                    )
+                ),
+                sa.exists(
+                    sa.select(1)
+                    .select_from(
+                        child_do_tbl.join(
+                            child_ex_do_tbl,
+                            child_do_tbl.c.execution_id == child_ex_do_tbl.c.id,
+                        )
+                    )
+                    .where(
+                        child_ex_do_tbl.c.crawl_run_id == child.id,
+                        child_do_tbl.c.phase != "CONFIRMED",
+                    )
+                ),
+            ),
         )
     )
+    return (
+        r.created_at < cutoff,
+        ~has_recent_exec_activity,
+        ~has_recent_summary,
+        acceptance_settled,
+        ~has_claims,
+        ~has_unsafe_exec,
+        ~has_unconfirmed_dispatch,
+        ~has_open_manual,
+        ~has_pending_ops,
+        ~has_active_auto_recovery,
+        ~has_active_child,
+    )
 
-    eligible_runs = conn.scalars(
+
+def prune_settled_evidence(
+    conn,
+    *,
+    older_than_days: int = 30,
+    batch_limit: int = 200,
+    now: datetime | None = None,
+    dry_run: bool = False,
+) -> dict:
+    """受控证据清理：锁 crawl_run(FOR UPDATE SKIP LOCKED) 后复核安全前提，并按行数有界（<= batch_limit）删除原始明细。"""
+    if older_than_days < 1 or batch_limit < 1:
+        raise ValueError("清理窗口与批次上限必须为正整数")
+
+    now_dt = (
+        now.astimezone(UTC).replace(tzinfo=None)
+        if now is not None and now.tzinfo is not None
+        else (now if now is not None else datetime.now(UTC).replace(tzinfo=None))
+    )
+    cutoff = now_dt - timedelta(days=older_than_days)
+    r = crawl_run.c
+    dc = delivery_commit.c
+    predicates = settled_run_prunable_predicates(r, cutoff=cutoff)
+
+    cand_runs = conn.scalars(
         sa.select(r.id)
         .where(
-            r.created_at < cutoff,
-            ~has_claims,
-            ~has_non_terminal,
-            ~has_open_manual,
-            ~has_pending_ops,
-            ~has_active_child,
-            sa.exists(sa.select(1).where(delivery_commit.c.crawl_run_id == r.id)),
+            *predicates,
+            sa.exists(sa.select(1).where(dc.crawl_run_id == r.id)),
         )
         .order_by(r.created_at, r.id)
         .limit(batch_limit)
     ).all()
-    if not eligible_runs:
+    if not cand_runs:
         return {"pruned_runs": 0, "pruned_commits": 0}
+
+    if dry_run:
+        verified_runs = list(cand_runs)
+    else:
+        locked_runs = conn.scalars(
+            sa.select(r.id)
+            .where(r.id.in_(cand_runs))
+            .order_by(r.id)
+            .with_for_update(skip_locked=True)
+        ).all()
+        if not locked_runs:
+            return {"pruned_runs": 0, "pruned_commits": 0}
+        verified_runs = conn.scalars(
+            sa.select(r.id)
+            .where(r.id.in_(locked_runs), *predicates)
+            .order_by(r.id)
+        ).all()
+        if not verified_runs:
+            return {"pruned_runs": 0, "pruned_commits": 0}
+
+    # 按主键 (crawl_run_id, sink_id, commit_id) 严格按行数上限分块，防止单大运行引发百万行单语句删锁
+    pk_rows = conn.execute(
+        sa.select(dc.crawl_run_id, dc.sink_id, dc.commit_id)
+        .where(dc.crawl_run_id.in_(verified_runs))
+        .order_by(dc.crawl_run_id, dc.sink_id, dc.commit_id)
+        .limit(batch_limit)
+    ).all()
+    if not pk_rows:
+        return {"pruned_runs": 0, "pruned_commits": 0}
+    touched_runs = len({row.crawl_run_id for row in pk_rows})
+    if dry_run:
+        return {"pruned_runs": touched_runs, "pruned_commits": len(pk_rows)}
     deleted = conn.execute(
-        delivery_commit.delete().where(delivery_commit.c.crawl_run_id.in_(eligible_runs))
+        delivery_commit.delete().where(
+            sa.tuple_(dc.crawl_run_id, dc.sink_id, dc.commit_id).in_(
+                [(row.crawl_run_id, row.sink_id, row.commit_id) for row in pk_rows]
+            )
+        )
     ).rowcount
-    return {"pruned_runs": len(eligible_runs), "pruned_commits": int(deleted or 0)}
+    return {"pruned_runs": touched_runs, "pruned_commits": int(deleted or 0)}

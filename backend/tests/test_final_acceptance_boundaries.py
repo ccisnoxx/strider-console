@@ -370,6 +370,7 @@ def test_commit_pagination_colon_sink_cross_sink_conflict_and_child_prune_guards
                     revision=1,
                     summary={"commit_count": 1},
                     basis={"receipt_count": 1},
+                    created_at=old,
                 )
             )
 

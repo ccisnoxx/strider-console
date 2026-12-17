@@ -1,0 +1,319 @@
+{
+  "uid": "strider-console-ops",
+  "title": "Strider Console · 调度与基础设施运维总览",
+  "tags": ["strider-console", "operations", "prometheus"],
+  "timezone": "browser",
+  "schemaVersion": 39,
+  "version": 1,
+  "refresh": "15s",
+  "editable": false,
+  "time": { "from": "now-6h", "to": "now" },
+  "panels": [
+    {
+      "id": 1,
+      "type": "stat",
+      "title": "调度心跳滞后 (s)",
+      "gridPos": { "x": 0, "y": 0, "w": 4, "h": 4 },
+      "datasource": { "type": "prometheus", "uid": "strider-prometheus" },
+      "targets": [
+        { "refId": "A", "expr": "time() - strider_scheduler_last_tick_timestamp_seconds" }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              { "color": "green", "value": null },
+              { "color": "orange", "value": 30 },
+              { "color": "red", "value": 60 }
+            ]
+          }
+        },
+        "overrides": []
+      }
+    },
+    {
+      "id": 2,
+      "type": "stat",
+      "title": "待派发 START / 待确认 STOP",
+      "gridPos": { "x": 4, "y": 0, "w": 4, "h": 4 },
+      "datasource": { "type": "prometheus", "uid": "strider-prometheus" },
+      "targets": [
+        { "refId": "A", "expr": "strider_dispatch_pending_count", "legendFormat": "START Pending" },
+        { "refId": "B", "expr": "strider_stop_pending_count", "legendFormat": "STOP Pending" }
+      ],
+      "fieldConfig": { "defaults": { "unit": "short" }, "overrides": [] }
+    },
+    {
+      "id": 3,
+      "type": "stat",
+      "title": "已退出未结算运行",
+      "gridPos": { "x": 8, "y": 0, "w": 4, "h": 4 },
+      "datasource": { "type": "prometheus", "uid": "strider-prometheus" },
+      "targets": [
+        { "refId": "A", "expr": "strider_runs_exited_unsettled" }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              { "color": "green", "value": null },
+              { "color": "orange", "value": 1 }
+            ]
+          }
+        },
+        "overrides": []
+      }
+    },
+    {
+      "id": 4,
+      "type": "stat",
+      "title": "待人工核对实例",
+      "gridPos": { "x": 12, "y": 0, "w": 4, "h": 4 },
+      "datasource": { "type": "prometheus", "uid": "strider-prometheus" },
+      "targets": [
+        { "refId": "A", "expr": "strider_manual_review_open" }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              { "color": "green", "value": null },
+              { "color": "red", "value": 1 }
+            ]
+          }
+        },
+        "overrides": []
+      }
+    },
+    {
+      "id": 5,
+      "type": "stat",
+      "title": "告警 Outbox 待投递",
+      "gridPos": { "x": 16, "y": 0, "w": 4, "h": 4 },
+      "datasource": { "type": "prometheus", "uid": "strider-prometheus" },
+      "targets": [
+        { "refId": "A", "expr": "strider_alert_outbox_pending" }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              { "color": "green", "value": null },
+              { "color": "orange", "value": 1 }
+            ]
+          }
+        },
+        "overrides": []
+      }
+    },
+    {
+      "id": 6,
+      "type": "stat",
+      "title": "独占会话锁 (session_slot)",
+      "gridPos": { "x": 20, "y": 0, "w": 4, "h": 4 },
+      "datasource": { "type": "prometheus", "uid": "strider-prometheus" },
+      "targets": [
+        { "refId": "A", "expr": "strider_session_claims_held" }
+      ],
+      "fieldConfig": { "defaults": { "unit": "short" }, "overrides": [] }
+    },
+    {
+      "id": 7,
+      "type": "timeseries",
+      "title": "触发决策速率（按来源与结论）",
+      "gridPos": { "x": 0, "y": 4, "w": 12, "h": 8 },
+      "datasource": { "type": "prometheus", "uid": "strider-prometheus" },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (source, decision) (rate(strider_triggers_total[5m]))",
+          "legendFormat": "{{source}} / {{decision}}"
+        }
+      ],
+      "fieldConfig": { "defaults": { "unit": "ops" }, "overrides": [] }
+    },
+    {
+      "id": 8,
+      "type": "timeseries",
+      "title": "调度 / 派发 / 停止 P95 延迟 (s)",
+      "gridPos": { "x": 12, "y": 4, "w": 12, "h": 8 },
+      "datasource": { "type": "prometheus", "uid": "strider-prometheus" },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "histogram_quantile(0.95, sum by (le) (rate(strider_schedule_due_lag_seconds_bucket[5m])))",
+          "legendFormat": "Schedule Due Lag P95"
+        },
+        {
+          "refId": "B",
+          "expr": "histogram_quantile(0.95, sum by (le) (rate(strider_dispatch_start_confirm_seconds_bucket[5m])))",
+          "legendFormat": "START Confirm P95"
+        },
+        {
+          "refId": "C",
+          "expr": "histogram_quantile(0.95, sum by (le) (rate(strider_stop_request_to_confirm_seconds_bucket[5m])))",
+          "legendFormat": "STOP Confirm P95"
+        },
+        {
+          "refId": "D",
+          "expr": "histogram_quantile(0.95, sum by (le) (rate(strider_stop_confirm_to_exit_seconds_bucket[5m])))",
+          "legendFormat": "STOP Exit Verified P95"
+        }
+      ],
+      "fieldConfig": { "defaults": { "unit": "s" }, "overrides": [] }
+    },
+    {
+      "id": 9,
+      "type": "timeseries",
+      "title": "派发隔离池并发与背压拒绝",
+      "gridPos": { "x": 0, "y": 12, "w": 12, "h": 8 },
+      "datasource": { "type": "prometheus", "uid": "strider-prometheus" },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "strider_dispatch_pool_running",
+          "legendFormat": "{{pool}} running"
+        },
+        {
+          "refId": "B",
+          "expr": "strider_dispatch_pool_queued",
+          "legendFormat": "{{pool}} queued"
+        },
+        {
+          "refId": "C",
+          "expr": "sum by (pool) (increase(strider_dispatch_pool_rejected_queue_full_total[5m]))",
+          "legendFormat": "{{pool}} rejected (5m)"
+        }
+      ],
+      "fieldConfig": { "defaults": { "unit": "short" }, "overrides": [] }
+    },
+    {
+      "id": 10,
+      "type": "timeseries",
+      "title": "控制路由退避与连续失败",
+      "gridPos": { "x": 12, "y": 12, "w": 12, "h": 8 },
+      "datasource": { "type": "prometheus", "uid": "strider-prometheus" },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "strider_route_backed_off_count",
+          "legendFormat": "{{control_ref}} backed off"
+        },
+        {
+          "refId": "B",
+          "expr": "strider_route_consecutive_failures_max",
+          "legendFormat": "{{control_ref}} max failures"
+        },
+        {
+          "refId": "C",
+          "expr": "strider_route_backoff_remaining_max_seconds",
+          "legendFormat": "{{control_ref}} backoff (s)"
+        }
+      ],
+      "fieldConfig": { "defaults": { "unit": "short" }, "overrides": [] }
+    },
+    {
+      "id": 11,
+      "type": "timeseries",
+      "title": "节点槽位占用与心跳过期年龄",
+      "gridPos": { "x": 0, "y": 20, "w": 12, "h": 8 },
+      "datasource": { "type": "prometheus", "uid": "strider-prometheus" },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "strider_node_slots_used",
+          "legendFormat": "{{environment}}/{{pool}} used"
+        },
+        {
+          "refId": "B",
+          "expr": "strider_node_slots_total",
+          "legendFormat": "{{environment}}/{{pool}} total"
+        },
+        {
+          "refId": "C",
+          "expr": "strider_node_heartbeat_max_age_seconds",
+          "legendFormat": "{{deployment}} max hb age (s)"
+        }
+      ],
+      "fieldConfig": { "defaults": { "unit": "short" }, "overrides": [] }
+    },
+    {
+      "id": 12,
+      "type": "timeseries",
+      "title": "节点 Journal 与产物隔离目录磁盘占用",
+      "gridPos": { "x": 12, "y": 20, "w": 12, "h": 8 },
+      "datasource": { "type": "prometheus", "uid": "strider-prometheus" },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "strider_telemetry_journal_bytes",
+          "legendFormat": "{{node}} journal"
+        },
+        {
+          "refId": "B",
+          "expr": "strider_artifact_storage_bytes",
+          "legendFormat": "{{node}} artifacts"
+        }
+      ],
+      "fieldConfig": { "defaults": { "unit": "bytes" }, "overrides": [] }
+    },
+    {
+      "id": 13,
+      "type": "timeseries",
+      "title": "产物 GC 与平台留存数据清理 (1h 增量)",
+      "gridPos": { "x": 0, "y": 28, "w": 12, "h": 8 },
+      "datasource": { "type": "prometheus", "uid": "strider-prometheus" },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (target) (increase(strider_retention_pruned_rows_total[1h]))",
+          "legendFormat": "retention {{target}}"
+        },
+        {
+          "refId": "B",
+          "expr": "sum by (node) (increase(strider_artifact_pruned_dirs_total[1h]))",
+          "legendFormat": "artifact_gc {{node}} dirs"
+        },
+        {
+          "refId": "C",
+          "expr": "increase(strider_retention_errors_total[1h])",
+          "legendFormat": "retention errors"
+        }
+      ],
+      "fieldConfig": { "defaults": { "unit": "short" }, "overrides": [] }
+    },
+    {
+      "id": 14,
+      "type": "timeseries",
+      "title": "Exporter 快照自监控与告警重试",
+      "gridPos": { "x": 12, "y": 28, "w": 12, "h": 8 },
+      "datasource": { "type": "prometheus", "uid": "strider-prometheus" },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "strider_metrics_snapshot_stale",
+          "legendFormat": "{{scope}} stale"
+        },
+        {
+          "refId": "B",
+          "expr": "strider_metrics_collection_duration_seconds",
+          "legendFormat": "{{scope}} collect (s)"
+        },
+        {
+          "refId": "C",
+          "expr": "strider_alert_outbox_failed_attempts_total",
+          "legendFormat": "alert outbox failed attempts"
+        }
+      ],
+      "fieldConfig": { "defaults": { "unit": "short" }, "overrides": [] }
+    }
+  ]
+}

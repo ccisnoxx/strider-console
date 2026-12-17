@@ -1,0 +1,140 @@
+name: "Setup Strider Console Python Environment"
+description: "按 release-manifest.json 校验并安装固定版本的 Strider wheel 与 Console 依赖（fail-closed）"
+
+inputs:
+  python-version:
+    description: "Python 版本（须与 release-manifest.json 一致）"
+    required: false
+    default: "3.12"
+  wheel-url:
+    description: "可选：私有/内网 Strider wheel 下载地址（https://）"
+    required: false
+    default: ""
+  wheel-auth-header:
+    description: "可选：下载私有 wheel 的 Authorization 请求头（如 Bearer <token>）"
+    required: false
+    default: ""
+  strider-repo-url:
+    description: "可选：覆盖 release-manifest.json 中的 Strider Git 仓库地址"
+    required: false
+    default: ""
+  strider-repo-token:
+    description: "可选：用于拉取私有 Strider Git 仓库的只读访问令牌"
+    required: false
+    default: ""
+
+runs:
+  using: "composite"
+  steps:
+    - name: Setup Python
+      uses: actions/setup-python@v5
+      with:
+        python-version: ${{ inputs.python-version }}
+        cache: "pip"
+        cache-dependency-path: "backend/requirements.txt"
+
+    - name: Provision and verify pinned Strider wheel
+      shell: bash
+      env:
+        INPUT_WHEEL_URL: ${{ inputs.wheel-url }}
+        INPUT_WHEEL_AUTH_HEADER: ${{ inputs.wheel-auth-header }}
+        INPUT_STRIDER_REPO_URL: ${{ inputs.strider-repo-url }}
+        INPUT_STRIDER_REPO_TOKEN: ${{ inputs.strider-repo-token }}
+      run: |
+        set -euo pipefail
+        mkdir -p .delivery
+        WORK="$(mktemp -d "${RUNNER_TEMP:-/tmp}/strider-ci-wheel.XXXXXX")"
+        trap 'rm -rf "$WORK"' EXIT
+
+        eval "$(python - release-manifest.json <<'PY'
+        import json, shlex, sys
+        from pathlib import Path
+        data = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+        s = data["strider"]
+        print("STRIDER_REPO=" + shlex.quote(s["repository"]))
+        print("STRIDER_COMMIT=" + shlex.quote(s["commit"]))
+        print("STRIDER_TAG=" + shlex.quote(s["tag"]))
+        print("STRIDER_VERSION=" + shlex.quote(s["version"]))
+        print("WHEEL_FILENAME=" + shlex.quote(s["wheel_filename"]))
+        print("WHEEL_URL=" + shlex.quote(s["wheel_url"]))
+        print("STRIDER_PUBLISHED=" + ("1" if s.get("published") else "0"))
+        PY
+        )"
+
+        TARGET_WHEEL=".delivery/${WHEEL_FILENAME}"
+        VERIFY_ARGS=("--manifest" "release-manifest.json")
+
+        if [ -f "$TARGET_WHEEL" ]; then
+          VERIFY_ARGS+=("--verify-file-sha256")
+        elif [ -n "$INPUT_WHEEL_URL" ]; then
+          CURL_CFG="$WORK/curl.cfg"
+          umask 077
+          python - "$CURL_CFG" <<'PY'
+        import os, sys
+        from pathlib import Path
+        url = os.environ["INPUT_WHEEL_URL"]
+        auth = os.environ.get("INPUT_WHEEL_AUTH_HEADER", "")
+        def _check(name: str, val: str) -> None:
+            if any(ch in val for ch in ('\r', '\n', '"', '\\')) or not val.isprintable():
+                raise SystemExit(f"::error::{name} contains forbidden control or quote characters")
+        _check("STRIDER_WHEEL_URL", url)
+        if not url.startswith("https://"):
+            raise SystemExit("::error::STRIDER_WHEEL_URL must use https://")
+        lines = [f'url = "{url}"']
+        if auth:
+            _check("STRIDER_WHEEL_AUTH_HEADER", auth)
+            lines.append(f'header = "Authorization: {auth}"')
+        Path(sys.argv[1]).write_text("\n".join(lines) + "\n", encoding="utf-8")
+        PY
+          curl -K "$CURL_CFG" --proto '=https' --tlsv1.2 -fsSL -o "$TARGET_WHEEL"
+          rm -f "$CURL_CFG"
+          VERIFY_ARGS+=("--verify-file-sha256")
+        elif [ "$STRIDER_PUBLISHED" = "1" ]; then
+          curl --proto '=https' --tlsv1.2 -fsSL "$WHEEL_URL" -o "$TARGET_WHEEL"
+          VERIFY_ARGS+=("--verify-file-sha256")
+        elif [ -n "$INPUT_STRIDER_REPO_TOKEN" ] || [ -n "$INPUT_STRIDER_REPO_URL" ]; then
+          REPO_URL="${INPUT_STRIDER_REPO_URL:-$STRIDER_REPO}"
+          if [[ "$REPO_URL" != https://* ]]; then
+            echo "::error::STRIDER_REPO_URL must use https://" >&2
+            exit 2
+          fi
+          python -m pip install --disable-pip-version-check --quiet build
+          GIT_DIR="$WORK/strider-repo"
+          mkdir -p "$GIT_DIR" "$WORK/src" "$WORK/dist"
+          git -C "$GIT_DIR" init --quiet
+          git -C "$GIT_DIR" remote add origin "$REPO_URL"
+          if [ -n "$INPUT_STRIDER_REPO_TOKEN" ]; then
+            AUTH_B64="$(printf 'x-access-token:%s' "$INPUT_STRIDER_REPO_TOKEN" | base64 | tr -d '\n')"
+            echo "::add-mask::${AUTH_B64}"
+            GIT_CONFIG_COUNT=1 \
+              GIT_CONFIG_KEY_0="http.extraHeader" \
+              GIT_CONFIG_VALUE_0="AUTHORIZATION: basic ${AUTH_B64}" \
+              git -C "$GIT_DIR" fetch --depth 1 origin "$STRIDER_COMMIT"
+          else
+            git -C "$GIT_DIR" fetch --depth 1 origin "$STRIDER_COMMIT"
+          fi
+          git -C "$GIT_DIR" archive "$STRIDER_COMMIT" | tar -x -C "$WORK/src"
+          python -m build --wheel --no-isolation --outdir "$WORK/dist" "$WORK/src" 2>/dev/null \
+            || python -m build --wheel --outdir "$WORK/dist" "$WORK/src"
+          BUILT_WHEEL="$WORK/dist/${WHEEL_FILENAME}"
+          if [ ! -f "$BUILT_WHEEL" ]; then
+            echo "::error::Built wheel missing expected filename: ${WHEEL_FILENAME}" >&2
+            exit 2
+          fi
+          cp "$BUILT_WHEEL" "$TARGET_WHEEL"
+          VERIFY_ARGS+=("--strider-repo" "$GIT_DIR" "--allow-source-rebuild")
+        else
+          cat >&2 <<EOF
+        ::error::Pinned Strider candidate is not publicly published (release-manifest.json published=false).
+        Configure one of the following repository secrets (see docs/delivery.md):
+          1. STRIDER_WHEEL_URL (+ optional STRIDER_WHEEL_AUTH_HEADER) pointing to ${WHEEL_FILENAME}
+          2. STRIDER_REPO_TOKEN (read-only access to commit ${STRIDER_COMMIT})
+          3. Publish tag ${STRIDER_TAG} and wheel to upstream releases and set published=true
+        EOF
+          exit 2
+        fi
+
+        python scripts/verify-delivery "${VERIFY_ARGS[@]}" --wheel "$TARGET_WHEEL" >/dev/null
+        python -m pip install --disable-pip-version-check -r backend/requirements.txt "$TARGET_WHEEL" pytest
+        python -m pip check
+        python scripts/verify-delivery --manifest release-manifest.json --installed --require-exact-version

@@ -28,6 +28,7 @@ from strider_console.scheduler import tick as scheduler_tick
 from strider_console.scheduler.pending import promote as promote_pending_triggers
 from strider_console.services import alerts
 from strider_console.services.monitoring_rollup import rollup_runs
+from strider_console.services.retention import RetentionPolicy, RetentionRunner
 
 log = logging.getLogger(__name__)
 
@@ -75,15 +76,18 @@ def dispatch_maintenance(
     tracker: RouteTracker,
     *,
     sync: bool = False,
+    retention_runner: RetentionRunner | None = None,
 ) -> dict[str, str]:
-    """将诊断、恢复与人工核对提交到独立有界维护通道；常驻循环绝不同步等待慢维护。"""
-    tasks = (
+    """将诊断、恢复、人工核对、监控汇总与节流留存清理提交到独立有界维护通道；常驻循环绝不同步等待慢维护。"""
+    tasks = [
         ("maint:diagnostics", lambda: process_one(engine, control)),
         ("maint:recovery", lambda: process_recovery(engine, control)),
         ("maint:auto_recovery", lambda: process_auto_recovery(engine, control)),
         ("maint:manual_review", lambda: process_manual_review(engine, control)),
         ("maint:monitoring_rollup", lambda: rollup_runs(engine)),
-    )
+    ]
+    if retention_runner is not None and retention_runner.is_due():
+        tasks.append(("maint:retention", lambda: retention_runner.run_if_due(engine)))
     results: dict[str, str] = {}
     if sync or tracker.executor_for("maintenance") is None:
         for item_id, fn in tasks:
@@ -157,6 +161,9 @@ def main():
     engine = platform_engine()
     tracker = RouteTracker(policy)
     runtime_metrics = RuntimeMetrics()
+    retention_runner = RetentionRunner(
+        RetentionPolicy.from_env(), runtime_metrics=runtime_metrics
+    )
     try:
         if metrics_bind and not args.once:
             m_host, m_port = _parse_bind(metrics_bind)
@@ -183,7 +190,9 @@ def main():
             runtime_metrics=runtime_metrics,
         )
         runtime_metrics.record_scheduler_tick()
-        dispatch_maintenance(engine, control, tracker, sync=args.once)
+        dispatch_maintenance(
+            engine, control, tracker, sync=args.once, retention_runner=retention_runner
+        )
         _touch_health(health_file)
         if not args.once:
             scheduler_thread = threading.Thread(
@@ -213,7 +222,9 @@ def main():
                 run_scheduler=False,
                 runtime_metrics=runtime_metrics,
             )
-            dispatch_maintenance(engine, control, tracker, sync=False)
+            dispatch_maintenance(
+                engine, control, tracker, sync=False, retention_runner=retention_runner
+            )
             _touch_health(health_file)
     finally:
         stop.set()

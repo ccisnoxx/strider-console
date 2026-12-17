@@ -45,3 +45,10 @@
   - `auto_recovery_blocked`（`warning`）：自动恢复命中安全硬闸门（超出宽限的 `exit_unverified`、`evidence_conflict`、`manual_review_open`）或节点容量/策略阻断；
   - `replace_aborted`（`warning`）：`REPLACE` 停旧启新因旧运行进入 `old_run_unverified` / `old_run_conflict` / `old_run_manual_review` 或 `replace_timeout` 保守中止且未强抢资源。
 - **基础设施与推进告警（Prometheus）**：加载 `deploy/observability/prometheus-alerts.yaml`，所有规则携带 `source: metrics`，与业务事实告警（`source: business_fact`）职责分离、互不重复。
+
+## 6. 预置 Grafana 看板与平台数据留存观测
+
+- **开箱即用 Grafana Provisioning**：使用 `deploy/observability/compose.observability.yaml` 启动时，自动挂载只读数据源（Prometheus `strider-prometheus` + Loki `strider-loki`）与两张预置看板：
+  - `Strider Console · 调度与基础设施运维总览`（`strider-console-operations.json`）：调度心跳、START/STOP P95 延迟、隔离池与路由退避、节点槽位与磁盘占用、产物 GC、留存清理与 Exporter 自监控；
+  - `Strider Console · 业务采集健康与质量总览`（`strider-console-business.json`）：停滞运行、字段质量异常、终态验收分布（含 `NOT_CONFIGURED`）、权威数据提交速率与采集器背压。
+- **平台留存清理指标**：开启 `CONSOLE_RETENTION_ENABLED=1` 后，Dispatcher 在独立 `maintenance` 池按节流周期安全清理超期已完结明细，并暴露低基数指标 `strider_retention_pruned_rows_total{target}`、`strider_retention_last_success_timestamp_seconds` 与 `strider_retention_errors_total`（异常触发 `StriderRetentionPruneErrors`）。

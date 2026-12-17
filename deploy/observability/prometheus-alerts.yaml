@@ -178,3 +178,14 @@ groups:
         annotations:
           summary: "存在独占共享会话锁（session_slot）持续占用超过 1 小时"
           next_step: "核查持锁运行的执行状态与产物核验结果；若因节点代理不可达处于 UNKNOWN，请通过人工核对工单执行 reverify。"
+
+      - alert: StriderRetentionPruneErrors
+        expr: increase(strider_retention_errors_total[1h]) > 0
+        for: 5m
+        labels:
+          service: strider-console
+          source: metrics
+          severity: warning
+        annotations:
+          summary: "平台数据留存后台清理任务在过去 1 小时出现失败"
+          next_step: "查看 dispatcher 维护日志并运行 python -m strider_console.services.retention --dry-run 核查平台 MySQL 锁争用或权限问题。"

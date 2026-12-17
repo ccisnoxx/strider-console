@@ -51,6 +51,8 @@ services:
       - loki
     volumes:
       - grafana_data:/var/lib/grafana
+      - ../observability/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ../observability/grafana/dashboards:/var/lib/grafana/dashboards:ro
     ports:
       - "${GRAFANA_BIND:-127.0.0.1:3000}:3000"
 

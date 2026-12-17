@@ -168,11 +168,14 @@ python -m strider_console.adapters.strider.redis_identity \
 
 - **运行事件分页**：`GET /api/v1/runs/<run_id>` 仅内联最近 100 条事件；超出时返回 `events_truncated: true`、`events_before_cursor` 与 `events_next_cursor`。调用 `GET /api/v1/runs/<run_id>/events?direction=desc&cursor=<events_before_cursor>` 可无重无漏回翻被截断的历史事件，调用 `?direction=asc&cursor=<events_next_cursor>` 可增量尾随新事件，并支持按 `source` 过滤。
 - **提交明细分页**：`delivery_summary` 仅保留前 50 条提交编号预览及 `commit_range` / `commit_digest` / `watermark`；全量明细通过 `GET /api/v1/runs/<run_id>/commits` 按 `(sink_id, commit_id)` 游标分页读取（传入 `sink_id` 过滤时会校验游标归属，跨 `sink_id` 游标返回 HTTP 400）。
-- **已结算明细清理**：定期维护可调用 `strider_console.services.commits.prune_settled_evidence(conn, older_than_days=30, batch_limit=200)` 分批清理过期原始 `delivery_commit` 行并完整保留 `delivery_summary` 审计摘要。清理严格要求目标运行同时满足 5 项前置条件：无存活 `resource_claim`、所有非替代执行均为终态、无未结案 `manual` 事件、无 `PENDING` 运维工单、且不存在仍持锁的子运行（`parent_run_id`）。
+- **已结算明细与历史留存数据受控清理**：平台提供统一安全批清理模块 `strider_console.services.retention`，覆盖五类可增长历史表：`delivery_commit`（复用 `prune_settled_evidence`，保留 `delivery_summary`）、`run_checkpoint`（校验 7 项安全前提，绝不删活跃/未结案/在途恢复或被活跃子运行引用的检查点）、`run_quality_samples`（仅删 `finalized=True` 样本）、`alert_notification`（仅删 `sent_at IS NOT NULL` 已送达记录）与 `login_session`（仅删过期超宽限且无 `PENDING` 运维/诊断引用的会话）。
+  - 预演统计（不删除）：`python -m strider_console.services.retention --dry-run --json`
+  - 单次执行：`python -m strider_console.services.retention --json`
+  - 后台定时自动维护（保守 opt-in，默认关闭）：在 `dispatcher` 环境变量设置 `CONSOLE_RETENTION_ENABLED=1`（可选调整 `CONSOLE_RETENTION_INTERVAL_SEC`、`CONSOLE_RETENTION_BATCH_LIMIT` 及各类保留天数）。
 
-## 7. 版本升级、产物只读访问与 E2E 门禁
+## 7. 版本升级、CI 门禁、产物只读访问与 E2E 核验
 
-1. 按 `docs/delivery.md` 准备并核验新版本 `release-manifest.json` 对应的 Strider wheel。
+1. 按 `docs/delivery.md` 准备并核验新版本 `release-manifest.json` 对应的 Strider wheel；仓库已内置 `.github/workflows/ci.yml`（前端构建、后端全量回归 + 离线 DDL，以及基于实机 `mysql:8.4.6` + `redis:7.4.5-bookworm` Service Container 的迁移往返、`verify-e2e-live` 与留存清理干跑门禁）。
 2. 备份平台 MySQL，构建新镜像并运行一次性 `migrate`（或先在测试库执行 `CONSOLE_MYSQL_HOST=... CONSOLE_MYSQL_PORT=3306 CONSOLE_MYSQL_USER=... CONSOLE_MYSQL_PASSWORD=... CONSOLE_MYSQL_DATABASE=... ./scripts/verify-mysql-migrations` 验证实机往返）。
 3. 滚动重建 `web` 与 `dispatcher`，确认 `/healthz` 返回 `200`（`revision: "0017"`）且 `dispatcher` 心跳文件持续刷新。
 4. 若本地部署需通过控制台提供已验收脚本产物的脱敏预览与审计下载，为 `web` 进程配置只读可访问的 `CONSOLE_ARTIFACT_ROOT`；Docker 节点池模式自动经 `CONSOLE_NODE_LOG_PROXIES` 访问节点代理的 `/internal/artifacts/{preview,download}` 端点。多节点共享外部会话使用 `RedisCasSessionStore` 时，必须对接独立业务会话 Redis，严禁复用 Console 控制 Redis。

@@ -120,6 +120,40 @@ class RuntimeMetrics:
         self.dispatch_start_confirm = LatencyHistogram()
         self.stop_request_to_confirm = LatencyHistogram()
         self.stop_confirm_to_exit = LatencyHistogram()
+        self._retention_pruned: dict[str, int] = {
+            "delivery_commit": 0,
+            "run_checkpoint": 0,
+            "run_quality_samples": 0,
+            "alert_notification": 0,
+            "login_session": 0,
+        }
+        self._retention_errors_total: int = 0
+        self._retention_last_success_ts: float | None = None
+
+    def record_retention_pass(
+        self,
+        pruned_by_target: dict[str, int],
+        *,
+        errors: int = 0,
+        timestamp: float | None = None,
+    ) -> None:
+        ts = time.time() if timestamp is None else float(timestamp)
+        with self._lock:
+            for target, cnt in pruned_by_target.items():
+                if target in self._retention_pruned and type(cnt) is int and cnt > 0:
+                    self._retention_pruned[target] += cnt
+            err_n = max(0, int(errors))
+            self._retention_errors_total += err_n
+            if err_n == 0:
+                self._retention_last_success_ts = ts
+
+    def retention_snapshot(self) -> dict[str, Any]:
+        with self._lock:
+            return {
+                "pruned_by_target": dict(self._retention_pruned),
+                "errors_total": self._retention_errors_total,
+                "last_success_ts": self._retention_last_success_ts,
+            }
 
     def record_scheduler_tick(self, timestamp: float | None = None) -> None:
         ts = time.time() if timestamp is None else float(timestamp)
@@ -456,6 +490,29 @@ def collect_platform_metrics(
             "Latency from STOP confirmation to verified worker exit.",
             runtime_metrics.stop_confirm_to_exit,
         )
+        ret_snap = runtime_metrics.retention_snapshot()
+        builder.add_metric(
+            "strider_retention_pruned_rows_total",
+            "counter",
+            "Cumulative platform rows pruned safely by background retention maintenance.",
+            [
+                ({"target": target}, int(cnt))
+                for target, cnt in sorted(ret_snap["pruned_by_target"].items())
+            ],
+        )
+        builder.add_metric(
+            "strider_retention_errors_total",
+            "counter",
+            "Cumulative errors observed during platform retention maintenance passes.",
+            [(None, int(ret_snap["errors_total"]))],
+        )
+        if ret_snap["last_success_ts"] is not None:
+            builder.add_metric(
+                "strider_retention_last_success_timestamp_seconds",
+                "gauge",
+                "Unix timestamp of the most recent error-free platform retention pass.",
+                [(None, float(ret_snap["last_success_ts"]))],
+            )
 
     builder.add_metric(
         "strider_triggers_total",

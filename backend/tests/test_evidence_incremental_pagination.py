@@ -121,7 +121,12 @@ def _seed_run(conn, *, run_id: str, created_at: datetime, control_status: str = 
     )
     conn.execute(
         crawl_run.insert().values(
-            id=run_id, trigger_id=tid, runtime_run_id=cid, snapshot=snap, created_at=created_at
+            id=run_id,
+            trigger_id=tid,
+            runtime_run_id=cid,
+            snapshot=snap,
+            acceptance_status="PASSED" if control_status == "succeeded" else "PENDING",
+            created_at=created_at,
         )
     )
     conn.execute(
@@ -137,6 +142,7 @@ def _seed_run(conn, *, run_id: str, created_at: datetime, control_status: str = 
             desired_state="RUN",
             control_status=control_status,
             exit_status="VERIFIED" if control_status == "succeeded" else "PENDING",
+            evidence_status="CONFIRMED" if control_status == "succeeded" else "PENDING",
             owner_epoch=1,
             observed_at=created_at,
             created_at=created_at,
@@ -404,6 +410,7 @@ def test_lazy_archive_and_guarded_evidence_pruning(console_engine):
                     revision=1,
                     summary={"commit_count": 1},
                     basis={"receipt_count": 1},
+                    created_at=old,
                 )
             )
 

@@ -1,0 +1,215 @@
+{
+  "uid": "strider-console-biz",
+  "title": "Strider Console · 业务采集健康与质量总览",
+  "tags": ["strider-console", "business", "telemetry"],
+  "timezone": "browser",
+  "schemaVersion": 39,
+  "version": 1,
+  "refresh": "30s",
+  "editable": false,
+  "time": { "from": "now-24h", "to": "now" },
+  "panels": [
+    {
+      "id": 1,
+      "type": "stat",
+      "title": "停滞中活跃运行",
+      "gridPos": { "x": 0, "y": 0, "w": 6, "h": 4 },
+      "datasource": { "type": "prometheus", "uid": "strider-prometheus" },
+      "targets": [
+        { "refId": "A", "expr": "sum(strider_business_stalled_runs)" }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              { "color": "green", "value": null },
+              { "color": "orange", "value": 1 }
+            ]
+          }
+        },
+        "overrides": []
+      }
+    },
+    {
+      "id": 2,
+      "type": "stat",
+      "title": "字段质量异常作业数",
+      "gridPos": { "x": 6, "y": 0, "w": 6, "h": 4 },
+      "datasource": { "type": "prometheus", "uid": "strider-prometheus" },
+      "targets": [
+        { "refId": "A", "expr": "sum(strider_business_field_anomaly_jobs)" }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              { "color": "green", "value": null },
+              { "color": "orange", "value": 1 }
+            ]
+          }
+        },
+        "overrides": []
+      }
+    },
+    {
+      "id": 3,
+      "type": "stat",
+      "title": "活跃资源占用 / 协作组等待",
+      "gridPos": { "x": 12, "y": 0, "w": 6, "h": 4 },
+      "datasource": { "type": "prometheus", "uid": "strider-prometheus" },
+      "targets": [
+        { "refId": "A", "expr": "strider_resource_claims_held", "legendFormat": "Claims" },
+        { "refId": "B", "expr": "strider_cooperation_groups_waiting", "legendFormat": "Coop Groups" }
+      ],
+      "fieldConfig": { "defaults": { "unit": "short" }, "overrides": [] }
+    },
+    {
+      "id": 4,
+      "type": "stat",
+      "title": "最久独占会话锁时长 (s)",
+      "gridPos": { "x": 18, "y": 0, "w": 6, "h": 4 },
+      "datasource": { "type": "prometheus", "uid": "strider-prometheus" },
+      "targets": [
+        { "refId": "A", "expr": "strider_session_claims_oldest_age_seconds" }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              { "color": "green", "value": null },
+              { "color": "orange", "value": 1800 },
+              { "color": "red", "value": 3600 }
+            ]
+          }
+        },
+        "overrides": []
+      }
+    },
+    {
+      "id": 5,
+      "type": "timeseries",
+      "title": "终态运行数（按项目 / 环境 / 验收状态，1h 增量）",
+      "gridPos": { "x": 0, "y": 4, "w": 12, "h": 8 },
+      "datasource": { "type": "prometheus", "uid": "strider-prometheus" },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (project_id, environment, acceptance_status) (increase(strider_business_runs_total[1h]))",
+          "legendFormat": "{{project_id}}/{{environment}} {{acceptance_status}}"
+        }
+      ],
+      "fieldConfig": { "defaults": { "unit": "short" }, "overrides": [] }
+    },
+    {
+      "id": 6,
+      "type": "timeseries",
+      "title": "权威数据提交速率（items/s，按项目与作业）",
+      "gridPos": { "x": 12, "y": 4, "w": 12, "h": 8 },
+      "datasource": { "type": "prometheus", "uid": "strider-prometheus" },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (project_id, environment, job_id) (rate(strider_business_items_committed_total[5m]))",
+          "legendFormat": "{{project_id}}/{{environment}} {{job_id}}"
+        }
+      ],
+      "fieldConfig": { "defaults": { "unit": "ops" }, "overrides": [] }
+    },
+    {
+      "id": 7,
+      "type": "timeseries",
+      "title": "按项目/环境分布：停滞运行与字段质量异常作业",
+      "gridPos": { "x": 0, "y": 12, "w": 12, "h": 8 },
+      "datasource": { "type": "prometheus", "uid": "strider-prometheus" },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "strider_business_stalled_runs",
+          "legendFormat": "{{project_id}}/{{environment}} stalled"
+        },
+        {
+          "refId": "B",
+          "expr": "strider_business_field_anomaly_jobs",
+          "legendFormat": "{{project_id}}/{{environment}} field_anomaly"
+        }
+      ],
+      "fieldConfig": { "defaults": { "unit": "short" }, "overrides": [] }
+    },
+    {
+      "id": 8,
+      "type": "timeseries",
+      "title": "节点 Worker 请求吞吐（成功 vs 失败）",
+      "gridPos": { "x": 12, "y": 12, "w": 12, "h": 8 },
+      "datasource": { "type": "prometheus", "uid": "strider-prometheus" },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (node) (rate(strider_worker_requests_succeeded_total[5m]))",
+          "legendFormat": "{{node}} succeeded/s"
+        },
+        {
+          "refId": "B",
+          "expr": "sum by (node) (rate(strider_worker_requests_failed_total[5m]))",
+          "legendFormat": "{{node}} failed/s"
+        }
+      ],
+      "fieldConfig": { "defaults": { "unit": "reqps" }, "overrides": [] }
+    },
+    {
+      "id": 9,
+      "type": "timeseries",
+      "title": "节点采集器背压丢行、中断与写盘失败 (5m 增量)",
+      "gridPos": { "x": 0, "y": 20, "w": 12, "h": 8 },
+      "datasource": { "type": "prometheus", "uid": "strider-prometheus" },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (node, stream) (increase(strider_telemetry_dropped_total[5m]))",
+          "legendFormat": "{{node}} {{stream}} dropped"
+        },
+        {
+          "refId": "B",
+          "expr": "sum by (node) (increase(strider_telemetry_collector_interrupted_total[5m]))",
+          "legendFormat": "{{node}} interrupted"
+        },
+        {
+          "refId": "C",
+          "expr": "sum by (node) (increase(strider_telemetry_write_failed_total[5m]))",
+          "legendFormat": "{{node}} write_failed"
+        }
+      ],
+      "fieldConfig": { "defaults": { "unit": "short" }, "overrides": [] }
+    },
+    {
+      "id": 10,
+      "type": "timeseries",
+      "title": "节点活跃日志采集器与容量",
+      "gridPos": { "x": 12, "y": 20, "w": 12, "h": 8 },
+      "datasource": { "type": "prometheus", "uid": "strider-prometheus" },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "strider_node_agent_active_collectors",
+          "legendFormat": "{{node}} active collectors"
+        },
+        {
+          "refId": "B",
+          "expr": "strider_node_agent_capacity",
+          "legendFormat": "{{node}} capacity"
+        },
+        {
+          "refId": "C",
+          "expr": "sum by (node) (increase(strider_node_agent_reattached_runs_total[1h]))",
+          "legendFormat": "{{node}} reattached (1h)"
+        }
+      ],
+      "fieldConfig": { "defaults": { "unit": "short" }, "overrides": [] }
+    }
+  ]
+}
