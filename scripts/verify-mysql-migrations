@@ -1,0 +1,168 @@
+#!/usr/bin/env python3
+"""MySQL 8 Alembic 迁移（0001 -> 0016 -> 0015 -> 0016）实测与离线方言检查脚本。"""
+
+from __future__ import annotations
+
+import argparse
+import io
+import os
+import sys
+from pathlib import Path
+
+_REPO_ROOT = Path(__file__).resolve().parent.parent
+_SRC_DIR = _REPO_ROOT / "backend" / "src"
+if _SRC_DIR.is_dir() and str(_SRC_DIR) not in sys.path:
+    sys.path.insert(0, str(_SRC_DIR))
+
+from alembic import command  # noqa: E402
+from alembic.config import Config  # noqa: E402
+
+
+def _alembic_config(*, output_buffer: io.StringIO | None = None) -> Config:
+    cfg = Config(str(_REPO_ROOT / "backend" / "alembic.ini"), stdout=output_buffer)
+    cfg.set_main_option("script_location", str(_REPO_ROOT / "backend" / "migrations"))
+    return cfg
+
+
+def check_sql_offline() -> int:
+    """在无真实 MySQL 实例时离线渲染 0015 <-> 0016 的 MySQL 8 DDL 并校验修订图与关键语句。"""
+    import importlib.util
+    from alembic.migration import MigrationContext
+    from alembic.operations import Operations
+    from alembic.script import ScriptDirectory
+
+    script_dir = ScriptDirectory.from_config(_alembic_config())
+    heads = script_dir.get_heads()
+    assert heads == ["0016"], f"Expected single Alembic head ['0016'], got {heads}"
+    rev_0016 = script_dir.get_revision("0016")
+    assert rev_0016 is not None and rev_0016.down_revision == "0015"
+
+    mig_path = _REPO_ROOT / "backend" / "migrations" / "versions" / "0016_script_telemetry_metrics.py"
+    spec = importlib.util.spec_from_file_location("mig_0016", mig_path)
+    assert spec and spec.loader
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    up_buf = io.StringIO()
+    up_ctx = MigrationContext.configure(
+        dialect_name="mysql", opts={"as_sql": True, "output_buffer": up_buf}
+    )
+    with Operations.context(up_ctx):
+        mod.upgrade()
+    up_sql = up_buf.getvalue()
+
+    down_buf = io.StringIO()
+    down_ctx = MigrationContext.configure(
+        dialect_name="mysql", opts={"as_sql": True, "output_buffer": down_buf}
+    )
+    with Operations.context(down_ctx):
+        mod.downgrade()
+    down_sql = down_buf.getvalue()
+
+    for token in (
+        "ALTER TABLE run_business_metrics ADD COLUMN current_stage",
+        "ALTER TABLE run_business_metrics ADD COLUMN script_processed",
+        "ALTER TABLE run_business_metrics ADD COLUMN script_artifact_reports",
+        "not_instrumented",
+        "ck_rbm_script_counts",
+    ):
+        if token not in up_sql:
+            raise AssertionError(f"0015->0016 MySQL 离线 DDL 缺少预期语句: {token}\n{up_sql}")
+    for token in (
+        "UPDATE run_business_metrics SET telemetry_completeness = 'legacy_only'",
+        "DROP COLUMN script_artifact_reports",
+        "DROP COLUMN current_stage",
+    ):
+        if token not in down_sql:
+            raise AssertionError(f"0016->0015 MySQL 离线回滚 DDL 缺少预期语句: {token}\n{down_sql}")
+
+    print("OK: MySQL 8 offline SQL verified for 0015 -> 0016 -> 0015.")
+    return 0
+
+
+def run_live_mysql_roundtrip() -> int:
+    required = ("CONSOLE_MYSQL_HOST", "CONSOLE_MYSQL_USER", "CONSOLE_MYSQL_PASSWORD", "CONSOLE_MYSQL_DATABASE")
+    missing = [k for k in required if not os.environ.get(k)]
+    if missing:
+        print(
+            "缺少真实 MySQL 8 连接环境变量: " + ", ".join(missing) + "\n"
+            "可先启动临时 MySQL 8.4 容器再运行本脚本：\n"
+            "  docker run --rm -d --name strider-mysql-check -p 3307:3306 \\\n"
+            "    -e MYSQL_ROOT_PASSWORD=rootpass -e MYSQL_DATABASE=strider_check \\\n"
+            "    -e MYSQL_USER=console -e MYSQL_PASSWORD=consolepass \\\n"
+            "    mysql:8.4.6 --character-set-server=utf8mb4 --collation-server=utf8mb4_0900_bin \\\n"
+            "    --default-time-zone=+00:00 --log-bin-trust-function-creators=1\n"
+            "  CONSOLE_MYSQL_HOST=127.0.0.1 CONSOLE_MYSQL_PORT=3307 CONSOLE_MYSQL_USER=console \\\n"
+            "    CONSOLE_MYSQL_PASSWORD=consolepass CONSOLE_MYSQL_DATABASE=strider_check \\\n"
+            "    ./scripts/verify-mysql-migrations",
+            file=sys.stderr,
+        )
+        return 2
+
+    import sqlalchemy as sa
+    from strider_console.db import platform_engine
+
+    cfg = _alembic_config()
+    print("[1/4] alembic upgrade head (0016)...")
+    command.upgrade(cfg, "head")
+
+    engine = platform_engine()
+    with engine.connect() as conn:
+        cols = {
+            row[0]
+            for row in conn.execute(
+                sa.text(
+                    "SELECT COLUMN_NAME FROM information_schema.COLUMNS "
+                    "WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'run_business_metrics'"
+                )
+            ).all()
+        }
+        expected_cols = {
+            "current_stage",
+            "script_processed",
+            "script_written",
+            "script_errors",
+            "script_artifact_reports",
+        }
+        assert expected_cols <= cols, f"Missing 0016 columns: {expected_cols - cols}"
+        checks = {
+            row[0]
+            for row in conn.execute(
+                sa.text(
+                    "SELECT CONSTRAINT_NAME FROM information_schema.TABLE_CONSTRAINTS "
+                    "WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'run_business_metrics' "
+                    "AND CONSTRAINT_TYPE = 'CHECK'"
+                )
+            ).all()
+        }
+        assert {"ck_rbm_completeness", "ck_rbm_script_counts"} <= checks, f"Missing checks: {checks}"
+
+    print("[2/4] alembic downgrade 0015...")
+    command.downgrade(cfg, "0015")
+
+    print("[3/4] alembic upgrade head (0016 idempotency check)...")
+    command.upgrade(cfg, "head")
+
+    with engine.connect() as conn:
+        rev = conn.scalar(sa.text("SELECT version_num FROM alembic_version"))
+        assert rev == "0016", f"Unexpected final revision: {rev}"
+
+    print("[4/4] OK: MySQL 8 migration roundtrip 0001 -> 0016 -> 0015 -> 0016 passed.")
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Verify Alembic 0016 migration on MySQL 8.")
+    parser.add_argument(
+        "--check-sql-offline",
+        action="store_true",
+        help="Generate and validate MySQL 8 DDL offline without connecting to a live server.",
+    )
+    args = parser.parse_args(argv)
+    if args.check_sql_offline:
+        return check_sql_offline()
+    return run_live_mysql_roundtrip()
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

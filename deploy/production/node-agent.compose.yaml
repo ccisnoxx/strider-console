@@ -21,6 +21,9 @@ services:
       CONSOLE_NODE_CONFIG: /etc/strider-node/node-agent.json
       CONSOLE_PUBLICATIONS: /var/lib/strider-console/publications
       CONSOLE_LOG_ROOT: /var/lib/strider-console/logs
+      CONSOLE_ARTIFACT_ROOT: /var/lib/strider-console/artifacts
+      CONSOLE_ARTIFACT_MAX_TOTAL_BYTES: ${CONSOLE_ARTIFACT_MAX_TOTAL_BYTES:-}
+      CONSOLE_ARTIFACT_MAX_AGE_SECONDS: ${CONSOLE_ARTIFACT_MAX_AGE_SECONDS:-}
       CONSOLE_NODE_HEALTH_FILE: /tmp/node-agent.healthy
       CONSOLE_NODE_VERIFY_DOCKER: ${CONSOLE_NODE_VERIFY_DOCKER:-1}
       CONSOLE_NODE_METRICS_REFRESH_SEC: ${CONSOLE_NODE_METRICS_REFRESH_SEC:-10}
@@ -34,6 +37,9 @@ services:
       - ${NODE_READINESS_CHECKS_FILE:-./readiness-checks.json}:/etc/strider-node/readiness-checks.json:ro
       - ${CONSOLE_PUBLICATIONS_HOST_DIR:-console_publications}:/var/lib/strider-console/publications
       - ${NODE_LOGS_HOST_DIR:-node_logs}:/var/lib/strider-console/logs
+      # 产物隔离根目录：若启用 script.artifact_check，宿主机路径必须与容器内 CONSOLE_ARTIFACT_ROOT 同路径，
+      # 以便通过宿主机 docker.sock 启动的 Worker 容器精确挂载单运行目录。
+      - ${NODE_ARTIFACTS_HOST_DIR:-/var/lib/strider-console/artifacts}:/var/lib/strider-console/artifacts
     command: ["python", "-m", "strider_console.node_agent", "--config", "/etc/strider-node/node-agent.json"]
     healthcheck:
       test:

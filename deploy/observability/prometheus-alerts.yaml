@@ -156,3 +156,25 @@ groups:
         annotations:
           summary: "项目 {{ $labels.project_id }}/{{ $labels.environment }} 最新运行出现字段质量异常"
           next_step: "打开 Strider Console 业务监控页面查看掉底字段、代码/配置版本变更与脱敏异常样本。"
+
+      - alert: StriderArtifactDiskPressure
+        expr: strider_artifact_storage_bytes > 10737418240
+        for: 5m
+        labels:
+          service: strider-console
+          source: metrics
+          severity: warning
+        annotations:
+          summary: "节点 {{ $labels.node }} 产物隔离目录占用超过 10 GiB"
+          next_step: "核对 node-agent 的 artifacts.max_total_bytes / max_age_seconds 清理策略，并排查长期处于 UNKNOWN 待核对态的运行。"
+
+      - alert: StriderSessionClaimHeldTooLong
+        expr: strider_session_claims_held > 0 and strider_session_claims_oldest_age_seconds > 3600
+        for: 5m
+        labels:
+          service: strider-console
+          source: metrics
+          severity: warning
+        annotations:
+          summary: "存在独占共享会话锁（session_slot）持续占用超过 1 小时"
+          next_step: "核查持锁运行的执行状态与产物核验结果；若因节点代理不可达处于 UNKNOWN，请通过人工核对工单执行 reverify。"

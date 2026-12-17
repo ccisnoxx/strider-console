@@ -127,6 +127,10 @@ class NodeConfig:
     labels: tuple[str, ...] = ()
     profile_overrides: dict[str, dict[str, Any]] = field(default_factory=dict)
     artifact_root: str | None = None
+    artifact_max_total_bytes: int | None = None
+    artifact_max_age_seconds: float | None = None
+    artifact_gc_interval_sec: float = 300.0
+    artifact_min_grace_seconds: float = 300.0
 
     def __post_init__(self) -> None:
         if not isinstance(self.node_id, str) or not logs.NODE_ID_RE.fullmatch(self.node_id):
@@ -153,6 +157,14 @@ class NodeConfig:
             raise NodeConfigError("poll_interval_sec 必须 >= 0.05s")
         if self.log_segment_bytes < 512 or self.log_keep < 1 or self.log_capacity < 1:
             raise NodeConfigError("日志分段、保留数或队列容量无效")
+        if self.artifact_max_total_bytes is not None and self.artifact_max_total_bytes < 1024:
+            raise NodeConfigError("artifacts.max_total_bytes 必须 >= 1024")
+        if self.artifact_max_age_seconds is not None and float(self.artifact_max_age_seconds) < 1.0:
+            raise NodeConfigError("artifacts.max_age_seconds 必须 >= 1s")
+        if float(self.artifact_gc_interval_sec) < 1.0:
+            raise NodeConfigError("artifacts.gc_interval_sec 必须 >= 1s")
+        if float(self.artifact_min_grace_seconds) < 0.0:
+            raise NodeConfigError("artifacts.min_grace_seconds 不能为负数")
         if self.checks is None and self.checks_file is None and self.live_inspect is None:
             raise NodeConfigError("必须提供 checks、checks_file 或 live_inspect 之一以签发节点就绪能力")
         try:
@@ -173,6 +185,21 @@ class NodeConfig:
         log_cfg = data.get("logs") or {}
         if not isinstance(log_cfg, dict):
             raise NodeConfigError("logs 必须为对象")
+        art_cfg = data.get("artifacts") or {}
+        if not isinstance(art_cfg, dict):
+            raise NodeConfigError("artifacts 必须为对象")
+        env_art_max_bytes = os.environ.get("CONSOLE_ARTIFACT_MAX_TOTAL_BYTES")
+        env_art_max_age = os.environ.get("CONSOLE_ARTIFACT_MAX_AGE_SECONDS")
+        raw_art_max_bytes = (
+            art_cfg["max_total_bytes"]
+            if art_cfg.get("max_total_bytes") is not None
+            else (int(env_art_max_bytes) if env_art_max_bytes else None)
+        )
+        raw_art_max_age = (
+            float(art_cfg["max_age_seconds"])
+            if art_cfg.get("max_age_seconds") is not None
+            else (float(env_art_max_age) if env_art_max_age else None)
+        )
         extra_args = data.get("extra_run_args") or ()
         if not isinstance(extra_args, (list, tuple)) or not all(isinstance(x, str) for x in extra_args):
             raise NodeConfigError("extra_run_args 必须为字符串列表")
@@ -225,6 +252,10 @@ class NodeConfig:
             labels=tuple(data.get("labels") or ()),
             profile_overrides=dict(data.get("profile_overrides") or {}),
             artifact_root=data.get("artifact_root") or os.environ.get("CONSOLE_ARTIFACT_ROOT") or None,
+            artifact_max_total_bytes=(int(raw_art_max_bytes) if raw_art_max_bytes is not None else None),
+            artifact_max_age_seconds=raw_art_max_age,
+            artifact_gc_interval_sec=float(art_cfg.get("gc_interval_sec", 300.0)),
+            artifact_min_grace_seconds=float(art_cfg.get("min_grace_seconds", 300.0)),
         )
 
     @classmethod
@@ -718,6 +749,10 @@ class NodeAgent:
         self._last_heartbeat_at: float = 0.0
         self._last_reattach_at: float = 0.0
         self._last_gc_at: float = 0.0
+        self._last_artifact_gc_at: float = 0.0
+        self._artifact_pruned_dirs_total: int = 0
+        self._artifact_pruned_bytes_total: int = 0
+        self._artifact_gc_skipped_last: int = 0
 
     def _resolve_checks(self) -> dict[str, Any]:
         if self.config.live_inspect is not None:
@@ -768,6 +803,18 @@ class NodeAgent:
             "reattached_runs": self._reattached_runs,
             "expected_image_id": self.context.build["validation"]["image_id"],
             "verified_worker_image_id": self._verified_worker_image_id,
+            "artifact_gc": {
+                "enabled": bool(
+                    self.config.artifact_root
+                    and (
+                        self.config.artifact_max_total_bytes is not None
+                        or self.config.artifact_max_age_seconds is not None
+                    )
+                ),
+                "pruned_dirs_total": self._artifact_pruned_dirs_total,
+                "pruned_bytes_total": self._artifact_pruned_bytes_total,
+                "skipped_protected_last": self._artifact_gc_skipped_last,
+            },
         }
 
     def publish_heartbeat(self) -> None:
@@ -1006,6 +1053,50 @@ class NodeAgent:
         self._last_gc_at = time.monotonic()
         return result
 
+    def _is_artifact_run_protected(self, control_run_id: str, owner_epoch: int) -> bool:
+        """判断单运行产物目录是否仍需保护（活跃采集/控制端未终态/控制端探针异常均 fail-closed 保护）。"""
+        if self.backend is not None and (control_run_id, owner_epoch) in self.backend.active_run_keys():
+            return True
+        if self.store is not None:
+            try:
+                rec = self.store.get_run(control_run_id)
+            except Exception:
+                return True
+            if rec is not None and rec.status not in (
+                RunStatus.SUCCEEDED,
+                RunStatus.FAILED,
+                RunStatus.STOPPED,
+            ):
+                return True
+        return False
+
+    def prune_artifacts(self, *, now: float | None = None) -> dict[str, int]:
+        if not self.config.artifact_root or (
+            self.config.artifact_max_total_bytes is None
+            and self.config.artifact_max_age_seconds is None
+        ):
+            return {
+                "removed_dirs": 0,
+                "freed_bytes": 0,
+                "remaining_dirs": 0,
+                "remaining_bytes": 0,
+                "skipped_protected": 0,
+            }
+        result = artifact_verifier.prune_artifact_directories(
+            self.config.artifact_root,
+            node_id=self.config.node_id,
+            max_total_bytes=self.config.artifact_max_total_bytes,
+            max_age_seconds=self.config.artifact_max_age_seconds,
+            min_grace_seconds=self.config.artifact_min_grace_seconds,
+            active_checker=self._is_artifact_run_protected,
+            now=now,
+        )
+        self._artifact_pruned_dirs_total += int(result.get("removed_dirs", 0))
+        self._artifact_pruned_bytes_total += int(result.get("freed_bytes", 0))
+        self._artifact_gc_skipped_last = int(result.get("skipped_protected", 0))
+        self._last_artifact_gc_at = time.monotonic()
+        return result
+
     def _maintenance_loop(self) -> None:
         while not self._stop.wait(self.config.poll_interval_sec):
             now_t = time.monotonic()
@@ -1027,6 +1118,18 @@ class NodeAgent:
                     self.prune_journals()
                 except Exception:
                     LOG.exception("节点历史日志清理失败 node_id=%s", self.config.node_id)
+            if (
+                self.config.artifact_root
+                and (
+                    self.config.artifact_max_total_bytes is not None
+                    or self.config.artifact_max_age_seconds is not None
+                )
+                and now_t - self._last_artifact_gc_at >= self.config.artifact_gc_interval_sec
+            ):
+                try:
+                    self.prune_artifacts()
+                except Exception:
+                    LOG.exception("节点历史产物目录清理失败 node_id=%s", self.config.node_id)
 
     def run_once(self) -> dict[str, Any]:
         """执行一次初始化、心跳上报、重启续采、Supervisor 单轮处理后安全退出。"""

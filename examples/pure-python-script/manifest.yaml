@@ -1,0 +1,43 @@
+apiVersion: strider.console/v1
+project: demo_pure_script
+framework:
+  name: strider
+  version: "1.0.0a2+st402.1"
+entries:
+  - name: daily_report
+    kind: PythonScript
+    script:
+      path: scripts/daily_report.py
+      arg_mode: cli_flags
+      log_mode: redacted_lines
+      timeout_seconds: 600
+      grace_period_seconds: 5
+    execution:
+      mode: oneshot
+      replicas: 1
+    runtime:
+      stack: python
+    capabilities:
+      data_sources: [json_api]
+      transport: http
+      request_processor: python
+      session:
+        mode: none
+      telemetry:
+        mode: none
+    connections: []
+    parameters:
+      type: object
+      additionalProperties: false
+      properties:
+        biz_date:
+          type: string
+          format: date
+          default: "2026-12-17"
+        region:
+          type: enum
+          values: [east, north, south]
+          default: east
+        dry_check:
+          type: boolean
+          default: false

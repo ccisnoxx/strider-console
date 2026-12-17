@@ -1,0 +1,234 @@
+#!/usr/bin/env python3
+"""CI 确定性脚本发布打包工具：
+读取 strider.console/v1 清单 -> 生成不可变入口绑定模块 -> 计算源码与依赖摘要 ->
+校验 runtime_attestation 并输出自验通过的 artifacts.json 条目与镜像内 baked.json。
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import platform
+import sys
+from pathlib import Path
+
+_REPO_ROOT = Path(__file__).resolve().parent.parent
+_SRC_DIR = _REPO_ROOT / "backend" / "src"
+if _SRC_DIR.is_dir() and str(_SRC_DIR) not in sys.path:
+    sys.path.insert(0, str(_SRC_DIR))
+
+from strider_console.manifest import parse_manifest, validate_runtime_attestation  # noqa: E402
+from strider_console.release_manifest import load_release_manifest  # noqa: E402
+from strider_console.runners.bundler import write_script_entries_bundle  # noqa: E402
+from strider_console.services import publications  # noqa: E402
+
+_IGNORED_DIRS = frozenset({".git", "__pycache__", ".venv", "venv", "node_modules", ".pytest_cache", "dist"})
+
+
+def compute_source_digest(project_dir: Path, *, exclude: set[Path]) -> str:
+    """按相对路径字典序计算项目源码树的确定性 SHA-256 摘要（跳过缓存、依赖与生成物）。"""
+    root = project_dir.resolve()
+    excluded = {p.resolve() for p in exclude}
+    hasher = hashlib.sha256()
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+        dirnames[:] = sorted(d for d in dirnames if d not in _IGNORED_DIRS)
+        for fname in sorted(filenames):
+            fpath = Path(dirpath) / fname
+            if fpath.is_symlink() or fpath.resolve() in excluded:
+                continue
+            rel = fpath.relative_to(root).as_posix()
+            hasher.update(rel.encode("utf-8"))
+            hasher.update(b"\x00")
+            hasher.update(fpath.read_bytes())
+            hasher.update(b"\x00")
+    return "sha256:" + hasher.hexdigest()
+
+
+def build_release_bundle(
+    *,
+    project_dir: Path,
+    manifest_path: Path,
+    bundle_out: Path,
+    module_name: str,
+    release_id: str,
+    repository: str,
+    git_ref: str,
+    git_sha: str,
+    image_digest: str,
+    image_id: str,
+    python_version: str,
+    framework_version: str,
+    lock_digest: str,
+    node_version: str | None = None,
+    npm_lock_path: Path | None = None,
+    browser_engine: str | None = None,
+    browser_version: str | None = None,
+    baked_npm_lock_path: str | None = None,
+) -> tuple[dict, dict, dict]:
+    manifest_text = manifest_path.read_text(encoding="utf-8")
+    parsed = parse_manifest(manifest_text, framework_version=framework_version)
+    registry = write_script_entries_bundle(
+        manifest_text,
+        bundle_out,
+        module_name=module_name,
+        framework_version=framework_version,
+    )
+
+    source_digest = compute_source_digest(project_dir, exclude={bundle_out})
+
+    all_stacks = sorted({entry.runtime_stack for entry in parsed.entries.values()})
+    non_python_stacks = {s for s in all_stacks if s != "python"}
+    needs_node = any("node" in s for s in non_python_stacks)
+    needs_browser = any("browser" in s for s in non_python_stacks)
+
+    runtime_attestation = None
+    if non_python_stacks or node_version or npm_lock_path or browser_engine or browser_version:
+        att_raw: dict = {"stacks": all_stacks}
+        if needs_node or node_version or npm_lock_path:
+            if not node_version:
+                raise ValueError("非纯 Python 含 node 运行时必须提供 --node-version")
+            if npm_lock_path is None or not npm_lock_path.is_file():
+                raise ValueError("非纯 Python 含 node 运行时必须提供有效的 --npm-lock 文件路径")
+            att_raw["node_version"] = node_version.lstrip("v")
+            att_raw["npm_lock_digest"] = (
+                "sha256:" + hashlib.sha256(npm_lock_path.read_bytes()).hexdigest()
+            )
+        if needs_browser or browser_engine or browser_version:
+            if not browser_engine or not browser_version:
+                raise ValueError("含 browser 运行时必须提供 --browser-engine 与 --browser-version")
+            att_raw["browser_engine"] = browser_engine
+            att_raw["browser_version"] = browser_version
+        runtime_attestation = validate_runtime_attestation(
+            att_raw, required_stacks=non_python_stacks
+        )
+
+    artifact_entry: dict = {
+        "repository": repository,
+        "git_ref": git_ref,
+        "git_sha": git_sha,
+        "image_digest": image_digest,
+        "image_id": image_id,
+        "source_digest": source_digest,
+        "lock_digest": lock_digest,
+        "python_version": python_version,
+        "framework_version": framework_version,
+        "manifest": manifest_text,
+        "registry": registry,
+        "passed": True,
+    }
+    if runtime_attestation is not None:
+        artifact_entry["runtime_attestation"] = runtime_attestation
+
+    # 立即复用 Console 权威发布校验器自检，确保产出条目在 CI 阶段 fail-fast
+    publications._artifact(release_id, artifact_entry, parsed.project, repository)
+
+    baked: dict = {
+        "id": release_id,
+        "git_sha": git_sha,
+        "source_digest": source_digest,
+        "manifest": manifest_text,
+    }
+    if runtime_attestation is not None:
+        baked["runtime_attestation"] = runtime_attestation
+    if baked_npm_lock_path:
+        baked["npm_lock_path"] = baked_npm_lock_path
+    elif npm_lock_path is not None:
+        baked["npm_lock_path"] = str(npm_lock_path.resolve())
+
+    return {release_id: artifact_entry}, baked, registry
+
+
+def main(argv: list[str] | None = None) -> int:
+    default_fw = load_release_manifest()["strider"]["version"]
+    parser = argparse.ArgumentParser(
+        description="Build deterministic PythonScript entry bundle and validated Console release artifact."
+    )
+    parser.add_argument("--project-dir", required=True, help="Script project root directory")
+    parser.add_argument("--manifest", default=None, help="Path to manifest.yaml (default: <project-dir>/manifest.yaml)")
+    parser.add_argument(
+        "--bundle-out",
+        default=None,
+        help="Output path for generated entry bindings module (default: <project-dir>/_strider_script_entries.py)",
+    )
+    parser.add_argument("--module-name", default="_strider_script_entries")
+    parser.add_argument("--release-id", required=True)
+    parser.add_argument("--repository", required=True)
+    parser.add_argument("--git-ref", default="refs/heads/main")
+    parser.add_argument("--git-sha", required=True)
+    parser.add_argument("--image-digest", required=True)
+    parser.add_argument("--image-id", required=True)
+    parser.add_argument("--python-version", default=platform.python_version())
+    parser.add_argument("--framework-version", default=default_fw)
+    parser.add_argument("--lock-digest", default=None, help="Override Python lock_digest (default: installed_lock)")
+    parser.add_argument("--node-version", default=None)
+    parser.add_argument("--npm-lock", default=None, help="Path to package-lock.json")
+    parser.add_argument("--baked-npm-lock-path", default=None, help="In-container path to package-lock.json")
+    parser.add_argument("--browser-engine", default=None, choices=("chromium", "firefox", "webkit"))
+    parser.add_argument("--browser-version", default=None)
+    parser.add_argument("--artifact-out", default=None, help="Write validated artifacts.json map to file")
+    parser.add_argument("--baked-out", default=None, help="Write in-image baked.json to file")
+    args = parser.parse_args(argv)
+
+    project_dir = Path(args.project_dir).resolve()
+    manifest_path = Path(args.manifest).resolve() if args.manifest else (project_dir / "manifest.yaml")
+    bundle_out = (
+        Path(args.bundle_out).resolve()
+        if args.bundle_out
+        else (project_dir / f"{args.module_name}.py")
+    )
+    lock_digest = args.lock_digest
+    if not lock_digest:
+        from strider_console.adapters.strider.readiness import installed_lock
+
+        lock_digest = installed_lock()
+
+    artifacts_map, baked, registry = build_release_bundle(
+        project_dir=project_dir,
+        manifest_path=manifest_path,
+        bundle_out=bundle_out,
+        module_name=args.module_name,
+        release_id=args.release_id,
+        repository=args.repository,
+        git_ref=args.git_ref,
+        git_sha=args.git_sha,
+        image_digest=args.image_digest,
+        image_id=args.image_id,
+        python_version=args.python_version,
+        framework_version=args.framework_version,
+        lock_digest=lock_digest,
+        node_version=args.node_version,
+        npm_lock_path=Path(args.npm_lock).resolve() if args.npm_lock else None,
+        browser_engine=args.browser_engine,
+        browser_version=args.browser_version,
+        baked_npm_lock_path=args.baked_npm_lock_path,
+    )
+
+    if args.artifact_out:
+        out = Path(args.artifact_out)
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_text(json.dumps(artifacts_map, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    if args.baked_out:
+        out = Path(args.baked_out)
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_text(json.dumps(baked, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+    print(
+        json.dumps(
+            {
+                "release_id": args.release_id,
+                "bundle": str(bundle_out),
+                "registry": registry,
+                "source_digest": baked["source_digest"],
+                "runtime_attestation": baked.get("runtime_attestation"),
+            },
+            ensure_ascii=False,
+            indent=2,
+        )
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

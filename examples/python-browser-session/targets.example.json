@@ -1,0 +1,23 @@
+{
+  "dep_browser_prod": {
+    "project_id": "demo_browser_session",
+    "environment": "prod",
+    "release_id": "rel_browser_001",
+    "pool": "default",
+    "control_ref": "ctrl_prod",
+    "backend": "docker",
+    "config_revision": "cfg_1",
+    "binding_revision": "bind_1",
+    "bindings": {},
+    "session_bindings": {
+      "mall_shared_session": {
+        "provider": "external_vault",
+        "scope": "project_env",
+        "allow_concurrent": false,
+        "refresh_owner": "single_refresher",
+        "version_cas": true,
+        "requires_manual_intervention": false
+      }
+    }
+  }
+}

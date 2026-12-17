@@ -1338,6 +1338,14 @@ class DockerLoggingBackend(DockerExecutionBackend):
         with self._lock:
             return len(self._writers)
 
+    def active_run_keys(self) -> set[tuple[str, int]]:
+        with self._lock:
+            return {
+                (c.control_run_id, int(c.owner_epoch))
+                for c in self._writers
+                if c.control_run_id and c.owner_epoch is not None
+            }
+
     def _open_container_streams(self, container_ref: str, *, since: str | int | None = None):
         if self._log_stream_factory is not None:
             if since is not None:

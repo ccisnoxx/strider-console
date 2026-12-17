@@ -7,6 +7,7 @@ FROM docker:27.5.1-cli AS docker-cli
 
 FROM python:3.12.11-slim-bookworm AS runtime
 ARG STRIDER_WHEEL=.delivery/strider-1.0.0a2+st402.1-py3-none-any.whl
+ARG INSTALL_PARQUET=0
 
 WORKDIR /console
 ENV PYTHONPATH=/console/src \
@@ -28,13 +29,14 @@ RUN set -eu \
     && [ -n "$wheel" ] \
     && python scripts/verify-delivery --manifest /console/release-manifest.json --wheel "$wheel" --verify-file-sha256 \
     && python -m pip install --disable-pip-version-check --no-cache-dir -r requirements.txt "$wheel" \
+    && if [ "$INSTALL_PARQUET" = "1" ]; then python -m pip install --disable-pip-version-check --no-cache-dir "pyarrow>=18,<20"; fi \
     && python -m pip check \
     && python scripts/verify-delivery --manifest /console/release-manifest.json --installed --require-exact-version \
     && rm -rf /tmp/wheels
 
 RUN groupadd --system console \
     && useradd --system --gid console --home /console --shell /usr/sbin/nologin console \
-    && mkdir -p /etc/strider-node /var/lib/strider-console/logs /var/lib/strider-console/publications \
+    && mkdir -p /etc/strider-node /var/lib/strider-console/logs /var/lib/strider-console/publications /var/lib/strider-console/artifacts \
     && chown -R console:console /console /var/lib/strider-console
 
 USER console

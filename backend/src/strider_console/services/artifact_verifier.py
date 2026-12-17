@@ -17,10 +17,12 @@ import io
 import json
 import os
 import re
+import shutil
 import stat
 import time
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
+from uuid import uuid4
 
 try:
     import fcntl
@@ -50,6 +52,8 @@ CHUNK_SIZE = 65536
 
 _CONTROL_RUN_ID_RE = re.compile(r"run_[0-9a-f]{32}")
 _NODE_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}")
+_EPOCH_DIR_RE = re.compile(r"[1-9][0-9]{0,17}")
+DEFAULT_ARTIFACT_MIN_GRACE_SECONDS = 300.0
 
 
 class _SizeLimitExceeded(Exception):
@@ -659,30 +663,378 @@ def verify_run_artifacts(
             "gaps": ["artifact_root_unavailable"],
         }
 
-    deadline = time.monotonic() + max(0.2, float(time_budget_sec))
-    results: list[dict[str, Any]] = []
-    failures: list[str] = []
-    gaps: list[str] = []
+    # 读取期间持有目录共享锁（LOCK_SH），阻止并发 GC 删除正在核验中的产物目录
+    lock_fd: int | None = None
+    if fcntl is not None:
+        try:
+            lock_fd = os.open(
+                str(target_dir.resolve(strict=True)),
+                os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0),
+            )
+            fcntl.flock(lock_fd, fcntl.LOCK_SH)
+        except OSError:
+            if lock_fd is not None:
+                try:
+                    os.close(lock_fd)
+                except OSError:
+                    pass
+                lock_fd = None
+            return {
+                "status": "gap",
+                "artifacts": [],
+                "failures": [],
+                "gaps": ["artifact_root_unavailable"],
+            }
 
-    for spec in specs:
-        res = verify_single_artifact(target_dir, spec, deadline=deadline)
-        results.append(res)
-        aid = res["id"]
-        err = res["error_code"]
-        if res["status"] == "failed" and err:
-            failures.append(f"artifact.{aid}.{err}")
-        elif res["status"] == "gap" and err:
-            gaps.append(f"artifact.{aid}.{err}")
+    try:
+        deadline = time.monotonic() + max(0.2, float(time_budget_sec))
+        results: list[dict[str, Any]] = []
+        failures: list[str] = []
+        gaps: list[str] = []
 
-    if failures:
-        overall = "failed"
-    elif gaps:
-        overall = "gap"
-    else:
-        overall = "passed"
+        for spec in specs:
+            res = verify_single_artifact(target_dir, spec, deadline=deadline)
+            results.append(res)
+            aid = res["id"]
+            err = res["error_code"]
+            if res["status"] == "failed" and err:
+                failures.append(f"artifact.{aid}.{err}")
+            elif res["status"] == "gap" and err:
+                gaps.append(f"artifact.{aid}.{err}")
+
+        if failures:
+            overall = "failed"
+        elif gaps:
+            overall = "gap"
+        else:
+            overall = "passed"
+        return {
+            "status": overall,
+            "artifacts": results,
+            "failures": sorted(set(failures)),
+            "gaps": sorted(set(gaps)),
+        }
+    finally:
+        if lock_fd is not None:
+            try:
+                os.close(lock_fd)
+            except OSError:
+                pass
+
+
+def _iter_artifact_run_dirs(root: str | Path, *, node_id: str | None = None) -> list[Path]:
+    """安全遍历 <root>/[node_id/]<control_run_id> 目录，不跟随符号链接。"""
+    base = Path(root)
+    try:
+        if not base.is_dir() or base.is_symlink():
+            return []
+    except OSError:
+        return []
+
+    run_dirs: list[Path] = []
+    if node_id is not None:
+        if not isinstance(node_id, str) or not _NODE_ID_RE.fullmatch(node_id):
+            return []
+        node_dir = base / node_id
+        try:
+            if not node_dir.is_dir() or node_dir.is_symlink():
+                return []
+            for item in node_dir.iterdir():
+                if not item.is_symlink() and item.is_dir() and _CONTROL_RUN_ID_RE.fullmatch(item.name):
+                    run_dirs.append(item)
+        except OSError:
+            return []
+        return run_dirs
+
+    try:
+        for entry in base.iterdir():
+            if entry.is_symlink() or not entry.is_dir():
+                continue
+            if _CONTROL_RUN_ID_RE.fullmatch(entry.name):
+                run_dirs.append(entry)
+            elif _NODE_ID_RE.fullmatch(entry.name):
+                try:
+                    for child in entry.iterdir():
+                        if (
+                            not child.is_symlink()
+                            and child.is_dir()
+                            and _CONTROL_RUN_ID_RE.fullmatch(child.name)
+                        ):
+                            run_dirs.append(child)
+                except OSError:
+                    continue
+    except OSError:
+        return []
+    return run_dirs
+
+
+def _iter_artifact_epoch_dirs(
+    root: str | Path, *, node_id: str | None = None
+) -> list[tuple[str, int, Path]]:
+    out: list[tuple[str, int, Path]] = []
+    for run_dir in _iter_artifact_run_dirs(root, node_id=node_id):
+        control_run_id = run_dir.name
+        try:
+            for item in run_dir.iterdir():
+                if (
+                    item.is_symlink()
+                    or not item.is_dir()
+                    or not _EPOCH_DIR_RE.fullmatch(item.name)
+                ):
+                    continue
+                epoch = int(item.name)
+                if 1 <= epoch <= MAX_OWNER_EPOCH:
+                    out.append((control_run_id, epoch, item))
+        except OSError:
+            continue
+    return out
+
+
+def _artifact_dir_size_and_mtime(target: Path) -> tuple[int, float]:
+    """不跟随符号链接地计算目录总字节与最新 mtime。"""
+    st_root = os.lstat(target)
+    total = 0
+    latest = st_root.st_mtime
+    for dirpath, dirnames, filenames in os.walk(target, followlinks=False):
+        # 过滤掉目录级 symlink 避免统计或遍历外部路径
+        kept_dirs: list[str] = []
+        for dname in dirnames:
+            dp = os.path.join(dirpath, dname)
+            try:
+                dst = os.lstat(dp)
+            except OSError:
+                continue
+            if stat.S_ISLNK(dst.st_mode):
+                continue
+            if dst.st_mtime > latest:
+                latest = dst.st_mtime
+            kept_dirs.append(dname)
+        dirnames[:] = kept_dirs
+        for fname in filenames:
+            fp = os.path.join(dirpath, fname)
+            try:
+                fst = os.lstat(fp)
+            except OSError:
+                continue
+            if stat.S_ISREG(fst.st_mode):
+                total += fst.st_size
+            if fst.st_mtime > latest:
+                latest = fst.st_mtime
+    return total, latest
+
+
+def artifact_storage_usage(root: str | Path, *, node_id: str | None = None) -> tuple[int, int]:
+    """返回当前产物隔离根目录下的 (实例目录数, 总字节数)，不跟随符号链接。"""
+    dirs = 0
+    total_bytes = 0
+    for _, _, epoch_dir in _iter_artifact_epoch_dirs(root, node_id=node_id):
+        try:
+            size, _ = _artifact_dir_size_and_mtime(epoch_dir)
+        except OSError:
+            continue
+        dirs += 1
+        total_bytes += size
+    return dirs, total_bytes
+
+
+def _cleanup_stale_artifact_tombstones(root: str | Path, *, node_id: str | None = None) -> None:
+    """清理先前进程异常中断遗留的 .gc-deleting-* 墓碑目录（持非阻塞排他锁后删除）。"""
+    for run_dir in _iter_artifact_run_dirs(root, node_id=node_id):
+        try:
+            for item in run_dir.iterdir():
+                if item.is_symlink() or not item.is_dir() or not item.name.startswith(".gc-deleting-"):
+                    continue
+                fd: int | None = None
+                try:
+                    fd = os.open(
+                        str(item),
+                        os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0),
+                    )
+                    if fcntl is not None:
+                        try:
+                            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        except BlockingIOError:
+                            continue
+                    shutil.rmtree(item, ignore_errors=True)
+                except OSError:
+                    continue
+                finally:
+                    if fd is not None:
+                        try:
+                            os.close(fd)
+                        except OSError:
+                            pass
+        except OSError:
+            continue
+
+
+def prune_artifact_directories(
+    root: str | Path,
+    *,
+    node_id: str | None = None,
+    max_total_bytes: int | None = None,
+    max_age_seconds: float | None = None,
+    min_grace_seconds: float = DEFAULT_ARTIFACT_MIN_GRACE_SECONDS,
+    protected_runs: set[tuple[str, int]] | frozenset[tuple[str, int]] | None = None,
+    active_checker: Callable[[str, int], bool] | None = None,
+    now: float | None = None,
+) -> dict[str, int]:
+    """按保留时长与磁盘上限安全清理已退出且过宽限期的历史产物目录。
+
+    安全保证：
+    1. 绝不删除 protected_runs、active_checker 命中（含异常 fail-closed）或处于 min_grace_seconds 宽限期内的目录。
+    2. 持有目录非阻塞排他锁（LOCK_EX | LOCK_NB），与 verify_run_artifacts() 的共享锁互斥，防核验中误删。
+    3. 复核 dev/ino 与 mtime 未刷新后，先原子改名为 .gc-deleting-* 墓碑目录再递归删除。
+    """
+    now_ts = time.time() if now is None else float(now)
+    grace = max(0.0, float(min_grace_seconds))
+    protected = protected_runs or frozenset()
+    _cleanup_stale_artifact_tombstones(root, node_id=node_id)
+
+    removed_dirs = 0
+    freed_bytes = 0
+    skipped_protected = 0
+    protected_dirs = 0
+    protected_bytes = 0
+    candidates: list[tuple[float, str, int, Path, int]] = []
+
+    def _is_protected(run_id: str, epoch: int) -> bool:
+        if (run_id, epoch) in protected:
+            return True
+        if active_checker is not None:
+            try:
+                if active_checker(run_id, epoch):
+                    return True
+            except Exception:
+                # fail-closed：活跃态/控制端探针异常时宁可保留，绝不误删
+                return True
+        return False
+
+    for run_id, epoch, epoch_dir in _iter_artifact_epoch_dirs(root, node_id=node_id):
+        try:
+            size, latest_mtime = _artifact_dir_size_and_mtime(epoch_dir)
+        except OSError:
+            continue
+        if _is_protected(run_id, epoch) or (now_ts - latest_mtime) <= grace:
+            skipped_protected += 1
+            protected_dirs += 1
+            protected_bytes += size
+            continue
+        candidates.append((latest_mtime, run_id, epoch, epoch_dir, size))
+
+    def _delete_dir(
+        run_id: str,
+        epoch: int,
+        target: Path,
+        *,
+        expected_mtime: float,
+        require_age_check: bool,
+    ) -> tuple[str, int]:
+        if _is_protected(run_id, epoch):
+            return "protected", 0
+        try:
+            fd = os.open(
+                str(target),
+                os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0),
+            )
+        except FileNotFoundError:
+            return "already_gone", 0
+        except OSError:
+            return "error", 0
+        try:
+            if fcntl is not None:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    return "protected", 0
+            fd_stat = os.fstat(fd)
+            try:
+                live_stat = os.lstat(target)
+            except FileNotFoundError:
+                return "already_gone", 0
+            if fd_stat.st_dev != live_stat.st_dev or fd_stat.st_ino != live_stat.st_ino:
+                return "protected", 0
+            fresh_size, fresh_mtime = _artifact_dir_size_and_mtime(target)
+            if fresh_mtime > expected_mtime + 1e-6 or (now_ts - fresh_mtime) <= grace:
+                return "protected", fresh_size
+            if (
+                require_age_check
+                and max_age_seconds is not None
+                and (now_ts - fresh_mtime) <= max_age_seconds
+            ):
+                return "protected", fresh_size
+            tombstone = target.parent / f".gc-deleting-{target.name}-{uuid4().hex[:8]}"
+            os.rename(target, tombstone)
+            shutil.rmtree(tombstone)
+            try:
+                target.parent.rmdir()
+            except OSError:
+                pass
+            return "deleted", fresh_size
+        except FileNotFoundError:
+            return "already_gone", 0
+        except OSError:
+            return "error", 0
+        finally:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+    survivors: list[tuple[float, str, int, Path, int]] = []
+    # 阶段 1：按 max_age_seconds 清理超龄产物目录
+    for mtime, run_id, epoch, target, size in sorted(
+        candidates, key=lambda item: (item[0], str(item[3]))
+    ):
+        if max_age_seconds is not None and (now_ts - mtime) > max_age_seconds:
+            status, actual_size = _delete_dir(
+                run_id, epoch, target, expected_mtime=mtime, require_age_check=True
+            )
+            if status == "deleted":
+                removed_dirs += 1
+                freed_bytes += actual_size or size
+                continue
+            if status == "already_gone":
+                continue
+            if status == "protected":
+                skipped_protected += 1
+                protected_dirs += 1
+                protected_bytes += actual_size or size
+                continue
+            survivors.append((mtime, run_id, epoch, target, size))
+        else:
+            survivors.append((mtime, run_id, epoch, target, size))
+
+    # 阶段 2：若仍超 max_total_bytes 水位，按最老 mtime 逐个清理非保护且过宽限期的目录
+    total_remaining = protected_bytes + sum(item[4] for item in survivors)
+    kept: list[tuple[float, str, int, Path, int]] = []
+    for mtime, run_id, epoch, target, size in survivors:
+        if max_total_bytes is not None and total_remaining > max_total_bytes:
+            status, actual_size = _delete_dir(
+                run_id, epoch, target, expected_mtime=mtime, require_age_check=False
+            )
+            if status == "deleted":
+                removed_dirs += 1
+                freed = actual_size or size
+                freed_bytes += freed
+                total_remaining = max(0, total_remaining - size)
+                continue
+            if status == "already_gone":
+                total_remaining = max(0, total_remaining - size)
+                continue
+            if status == "protected":
+                skipped_protected += 1
+                protected_dirs += 1
+                protected_bytes += actual_size or size
+                continue
+        kept.append((mtime, run_id, epoch, target, size))
+
+    remaining_dirs = protected_dirs + len(kept)
+    remaining_bytes = protected_bytes + sum(item[4] for item in kept)
     return {
-        "status": overall,
-        "artifacts": results,
-        "failures": sorted(set(failures)),
-        "gaps": sorted(set(gaps)),
+        "removed_dirs": removed_dirs,
+        "freed_bytes": freed_bytes,
+        "remaining_dirs": remaining_dirs,
+        "remaining_bytes": remaining_bytes,
+        "skipped_protected": skipped_protected,
     }

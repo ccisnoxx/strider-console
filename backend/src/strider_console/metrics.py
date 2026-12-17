@@ -32,7 +32,7 @@ from strider_console.models import (
     run_business_metrics,
     trigger_record,
 )
-from strider_console.services import logs, publications
+from strider_console.services import artifact_verifier, logs, publications
 from strider_console.services.evidence import open_manual_review_clause
 
 LOG = logging.getLogger(__name__)
@@ -316,6 +316,15 @@ def collect_platform_metrics(
                 .where(resource_claim.c.crawl_run_id.is_not(None))
             ).one()
 
+            session_claims_count, oldest_session_claim_dt = conn.execute(
+                sa.select(sa.func.count(), sa.func.min(crawl_run.c.created_at))
+                .select_from(resource_claim.join(crawl_run, resource_claim.c.crawl_run_id == crawl_run.c.id))
+                .where(
+                    resource_claim.c.crawl_run_id.is_not(None),
+                    resource_claim.c.resource_key.startswith('["session",', autoescape=True),
+                )
+            ).one()
+
             manual_open_count = conn.scalar(
                 sa.select(sa.func.count())
                 .select_from(execution)
@@ -595,6 +604,21 @@ def collect_platform_metrics(
                 [(None, age)],
             )
     builder.add_metric(
+        "strider_session_claims_held",
+        "gauge",
+        "Active exclusive shared-session resource claims currently held by runs.",
+        [(None, int(session_claims_count or 0))],
+    )
+    if session_claims_count and oldest_session_claim_dt is not None:
+        age = _age_seconds(oldest_session_claim_dt, now_dt)
+        if age is not None:
+            builder.add_metric(
+                "strider_session_claims_oldest_age_seconds",
+                "gauge",
+                "Age in seconds of the oldest run still holding an exclusive session_slot claim.",
+                [(None, age)],
+            )
+    builder.add_metric(
         "strider_manual_review_open",
         "gauge",
         "Executions currently awaiting manual review closure.",
@@ -813,6 +837,36 @@ def collect_node_metrics(agent) -> str:
         "gauge",
         "Number of execution Journal directories currently retained under log_root.",
         [(node_label, dir_count)],
+    )
+    art_dirs, art_bytes = (
+        artifact_verifier.artifact_storage_usage(agent.config.artifact_root, node_id=agent.config.node_id)
+        if agent.config.artifact_root
+        else (0, 0)
+    )
+    art_gc = agent.health_status().get("artifact_gc") or {}
+    builder.add_metric(
+        "strider_artifact_storage_bytes",
+        "gauge",
+        "Total local script artifact storage size in bytes under artifact_root for this node.",
+        [(node_label, art_bytes)],
+    )
+    builder.add_metric(
+        "strider_artifact_storage_dirs",
+        "gauge",
+        "Number of per-run artifact directories currently retained under artifact_root for this node.",
+        [(node_label, art_dirs)],
+    )
+    builder.add_metric(
+        "strider_artifact_pruned_dirs_total",
+        "counter",
+        "Cumulative historical artifact directories pruned by node agent GC.",
+        [(node_label, int(art_gc.get("pruned_dirs_total", 0)))],
+    )
+    builder.add_metric(
+        "strider_artifact_pruned_bytes_total",
+        "counter",
+        "Cumulative bytes freed by node agent artifact GC.",
+        [(node_label, int(art_gc.get("pruned_bytes_total", 0)))],
     )
     builder.add_metric(
         "strider_worker_requests_succeeded_total",

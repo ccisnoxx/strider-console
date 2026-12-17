@@ -22,7 +22,8 @@
 | `CONSOLE_MIGRATE_MYSQL_USER` / `PASSWORD` | 仅 `migrate`（可选） | 迁移脚本会创建防篡改触发器；使用开启 binlog 的托管 MySQL 时可配置具备建触发器权限的迁移账号（内置 MySQL 模板已开启 `--log-bin-trust-function-creators=1`） |
 | `CONSOLE_UI_ROOT` | `web` | 前端构建产物目录，镜像内默认 `/console/ui` |
 | `CONSOLE_LOG_ROOT` | `web` | 本地或中央共享执行实例日志根目录（只读挂载） |
-| `CONSOLE_NODE_LOG_PROXIES` | `web`（可选） | 远程 Docker 节点日志代理 JSON，格式 `{"<node_id>": {"base_url": "http://...", "token": "..."}}` |
+| `CONSOLE_NODE_LOG_PROXIES` | `web` / `dispatcher`（可选） | 远程 Docker 节点代理 JSON，格式 `{"<node_id>": {"base_url": "http://...", "token": "..."}}`（`web` 用于日志代理与汇总，`dispatcher` 用于 `POST /internal/artifacts/verify` 只读产物验收） |
+| `CONSOLE_ARTIFACT_ROOT` | `node-agent` / 本地 `dispatcher`（可选） | `script.artifact_check` 单运行隔离产物根目录；Docker 节点模式下宿主机挂载路径须与容器内路径一致，并配合 `artifacts` GC 策略控制磁盘水位 |
 | `CONSOLE_PUBLICATIONS` | `web` / `dispatcher` | 外部 CI 与节点心跳交接目录（只读挂载） |
 | `CONSOLE_CONTROL_ROUTES` | 仅 `dispatcher` | 按 `deployment_id` 映射控制 Redis 与业务存储只读连接的 JSON |
 | `CONSOLE_DISPATCHER_HEALTH_FILE` | 仅 `dispatcher` | 每轮主循环完成后原子刷新的心跳文件路径（用于容器健康检查） |
@@ -92,7 +93,7 @@ docker compose -f deploy/production/compose.yaml --env-file deploy/production/.e
 curl -fsS http://127.0.0.1:8080/healthz
 ```
 
-预期返回 `{"database": "ok", "revision": "0015"}`。同时可通过 `docker compose -f deploy/production/compose.yaml ps` 确认 `mysql`、`web`、`dispatcher` 均为 `healthy`。
+预期返回 `{"database": "ok", "revision": "0016"}`。同时可通过 `docker compose -f deploy/production/compose.yaml ps` 确认 `mysql`、`web`、`dispatcher` 均为 `healthy`。
 
 ## 4. 新业务项目接入检查项
 
@@ -116,8 +117,9 @@ curl -fsS http://127.0.0.1:8080/healthz
 1. **部署与能力校验**：从共享交接目录（`CONSOLE_PUBLICATIONS`）读取 `artifacts.json` 与 `targets.json`，核验 `backend == "docker"` 与已安装 Strider 协议能力，启动时按 `verify_docker` 校验宿主机 Docker CLI 与 Engine 连通性，计算节点隔离命名空间 `<base_namespace>:node:<node_id>`。
 2. **Supervisor 与日志采集初始化**：按节点容量初始化 `WorkerSupervisor` 与 `DockerLoggingBackend`（默认挂载 `/etc/strider-node/readiness-checks.json` 读取由 Worker 镜像 `readiness.inspect()` 产出的就绪证明）。
 3. **周期心跳上报**：每隔 `heartbeat_interval_sec`（默认 5s，严格小于 15s TTL）原子写入 `<CONSOLE_PUBLICATIONS>/live/<deployment_id>/nodes/<node_id>/status.json` 与健康检查文件 `/tmp/node-agent.healthy`。
-4. **受控日志代理与跨主机 Loki 转发**：在 `log_proxy.port`（默认 `9100`）提供 `GET /internal/logs`（强制恒定时间 Bearer Token 鉴权、严格参数校验、复用 `logs.serve_node_logs` 分段与游标协议）、`GET /metrics` 以及 `GET /healthz` 探针；同时在节点模板内配套 `node-alloy` 边车同挂 `node_logs` 卷，将脱敏后的节点 Journal 分段推送至中央 Loki（通过 `LOKI_PUSH_URL` 指定）。
+4. **受控日志代理、产物核验与跨主机 Loki 转发**：在 `log_proxy.port`（默认 `9100`）提供 `GET /internal/logs`、`POST /internal/artifacts/verify`（强制恒定时间 Bearer Token 鉴权、只读防逃逸与单运行隔离目录约束）、`GET /metrics`（含 `strider_artifact_storage_*` 与 `strider_artifact_pruned_*`）以及 `GET /healthz` 探针；节点周期维护按 `artifacts.max_total_bytes` / `max_age_seconds` / `min_grace_seconds` 安全清理已退出且过宽限期的历史产物目录（自动跳过活跃运行与读锁中的核验目录）；同时在节点模板内配套 `node-alloy` 边车同挂 `node_logs` 卷，将脱敏后的节点 Journal 分段推送至中央 Loki（通过 `LOKI_PUSH_URL` 指定）。
 5. **重启重关联**：节点代理重启后，启动阶段与周期维护会扫描控制 Redis 中属于本节点（`host_id == node_id`）的活跃 `RUNNING`/`STOPPING` Docker 实例，幂等调用 `DockerLoggingBackend.reattach()`（保留既有分段与游标、单调延续事件序号、写入 `collector_reattached` 边界缺口，以已落盘的容器原生 `source_ts` 源时间水位经 `docker logs --follow --timestamps --since` 续采并对边界重叠行去重），同时触发 `supervisor.reconcile_runs()` 接管遗留容器对账。
+6. **普通 Python 脚本与多运行时镜像接入**：项目模板（纯 Python、Python + Node.js 产物验收、Python + Browser 受控会话）及确定性 CI 交接工具 `./scripts/build-script-release` 见 `examples/README.md`。如需校验 `parquet` 产物，构建 `node-agent` / `console` 镜像时传入 `--build-arg INSTALL_PARQUET=1`。
 
 启动与验收步骤：
 

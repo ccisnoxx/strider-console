@@ -3,6 +3,7 @@
   "deployment_id": "dep_example_prod",
   "publications_root": "/var/lib/strider-console/publications",
   "log_root": "/var/lib/strider-console/logs",
+  "artifact_root": "/var/lib/strider-console/artifacts",
   "worker_image": "registry.example.com/strider/books:prod",
   "capacity": 4,
   "heartbeat_interval_sec": 5.0,
@@ -25,6 +26,12 @@
     "max_total_bytes": 5368709120,
     "max_age_seconds": 259200,
     "gc_interval_sec": 300
+  },
+  "artifacts": {
+    "max_total_bytes": 10737418240,
+    "max_age_seconds": 604800,
+    "gc_interval_sec": 300,
+    "min_grace_seconds": 300
   },
   "extra_run_args": [
     "--network",
