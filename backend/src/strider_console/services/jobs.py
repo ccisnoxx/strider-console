@@ -56,15 +56,24 @@ def _creation(conn, project_id, environment):
     sink_ids = set()
     for entry in entries.values():
         try:
-            resolve_settlement(entry, target.bindings, target.readiness)
+            settled = resolve_settlement(entry, target.bindings, target.readiness)
         except UnsupportedSettlement:
             continue
-        targets = entry_sink_targets(target.readiness, entry.name) or {}
+        targets = {} if entry.is_script else (entry_sink_targets(target.readiness, entry.name) or {})
         sink_ids.update(targets)
         settleable.append(
             {
                 "name": entry.name,
                 "kind": entry.kind,
+                "runner_type": entry.runner_type,
+                "runtime_stack": entry.runtime_stack,
+                "settlement_adapter": settled["adapter_id"],
+                "capabilities": entry.capabilities.as_dict(),
+                **(
+                    {"script_log_mode": entry.script.log_mode}
+                    if entry.script is not None
+                    else {}
+                ),
                 "recovery_modes": [] if uses_nodes(target.readiness) else entry.recovery_modes,
                 "default_resource_profile": entry.resource_profile or DEFAULT_PROFILE_NAME,
                 "sink_ids": sorted(targets),
@@ -317,6 +326,9 @@ def _jobs(conn, project_id, environment, role):
     for row in rows:
         parameter_schema = None
         manifest_profile = None
+        entry_kind = None
+        runner_type = None
+        runtime_stack = None
         try:
             if row.release_id not in schemas:
                 schemas[row.release_id] = parse_manifest(
@@ -326,6 +338,9 @@ def _jobs(conn, project_id, environment, role):
             parameters = entry_obj.resolve(row.parameters)
             parameter_schema = {k: rule.to_schema() for k, rule in entry_obj.properties.items()}
             manifest_profile = entry_obj.resource_profile
+            entry_kind = entry_obj.kind
+            runner_type = entry_obj.runner_type
+            runtime_stack = entry_obj.runtime_stack
         except (KeyError, ManifestError):
             # 历史部署可能已不符合当前清单；仍能查看与暂停，不退回原始参数。
             parameters = None
@@ -340,6 +355,9 @@ def _jobs(conn, project_id, environment, role):
             "metadata_revision": row.metadata_revision,
             "deployment_id": row.deployment_id,
             "entry": row.entry,
+            **({"entry_kind": entry_kind} if entry_kind is not None else {}),
+            **({"runner_type": runner_type} if runner_type is not None else {}),
+            **({"runtime_stack": runtime_stack} if runtime_stack is not None else {}),
             "display_name": row.display_name,
             "description": row.description,
             "owner_account_id": row.owner_account_id,

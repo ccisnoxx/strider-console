@@ -325,6 +325,7 @@ export const etaReasonLabels: Record<string, string> = {
   progress_unobserved: '运行中暂未采集到实时进度（存量爬虫将于退出后结算）',
   no_progress_window: '超过停滞阈值无新增进展',
   not_started: '本次运行未启动',
+  script_uninstrumented: '普通脚本未接入业务进度上报',
 }
 
 export function formatDuration(seconds: number | null | undefined): string {

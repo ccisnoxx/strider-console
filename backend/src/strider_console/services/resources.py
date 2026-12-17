@@ -123,13 +123,22 @@ def resource_keys(
     resources = readiness.get("resources")
     if not isinstance(bindings, dict) or not isinstance(resources, dict):
         raise NotReady
-    if resources.keys() != bindings.keys() or not aliases or not set(aliases) <= bindings.keys():
+    if resources.keys() != bindings.keys() or not set(aliases) <= bindings.keys():
+        raise NotReady
+    if kind != "PythonScript" and not aliases:
         raise NotReady
 
     lock_mode = getattr(resource_policy, "sink_lock", "exclusive_table") if resource_policy else "exclusive_table"
     isolation = readiness.get("sink_isolation") or {}
 
     keys = {job_slot(job_id)}
+    if kind == "PythonScript":
+        for alias in aliases:
+            value = resources[alias]
+            _name(bindings[alias])
+            if not isinstance(value, dict) or value.get("kind") not in ("mysql", "redis"):
+                raise NotReady
+        return sorted(keys)
     kinds = set()
     for alias in aliases:
         value = resources[alias]

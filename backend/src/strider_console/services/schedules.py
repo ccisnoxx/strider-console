@@ -7,7 +7,7 @@ from uuid import uuid4
 import sqlalchemy as sa
 
 from strider_console.manifest import ManifestError, parse_manifest, uses_nodes
-from strider_console.profiles import validate_profile_name
+from strider_console.profiles import get_profile, validate_profile_name
 from strider_console.models import (
     account,
     deployment,
@@ -329,6 +329,13 @@ def create_job(conn, actor, body):
     except ManifestError:
         grant.record(conn, "rejected", reason="invalid_parameters")
         return {"error": "invalid_parameters"}, 400
+    if (
+        resource_profile is not None
+        and "browser" in entry.runtime_stack
+        and "browser" not in get_profile(resource_profile).required_labels
+    ):
+        grant.record(conn, "rejected", reason="invalid_resource_profile")
+        return {"error": "invalid_resource_profile"}, 400
     mode = body.get("recovery_mode", "none")
     if mode not in ("none", *entry.recovery_modes) or (
         mode != "none" and uses_nodes(target.readiness)
@@ -506,6 +513,19 @@ def update_job_policy(conn, actor, job_id: str, body: dict):
         grant.record(conn, "rejected", reason="job_changed")
         return {"error": "job_changed"}, 409
     updates: dict = {}
+    entry_obj = None
+    if "resource_profile" in body or "auto_recovery_policy" in body:
+        rel = conn.execute(
+            sa.select(release.c.manifest, release.c.framework_version).where(
+                release.c.id == target.release_id
+            )
+        ).one_or_none()
+        if rel is not None:
+            try:
+                parsed = parse_manifest(rel.manifest, framework_version=rel.framework_version)
+                entry_obj = parsed.entries.get(current.entry)
+            except ManifestError:
+                entry_obj = None
     try:
         if "mutex_rules" in body:
             updates["mutex_rules"] = validate_mutex_rules(body["mutex_rules"])
@@ -515,23 +535,18 @@ def update_job_policy(conn, actor, job_id: str, body: dict):
                 updates["resource_profile"] = None
             else:
                 try:
-                    updates["resource_profile"] = validate_profile_name(raw_prof)
+                    validated_prof = validate_profile_name(raw_prof)
                 except ValueError as exc:
                     raise _InvalidMetadata("invalid_resource_profile") from exc
+                if (
+                    entry_obj is not None
+                    and "browser" in entry_obj.runtime_stack
+                    and "browser" not in get_profile(validated_prof).required_labels
+                ):
+                    raise _InvalidMetadata("invalid_resource_profile")
+                updates["resource_profile"] = validated_prof
         if "auto_recovery_policy" in body:
-            spider_kind = "Spider"
-            rel = conn.execute(
-                sa.select(release.c.manifest, release.c.framework_version).where(
-                    release.c.id == target.release_id
-                )
-            ).one_or_none()
-            if rel is not None:
-                try:
-                    parsed = parse_manifest(rel.manifest, framework_version=rel.framework_version)
-                    if current.entry in parsed.spiders:
-                        spider_kind = parsed.spiders[current.entry].kind
-                except ManifestError:
-                    pass
+            spider_kind = entry_obj.kind if entry_obj is not None else "Spider"
             updates["auto_recovery_policy"] = validate_auto_recovery_policy(
                 body["auto_recovery_policy"],
                 recovery_mode="none" if uses_nodes(target.readiness) else current.recovery_mode,

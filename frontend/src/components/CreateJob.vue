@@ -27,7 +27,18 @@ const emit = defineEmits<{ close: [jobId?: string] }>()
 
 const selected = ref(props.options.entries[0].name)
 const entry = computed(() => props.options.entries.find(e => e.name === selected.value)!)
-const sinkIds = computed(() => entry.value.sink_ids ?? props.options.sink_ids)
+const isScript = computed(() => entry.value.runner_type === 'python_script' || entry.value.kind === 'PythonScript')
+const needsBrowser = computed(() => (entry.value.runtime_stack ?? '').includes('browser'))
+const sinkIds = computed(() => (isScript.value ? [] : (entry.value.sink_ids ?? props.options.sink_ids)))
+const entrySummaryText = computed(() => {
+  const stack = entry.value.runtime_stack ?? 'python'
+  if (isScript.value) {
+    const logHint =
+      entry.value.script_log_mode === 'redacted_lines' ? '受控脱敏行日志' : '仅结构化与异常摘要日志'
+    return `普通 Python 脚本（环境 ${stack}）：自动提供运行状态、真实退出码与日志（${logHint}）；未配置独立业务数据验收与断点恢复。`
+  }
+  return `Strider ${entry.value.kind}（环境 ${stack}）：按框架事务契约核验数据交付。`
+})
 const mode = ref('none')
 const overlap = ref<OverlapMode>('SKIP')
 const waitTimeout = ref('3600')
@@ -66,8 +77,18 @@ watch(
   entry,
   current => {
     mode.value = 'none'
-    if (autoStrategy.value === 'recover_only') {
+    const scriptEntry = current.runner_type === 'python_script' || current.kind === 'PythonScript'
+    if (scriptEntry) {
+      autoStrategy.value = 'rerun_only'
+      thresholds.value = {}
+    } else if (autoStrategy.value === 'recover_only') {
       autoStrategy.value = 'recover_then_rerun'
+    }
+    if ((current.runtime_stack ?? '').includes('browser') && resourceProfile.value) {
+      const prof = profiles.value.find(p => p.name === resourceProfile.value)
+      if (prof && !prof.required_labels.includes('browser')) {
+        resourceProfile.value = ''
+      }
     }
     fields.value = initialRawParams(current.parameters)
     error.value = ''
@@ -184,15 +205,18 @@ async function submit() {
   >
     <form id="job-form" @submit.prevent="submit" @input="error = ''">
       <label style="margin-top: 0">
-        爬虫入口
+        程序入口
         <select v-model="selected" :disabled="busy">
           <option v-for="item in options.entries" :key="item.name" :value="item.name">
             {{ item.name }} · {{ item.kind }}
           </option>
         </select>
       </label>
+      <p class="muted" style="margin: 6px 0 12px; font-size: 12.5px; line-height: 1.5">
+        {{ entrySummaryText }}
+      </p>
       <ParameterFields v-model="fields" :schema="entry.parameters" :disabled="busy" />
-      <label v-if="entry.recovery_modes.length">
+      <label v-if="!isScript && entry.recovery_modes.length">
         中断恢复方式
         <select v-model="mode" :disabled="busy">
           <option v-for="key in ['none', ...entry.recovery_modes]" :key="key" :value="key">
@@ -229,7 +253,12 @@ async function submit() {
             <option value="">
               沿用入口默认（{{ entry.default_resource_profile || 'http-small' }}）
             </option>
-            <option v-for="prof in profiles" :key="prof.name" :value="prof.name">
+            <option
+              v-for="prof in profiles"
+              :key="prof.name"
+              :value="prof.name"
+              :disabled="needsBrowser && !prof.required_labels.includes('browser')"
+            >
               {{ prof.label }}（{{ prof.name }} · {{ prof.slots }} 槽 · {{ formatProfileLimits(prof) }}）
             </option>
           </select>
@@ -242,8 +271,10 @@ async function submit() {
           <label>
             恢复动作策略
             <select v-model="autoStrategy" :disabled="busy">
-              <option value="recover_then_rerun">{{ autoRecoveryStrategyLabels.recover_then_rerun }}</option>
-              <option value="recover_only" :disabled="mode === 'none'">
+              <option value="recover_then_rerun" :disabled="isScript">
+                {{ autoRecoveryStrategyLabels.recover_then_rerun }}
+              </option>
+              <option value="recover_only" :disabled="isScript || mode === 'none'">
                 {{ autoRecoveryStrategyLabels.recover_only }}
               </option>
               <option value="rerun_only">{{ autoRecoveryStrategyLabels.rerun_only }}</option>

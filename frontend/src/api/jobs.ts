@@ -85,12 +85,27 @@ export type PendingTrigger = {
   deadline_at: string
   created_at: string
 }
+export type EntryCapabilities = {
+  data_sources?: string[]
+  transport?: string
+  request_processor?: string
+  session?: { mode: string; ref: string | null; restore_strategy?: string }
+  telemetry_mode?: string
+  checkpoint_mode?: string
+}
 export type ParamValue = number | boolean | string
 export type ParamRule =
   | { type?: 'integer'; minimum: number; maximum: number; default: number }
   | { type: 'boolean'; default: boolean }
   | { type: 'enum'; values: string[]; default: string }
-  | { type: 'string'; minLength?: number; maxLength: number; pattern?: string; default: string }
+  | {
+      type: 'string'
+      minLength?: number
+      maxLength: number
+      pattern?: string
+      format?: 'date'
+      default: string
+    }
 
 export type Creation = {
   default_revision: number
@@ -98,6 +113,11 @@ export type Creation = {
   entries: {
     name: string
     kind: string
+    runner_type?: 'strider' | 'python_script' | string
+    runtime_stack?: string
+    settlement_adapter?: string
+    script_log_mode?: 'structured_only' | 'redacted_lines'
+    capabilities?: EntryCapabilities
     recovery_modes: string[]
     default_resource_profile?: string
     sink_ids?: string[]
@@ -144,7 +164,7 @@ export type ActiveRunSummary = {
   desired_state: string
   exit_status: 'PENDING' | 'VERIFIED' | 'UNVERIFIED' | 'NOT_STARTED'
   evidence_status: 'PENDING' | 'CONFIRMED' | 'INCOMPLETE' | 'CONFLICT'
-  acceptance_status: 'PENDING' | 'PASSED' | 'FAILED' | 'UNKNOWN' | 'NOT_APPLICABLE'
+  acceptance_status: 'PENDING' | 'PASSED' | 'FAILED' | 'UNKNOWN' | 'NOT_CONFIGURED' | 'NOT_APPLICABLE'
   freshness: 'fresh' | 'stale' | 'terminal' | 'unobserved'
   created_at: string
   actions: { stop: { enabled: boolean; disabled_reason: 'forbidden' | 'already_finished' | 'stop_requested' | null } }
@@ -154,7 +174,7 @@ export type LastRunSummary = {
   crawl_run_id: string
   control_status: Status | null
   exit_status: 'PENDING' | 'VERIFIED' | 'UNVERIFIED' | 'NOT_STARTED'
-  acceptance_status: 'PENDING' | 'PASSED' | 'FAILED' | 'UNKNOWN' | 'NOT_APPLICABLE'
+  acceptance_status: 'PENDING' | 'PASSED' | 'FAILED' | 'UNKNOWN' | 'NOT_CONFIGURED' | 'NOT_APPLICABLE'
   created_at: string
 }
 export type Job = {
@@ -162,6 +182,9 @@ export type Job = {
   revision: number
   metadata_revision: number
   entry: string
+  entry_kind?: string
+  runner_type?: 'strider' | 'python_script' | string
+  runtime_stack?: string
   display_name: string | null
   description: string | null
   owner_account_id: string | null

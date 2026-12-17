@@ -34,7 +34,12 @@ from strider_console.services.resources import (
     reserve,
     resource_keys,
 )
-from strider_console.services.settlement import UnsupportedSettlement, resolve_settlement
+from strider_console.services.settlement import (
+    UnsupportedSettlement,
+    entry_script_contract,
+    expected_script_contract,
+    resolve_settlement,
+)
 from strider_console.services.snapshots import (
     read_snapshot,
     record_initial_run,
@@ -125,26 +130,41 @@ def verified_entries(conn, target):
     ):
         raise NotReady
     recovery = target.readiness.get("recovery") or {}
-    return {
-        name: entry
-        for name, entry in manifest.spiders.items()
-        if version.registry.get(name) == entry.factory
-        and (
-            not entry.recovery_modes
-            or (
-                proof
-                and (recovery.get(name) or {}).get("modes") == list(entry.recovery_modes)
-                and isinstance((recovery.get(name) or {}).get("plan"), dict)
-                and valid_recovery_plan(
-                    {"mode": entry.recovery_modes[0], **recovery[name]["plan"]}
+    from strider_console.services.publications import FACTORY_SPEC
+
+    result = {}
+    for name, entry in manifest.entries.items():
+        reg_target = version.registry.get(name)
+        if entry.is_script:
+            if (
+                not isinstance(reg_target, str)
+                or not FACTORY_SPEC.fullmatch(reg_target)
+                or target.readiness.get("entries", {}).get(name) != entry.kind
+                or expected_script_contract(entry) != entry_script_contract(target.readiness, name)
+            ):
+                continue
+            result[name] = entry
+            continue
+        if (
+            reg_target == entry.factory
+            and (
+                not entry.recovery_modes
+                or (
+                    proof
+                    and (recovery.get(name) or {}).get("modes") == list(entry.recovery_modes)
+                    and isinstance((recovery.get(name) or {}).get("plan"), dict)
+                    and valid_recovery_plan(
+                        {"mode": entry.recovery_modes[0], **recovery[name]["plan"]}
+                    )
                 )
             )
-        )
-        and (
-            entry.kind == "Spider"
-            or target.readiness.get("entries", {}).get(name) == entry.kind
-        )
-    }
+            and (
+                entry.kind == "Spider"
+                or target.readiness.get("entries", {}).get(name) == entry.kind
+            )
+        ):
+            result[name] = entry
+    return result
 
 
 def verified_entry(conn, target, name):

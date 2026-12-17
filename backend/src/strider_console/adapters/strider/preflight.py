@@ -4,6 +4,7 @@ import importlib
 import json
 import os
 import platform
+import re
 import subprocess
 import sys
 from importlib.metadata import version
@@ -11,6 +12,7 @@ from uuid import uuid4
 
 from strider_console.manifest import (
     CONCURRENT_WRITE_POLICIES,
+    SCRIPT_KIND,
     VERSION_RE,
     Spider,
     valid_identifier,
@@ -19,6 +21,7 @@ from strider_console.manifest import (
 
 _TARGET = "strider_console.adapters.strider.preflight:inspect_worker"
 _MARKER = "STRIDER_PREFLIGHT "
+_FACTORY_RE = re.compile(r"[a-zA-Z_]\w*(?:\.[a-zA-Z_]\w*)*:[a-zA-Z]\w*", re.ASCII)
 
 
 class PreflightError(RuntimeError):
@@ -53,6 +56,10 @@ def _valid_bindings(entry: Spider, bindings: dict) -> bool:
         else:
             return False
         kinds.append(kind)
+    if entry.kind == SCRIPT_KIND:
+        if (entry.settlement_adapter or "script.process_exit") == "script.process_exit":
+            return not entry.connections and not bindings
+        return True
     expected_kinds = ["mysql"] if entry.kind == "AirSpider" else ["mysql", "redis"]
     return sorted(kinds) == expected_kinds
 
@@ -71,7 +78,11 @@ def preflight(
     if framework_version is not None and not VERSION_RE.fullmatch(framework_version):
         raise PreflightError({"errors": ["strider"]})
     parameters = entry.resolve(supplied)
-    if registry.get(entry.name) != entry.factory:
+    factory_spec = registry.get(entry.name)
+    if entry.is_script:
+        if not isinstance(factory_spec, str) or not _FACTORY_RE.fullmatch(factory_spec):
+            raise PreflightError({"errors": ["registry"]})
+    elif factory_spec != entry.factory:
         raise PreflightError({"errors": ["registry"]})
     if not _valid_bindings(entry, bindings):
         raise PreflightError({"errors": ["connections"]})
@@ -79,7 +90,7 @@ def preflight(
     payload = {
         "name": entry.name,
         "kind": entry.kind,
-        "factory": entry.factory,
+        "factory": factory_spec,
         "recovery_modes": list(entry.recovery_modes),
         "cooperative_consumers": entry.cooperative_consumers,
         "parameters": parameters,
@@ -89,6 +100,10 @@ def preflight(
         "bindings": bindings,
         "resource_policy": entry.resource_policy.as_frozen(),
     }
+    if entry.is_script and entry.script is not None:
+        payload["script"] = entry.script.as_dict()
+        payload["runtime_stack"] = entry.runtime_stack
+        payload["settlement_adapter"] = entry.settlement_adapter or "script.process_exit"
     proc = subprocess.run(
         [
             python,
@@ -511,10 +526,87 @@ def _plan_meta(plan) -> dict:
     return meta
 
 
+def _observe_script(runner, parameters: dict) -> dict:
+    from strider_console.runners.python_script import PythonScriptRunner, resolve_script_paths
+
+    if not isinstance(runner, PythonScriptRunner):
+        raise TypeError("PythonScript 入口工厂必须返回 PythonScriptRunner")
+    if runner.state != "created" or runner.pid is not None:
+        raise RuntimeError("PythonScriptRunner 构造期不得启动子进程")
+    resolve_script_paths(runner.spec, runner.config.resolved_root())
+    return {
+        "name": runner.entry_name,
+        "kind": SCRIPT_KIND,
+        "state": runner.state,
+        "pid": runner.pid,
+        "strict": True,
+        "script": runner.spec.as_dict(),
+        "runtime_stack": runner.runtime_stack,
+        "bindings": parameters["bindings"],
+        "script_contract": {
+            "runner": "python_script",
+            "runtime_stack": runner.runtime_stack,
+            "script": runner.spec.as_dict(),
+            "settlement_adapter": parameters.get("settlement_adapter") or "script.process_exit",
+        },
+    }
+
+
 def inspect_worker(*, run_id, parameters, stop_event):
     """仅限独立预检进程。返回 None，避免 worker_entry 自动运行工厂产物。"""
     name = parameters["name"]
     factory = parameters["factory"]
+    if parameters.get("kind") == SCRIPT_KIND:
+        expected = {
+            "python": parameters["python"],
+            "python_version": parameters["python_version"],
+            "name": name,
+            "kind": SCRIPT_KIND,
+            "state": "created",
+            "pid": None,
+            "strict": True,
+            "script": parameters.get("script"),
+            "runtime_stack": parameters.get("runtime_stack", "python"),
+            "bindings": parameters["bindings"],
+        }
+        if parameters.get("strider") is not None:
+            expected["strider"] = parameters["strider"]
+        actual = {
+            "python": sys.executable,
+            "python_version": platform.python_version(),
+            "strider": version("strider"),
+        }
+        errors = [key for key in actual if key in expected and actual[key] != expected[key]]
+        if not errors:
+            module, attr = factory.split(":")
+            phase = "factory"
+            try:
+                target = getattr(importlib.import_module(module), attr)
+                runner = target(
+                    run_id=run_id,
+                    parameters=parameters["parameters"],
+                    stop_event=stop_event,
+                )
+                phase = "capabilities"
+                try:
+                    actual.update(_observe_script(runner, parameters))
+                finally:
+                    runner.close()
+            except Exception as exc:  # noqa: BLE001 - 跨进程只传阶段和错误类型
+                errors.append(f"{phase}:{type(exc).__name__}")
+            else:
+                errors.extend(k for k in expected if expected[k] != actual.get(k))
+        report = {
+            "run_id": run_id,
+            "pid": os.getpid(),
+            "factory": factory,
+            "expected": expected,
+            "actual": actual,
+            "errors": errors,
+        }
+        print(_MARKER + json.dumps(report), flush=True)
+        return
+
     namespace = f"{name}:{run_id}"
     expected = {
         "python": parameters["python"],

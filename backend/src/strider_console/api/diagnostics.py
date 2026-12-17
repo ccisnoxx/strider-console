@@ -23,6 +23,8 @@ def _scope(conn, run_id):
     grant = access.authorize(
         conn, g.operator, "diagnosis.read", run.project_id, run.environment, run.id
     )
+    if snapshot.get("spider_kind") == "PythonScript":
+        _deny(grant, "script_diagnostics_unsupported")
     if not supports_operation(snapshot, "diagnostics"):
         _deny(grant, "unsupported_release")
     return grant, snapshot

@@ -106,7 +106,11 @@ def record_initial_run(
         "job_id": row.job_id,
         "job_revision": row.revision,
         "entry": row.entry,
+        "entry_kind": entry.kind,
         "spider_kind": entry.kind,
+        "runner_type": entry.runner_type,
+        "runtime_stack": entry.runtime_stack,
+        "capabilities": entry.capabilities.as_dict(),
         "parameters": parameters,
         "mutex_rules": row.mutex_rules,
         "resource_keys": sorted(resource_keys),
@@ -138,7 +142,9 @@ def record_initial_run(
         "execution_id": execution_id,
         "control_run_id": control_run_id,
     }
-    if backend == "local":
+    if entry.is_script:
+        snapshot["deployment"]["local_operations"] = ["rerun"]
+    elif backend == "local":
         operations = ["diagnostics"]
         if entry.kind in ("Spider", "AirSpider"):
             operations.append("recovery")
@@ -192,11 +198,20 @@ def record_initial_run(
         snapshot["deployment"]["batch"] = (
             (row.readiness.get("batches") or {}).get(row.entry) or row.readiness["batch"]
         )
-    from strider_console.services.settlement import entry_sink_targets, resolve_settlement
+    from strider_console.services.settlement import (
+        entry_script_contract,
+        entry_sink_targets,
+        resolve_settlement,
+    )
 
-    entry_targets = entry_sink_targets(row.readiness, row.entry)
-    if entry_targets:
-        snapshot["deployment"]["sink_targets"] = entry_targets
+    if entry.is_script:
+        script_contract = entry_script_contract(row.readiness, row.entry)
+        if script_contract is not None:
+            snapshot["deployment"]["script_contract"] = script_contract
+    else:
+        entry_targets = entry_sink_targets(row.readiness, row.entry)
+        if entry_targets:
+            snapshot["deployment"]["sink_targets"] = entry_targets
     resources_meta = row.readiness.get("resources") or {}
     redis_alias = next(
         (

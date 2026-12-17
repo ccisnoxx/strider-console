@@ -28,6 +28,7 @@ function labelHint(rule: ParamRule): string {
   if (t === 'boolean') return '（开关）'
   if (t === 'enum' && 'values' in rule) return `（枚举，共 ${rule.values.length} 项）`
   if (t === 'string' && 'maxLength' in rule) {
+    if (rule.format === 'date') return '（日期 YYYY-MM-DD）'
     const min = rule.minLength ?? 0
     return `（文本 ${min}～${rule.maxLength} 字符${rule.pattern ? ` · ${rule.pattern}` : ''}）`
   }
@@ -65,6 +66,7 @@ function labelHint(rule: ParamRule): string {
         :model-value="String(modelValue[key] ?? '')"
         :aria-label="key"
         :maxlength="rule.maxLength"
+        :placeholder="rule.format === 'date' ? 'YYYY-MM-DD' : undefined"
         :disabled="disabled"
         @update:model-value="updateField(key, String($event))"
       />

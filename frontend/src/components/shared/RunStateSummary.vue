@@ -25,10 +25,16 @@ const stopReasons: Record<string, string> = {
 }
 
 const stopAction = computed(() => props.run?.actions.stop)
+const isProcessExit = computed(
+  () =>
+    props.run?.settlement_adapter === 'script.process_exit' ||
+    props.run?.runner_type === 'python_script',
+)
 
 const deliverySummaryText = computed(() => {
   const current = props.run
   if (!current) return ''
+  if (isProcessExit.value) return '进程完成契约（无框架事务交付）'
   if (current.batch_monitor?.origin === 'not_due') return '本次未开批'
   if (current.delivery_summaries?.length) return `已核对 ${current.delivery_summaries.length} 个目标端`
   if (current.run_result?.succeeded != null) return `成功请求 ${current.run_result.succeeded}`
@@ -54,6 +60,9 @@ const triggerLabel = computed(() => {
         <h2>{{ run.entry }}</h2>
         <code :title="run.crawl_run_id">{{ run.crawl_run_id.slice(0, 12) }}</code>
         <span v-if="run.spider_kind" class="badge">{{ run.spider_kind }}</span>
+        <span v-if="run.runtime_stack && run.runtime_stack !== 'python'" class="badge mono">
+          {{ run.runtime_stack }}
+        </span>
         <div v-if="stopAction" class="run-actions">
           <ElButton
             type="danger"
@@ -112,14 +121,20 @@ const triggerLabel = computed(() => {
           </span>
         </div>
         <div>
-          <span class="axis-label">2. 框架交付</span>
+          <span class="axis-label">{{ isProcessExit ? '2. 交付契约' : '2. 框架交付' }}</span>
           <b class="status" :data-state="run.delivery_status">{{ delivery[run.delivery_status] }}</b>
           <span class="axis-sub">{{ deliverySummaryText }}</span>
         </div>
         <div>
           <span class="axis-label">3. 业务验收</span>
           <b class="status" :data-state="run.acceptance_status">{{ verdicts[run.acceptance_status] }}</b>
-          <span class="axis-sub" :data-state="run.evidence_status">{{ evidence[run.evidence_status] }}</span>
+          <span class="axis-sub" :data-state="run.evidence_status">
+            {{
+              run.acceptance_status === 'NOT_CONFIGURED'
+                ? `${evidence[run.evidence_status]} · 未配置独立数据验收`
+                : evidence[run.evidence_status]
+            }}
+          </span>
         </div>
       </div>
 

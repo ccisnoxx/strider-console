@@ -4,7 +4,7 @@
 .run-panel :is([data-state="succeeded"], [data-state="complete"], [data-state="PASSED"], [data-state="ACCEPTING"])::before { background: var(--status-ok); }
 .run-panel :is([data-state="failed"], [data-state="FAILED"], [data-state="CONFLICT"])::before { background: var(--status-danger); }
 .run-panel :is([data-state="running"], [data-state="queued"])::before { background: var(--status-info); }
-.run-panel :is([data-state="unobserved"], [data-state="NOT_APPLICABLE"], [data-state="OFFLINE"])::before { background: var(--status-neutral); }
+.run-panel :is([data-state="unobserved"], [data-state="NOT_APPLICABLE"], [data-state="NOT_CONFIGURED"], [data-state="not_applicable"], [data-state="OFFLINE"])::before { background: var(--status-neutral); }
 
 .run-link, .run-actions, .run-row, .run-tools { display: flex; align-items: center; gap: 12px; }
 .run-link {

@@ -3,6 +3,7 @@
 import sqlalchemy as sa
 
 from strider_console.manifest import ManifestError, parse_manifest, uses_nodes
+from strider_console.profiles import get_profile
 from strider_console.models import (
     crawl_run,
     deployment,
@@ -40,6 +41,8 @@ def _register(conn, table, values):
 
 def _check_route(conn, target, version):
     """锁的是实例而不是别名。同一实例可被不同项目或环境同时首次激活。"""
+    if not target.bindings:
+        return
     # 部署不可变。按主键锁住本目标和同存储的候选；取得锁后再读默认、作业和历史。
     instances = sa.func.json_array(*target.bindings.values())
     peers = conn.execute(
@@ -155,6 +158,12 @@ def _activate(conn, target, version, expected_revision):
                 entry.resolve(current.parameters)
                 if current.recovery_mode not in ("none", *entry.recovery_modes) or (
                     current.recovery_mode != "none" and uses_nodes(target.readiness)
+                ):
+                    raise Rejected("incompatible_job", 409)
+                if (
+                    current.resource_profile is not None
+                    and "browser" in entry.runtime_stack
+                    and "browser" not in get_profile(current.resource_profile).required_labels
                 ):
                     raise Rejected("incompatible_job", 409)
                 resolve_settlement(
@@ -325,6 +334,7 @@ def describe(conn, actor, deployment_id):
                 "strict",
                 "sink_targets",
                 "entry_sink_targets",
+                "entry_contracts",
                 "recovery",
                 "entries",
                 "task_tables",

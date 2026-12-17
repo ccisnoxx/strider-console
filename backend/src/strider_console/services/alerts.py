@@ -79,8 +79,8 @@ def _verdicts(conn, worker, acceptance):
         verdicts["exit_unverified"] = worker.exit_status == "UNVERIFIED"
     if worker.control_status == "succeeded" and worker.exit_status == "VERIFIED":
         verdicts["run_failed"] = False
-        if acceptance in ("FAILED", "UNKNOWN", "PASSED"):
-            verdicts["delivery_abnormal"] = acceptance != "PASSED"
+        if acceptance in ("FAILED", "UNKNOWN", "PASSED", "NOT_CONFIGURED"):
+            verdicts["delivery_abnormal"] = acceptance in ("FAILED", "UNKNOWN")
     elif worker.exit_status == "VERIFIED" and worker.control_status in ("failed", "stopped"):
         # 控制失败不等于写入失败；只在同代回执另有明确异常时同时报告交付。
         delivery = conn.scalar(

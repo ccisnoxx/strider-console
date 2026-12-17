@@ -9,6 +9,7 @@ import sqlalchemy as sa
 from strider_console.models import crawl_run, execution, resource_claim, run_event
 from strider_console.profiles import placement_slots
 from strider_console.services.delivery import assess_observation, delivery_summaries
+from strider_console.services.settlement import verify_snapshot_settlement
 from strider_console.services.resources import (
     job_slot,
     node_slot,
@@ -437,12 +438,14 @@ def apply_observation(conn, worker, snapshot, result, settlement, times):
                 ):
                     log.conflict("different_batch")
                     break
+    adapter = verify_snapshot_settlement(snapshot)
+    needs_run_result = True if adapter is None else adapter.requires_run_result
     conflicts = [event["reason"] for event in log.events["conflict"]]
     if conflicts:
         evidence = "CONFLICT"
     elif not terminal:
         evidence = "PENDING"
-    elif not verified or not receipt or not receipt["run_result"]:
+    elif not verified or not receipt or (needs_run_result and not receipt["run_result"]):
         evidence = "INCOMPLETE"
     else:
         evidence = "CONFIRMED"

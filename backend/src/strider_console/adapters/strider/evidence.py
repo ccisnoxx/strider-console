@@ -219,6 +219,12 @@ def settlement(
     adapter = verify_snapshot_settlement(snapshot)
     if adapter is None:
         return {"inventory": None, "check": None, "gaps": ["unsupported_settlement"]}
+    if not adapter.requires_redis and not adapter.requires_mysql:
+        return {
+            "inventory": None,
+            "check": {"tasks": None, "inputs": {}, "failures": [], "gaps": []},
+            "gaps": [],
+        }
     kind = snapshot.get("spider_kind", "Spider")
     if not adapter.requires_redis:
         # 退出后内存队列已不存在。只采信同代回执中的末次统计，不借用 Redis 或补零。

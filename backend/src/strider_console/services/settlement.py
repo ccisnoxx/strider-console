@@ -26,6 +26,8 @@ class SettlementAdapter:
     version: str
     spider_kinds: tuple[str, ...]
     requires_redis: bool
+    requires_mysql: bool = True
+    requires_run_result: bool = True
     requires_task_table: bool = False
     requires_batch_config: bool = False
     supported_rules: frozenset[str] = frozenset({"min_inserted"})
@@ -57,6 +59,15 @@ BUILTIN_ADAPTERS: tuple[SettlementAdapter, ...] = (
         spider_kinds=("BatchSpider",),
         requires_redis=True,
         requires_batch_config=True,
+    ),
+    SettlementAdapter(
+        adapter_id="script.process_exit",
+        version="1",
+        spider_kinds=("PythonScript",),
+        requires_redis=False,
+        requires_mysql=False,
+        requires_run_result=False,
+        supported_rules=frozenset(),
     ),
 )
 
@@ -104,6 +115,8 @@ def default_adapter_for(kind: str) -> SettlementAdapter | None:
 def entry_sink_targets(readiness: dict | None, entry_name: str) -> dict[str, str] | None:
     if not isinstance(readiness, dict):
         return None
+    if isinstance(readiness.get("entry_contracts"), dict) and entry_name in readiness["entry_contracts"]:
+        return None
     per_entry = readiness.get("entry_sink_targets")
     if isinstance(per_entry, dict) and entry_name in per_entry:
         targets = per_entry[entry_name]
@@ -114,6 +127,8 @@ def entry_sink_targets(readiness: dict | None, entry_name: str) -> dict[str, str
 
 def entry_delivery(readiness: dict | None, entry_name: str) -> list[str] | None:
     if not isinstance(readiness, dict):
+        return None
+    if isinstance(readiness.get("entry_contracts"), dict) and entry_name in readiness["entry_contracts"]:
         return None
     per_entry = readiness.get("entry_deliveries")
     if isinstance(per_entry, dict) and entry_name in per_entry:
@@ -142,18 +157,41 @@ def valid_acceptance_rules(
     return True
 
 
+def expected_script_contract(entry, *, adapter_id: str | None = None) -> dict | None:
+    if not getattr(entry, "is_script", False) or getattr(entry, "script", None) is None:
+        return None
+    resolved_adapter = adapter_id or entry.settlement_adapter or "script.process_exit"
+    return {
+        "runner": "python_script",
+        "runtime_stack": entry.runtime_stack,
+        "script": entry.script.as_dict(),
+        "settlement_adapter": resolved_adapter,
+    }
+
+
+def entry_script_contract(readiness: dict | None, entry_name: str) -> dict | None:
+    if not isinstance(readiness, dict):
+        return None
+    contracts = readiness.get("entry_contracts")
+    if isinstance(contracts, dict) and isinstance(contracts.get(entry_name), dict):
+        return contracts[entry_name]
+    return None
+
+
 def settlement_config_digest(
     *,
     spider_kind: str,
-    sink_targets: dict[str, str],
+    sink_targets: dict[str, str] | None = None,
     task_table: str | None = None,
     batch: dict | None = None,
     acceptance_rules: dict | None = None,
+    script_contract: dict | None = None,
 ) -> str:
-    payload = {
-        "spider_kind": spider_kind,
-        "sink_targets": sink_targets,
-    }
+    payload: dict = {"spider_kind": spider_kind}
+    if script_contract is not None:
+        payload["script_contract"] = script_contract
+    else:
+        payload["sink_targets"] = sink_targets
     if task_table is not None:
         payload["task_table"] = task_table
     if batch is not None:
@@ -180,6 +218,33 @@ def resolve_settlement(
     if not isinstance(readiness, dict) or readiness.get("ready") is not True or readiness.get("strict") is not True:
         raise UnsupportedSettlement("unsupported_settlement")
 
+    resources = readiness.get("resources")
+    if not isinstance(bindings, dict) or not isinstance(resources, dict):
+        raise UnsupportedSettlement("unsupported_settlement")
+    if resources.keys() != bindings.keys() or not set(entry.connections) <= bindings.keys():
+        raise UnsupportedSettlement("unsupported_settlement")
+
+    if not adapter.requires_mysql:
+        if entry.connections:
+            raise UnsupportedSettlement("unsupported_settlement")
+        expected_contract = expected_script_contract(entry, adapter_id=adapter.adapter_id)
+        observed_contract = entry_script_contract(readiness, entry.name)
+        if expected_contract is None or observed_contract != expected_contract:
+            raise UnsupportedSettlement("unsupported_settlement")
+        if acceptance_rules is not None and not valid_acceptance_rules(
+            acceptance_rules, {}, supported_rules=adapter.supported_rules
+        ):
+            raise UnsupportedSettlement("unsupported_settlement")
+        return {
+            "adapter_id": adapter.adapter_id,
+            "version": adapter.version,
+            "config_digest": settlement_config_digest(
+                spider_kind=entry.kind,
+                script_contract=observed_contract,
+                acceptance_rules=acceptance_rules,
+            ),
+        }
+
     sink_targets = entry_sink_targets(readiness, entry.name)
     if not sink_targets:
         raise UnsupportedSettlement("unsupported_settlement")
@@ -188,10 +253,7 @@ def resolve_settlement(
     if delivery != ["transactional"] * len(sink_targets):
         raise UnsupportedSettlement("unsupported_settlement")
 
-    resources = readiness.get("resources")
-    if not isinstance(bindings, dict) or not isinstance(resources, dict):
-        raise UnsupportedSettlement("unsupported_settlement")
-    if resources.keys() != bindings.keys() or not entry.connections or not set(entry.connections) <= bindings.keys():
+    if not entry.connections:
         raise UnsupportedSettlement("unsupported_settlement")
     kinds = {
         resources[alias].get("kind")
@@ -240,11 +302,8 @@ def verify_snapshot_settlement(snapshot: dict) -> SettlementAdapter | None:
     if not isinstance(dep, dict):
         return None
     kind = snapshot.get("spider_kind", "Spider")
-    sink_targets = dep.get("sink_targets")
-    if not valid_targets(sink_targets):
-        return None
-
     desc = snapshot.get("settlement")
+
     if desc is not None:
         if (
             not isinstance(desc, dict)
@@ -257,6 +316,28 @@ def verify_snapshot_settlement(snapshot: dict) -> SettlementAdapter | None:
         adapter = get_adapter(desc["adapter_id"], desc["version"])
         if adapter is None or kind not in adapter.spider_kinds:
             return None
+    else:
+        adapter = default_adapter_for(kind)
+        if adapter is None or not adapter.requires_mysql:
+            return None
+
+    if not adapter.requires_mysql:
+        script_contract = dep.get("script_contract")
+        if not isinstance(script_contract, dict) or desc is None:
+            return None
+        expected = settlement_config_digest(
+            spider_kind=kind,
+            script_contract=script_contract,
+            acceptance_rules=snapshot.get("acceptance_rules"),
+        )
+        if desc["config_digest"] != expected:
+            return None
+        return adapter
+
+    sink_targets = dep.get("sink_targets")
+    if not valid_targets(sink_targets):
+        return None
+    if desc is not None:
         expected = settlement_config_digest(
             spider_kind=kind,
             sink_targets=sink_targets,
@@ -265,10 +346,6 @@ def verify_snapshot_settlement(snapshot: dict) -> SettlementAdapter | None:
             acceptance_rules=snapshot.get("acceptance_rules"),
         )
         if desc["config_digest"] != expected:
-            return None
-    else:
-        adapter = default_adapter_for(kind)
-        if adapter is None:
             return None
 
     if adapter.requires_task_table and not valid_identifier(dep.get("task_table")):

@@ -18,12 +18,17 @@ from strider_console.manifest import (
     valid_identifier,
     valid_targets,
 )
-from strider_console.services.settlement import UnsupportedSettlement, resolve_settlement
+from strider_console.services.settlement import (
+    UnsupportedSettlement,
+    expected_script_contract,
+    resolve_settlement,
+)
 from strider_console.services.snapshots import request_digest
 
 ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}")
 DIGEST = re.compile(r"sha256:[0-9a-f]{64}")
 REF = re.compile(r"(?:refs/(?:heads|tags)/[A-Za-z0-9_.\-/]{1,180}|[0-9a-f]{40})")
+FACTORY_SPEC = re.compile(r"[a-zA-Z_]\w*(?:\.[a-zA-Z_]\w*)*:[a-zA-Z]\w*", re.ASCII)
 TTL = 15
 
 
@@ -99,8 +104,16 @@ def _artifact(build_id, item, project_id, repository):
         raise Rejected("invalid_manifest") from exc
     if manifest.project != project_id:
         raise Rejected("build_unverified")
-    if item["registry"] != {name: entry.factory for name, entry in manifest.spiders.items()}:
+    reg = item["registry"]
+    if not isinstance(reg, dict) or reg.keys() != manifest.entries.keys():
         raise Rejected("registry_mismatch")
+    for name, entry in manifest.entries.items():
+        spec = reg.get(name)
+        if entry.is_script:
+            if not isinstance(spec, str) or not FACTORY_SPEC.fullmatch(spec):
+                raise Rejected("registry_mismatch")
+        elif spec != entry.factory:
+            raise Rejected("registry_mismatch")
     return {
         "id": build_id,
         "project_id": project_id,
@@ -502,7 +515,22 @@ def checked_deployment(target_id, version, environment):
     if checks.get("entries") != expected_entries:
         raise Rejected("preflight_failed")
 
-    task_entries = [name for name, e in manifest.spiders.items() if e.kind == "TaskSpider"]
+    strider_entries = {name: e for name, e in manifest.entries.items() if not e.is_script}
+    script_entries = {name: e for name, e in manifest.entries.items() if e.is_script}
+
+    if script_entries:
+        raw_contracts = checks.get("entry_contracts")
+        if not isinstance(raw_contracts, dict) or set(raw_contracts) != set(script_entries):
+            raise Rejected("preflight_failed")
+        verified_contracts = {}
+        for name, entry in script_entries.items():
+            expected_contract = expected_script_contract(entry)
+            if expected_contract is None or raw_contracts.get(name) != expected_contract:
+                raise Rejected("preflight_failed")
+            verified_contracts[name] = expected_contract
+        capabilities["entry_contracts"] = verified_contracts
+
+    task_entries = [name for name, e in strider_entries.items() if e.kind == "TaskSpider"]
     if task_entries:
         task_tables = checks.get("task_tables")
         if (
@@ -513,7 +541,7 @@ def checked_deployment(target_id, version, environment):
             raise Rejected("preflight_failed")
         capabilities["task_tables"] = task_tables
 
-    batch_entries = [name for name, e in manifest.spiders.items() if e.kind == "BatchSpider"]
+    batch_entries = [name for name, e in strider_entries.items() if e.kind == "BatchSpider"]
     if batch_entries:
         batches = checks.get("batches")
         if (
@@ -525,7 +553,7 @@ def checked_deployment(target_id, version, environment):
         capabilities["batches"] = batches
 
     recovery_entries = {
-        name: entry for name, entry in manifest.spiders.items() if entry.recovery_modes
+        name: entry for name, entry in strider_entries.items() if entry.recovery_modes
     }
     if recovery_entries:
         recovery = checks.get("recovery")
@@ -542,91 +570,96 @@ def checked_deployment(target_id, version, environment):
         capabilities["recovery"] = recovery
 
     targets = checks.get("sink_targets")
-    if not valid_targets(targets):
-        raise Rejected("preflight_failed")
-
-    entry_targets = checks.get("entry_sink_targets")
-    entry_deliveries = checks.get("entry_deliveries")
-    if entry_targets is not None or entry_deliveries is not None:
-        if (
-            not isinstance(entry_targets, dict)
-            or not isinstance(entry_deliveries, dict)
-            or set(entry_targets) != set(manifest.spiders)
-            or set(entry_deliveries) != set(manifest.spiders)
-        ):
+    if strider_entries:
+        if not valid_targets(targets):
             raise Rejected("preflight_failed")
-        for name in manifest.spiders:
-            sub = entry_targets[name]
+        entry_targets = checks.get("entry_sink_targets")
+        entry_deliveries = checks.get("entry_deliveries")
+        if entry_targets is not None or entry_deliveries is not None:
             if (
-                not valid_targets(sub)
-                or entry_deliveries[name] != ["transactional"] * len(sub)
-                or any(targets.get(k) != v for k, v in sub.items())
+                not isinstance(entry_targets, dict)
+                or not isinstance(entry_deliveries, dict)
+                or set(entry_targets) != set(strider_entries)
+                or set(entry_deliveries) != set(strider_entries)
             ):
                 raise Rejected("preflight_failed")
-        capabilities["entry_sink_targets"] = entry_targets
-        capabilities["entry_deliveries"] = entry_deliveries
+            for name in strider_entries:
+                sub = entry_targets[name]
+                if (
+                    not valid_targets(sub)
+                    or entry_deliveries[name] != ["transactional"] * len(sub)
+                    or any(targets.get(k) != v for k, v in sub.items())
+                ):
+                    raise Rejected("preflight_failed")
+            capabilities["entry_sink_targets"] = entry_targets
+            capabilities["entry_deliveries"] = entry_deliveries
 
-    sink_isolation = checks.get("sink_isolation")
-    if sink_isolation is not None and not isinstance(sink_isolation, dict):
-        raise Rejected("isolation_unverified")
-    verified_isolation = {}
-    for name, entry in manifest.spiders.items():
-        pol = entry.resource_policy
-        if pol.sink_lock == "exclusive_table":
-            continue
-        entry_sinks = (entry_targets or {}).get(name) if entry_targets else targets
-        if not isinstance(sink_isolation, dict) or not entry_sinks:
+        sink_isolation = checks.get("sink_isolation")
+        if sink_isolation is not None and not isinstance(sink_isolation, dict):
             raise Rejected("isolation_unverified")
-        for sink_id in entry_sinks:
-            spec = sink_isolation.get(sink_id)
-            if not isinstance(spec, dict) or spec.get("mode") != pol.sink_lock:
+        verified_isolation = {}
+        for name, entry in strider_entries.items():
+            pol = entry.resource_policy
+            if pol.sink_lock == "exclusive_table":
+                continue
+            entry_sinks = (entry_targets or {}).get(name) if entry_targets else targets
+            if not isinstance(sink_isolation, dict) or not entry_sinks:
                 raise Rejected("isolation_unverified")
-            if pol.sink_lock == "partition_mutex":
-                if (
-                    spec.get("partition_column") != pol.partition_column
-                    or spec.get("unique_constraint") is not True
-                ):
+            for sink_id in entry_sinks:
+                spec = sink_isolation.get(sink_id)
+                if not isinstance(spec, dict) or spec.get("mode") != pol.sink_lock:
                     raise Rejected("isolation_unverified")
-                verified = {
-                    "mode": "partition_mutex",
-                    "partition_column": pol.partition_column,
-                    "unique_constraint": True,
-                }
-            elif pol.sink_lock == "concurrent_write":
-                if (
-                    spec.get("write_policy") != pol.write_policy
-                    or spec.get("idempotent") is not True
-                ):
+                if pol.sink_lock == "partition_mutex":
+                    if (
+                        spec.get("partition_column") != pol.partition_column
+                        or spec.get("unique_constraint") is not True
+                    ):
+                        raise Rejected("isolation_unverified")
+                    verified = {
+                        "mode": "partition_mutex",
+                        "partition_column": pol.partition_column,
+                        "unique_constraint": True,
+                    }
+                elif pol.sink_lock == "concurrent_write":
+                    if (
+                        spec.get("write_policy") != pol.write_policy
+                        or spec.get("idempotent") is not True
+                    ):
+                        raise Rejected("isolation_unverified")
+                    verified = {
+                        "mode": "concurrent_write",
+                        "write_policy": pol.write_policy,
+                        "idempotent": True,
+                    }
+                else:
                     raise Rejected("isolation_unverified")
-                verified = {
-                    "mode": "concurrent_write",
-                    "write_policy": pol.write_policy,
-                    "idempotent": True,
-                }
-            else:
-                raise Rejected("isolation_unverified")
-            if isinstance(spec.get("verified_indexes"), list) and all(
-                valid_identifier(idx) for idx in spec["verified_indexes"]
-            ):
-                verified["verified_indexes"] = list(spec["verified_indexes"])
-            if spec.get("source") == "information_schema":
-                verified["source"] = "information_schema"
-            verified_isolation[sink_id] = verified
-    if verified_isolation:
-        capabilities["sink_isolation"] = verified_isolation
+                if isinstance(spec.get("verified_indexes"), list) and all(
+                    valid_identifier(idx) for idx in spec["verified_indexes"]
+                ):
+                    verified["verified_indexes"] = list(spec["verified_indexes"])
+                if spec.get("source") == "information_schema":
+                    verified["source"] = "information_schema"
+                verified_isolation[sink_id] = verified
+        if verified_isolation:
+            capabilities["sink_isolation"] = verified_isolation
 
     if (
         checks.get("python") != version["validation"]["python_version"]
         or checks.get("strider") != version["framework_version"]
         or checks.get("registry_digest") != request_digest(version["registry"])
         or checks.get("bindings") != plan["bindings"]
-        or checks.get("delivery") != ["transactional"] * len(targets)
+        or (strider_entries and checks.get("delivery") != ["transactional"] * len(targets))
         or checks.get("strict") is not True
     ):
         raise Rejected("preflight_failed")
 
     bindings = plan["bindings"]
-    redis_aliases = {alias for alias, spec in bindings.items() if spec["kind"] == "redis"}
+    strider_aliases = {alias for entry in strider_entries.values() for alias in entry.connections}
+    redis_aliases = {
+        alias
+        for alias, spec in bindings.items()
+        if spec["kind"] == "redis" and alias in strider_aliases
+    }
     observed_generations = checks.get("redis_generations")
     if observed_generations is not None:
         if not isinstance(observed_generations, dict) or set(observed_generations) != redis_aliases:
@@ -670,8 +703,8 @@ def checked_deployment(target_id, version, environment):
         "python": checks["python"],
         "strider": checks["strider"],
         **({"pipeline": checks["pipeline"]} if "pipeline" in checks else {}),
-        "delivery": checks["delivery"],
-        "sink_targets": targets,
+        **({"delivery": checks["delivery"]} if strider_entries else {}),
+        **({"sink_targets": targets} if strider_entries else {}),
         **({"redis_process_ids": observed_process_ids} if observed_process_ids else {}),
         "strict": True,
         "registry_digest": checks["registry_digest"],

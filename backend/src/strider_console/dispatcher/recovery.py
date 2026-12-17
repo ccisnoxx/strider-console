@@ -25,7 +25,11 @@ from strider_console.services import access, nodes, resources
 from strider_console.services.commits import valid_commit
 from strider_console.services.delivery import delivery_summaries
 from strider_console.services.publications import node_namespace
-from strider_console.services.settlement import UnsupportedSettlement, resolve_settlement
+from strider_console.services.settlement import (
+    UnsupportedSettlement,
+    resolve_settlement,
+    verify_snapshot_settlement,
+)
 from strider_console.services.snapshots import (
     effective,
     member_snapshot,
@@ -160,6 +164,14 @@ def _fetch_business_facts(route, snapshot):
 
 
 def _validate_business_facts(conn, snapshot, facts, *, fresh=False, cursor=0):
+    adapter = verify_snapshot_settlement(snapshot)
+    if adapter is not None and not adapter.requires_mysql and not adapter.requires_redis:
+        if not fresh:
+            raise Blocked("unsupported_recovery")
+        check = facts.get("check") if isinstance(facts, dict) else None
+        if not check or check.get("gaps") or (facts.get("gaps") if isinstance(facts, dict) else True):
+            raise Blocked("target_unverified")
+        return []
     check = facts["check"]
     sink_targets = snapshot["deployment"].get("sink_targets")
     if (

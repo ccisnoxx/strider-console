@@ -158,10 +158,24 @@ def summary(row, role):
         **(
             {
                 "spider_kind": snapshot["spider_kind"],
-                "queue_backend": "memory" if snapshot["spider_kind"] == "AirSpider" else "redis",
+                "runner_type": snapshot.get(
+                    "runner_type",
+                    "python_script" if snapshot["spider_kind"] == "PythonScript" else "strider",
+                ),
+                "queue_backend": (
+                    "none"
+                    if snapshot["spider_kind"] == "PythonScript"
+                    else ("memory" if snapshot["spider_kind"] == "AirSpider" else "redis")
+                ),
                 "recovery_mode": snapshot["recovery_mode"],
             }
             if "spider_kind" in snapshot
+            else {}
+        ),
+        **(
+            {"settlement_adapter": snapshot["settlement"]["adapter_id"]}
+            if isinstance(snapshot.get("settlement"), dict)
+            and snapshot["settlement"].get("adapter_id")
             else {}
         ),
         "deployment_id": snapshot["deployment"]["id"],
@@ -224,7 +238,15 @@ def page(conn, actor, args):
         "running",
         "stopping",
         *TERMINAL,
-    ) or acceptance not in (None, "PENDING", "NOT_APPLICABLE", "FAILED", "PASSED", "UNKNOWN"):
+    ) or acceptance not in (
+        None,
+        "PENDING",
+        "NOT_APPLICABLE",
+        "NOT_CONFIGURED",
+        "FAILED",
+        "PASSED",
+        "UNKNOWN",
+    ):
         raise InvalidQuery("invalid_status")
     scope = {
         "project_id": project_id,

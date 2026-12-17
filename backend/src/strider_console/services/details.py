@@ -394,6 +394,16 @@ def detail(conn, operator, run_id, *, log_root=None, node_proxies=None, loki_url
             node_id=(node or {}).get("id"),
         ),
         "parameters": snapshot["parameters"],
+        **(
+            {"runtime_stack": snapshot["runtime_stack"]}
+            if "runtime_stack" in snapshot
+            else {}
+        ),
+        **(
+            {"entry_capabilities": snapshot["capabilities"]}
+            if isinstance(snapshot.get("capabilities"), dict)
+            else {}
+        ),
         "attempts": attempts,
         **({"cooperation": cooperation} if cooperation is not None else {}),
         "local_operations": local_operations(snapshot),

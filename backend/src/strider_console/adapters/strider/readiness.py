@@ -68,9 +68,11 @@ def inspect(plan, build, *, image_id, baked, registry, env):
     merged_isolation = {}
     entry_targets = {}
     entry_deliveries = {}
+    entry_contracts = {}
     redis_process_ids = {}
     redis_generations = {}
     first_actual = None
+    first_strider_actual = None
     task_tables = {}
     batches = {}
     recovery = {}
@@ -87,6 +89,14 @@ def inspect(plan, build, *, image_id, baked, registry, env):
             if alias in merged_bindings and merged_bindings[alias] != spec:
                 raise Rejected("binding_mismatch")
             merged_bindings[alias] = spec
+        if entry.is_script:
+            contract = actual.get("script_contract")
+            if not isinstance(contract, dict):
+                raise Rejected("preflight_failed")
+            entry_contracts[name] = contract
+            continue
+        if first_strider_actual is None:
+            first_strider_actual = actual
         for alias, proc_id in (actual.get("redis_process_ids") or {}).items():
             redis_process_ids[alias] = proc_id
         for alias, gen in (actual.get("redis_generations") or {}).items():
@@ -120,6 +130,8 @@ def inspect(plan, build, *, image_id, baked, registry, env):
             cooperation[name] = actual["cooperation_binding"]
 
     capabilities = {"entries": kinds}
+    if entry_contracts:
+        capabilities["entry_contracts"] = entry_contracts
     if task_tables:
         capabilities["task_tables"] = task_tables
     if batches:
@@ -128,11 +140,11 @@ def inspect(plan, build, *, image_id, baked, registry, env):
         capabilities["recovery"] = recovery
     if cooperation:
         capabilities["cooperation"] = cooperation
-    if len({tuple(sorted(t.items())) for t in entry_targets.values()}) > 1:
+    if entry_targets and len({tuple(sorted(t.items())) for t in entry_targets.values()}) > 1:
         capabilities["entry_sink_targets"] = entry_targets
         capabilities["entry_deliveries"] = entry_deliveries
 
-    return {
+    report = {
         **capabilities,
         "image_id": image_id,
         "python": first_actual["python_version"],
@@ -141,13 +153,19 @@ def inspect(plan, build, *, image_id, baked, registry, env):
         "bindings": merged_bindings,
         **({"redis_process_ids": redis_process_ids} if redis_process_ids else {}),
         **({"redis_generations": redis_generations} if redis_generations else {}),
-        "pipeline": first_actual["pipeline"],
-        "delivery": ["transactional"] * len(merged_targets),
-        "sink_targets": merged_targets,
-        **({"sink_isolation": merged_isolation} if merged_isolation else {}),
         "strict": True,
         "preflight_pids": pids,
     }
+    if first_strider_actual is not None:
+        report.update(
+            {
+                "pipeline": first_strider_actual["pipeline"],
+                "delivery": ["transactional"] * len(merged_targets),
+                "sink_targets": merged_targets,
+                **({"sink_isolation": merged_isolation} if merged_isolation else {}),
+            }
+        )
+    return report
 
 
 class Reporter:

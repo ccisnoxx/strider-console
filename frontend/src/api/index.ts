@@ -58,6 +58,7 @@ const errors: Record<string, string> = {
   invalid_parameters: '作业参数不符合当前版本的要求。',
   invalid_delivery_rule: '请检查交付目标和最低新增量。',
   unsupported_settlement: '当前入口缺少匹配的结算能力，不能受理执行。',
+  script_diagnostics_unsupported: '普通 Python 脚本不包含框架队列或事件诊断能力。',
   invalid_time: '请检查受理时间，结束时刻须晚于起始时刻。',
   invalid_cursor: '读取位置已无效，请重新打开列表或实例日志。',
   logs_unconfigured: '服务端尚未配置实例日志目录。',

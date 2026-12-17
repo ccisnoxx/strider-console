@@ -6,9 +6,17 @@ from dataclasses import dataclass, field
 import sqlalchemy as sa
 
 from strider_console.services.commits import summarize
-from strider_console.services.settlement import valid_acceptance_rules
+from strider_console.services.settlement import valid_acceptance_rules, verify_snapshot_settlement
 
-DELIVERY = {"complete", "partial_failure", "failed", "uncertain", "incomplete", "unknown"}
+DELIVERY = {
+    "complete",
+    "partial_failure",
+    "failed",
+    "uncertain",
+    "incomplete",
+    "unknown",
+    "not_applicable",
+}
 
 
 @dataclass
@@ -420,6 +428,30 @@ def _check_queue_continuity(inventory, result, check, risks, *, group_succeeded=
             risks.gaps.add("queue_evidence_lost")
 
 
+def _verify_script_receipt(worker, receipt, risks):
+    """核验普通脚本的同代退出回执一致性；不要求 Strider 队列/交付 RunResult。"""
+    if not isinstance(receipt, dict):
+        risks.gaps.add("missing_receipt")
+        return
+    if (
+        receipt.get("run_id") != worker.control_run_id
+        or type(receipt.get("owner_epoch")) is not int
+        or receipt["owner_epoch"] <= 0
+        or receipt["owner_epoch"] != worker.owner_epoch
+    ):
+        risks.gaps.add("receipt_identity_mismatch")
+        return
+    if (
+        (
+            worker.control_status in ("succeeded", "failed", "stopped")
+            and receipt.get("status") != worker.control_status
+        )
+        or type(receipt.get("exit_code")) is not int
+        or (worker.exit_code is not None and receipt["exit_code"] != worker.exit_code)
+    ):
+        risks.gaps.add("receipt_conflict")
+
+
 def assess_observation(
     worker,
     snapshot,
@@ -433,6 +465,47 @@ def assess_observation(
 ):
     """同一套冻结规则用于实时检查和已核实实例的结算。"""
     risks = _Risks(gaps=set(gaps))
+    adapter = verify_snapshot_settlement(snapshot)
+    if adapter is not None and not adapter.requires_run_result:
+        if worker.exit_status != "NOT_STARTED":
+            if worker.exit_status != "VERIFIED":
+                risks.gaps.add("exit_unverified")
+            if worker.exit_code is None:
+                risks.gaps.add("missing_exit_code")
+            elif worker.exit_code != 0:
+                risks.failures.add("nonzero_exit")
+            if worker.evidence_status != "CONFIRMED":
+                risks.gaps.add("evidence_not_confirmed")
+            if worker.control_status in ("failed", "stopped"):
+                risks.failures.add(f"control.{worker.control_status}")
+            elif worker.control_status != "succeeded":
+                risks.gaps.add("control_not_finished")
+            _verify_script_receipt(worker, terminal_receipt, risks)
+            if check is not None:
+                risks.failures.update(check["failures"])
+                risks.gaps.update(check["gaps"])
+        verdict = risks.verdict(worker)
+        if verdict == "PASSED":
+            verdict = "NOT_CONFIGURED"
+        unsettled = sorted(risks.gaps)
+        return {
+            "trigger_id": snapshot["trigger_id"],
+            "deployment_id": snapshot["deployment"]["id"],
+            "crawl_run_id": snapshot["crawl_run_id"],
+            "runtime_run_id": snapshot["runtime_run_id"],
+            "execution_id": worker.id,
+            "control_run_id": worker.control_run_id,
+            "owner_epoch": worker.owner_epoch,
+            "control_status": worker.control_status,
+            "exit_status": worker.exit_status,
+            "exit_code": worker.exit_code,
+            "evidence_status": worker.evidence_status,
+            "run_result": None,
+            "delivery_status": "not_applicable",
+            "risks": sorted(risks.failures | risks.gaps),
+            "acceptance_status": verdict,
+        }, unsettled
+
     result = None
     if worker.exit_status != "NOT_STARTED":
         if worker.exit_status != "VERIFIED":

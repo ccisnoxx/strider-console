@@ -788,16 +788,25 @@ class NodeAgent:
 
     def _init_runtime(self, *, with_proxy: bool = True) -> None:
         self._manifest_profile_by_factory: dict[str, str] = {}
+        max_script_grace = 0
         try:
             parsed_manifest = parse_manifest(
                 self.context.build["manifest"],
                 framework_version=self.context.build["framework_version"],
             )
-            for sp in parsed_manifest.spiders.values():
+            for sp in parsed_manifest.entries.values():
                 if sp.resource_profile:
-                    self._manifest_profile_by_factory[sp.factory] = sp.resource_profile
+                    target_spec = self.context.registry.get(sp.name) if sp.is_script else sp.factory
+                    if target_spec:
+                        self._manifest_profile_by_factory[target_spec] = sp.resource_profile
+                if sp.is_script and sp.script is not None:
+                    max_script_grace = max(max_script_grace, int(sp.script.grace_period_seconds))
         except (ManifestError, KeyError):
             self._manifest_profile_by_factory = {}
+        self._effective_grace_period_seconds = max(
+            float(self.config.grace_period_seconds),
+            float(max_script_grace) + 5.0 if max_script_grace > 0 else 0.0,
+        )
         expected_image_id = self.context.build["validation"]["image_id"]
         configured_image = (self.config.worker_image or "").strip()
         effective_image = (
@@ -874,7 +883,7 @@ class NodeAgent:
             host_id=self.config.node_id,
             max_concurrent_runs=self.config.capacity,
             owner_lease_seconds=self.config.owner_lease_seconds,
-            grace_period_seconds=self.config.grace_period_seconds,
+            grace_period_seconds=self._effective_grace_period_seconds,
             env=self.config.worker_env or None,
             execution_backend=self.backend,
         )

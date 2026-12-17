@@ -466,6 +466,9 @@ def _compute_progress_and_eta(
     if exit_status == "NOT_STARTED":
         eta_status = "not_applicable"
         eta_reason = "not_started"
+    elif spider_kind == "PythonScript" and work_total is None and progress_val is None and not samples:
+        eta_status = "not_applicable"
+        eta_reason = "script_uninstrumented"
     elif control_status in TERMINAL:
         eta_status = "completed"
         eta_seconds = 0
@@ -910,7 +913,7 @@ def rollup_runs(
             or (
                 not item["has_claim"]
                 and (
-                    item["acceptance_status"] in ("PASSED", "FAILED", "NOT_APPLICABLE")
+                    item["acceptance_status"] in ("PASSED", "FAILED", "NOT_APPLICABLE", "NOT_CONFIGURED")
                     or (item["acceptance_status"] == "UNKNOWN" and item["manual_closed"])
                 )
             )

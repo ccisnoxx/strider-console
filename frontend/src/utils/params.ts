@@ -50,6 +50,16 @@ export function validateRawParams(
           if (err instanceof RequestError) throw err
         }
       }
+      if (rule.format === 'date') {
+        if (!/^\d{4}-\d{2}-\d{2}$/.test(text)) {
+          throw new RequestError(`${key} 必须是有效的 YYYY-MM-DD 日期。`)
+        }
+        const [y, m, d] = text.split('-').map(Number)
+        const dt = new Date(Date.UTC(y, m - 1, d))
+        if (dt.getUTCFullYear() !== y || dt.getUTCMonth() + 1 !== m || dt.getUTCDate() !== d) {
+          throw new RequestError(`${key} 必须是有效的 YYYY-MM-DD 日期。`)
+        }
+      }
       parsed[key] = text
       continue
     }

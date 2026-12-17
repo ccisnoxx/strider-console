@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { onMounted, ref } from 'vue'
+import { computed, onMounted, ref } from 'vue'
 import { ElButton, ElInput } from 'element-plus'
 import { message, RequestError } from '../api'
 import {
@@ -32,8 +32,14 @@ const profilesFailed = ref(false)
 const resourceProfile = ref<string>(props.job.resource_profile ?? '')
 
 const existingAr = props.job.auto_recovery_policy
+const isScript = computed(
+  () => props.job.runner_type === 'python_script' || props.job.entry_kind === 'PythonScript',
+)
+const needsBrowser = computed(() => (props.job.runtime_stack ?? '').includes('browser'))
 const autoEnabled = ref<boolean>(Boolean(existingAr?.enabled))
-const autoStrategy = ref<AutoRecoveryStrategy>(existingAr?.strategy ?? 'recover_then_rerun')
+const autoStrategy = ref<AutoRecoveryStrategy>(
+  existingAr?.strategy ?? (isScript.value ? 'rerun_only' : 'recover_then_rerun'),
+)
 const autoTriggers = ref<AutoRecoveryTrigger[]>(
   existingAr?.retry_on?.length ? [...existingAr.retry_on] : ['runtime_failed', 'oom_killed'],
 )
@@ -205,7 +211,12 @@ async function submit() {
             >
               当前已配置：{{ resourceProfile }}
             </option>
-            <option v-for="prof in profiles" :key="prof.name" :value="prof.name">
+            <option
+              v-for="prof in profiles"
+              :key="prof.name"
+              :value="prof.name"
+              :disabled="needsBrowser && !prof.required_labels.includes('browser')"
+            >
               {{ prof.label }}（{{ prof.name }} · {{ prof.slots }} 槽 · {{ formatProfileLimits(prof) }}
               {{ prof.required_labels.length ? ` · 需标签 ${prof.required_labels.join('/')}` : '' }}）
             </option>
@@ -227,9 +238,11 @@ async function submit() {
           <label>
             恢复动作策略
             <select v-model="autoStrategy" :disabled="busy">
-              <option value="recover_then_rerun">{{ autoRecoveryStrategyLabels.recover_then_rerun }}</option>
-              <option value="recover_only" :disabled="job.recovery_mode === 'none'">
-                {{ autoRecoveryStrategyLabels.recover_only }}{{ job.recovery_mode === 'none' ? '（当前作业未开启中断恢复）' : '' }}
+              <option value="recover_then_rerun" :disabled="isScript">
+                {{ autoRecoveryStrategyLabels.recover_then_rerun }}
+              </option>
+              <option value="recover_only" :disabled="isScript || job.recovery_mode === 'none'">
+                {{ autoRecoveryStrategyLabels.recover_only }}{{ isScript || job.recovery_mode === 'none' ? '（当前作业不支持中断恢复）' : '' }}
               </option>
               <option value="rerun_only">{{ autoRecoveryStrategyLabels.rerun_only }}</option>
             </select>
@@ -238,7 +251,7 @@ async function submit() {
           <div class="trigger-checks">
             <span class="field-caption">允许自动恢复的失败类型</span>
             <label
-              v-for="key in (['runtime_failed', 'oom_killed', 'delivery_incomplete'] as const)"
+              v-for="key in (isScript ? (['runtime_failed', 'oom_killed'] as const) : (['runtime_failed', 'oom_killed', 'delivery_incomplete'] as const))"
               :key="key"
               class="checkbox-row"
             >

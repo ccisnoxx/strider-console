@@ -1,5 +1,5 @@
 import { request } from './index'
-import type { AutoRecoveryPolicy, Scope } from './jobs'
+import type { AutoRecoveryPolicy, EntryCapabilities, Scope } from './jobs'
 import type { BusinessSummary } from './monitoring'
 
 export const states = {
@@ -7,13 +7,19 @@ export const states = {
   succeeded: '已成功', failed: '已失败', stopped: '已停止',
 }
 export const verdicts = {
-  PENDING: '待验收', PASSED: '已通过', FAILED: '未通过', UNKNOWN: '待核对', NOT_APPLICABLE: '不适用',
+  PENDING: '待验收',
+  PASSED: '已通过',
+  FAILED: '未通过',
+  UNKNOWN: '待核对',
+  NOT_CONFIGURED: '未配置',
+  NOT_APPLICABLE: '不适用',
 }
 export const evidence = { PENDING: '等待证据', CONFIRMED: '执行证据已确认', INCOMPLETE: '缺少证据', CONFLICT: '证据冲突' }
 export const exits = { PENDING: '等待退出', VERIFIED: '退出已核实', UNVERIFIED: '退出未核实', NOT_STARTED: '未启动' }
 export const delivery = {
   complete: '完整交付', partial_failure: '部分交付', failed: '交付失败',
   incomplete: '交付未完成', uncertain: '写入待核对', unknown: '交付未知',
+  not_applicable: '不适用',
 }
 export type Status = keyof typeof states
 type Verdict = keyof typeof verdicts
@@ -21,7 +27,8 @@ export type Run = {
   project_id: string; environment: string; created_at: string
   trigger_id: string; trigger: { source: string; scheduled_at: string | null }
   crawl_run_id: string; parent_run_id: string | null; job_id: string; job_revision: number; entry: string
-  spider_kind?: string; queue_backend?: string; recovery_mode?: string
+  spider_kind?: string; runner_type?: 'strider' | 'python_script' | string; settlement_adapter?: string
+  queue_backend?: string; recovery_mode?: string
   deployment_id: string
   release: { id: string; git_sha: string; framework_version: string; image_digest: string; git_ref?: string }
   runtime_run_id: string; execution_id: string; control_run_id: string; owner_epoch: number | null
@@ -154,6 +161,8 @@ export type AutoRecoveryAttempt = {
 }
 export type Detail = Run & {
   capabilities?: BackendCapabilities
+  runtime_stack?: string
+  entry_capabilities?: EntryCapabilities
   cooperation?: CooperationSummary
   business_summary?: BusinessSummary
   local_operations: ('diagnostics' | 'recovery' | 'rerun')[]

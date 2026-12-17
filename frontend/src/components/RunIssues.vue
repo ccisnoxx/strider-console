@@ -97,7 +97,12 @@ const rejectReasons: Record<string, string> = {
 }
 
 const requiresRedis = computed(
-  () => props.run.spider_kind !== 'AirSpider' && props.run.queue_backend !== 'memory',
+  () =>
+    props.run.spider_kind !== 'AirSpider' &&
+    props.run.spider_kind !== 'PythonScript' &&
+    props.run.runner_type !== 'python_script' &&
+    props.run.queue_backend !== 'memory' &&
+    props.run.queue_backend !== 'none',
 )
 
 // 与后端三态守卫保持一致：需外部 Redis 的入口在库存不可读/字段缺失时为 UNKNOWN，有在途租约时为 BUSY。

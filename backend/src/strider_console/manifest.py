@@ -1,5 +1,6 @@
 """strider.console/v1：声明只描述入口与能力，不在解析进程导入工厂。"""
 
+import datetime as _dt
 import math
 import re
 import re._parser as _re_parser
@@ -8,6 +9,28 @@ from dataclasses import dataclass
 import yaml
 
 SUPPORTED_KINDS = ("Spider", "AirSpider", "TaskSpider", "BatchSpider")
+SCRIPT_KIND = "PythonScript"
+ALL_ENTRY_KINDS = (*SUPPORTED_KINDS, SCRIPT_KIND)
+SCRIPT_ARG_MODES = ("cli_flags", "json_file", "env_only")
+SCRIPT_LOG_MODES = ("structured_only", "redacted_lines")
+RUNTIME_STACKS = ("python", "python-node", "python-browser", "python-node-browser")
+CAP_DATA_SOURCES = ("html", "json_api", "mixed")
+CAP_TRANSPORTS = ("http", "browser", "mixed")
+CAP_REQUEST_PROCESSORS = ("none", "python", "javascript")
+CAP_SESSION_MODES = ("none", "per_run", "shared_ref")
+CAP_SESSION_RESTORE_STRATEGIES = (
+    "none",
+    "cookies_only",
+    "storage_state",
+    "cookie_and_storage",
+    "custom",
+)
+CAP_TELEMETRY_MODES = ("none", "sdk", "strider")
+CAP_CHECKPOINT_MODES = ("none",)
+STRING_FORMATS = ("date",)
+DATE_RE = re.compile(r"\d{4}-\d{2}-\d{2}")
+SCRIPT_PATH_SEGMENT_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}")
+SCRIPT_MODULE_RE = re.compile(r"[a-zA-Z_][a-zA-Z0-9_]*(?:\.[a-zA-Z_][a-zA-Z0-9_]*)*")
 RECOVERY_MODES = ("checkpoint", "consume_only", "deterministic_reseed")
 RESOURCE_LOCK_MODES = ("exclusive_table", "partition_mutex", "concurrent_write")
 CONCURRENT_WRITE_POLICIES = ("upsert", "ignore_duplicate")
@@ -244,6 +267,7 @@ class BoundedString:
     max_length: int
     default: str
     pattern: str | None = None
+    format: str | None = None
     type: str = "string"
 
     def check(self, key, value):
@@ -252,6 +276,13 @@ class BoundedString:
             raise ManifestError(f"{key} 长度必须在 {self.min_length}～{self.max_length} 之间")
         if self.pattern is not None and not re.fullmatch(self.pattern, text):
             raise ManifestError(f"{key} 不符合声明的格式约束")
+        if self.format == "date":
+            if not DATE_RE.fullmatch(text):
+                raise ManifestError(f"{key} 必须是有效的 YYYY-MM-DD 日期")
+            try:
+                _dt.date.fromisoformat(text)
+            except ValueError as exc:
+                raise ManifestError(f"{key} 必须是有效的 YYYY-MM-DD 日期") from exc
         return text
 
     def to_schema(self) -> dict:
@@ -263,6 +294,8 @@ class BoundedString:
         }
         if self.pattern is not None:
             out["pattern"] = self.pattern
+        if self.format is not None:
+            out["format"] = self.format
         return out
 
 
@@ -352,6 +385,60 @@ class MonitoringConfig:
 
 
 @dataclass(frozen=True)
+class ScriptSpec:
+    """不可变普通 Python 脚本运行规格声明（路径与工作目录均限制在发布根内）。"""
+
+    path: str | None = None
+    module: str | None = None
+    workdir: str = "."
+    arg_mode: str = "cli_flags"
+    timeout_seconds: int = 3600
+    grace_period_seconds: int = 3
+    log_mode: str = "structured_only"
+
+    def as_dict(self) -> dict:
+        data: dict = {
+            "workdir": self.workdir,
+            "arg_mode": self.arg_mode,
+            "timeout_seconds": self.timeout_seconds,
+            "grace_period_seconds": self.grace_period_seconds,
+            "log_mode": self.log_mode,
+        }
+        if self.path is not None:
+            data["path"] = self.path
+        if self.module is not None:
+            data["module"] = self.module
+        return data
+
+
+@dataclass(frozen=True)
+class EntryCapabilities:
+    """入口声明的能力元数据，用于预检核验、快照冻结与界面动态裁剪。"""
+
+    data_sources: tuple[str, ...] = ()
+    transport: str = "http"
+    request_processor: str = "none"
+    session_mode: str = "none"
+    session_ref: str | None = None
+    session_restore_strategy: str | None = None
+    telemetry_mode: str = "strider"
+    checkpoint_mode: str = "none"
+
+    def as_dict(self) -> dict:
+        session: dict = {"mode": self.session_mode, "ref": self.session_ref}
+        if self.session_restore_strategy is not None:
+            session["restore_strategy"] = self.session_restore_strategy
+        return {
+            "data_sources": list(self.data_sources),
+            "transport": self.transport,
+            "request_processor": self.request_processor,
+            "session": session,
+            "telemetry_mode": self.telemetry_mode,
+            "checkpoint_mode": self.checkpoint_mode,
+        }
+
+
+@dataclass(frozen=True)
 class Spider:
     name: str
     factory: str
@@ -365,10 +452,21 @@ class Spider:
     resource_policy: ResourcePolicy = ResourcePolicy()
     monitoring: MonitoringConfig = MonitoringConfig()
     resource_profile: str | None = None
+    script: ScriptSpec | None = None
+    runtime_stack: str = "python"
+    capabilities: EntryCapabilities = EntryCapabilities()
 
     @property
     def cooperative(self) -> bool:
         return self.cooperative_consumers > 0
+
+    @property
+    def runner_type(self) -> str:
+        return "python_script" if self.kind == SCRIPT_KIND else "strider"
+
+    @property
+    def is_script(self) -> bool:
+        return self.kind == SCRIPT_KIND
 
     def resolve(self, supplied: dict) -> dict[str, ParamValue]:
         if not isinstance(supplied, dict) or supplied.keys() - self.properties.keys():
@@ -379,11 +477,18 @@ class Spider:
         }
 
 
+Entry = Spider
+
+
 @dataclass(frozen=True)
 class Manifest:
     project: str
     framework_version: str
     spiders: dict[str, Spider]
+
+    @property
+    def entries(self) -> dict[str, Spider]:
+        return self.spiders
 
 
 def _parameters(schema):
@@ -461,11 +566,24 @@ def _parameters(schema):
                 raise ManifestError(f"{key} 枚举值不能重复")
             parsed = Enum(tuple(raw_values), rule["default"])
         elif param_type == "string":
-            required = {"type", "maxLength", "default"}
-            if not required <= rule.keys() or rule.keys() - required - {"minLength", "pattern"}:
-                raise ManifestError(f"{key} 字符串参数只允许 type maxLength default 及可选 minLength pattern")
-            max_len = rule["maxLength"]
-            min_len = rule.get("minLength", 0)
+            fmt = rule.get("format")
+            if fmt is not None and fmt not in STRING_FORMATS:
+                raise ManifestError(f"{key} 字符串参数只支持 format=date")
+            allowed_keys = {"type", "default", "minLength", "maxLength", "pattern", "format"}
+            if rule.keys() - allowed_keys or "default" not in rule:
+                raise ManifestError(
+                    f"{key} 字符串参数只允许 type maxLength default 及可选 minLength pattern format"
+                )
+            if fmt == "date":
+                max_len = rule.get("maxLength", 10)
+                min_len = rule.get("minLength", 10)
+            else:
+                if "maxLength" not in rule:
+                    raise ManifestError(
+                        f"{key} 字符串参数只允许 type maxLength default 及可选 minLength pattern format"
+                    )
+                max_len = rule["maxLength"]
+                min_len = rule.get("minLength", 0)
             if (
                 type(max_len) is not int
                 or type(min_len) is not int
@@ -473,10 +591,12 @@ def _parameters(schema):
                 or not 0 <= min_len <= max_len
             ):
                 raise ManifestError(f"{key} 字符串长度范围必须在 0..128 且 maxLength >= 1")
+            if fmt == "date" and not (min_len <= 10 <= max_len):
+                raise ManifestError(f"{key} 日期参数长度范围必须覆盖 10 位 YYYY-MM-DD")
             pattern = rule.get("pattern")
             if pattern is not None:
                 _compile_safe_pattern(key, pattern)
-            parsed = BoundedString(min_len, max_len, rule["default"], pattern)
+            parsed = BoundedString(min_len, max_len, rule["default"], pattern, fmt)
         else:
             raise ManifestError(f"{key} 只支持 integer、boolean、enum 或受限 string 参数")
         parsed.check(key, parsed.default)
@@ -484,33 +604,215 @@ def _parameters(schema):
     return properties
 
 
-def _entry(obj):
-    required = {
-        "name",
-        "kind",
-        "factory",
-        "execution",
-        "queue",
-        "recovery",
-        "connections",
-        "parameters",
-    }
+def _validate_relative_path(
+    raw, *, require_py: bool, allow_dot: bool, label: str
+) -> str:
     if (
-        not isinstance(obj, dict)
-        or not required <= obj.keys()
-        or obj.keys() - required - {"settlement", "resources", "monitoring", "resource_profile"}
+        type(raw) is not str
+        or not 1 <= len(raw) <= 256
+        or "\r" in raw
+        or "\n" in raw
+        or "\x00" in raw
+        or "\\" in raw
+        or not raw.isprintable()
+        or raw.startswith("/")
     ):
-        raise ManifestError(
-            "spider 必须包含 name kind factory execution queue recovery connections parameters"
-        )
-    name = _name(obj["name"], "spider")
-    kind = obj["kind"]
-    if kind not in SUPPORTED_KINDS:
-        raise ManifestError(f"{name} 使用了不受支持的爬虫类型")
+        raise ManifestError(f"{label} 必须为受控相对路径")
+    if allow_dot and raw == ".":
+        return "."
+    parts = raw.split("/")
+    if any(not seg or seg in (".", "..") or not SCRIPT_PATH_SEGMENT_RE.fullmatch(seg) for seg in parts):
+        raise ManifestError(f"{label} 包含非法路径段或目录穿越")
+    normalized = "/".join(parts)
+    if require_py and (not normalized.endswith(".py") or parts[-1] == ".py"):
+        raise ManifestError(f"{label} 必须指向 .py 文件")
+    return normalized
 
+
+def _script_spec(raw, *, entry_name: str) -> ScriptSpec:
+    if not isinstance(raw, dict):
+        raise ManifestError(f"{entry_name} 缺少有效的 script 声明")
+    allowed = {
+        "path",
+        "module",
+        "workdir",
+        "arg_mode",
+        "timeout_seconds",
+        "grace_period_seconds",
+        "log_mode",
+    }
+    if raw.keys() - allowed:
+        raise ManifestError(f"{entry_name} 的 script 包含未允许字段")
+    has_path = "path" in raw and raw["path"] is not None
+    has_module = "module" in raw and raw["module"] is not None
+    if has_path == has_module:
+        raise ManifestError(f"{entry_name} 的 script 必须在 path 与 module 之间二选一")
+    path = (
+        _validate_relative_path(
+            raw["path"], require_py=True, allow_dot=False, label=f"{entry_name}.script.path"
+        )
+        if has_path
+        else None
+    )
+    module = None
+    if has_module:
+        mod_val = raw["module"]
+        if type(mod_val) is not str or len(mod_val) > 128 or not SCRIPT_MODULE_RE.fullmatch(mod_val):
+            raise ManifestError(f"{entry_name}.script.module 格式无效")
+        module = mod_val
+    workdir = "."
+    if "workdir" in raw and raw["workdir"] is not None:
+        workdir = _validate_relative_path(
+            raw["workdir"], require_py=False, allow_dot=True, label=f"{entry_name}.script.workdir"
+        )
+    arg_mode = raw.get("arg_mode", "cli_flags")
+    if arg_mode not in SCRIPT_ARG_MODES:
+        raise ManifestError(f"{entry_name}.script.arg_mode 不受支持")
+    timeout = raw.get("timeout_seconds", 3600)
+    if type(timeout) is not int or not 10 <= timeout <= 86400:
+        raise ManifestError(f"{entry_name}.script.timeout_seconds 须为 10～86400 整数秒")
+    grace = raw.get("grace_period_seconds", 3)
+    if type(grace) is not int or not 1 <= grace <= 60:
+        raise ManifestError(f"{entry_name}.script.grace_period_seconds 须为 1～60 整数秒")
+    log_mode = raw.get("log_mode", "structured_only")
+    if log_mode not in SCRIPT_LOG_MODES:
+        raise ManifestError(f"{entry_name}.script.log_mode 只支持 structured_only 或 redacted_lines")
+    return ScriptSpec(
+        path=path,
+        module=module,
+        workdir=workdir,
+        arg_mode=arg_mode,
+        timeout_seconds=timeout,
+        grace_period_seconds=grace,
+        log_mode=log_mode,
+    )
+
+
+def _runtime_stack(raw, *, entry_name: str) -> str:
+    if raw is None:
+        return "python"
+    if not isinstance(raw, dict) or raw.keys() != {"stack"}:
+        raise ManifestError(f"{entry_name} 的 runtime 只允许声明 stack")
+    stack = raw["stack"]
+    if stack not in RUNTIME_STACKS:
+        raise ManifestError(f"{entry_name} 的 runtime.stack 不受支持")
+    return stack
+
+
+def _capabilities(raw, *, kind: str, entry_name: str) -> EntryCapabilities:
+    default_telemetry = "none" if kind == SCRIPT_KIND else "strider"
+    if raw is None:
+        return EntryCapabilities(telemetry_mode=default_telemetry)
+    if not isinstance(raw, dict):
+        raise ManifestError(f"{entry_name} 的 capabilities 必须为对象")
+    allowed = {
+        "data_sources",
+        "transport",
+        "request_processor",
+        "session",
+        "telemetry",
+        "checkpoint",
+    }
+    if raw.keys() - allowed:
+        raise ManifestError(f"{entry_name} 的 capabilities 包含未允许字段")
+
+    data_sources: tuple[str, ...] = ()
+    if "data_sources" in raw and raw["data_sources"] is not None:
+        ds = raw["data_sources"]
+        if (
+            not isinstance(ds, list)
+            or not 1 <= len(ds) <= len(CAP_DATA_SOURCES)
+            or any(v not in CAP_DATA_SOURCES for v in ds)
+            or len(set(ds)) != len(ds)
+        ):
+            raise ManifestError(f"{entry_name}.capabilities.data_sources 无效")
+        data_sources = tuple(ds)
+
+    transport = raw.get("transport", "http")
+    if transport not in CAP_TRANSPORTS:
+        raise ManifestError(f"{entry_name}.capabilities.transport 无效")
+
+    req_proc = raw.get("request_processor", "none")
+    if req_proc not in CAP_REQUEST_PROCESSORS:
+        raise ManifestError(f"{entry_name}.capabilities.request_processor 无效")
+
+    session_mode = "none"
+    session_ref = None
+    session_restore = None
+    if "session" in raw and raw["session"] is not None:
+        sess = raw["session"]
+        if not isinstance(sess, dict) or sess.keys() - {"mode", "ref", "restore_strategy"}:
+            raise ManifestError(f"{entry_name}.capabilities.session 字段无效")
+        session_mode = sess.get("mode", "none")
+        if session_mode not in CAP_SESSION_MODES:
+            raise ManifestError(f"{entry_name}.capabilities.session.mode 无效")
+        raw_ref = sess.get("ref")
+        if session_mode == "shared_ref":
+            if (
+                type(raw_ref) is not str
+                or not SAFE_ID_RE.fullmatch(raw_ref)
+                or PARAM_SECRET_VALUE_RE.search(raw_ref)
+            ):
+                raise ManifestError(f"{entry_name}.capabilities.session.ref 必须为受控标识")
+            session_ref = raw_ref
+        elif raw_ref is not None:
+            raise ManifestError(f"{entry_name}.capabilities.session.ref 仅允许在 shared_ref 模式声明")
+        raw_restore = sess.get("restore_strategy")
+        if raw_restore is not None:
+            if raw_restore not in CAP_SESSION_RESTORE_STRATEGIES:
+                raise ManifestError(f"{entry_name}.capabilities.session.restore_strategy 无效")
+            session_restore = raw_restore
+
+    telemetry_mode = default_telemetry
+    if "telemetry" in raw and raw["telemetry"] is not None:
+        tel = raw["telemetry"]
+        if not isinstance(tel, dict) or tel.keys() != {"mode"}:
+            raise ManifestError(f"{entry_name}.capabilities.telemetry 只允许声明 mode")
+        telemetry_mode = tel["mode"]
+        allowed_tel = ("none", "sdk") if kind == SCRIPT_KIND else CAP_TELEMETRY_MODES
+        if telemetry_mode not in allowed_tel:
+            raise ManifestError(f"{entry_name}.capabilities.telemetry.mode 不受支持")
+
+    checkpoint_mode = "none"
+    if "checkpoint" in raw and raw["checkpoint"] is not None:
+        chk = raw["checkpoint"]
+        if not isinstance(chk, dict) or chk.keys() != {"mode"} or chk["mode"] not in CAP_CHECKPOINT_MODES:
+            raise ManifestError(f"{entry_name}.capabilities.checkpoint 一期只支持 mode=none")
+        checkpoint_mode = chk["mode"]
+
+    return EntryCapabilities(
+        data_sources=data_sources,
+        transport=transport,
+        request_processor=req_proc,
+        session_mode=session_mode,
+        session_ref=session_ref,
+        session_restore_strategy=session_restore,
+        telemetry_mode=telemetry_mode,
+        checkpoint_mode=checkpoint_mode,
+    )
+
+
+def _resolve_resource_profile(raw_profile, *, runtime_stack: str, entry_name: str) -> str | None:
+    from strider_console.profiles import get_profile, validate_profile_name
+
+    needs_browser = "browser" in runtime_stack
+    if raw_profile is None:
+        return "browser-medium" if needs_browser else None
+    try:
+        validated = validate_profile_name(raw_profile)
+    except ValueError as exc:
+        raise ManifestError(
+            f"{entry_name} 声明了不受支持的资源规格模板: {raw_profile!r}"
+        ) from exc
+    if needs_browser and "browser" not in get_profile(validated).required_labels:
+        raise ManifestError(f"{entry_name} 声明了浏览器运行时，资源规格必须要求 browser 节点标签")
+    return validated
+
+
+def _parse_settlement_decl(obj):
     settlement_adapter = None
     settlement_version = None
-    if "settlement" in obj:
+    if "settlement" in obj and obj["settlement"] is not None:
         settlement_decl = obj["settlement"]
         if (
             not isinstance(settlement_decl, dict)
@@ -529,6 +831,108 @@ def _entry(obj):
             raise ManifestError("结算适配器声明无效")
         settlement_adapter = settlement_decl["adapter"]
         settlement_version = settlement_decl.get("version")
+    return settlement_adapter, settlement_version
+
+
+def _script_entry(obj):
+    required = {"name", "kind", "script", "execution", "parameters"}
+    optional = {
+        "connections",
+        "queue",
+        "recovery",
+        "settlement",
+        "runtime",
+        "capabilities",
+        "monitoring",
+        "resource_profile",
+    }
+    if not isinstance(obj, dict) or not required <= obj.keys() or obj.keys() - required - optional:
+        raise ManifestError(
+            "PythonScript 入口必须包含 name kind script execution parameters，且不能包含未允许字段"
+        )
+    name = _name(obj["name"], "入口")
+    script = _script_spec(obj["script"], entry_name=name)
+    execution = obj["execution"]
+    if (
+        not isinstance(execution, dict)
+        or execution.keys() != {"mode", "replicas"}
+        or execution.get("mode") != "oneshot"
+        or type(execution.get("replicas")) is not int
+        or execution["replicas"] != 1
+    ):
+        raise ManifestError(f"{name} 执行配置只支持 mode=oneshot 且 replicas=1")
+    if "queue" in obj and obj["queue"] is not None and obj["queue"] != {"scope": "none"}:
+        raise ManifestError(f"{name} 普通 Python 脚本不支持框架队列配置")
+    if "recovery" in obj and obj["recovery"] is not None and obj["recovery"] != {"mode": "none"}:
+        raise ManifestError(f"{name} 普通 Python 脚本一期不支持断点恢复声明")
+
+    raw_connections = obj.get("connections", [])
+    if not isinstance(raw_connections, list):
+        raise ManifestError(f"{name} 连接别名必须为列表")
+    connections = tuple(_name(alias, "连接") for alias in raw_connections)
+    if len(set(connections)) != len(connections):
+        raise ManifestError("连接别名重复")
+
+    settlement_adapter, settlement_version = _parse_settlement_decl(obj)
+    if settlement_adapter is None:
+        settlement_adapter = "script.process_exit"
+        settlement_version = "1"
+
+    properties = _parameters(obj["parameters"])
+    monitoring = _monitoring_config(obj.get("monitoring"))
+    runtime_stack = _runtime_stack(obj.get("runtime"), entry_name=name)
+    capabilities = _capabilities(obj.get("capabilities"), kind=SCRIPT_KIND, entry_name=name)
+    resource_profile = _resolve_resource_profile(
+        obj.get("resource_profile"), runtime_stack=runtime_stack, entry_name=name
+    )
+    return Spider(
+        name=name,
+        factory="",
+        connections=connections,
+        properties=properties,
+        kind=SCRIPT_KIND,
+        recovery_modes=(),
+        cooperative_consumers=0,
+        settlement_adapter=settlement_adapter,
+        settlement_version=settlement_version,
+        resource_policy=ResourcePolicy(),
+        monitoring=monitoring,
+        resource_profile=resource_profile,
+        script=script,
+        runtime_stack=runtime_stack,
+        capabilities=capabilities,
+    )
+
+
+def _entry(obj, *, allow_script: bool = False):
+    if not isinstance(obj, dict):
+        raise ManifestError("入口声明必须为对象")
+    kind = obj.get("kind")
+    if kind == SCRIPT_KIND:
+        if not allow_script:
+            raise ManifestError("PythonScript 入口必须在顶层 entries 中声明")
+        return _script_entry(obj)
+
+    required = {
+        "name",
+        "kind",
+        "factory",
+        "execution",
+        "queue",
+        "recovery",
+        "connections",
+        "parameters",
+    }
+    optional = {"settlement", "resources", "monitoring", "resource_profile", "runtime", "capabilities"}
+    if not required <= obj.keys() or obj.keys() - required - optional:
+        raise ManifestError(
+            "spider 必须包含 name kind factory execution queue recovery connections parameters"
+        )
+    name = _name(obj["name"], "spider")
+    if kind not in SUPPORTED_KINDS:
+        raise ManifestError(f"{name} 使用了不受支持的爬虫类型")
+
+    settlement_adapter, settlement_version = _parse_settlement_decl(obj)
 
     modes = ()
     recovery = obj["recovery"]
@@ -584,14 +988,11 @@ def _entry(obj):
     properties = _parameters(obj["parameters"])
     resource_policy = _resource_policy(obj.get("resources"), properties)
     monitoring = _monitoring_config(obj.get("monitoring"))
-    resource_profile = None
-    if "resource_profile" in obj and obj["resource_profile"] is not None:
-        from strider_console.profiles import validate_profile_name
-
-        try:
-            resource_profile = validate_profile_name(obj["resource_profile"])
-        except ValueError as exc:
-            raise ManifestError(f"{name} 声明了不受支持的资源规格模板: {obj['resource_profile']!r}") from exc
+    runtime_stack = _runtime_stack(obj.get("runtime"), entry_name=name)
+    capabilities = _capabilities(obj.get("capabilities"), kind=kind, entry_name=name)
+    resource_profile = _resolve_resource_profile(
+        obj.get("resource_profile"), runtime_stack=runtime_stack, entry_name=name
+    )
     return Spider(
         name,
         factory,
@@ -605,6 +1006,9 @@ def _entry(obj):
         resource_policy,
         monitoring,
         resource_profile,
+        None,
+        runtime_stack,
+        capabilities,
     )
 
 
@@ -798,7 +1202,14 @@ def parse_manifest(text: str, *, framework_version: str | None = None) -> Manife
         doc = yaml.load(text, Loader=_Loader)
     except yaml.YAMLError as exc:
         raise ManifestError("清单 YAML 无效") from exc
-    _fields(doc, "清单", "apiVersion project framework spiders")
+    if not isinstance(doc, dict):
+        raise ManifestError("清单必须且只能包含 apiVersion project framework spiders 或 entries")
+    has_spiders = "spiders" in doc
+    has_entries = "entries" in doc
+    if has_spiders == has_entries:
+        raise ManifestError("清单必须在 spiders 与 entries 之间二选一")
+    list_key = "entries" if has_entries else "spiders"
+    _fields(doc, "清单", f"apiVersion project framework {list_key}")
     if doc["apiVersion"] != "strider.console/v1":
         raise ManifestError("不支持的清单版本")
     framework = doc["framework"]
@@ -813,12 +1224,13 @@ def parse_manifest(text: str, *, framework_version: str | None = None) -> Manife
     declared_version = framework["version"]
     if framework_version is not None and declared_version != framework_version:
         raise ManifestError("框架版本与登记版本不一致")
-    if not isinstance(doc["spiders"], list) or not doc["spiders"]:
+    raw_items = doc[list_key]
+    if not isinstance(raw_items, list) or not raw_items:
         raise ManifestError("缺少入口")
-    spiders = {}
-    for obj in doc["spiders"]:
-        entry = _entry(obj)
-        if entry.name in spiders:
+    entries = {}
+    for obj in raw_items:
+        entry = _entry(obj, allow_script=has_entries)
+        if entry.name in entries:
             raise ManifestError(f"重复入口 {entry.name}")
-        spiders[entry.name] = entry
-    return Manifest(_name(doc["project"], "项目"), declared_version, spiders)
+        entries[entry.name] = entry
+    return Manifest(_name(doc["project"], "项目"), declared_version, entries)
