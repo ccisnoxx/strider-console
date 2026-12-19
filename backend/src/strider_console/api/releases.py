@@ -5,7 +5,7 @@ from flask import Blueprint, g, request
 from strider_console.api.access import body_object, engine
 from strider_console.services import access, nodes, projects
 from strider_console.services.publications import ID
-from strider_console.services.releases import describe, publish
+from strider_console.services.releases import describe, impact, publish
 
 api = Blueprint("releases", __name__)
 
@@ -41,6 +41,15 @@ def activate(deployment_id):
 def readiness(deployment_id):
     with engine().begin() as conn:
         return describe(conn, g.operator, deployment_id)
+
+
+@api.get("/deployments/<deployment_id>/impact", endpoint="impact")
+def deployment_impact(deployment_id):
+    if request.args:
+        return {"error": "invalid_query"}, 400
+    with engine().begin() as conn:
+        data = impact(conn, g.operator, deployment_id)
+    return data, 200, {"Cache-Control": "private, no-store"}
 
 
 @api.get("/projects")

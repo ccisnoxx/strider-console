@@ -46,6 +46,52 @@ export type MemberAuditsPage = {
   has_more: boolean
 }
 
+export type ServiceTokenProfileKey = 'readonly_ci' | 'release_publisher'
+
+export type ServiceTokenProfileMeta = {
+  profile: ServiceTokenProfileKey
+  label: string
+  description: string
+}
+
+export type ServiceTokenItem = {
+  token_id: string
+  name: string
+  profile: ServiceTokenProfileKey
+  token_prefix: string
+  status: 'active' | 'expired' | 'revoked'
+  created_by: string | null
+  created_by_username: string | null
+  created_at: string | null
+  expires_at: string | null
+  last_used_at: string | null
+  revoked_at: string | null
+  revoked_by: string | null
+  revoked_by_username: string | null
+}
+
+export type ServiceTokensPage = {
+  project_id: string
+  environment: string
+  can_manage: boolean
+  active_count: number
+  max_active_tokens: number
+  profiles: ServiceTokenProfileMeta[]
+  items: ServiceTokenItem[]
+}
+
+export type CreatedServiceToken = {
+  token_id: string
+  project_id: string
+  environment: string
+  name: string
+  profile: ServiceTokenProfileKey
+  token_prefix: string
+  token: string
+  created_at: string | null
+  expires_at: string | null
+}
+
 const basePath = (scope: Scope) =>
   `projects/${encodeURIComponent(scope.projectId)}/environments/${encodeURIComponent(scope.environment)}`
 
@@ -68,10 +114,28 @@ export const grantMember = (scope: Scope, accountId: string, role: RoleKey) =>
 export const revokeMember = (scope: Scope, accountId: string) =>
   request<void>(`${basePath(scope)}/members/${encodeURIComponent(accountId)}`, undefined, { method: 'DELETE' })
 
+export const listServiceTokens = (scope: Scope) =>
+  request<ServiceTokensPage>(`${basePath(scope)}/service-tokens`)
+
+export const createServiceToken = (
+  scope: Scope,
+  payload: { name: string; profile: ServiceTokenProfileKey; expires_in_days: number },
+) => request<CreatedServiceToken>(`${basePath(scope)}/service-tokens`, payload)
+
+export const revokeServiceToken = (scope: Scope, tokenId: string) =>
+  request<void>(`${basePath(scope)}/service-tokens/${encodeURIComponent(tokenId)}`, undefined, {
+    method: 'DELETE',
+  })
+
 export function roleCapabilities(role: RoleKey, environment: string): { allowed: string[]; restricted: string[] } {
   if (role === 'admin') {
     return {
-      allowed: ['查看项目、版本、作业、运行详情与日志', '授予/变更/撤销环境成员角色', '查看权限变更审计'],
+      allowed: [
+        '查看项目、版本、作业、运行详情与日志',
+        '授予/变更/撤销环境成员角色',
+        '签发与吊销当前环境的 CI/CD 服务令牌',
+        '查看权限变更审计',
+      ],
       restricted: ['出于职责分离，不直接发布版本、启停运行或操作节点池（由运维者负责）'],
     }
   }

@@ -93,7 +93,7 @@ docker compose -f deploy/production/compose.yaml --env-file deploy/production/.e
 curl -fsS http://127.0.0.1:8080/healthz
 ```
 
-预期返回 `{"database": "ok", "revision": "0018"}`。同时可通过 `docker compose -f deploy/production/compose.yaml ps` 确认 `mysql`、`web`、`dispatcher` 均为 `healthy`。
+预期返回 `{"database": "ok", "revision": "0019"}`。同时可通过 `docker compose -f deploy/production/compose.yaml ps` 确认 `mysql`、`web`、`dispatcher` 均为 `healthy`。
 
 ## 4. 新业务项目接入检查项
 
@@ -177,7 +177,7 @@ python -m strider_console.adapters.strider.redis_identity \
 
 1. 按 `docs/delivery.md` 准备并核验新版本 `release-manifest.json` 对应的 Strider wheel；仓库已内置 `.github/workflows/ci.yml`（前端构建、后端全量回归 + 离线 DDL，以及基于实机 `mysql:8.4.6` + `redis:7.4.5-bookworm` Service Container 的迁移往返、`verify-e2e-live` 与留存清理干跑门禁）。
 2. 备份平台 MySQL，构建新镜像并运行一次性 `migrate`（或先在测试库执行 `CONSOLE_MYSQL_HOST=... CONSOLE_MYSQL_PORT=3306 CONSOLE_MYSQL_USER=... CONSOLE_MYSQL_PASSWORD=... CONSOLE_MYSQL_DATABASE=... ./scripts/verify-mysql-migrations` 验证实机往返）。
-3. 滚动重建 `web` 与 `dispatcher`，确认 `/healthz` 返回 `200`（`revision: "0018"`）且 `dispatcher` 心跳文件持续刷新。
+3. 滚动重建 `web` 与 `dispatcher`，确认 `/healthz` 返回 `200`（`revision: "0019"`）且 `dispatcher` 心跳文件持续刷新。
 4. 若本地部署需通过控制台提供已验收脚本产物的脱敏预览与审计下载，为 `web` 进程配置只读可访问的 `CONSOLE_ARTIFACT_ROOT`；Docker 节点池模式自动经 `CONSOLE_NODE_LOG_PROXIES` 访问节点代理的 `/internal/artifacts/{preview,download}` 端点。多节点共享外部会话使用 `RedisCasSessionStore` 时，必须对接独立业务会话 Redis，严禁复用 Console 控制 Redis。
 5. 上线前可运行 `./scripts/verify-e2e-live --mode local-smoke`（可按需追加 `--mysql-url <dsn> --redis-url <url>`）执行交付兼容、三类代表任务与实机往返一站式门禁核验。
 6. 若新部署与旧版本共享业务存储且发生协议切换，遵循平台 `cold_cutover_required` 保护：先排空并结算旧版本运行，再隔离存储完成冷切换。

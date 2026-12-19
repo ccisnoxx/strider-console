@@ -77,6 +77,21 @@ def _timestampdiff_second(start_ts, end_ts):
     return int((end_dt - start_dt).total_seconds())
 
 
+def _json_extract_star(doc, path):
+    if doc is None or path is None:
+        return None
+    try:
+        obj = json.loads(doc) if isinstance(doc, str) else doc
+    except (TypeError, ValueError):
+        return None
+    if path == "$.*":
+        if isinstance(obj, dict):
+            return json.dumps(list(obj.values())) if obj else None
+        if isinstance(obj, list):
+            return json.dumps(obj) if obj else None
+    return None
+
+
 def _json_overlaps(left, right):
     if not left or not right:
         return 0
@@ -117,6 +132,12 @@ def _rewrite_sql(sql: str) -> str:
         sql,
         flags=re.IGNORECASE,
     )
+    sql = re.sub(
+        r"\bjson_overlaps\(\s*json_extract\(",
+        "json_overlaps(json_extract_star(",
+        sql,
+        flags=re.IGNORECASE,
+    )
     sql = sql.replace("CURRENT_TIMESTAMP(6)", _SQLITE_NOW_6)
     return sql
 
@@ -143,6 +164,7 @@ def make_sqlite_engine(db_path: Path | None = None) -> sa.Engine:
         dbapi_conn.create_function("TIMESTAMPADD_SECOND", 2, _timestampadd_second)
         dbapi_conn.create_function("TIMESTAMPDIFF_SECOND", 2, _timestampdiff_second)
         dbapi_conn.create_function("JSON_UNQUOTE", 1, _json_unquote, deterministic=True)
+        dbapi_conn.create_function("JSON_EXTRACT_STAR", 2, _json_extract_star, deterministic=True)
         dbapi_conn.create_function("JSON_OVERLAPS", 2, _json_overlaps)
         dbapi_conn.create_function("JSON_ARRAY", -1, _json_array)
         cursor = dbapi_conn.cursor()

@@ -1,13 +1,14 @@
 #!/usr/bin/env python3
-"""RFC-002 统一任务执行端到端验收门禁脚本（本地烟测 + 可选实机 MySQL 8 / Redis 核验）。
+"""RFC-002 与 WP45–WP47 端到端验收门禁脚本（本地烟测 + 可选实机 MySQL 8 / Redis / 远端制品核验）。
 
-覆盖 RFC-002 §5.3 三类代表性任务与 8 条硬门禁：
-1. 交付版本与协议兼容校验（verify-delivery --installed --require-exact-version）
-2. MySQL 8 Alembic 迁移校验（离线 DDL 校验；传入 --mysql-url 时执行实机 0001->0018->0017->0018 往返）
+覆盖统一任务执行三类代表性任务与发布治理门禁：
+1. 交付版本与协议兼容校验（verify-delivery --installed --require-exact-version，可选 --wheel/--strider-repo/--check-remote/--require-published）
+2. MySQL 8 Alembic 迁移校验（离线 DDL 校验；传入 --mysql-url 时执行实机 0001->0019->0018->0019 往返）
 3. 代表任务 A（Strider Runtime V2 自动遥测适配器）：构造期零副作用、stats/HookEvent/字段质量桥接
 4. 代表任务 B（零改造普通 Python 脚本 pure-python-script）：真实 worker_entry 退出码 0/非零映射与构建解耦
 5. 代表任务 C（检查点断点恢复 + 浏览器会话模板 + 产物独立核验/脱敏预览/摘要下载）
-6. 可选实机 Redis 门禁（--redis-url）：验证 RedisCasSessionStore 原子 Lua 租约/CAS/人工风控标记
+6. 发布治理闭环（WP45 激活影响预检与受控回滚 + WP46 单作用域 CI 令牌签发/禁止激活/吊销/审计归因）
+7. 可选实机 Redis 门禁（--redis-url）：验证 RedisCasSessionStore 原子 Lua 租约/CAS/人工风控标记
 """
 
 from __future__ import annotations
@@ -23,14 +24,18 @@ import sys
 import tempfile
 import threading
 import time
+from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 from uuid import uuid4
 
 ROOT = Path(__file__).resolve().parents[1]
-BACKEND_SRC = ROOT / "backend" / "src"
-if str(BACKEND_SRC) not in sys.path:
-    sys.path.insert(0, str(BACKEND_SRC))
+BACKEND_DIR = ROOT / "backend"
+BACKEND_SRC = BACKEND_DIR / "src"
+for _p in (BACKEND_SRC, BACKEND_DIR):
+    if str(_p) not in sys.path:
+        sys.path.insert(0, str(_p))
 
 
 def _run_subprocess(cmd: list[str], *, env: dict[str, str] | None = None, timeout: int = 90) -> tuple[int, str, str]:
@@ -45,20 +50,87 @@ def _run_subprocess(cmd: list[str], *, env: dict[str, str] | None = None, timeou
     return proc.returncode, proc.stdout, proc.stderr
 
 
-def _check_delivery() -> dict:
-    rc, out, err = _run_subprocess(
-        [sys.executable, str(ROOT / "scripts" / "verify-delivery"), "--installed", "--require-exact-version"]
+def _console_git_state() -> dict:
+    try:
+        sha = subprocess.check_output(
+            ["git", "-C", str(ROOT), "rev-parse", "HEAD"],
+            text=True,
+            stderr=subprocess.DEVNULL,
+        ).strip()
+        dirty = bool(
+            subprocess.check_output(
+                ["git", "-C", str(ROOT), "status", "--porcelain"],
+                text=True,
+                stderr=subprocess.DEVNULL,
+            ).strip()
+        )
+        return {"git_sha": sha, "dirty": dirty}
+    except (OSError, subprocess.CalledProcessError):
+        return {"git_sha": None, "dirty": None}
+
+
+def _check_web_process_isolation() -> dict:
+    """验证 Web API 进程冷启动导入绝不加载 dispatcher / 控制派发 / 执行输出适配器。"""
+    forbidden = (
+        "strider_console.adapters.strider.dispatch",
+        "strider_console.adapters.strider.output",
+        "strider_console.dispatcher",
     )
+    code = (
+        "import json, sys, strider_console.api; "
+        f"leaked = [m for m in {forbidden!r} if m in sys.modules]; "
+        "print(json.dumps({'leaked': leaked})); "
+        "sys.exit(1 if leaked else 0)"
+    )
+    env = {**os.environ, "PYTHONPATH": str(BACKEND_SRC)}
+    rc, out, err = _run_subprocess([sys.executable, "-c", code], env=env, timeout=30)
+    if rc != 0:
+        raise RuntimeError(f"web process isolation violated: {err or out}")
+    return {"isolated": True, "checked_modules": list(forbidden)}
+
+
+def _check_delivery(
+    *,
+    wheel: str | None = None,
+    strider_repo: str | None = None,
+    check_remote: bool = False,
+    require_published: bool = False,
+) -> dict:
+    cmd = [
+        sys.executable,
+        str(ROOT / "scripts" / "verify-delivery"),
+        "--installed",
+        "--require-exact-version",
+    ]
+    if wheel:
+        cmd.extend(["--wheel", wheel])
+    if strider_repo:
+        cmd.extend(["--strider-repo", strider_repo])
+    if check_remote:
+        cmd.append("--check-remote")
+    rc, out, err = _run_subprocess(cmd)
     if rc != 0:
         raise RuntimeError(f"verify-delivery failed (rc={rc}): {err or out}")
     data = json.loads(out)
     if not data.get("installed_probe", {}).get("compatible"):
         raise RuntimeError("strider installed_probe not compatible")
-    return {
+    published = bool(data["strider"].get("published"))
+    if require_published and not published:
+        raise RuntimeError(
+            "release-manifest.json strider.published is false; official wheel release is not yet published"
+        )
+    detail: dict = {
         "schema_revision": data["console"]["schema_revision"],
         "strider_version": data["strider"]["version"],
-        "published": data["strider"].get("published"),
+        "published": published,
     }
+    if "wheel_verification" in data:
+        wv = data["wheel_verification"]
+        detail["wheel_sha256_matches_manifest"] = wv.get("wheel_sha256_matches_manifest")
+        detail["git_verified"] = wv.get("git_verified")
+    if "remote_check" in data:
+        detail["remote_publicly_ready"] = data["remote_check"].get("publicly_ready")
+    return detail
 
 
 def _redact_dsn_text(text: str) -> str:
@@ -412,6 +484,283 @@ def _check_task_c_checkpoint_and_browser_artifact(work_dir: Path) -> dict:
     }
 
 
+def _check_wp45_wp46_release_and_service_tokens(work_dir: Path) -> dict:
+    """端到端校验 WP46 作用域 CI 服务令牌（签发/发布/禁止激活/吊销/审计）与 WP45 激活影响预检/受控回滚。"""
+    import sqlalchemy as sa
+
+    from strider_console.api import create_app
+    from strider_console.manifest import parse_manifest
+    from strider_console.models import audit_log, deployment, deployment_default, job, project, release
+    from strider_console.services import access
+    from strider_console.services.settlement import expected_script_contract
+    from tests._sqlite_compat import make_sqlite_engine
+
+    manifest_v1 = """apiVersion: strider.console/v1
+project: proj_wp47_e2e
+framework:
+  name: strider
+  version: "1.0.0a2+st402.1"
+entries:
+  - name: sync_script
+    kind: PythonScript
+    script:
+      path: scripts/sync.py
+      arg_mode: cli_flags
+      log_mode: redacted_lines
+      timeout_seconds: 600
+      grace_period_seconds: 5
+    execution:
+      mode: oneshot
+      replicas: 1
+    runtime:
+      stack: python
+    settlement:
+      adapter: script.process_exit
+      version: "1"
+    connections: []
+    parameters:
+      type: object
+      additionalProperties: false
+      properties:
+        limit:
+          type: integer
+          minimum: 1
+          maximum: 200
+          default: 20
+"""
+    manifest_v2 = manifest_v1.replace("default: 20", "default: 50")
+    c_v1 = expected_script_contract(
+        parse_manifest(manifest_v1, framework_version="1.0.0a2+st402.1").entries["sync_script"]
+    )
+    c_v2 = expected_script_contract(
+        parse_manifest(manifest_v2, framework_version="1.0.0a2+st402.1").entries["sync_script"]
+    )
+
+    engine = make_sqlite_engine(work_dir / "wp45_wp46.db")
+    with engine.begin() as conn:
+        conn.execute(project.insert().values(id="proj_wp47_e2e", repository="repo_wp47"))
+        conn.execute(
+            release.insert().values(
+                id="rel_v1",
+                project_id="proj_wp47_e2e",
+                git_sha="1" * 40,
+                image_digest="sha256:" + "1" * 64,
+                lock_digest="sha256:" + "a" * 64,
+                manifest=manifest_v1,
+                registry={"sync_script": "pkg:build_sync"},
+                framework_version="1.0.0a2+st402.1",
+                validation={"verified": True, "git_ref": "refs/tags/v1"},
+            )
+        )
+        conn.execute(
+            deployment.insert().values(
+                id="dep_v1",
+                project_id="proj_wp47_e2e",
+                release_id="rel_v1",
+                environment="prod",
+                pool="default",
+                control_ref="ctrl-prod-1",
+                namespace="proj_wp47_e2e:prod:rel_v1:default:dep_v1",
+                config_revision="cfg-1",
+                binding_revision="bind-1",
+                bindings={},
+                readiness={
+                    "ready": True,
+                    "strict": True,
+                    "backend": "local",
+                    "identity": "id-v1",
+                    "resources": {},
+                    "entries": {"sync_script": "PythonScript"},
+                    "entry_contracts": {"sync_script": c_v1},
+                },
+            )
+        )
+        conn.execute(
+            deployment_default.insert().values(
+                project_id="proj_wp47_e2e",
+                environment="prod",
+                deployment_id="dep_v1",
+                revision=1,
+            )
+        )
+        conn.execute(
+            job.insert().values(
+                id="job_e2e_1",
+                project_id="proj_wp47_e2e",
+                deployment_id="dep_v1",
+                revision=1,
+                entry="sync_script",
+                display_name="发布验收脚本",
+                parameters={},
+                mutex_rules={"overlap": "SKIP"},
+                acceptance_rules={},
+                recovery_mode="none",
+            )
+        )
+        access.create_account(conn, "e2e_admin", "E2eAdminPass_123456!", [("proj_wp47_e2e", "prod")])
+        op_id = access.create_account(conn, "e2e_oper", "E2eOperPass_123456!")
+        adm_tok = access.login(conn, "e2e_admin", "E2eAdminPass_123456!")["access_token"]
+        adm_sess = access.authenticate(conn, f"Bearer {adm_tok}", "member.grant")
+        access.set_role(conn, adm_sess, "proj_wp47_e2e", "prod", op_id, "operator")
+        conn.execute(
+            audit_log.insert().values(
+                action="deployment.activate",
+                account_id=op_id,
+                role="operator",
+                project_id="proj_wp47_e2e",
+                environment="prod",
+                object_id="dep_v1",
+                decision="ALLOW",
+                reason="role_permits",
+                result="activated",
+            )
+        )
+        op_tok = access.login(conn, "e2e_oper", "E2eOperPass_123456!")["access_token"]
+
+    fake_artifact_v2 = {
+        "id": "rel_v2",
+        "project_id": "proj_wp47_e2e",
+        "git_sha": "2" * 40,
+        "image_digest": "sha256:" + "2" * 64,
+        "lock_digest": "sha256:" + "b" * 64,
+        "manifest": manifest_v2,
+        "registry": {"sync_script": "pkg:build_sync"},
+        "framework_version": "1.0.0a2+st402.1",
+        "validation": {"verified": True, "git_ref": "refs/tags/v2"},
+    }
+    fake_dep_v2 = {
+        "id": "dep_v2",
+        "project_id": "proj_wp47_e2e",
+        "release_id": "rel_v2",
+        "environment": "prod",
+        "pool": "default",
+        "control_ref": "ctrl-prod-2",
+        "namespace": "proj_wp47_e2e:prod:rel_v2:default:dep_v2",
+        "config_revision": "cfg-2",
+        "binding_revision": "bind-2",
+        "bindings": {},
+        "readiness": {
+            "ready": True,
+            "strict": True,
+            "backend": "local",
+            "identity": "id-v2",
+            "resources": {},
+            "entries": {"sync_script": "PythonScript"},
+            "entry_contracts": {"sync_script": c_v2},
+        },
+    }
+
+    adm_hdr = {"Authorization": f"Bearer {adm_tok}"}
+    op_hdr = {"Authorization": f"Bearer {op_tok}"}
+    token_base = "/api/v1/projects/proj_wp47_e2e/environments/prod/service-tokens"
+
+    with (
+        patch("strider_console.api.platform_engine", return_value=engine),
+        patch(
+            "strider_console.services.publications.heartbeat",
+            return_value={"observed_at": int(time.time()), "capacity": 4},
+        ),
+        patch("strider_console.services.publications.artifact", return_value=fake_artifact_v2),
+        patch("strider_console.services.publications.checked_deployment", return_value=fake_dep_v2),
+    ):
+        client = create_app().test_client()
+
+        # 1. Admin 签发 release_publisher 令牌并校验列表不泄露明文
+        r_tok = client.post(
+            token_base,
+            headers=adm_hdr,
+            json={"name": "wp47-ci-bot", "profile": "release_publisher", "expires_in_days": 7},
+        )
+        if r_tok.status_code != 201:
+            raise RuntimeError(f"create service token failed: {r_tok.status_code}")
+        tok_body = r_tok.get_json()
+        raw_ci_token = tok_body["token"]
+        ci_token_id = tok_body["token_id"]
+        ci_hdr = {"Authorization": f"Bearer {raw_ci_token}"}
+
+        r_list = client.get(token_base, headers=adm_hdr)
+        if r_list.status_code != 200 or raw_ci_token in r_list.get_data(as_text=True):
+            raise RuntimeError("service token list leaked plaintext or failed")
+
+        # 2. CI 令牌登记制品与部署并执行 WP45 影响预检
+        r_rel = client.post(
+            "/api/v1/projects/proj_wp47_e2e/releases",
+            headers=ci_hdr,
+            json={"environment": "prod", "artifact_id": "art_v2"},
+        )
+        r_dep = client.post(
+            "/api/v1/deployments",
+            headers=ci_hdr,
+            json={"environment": "prod", "release_id": "rel_v2", "target_id": "tgt_v2"},
+        )
+        r_imp = client.get("/api/v1/deployments/dep_v2/impact", headers=ci_hdr)
+        if r_rel.status_code != 201 or r_dep.status_code != 201 or r_imp.status_code != 200:
+            raise RuntimeError(
+                f"CI publish/impact failed: rel={r_rel.status_code} dep={r_dep.status_code} imp={r_imp.status_code}"
+            )
+        imp_data = r_imp.get_json()
+        if not imp_data.get("can_activate") or imp_data["summary"]["following_jobs_count"] != 1:
+            raise RuntimeError(f"unexpected impact summary: {imp_data.get('summary')}")
+
+        # 3. CI 令牌严禁激活默认版本（403）
+        r_ci_act = client.post(
+            "/api/v1/deployments/dep_v2/activate",
+            headers=ci_hdr,
+            json={"expected_revision": 1},
+        )
+        if r_ci_act.status_code != 403:
+            raise RuntimeError(f"expected 403 for CI activate, got {r_ci_act.status_code}")
+
+        # 4. 人工 operator 激活 dep_v2，核验 rollback_candidate，再受控回滚至 dep_v1
+        r_op_act = client.post(
+            "/api/v1/deployments/dep_v2/activate",
+            headers=op_hdr,
+            json={"expected_revision": 1},
+        )
+        if r_op_act.status_code != 200 or r_op_act.get_json()["revision"] != 2:
+            raise RuntimeError(f"operator activate failed: {r_op_act.status_code}")
+
+        r_proj = client.get("/api/v1/projects/proj_wp47_e2e?environment=prod", headers=op_hdr)
+        cand = (r_proj.get_json() or {}).get("rollback_candidate") or {}
+        if cand.get("deployment_id") != "dep_v1" or cand.get("source") != "previous_active":
+            raise RuntimeError(f"unexpected rollback_candidate: {cand}")
+
+        r_rb_imp = client.get("/api/v1/deployments/dep_v1/impact", headers=op_hdr)
+        if r_rb_imp.status_code != 200 or not r_rb_imp.get_json().get("is_rollback"):
+            raise RuntimeError("rollback impact precheck did not identify is_rollback=True")
+
+        r_rb = client.post(
+            "/api/v1/deployments/dep_v1/activate",
+            headers=op_hdr,
+            json={"expected_revision": 2},
+        )
+        if r_rb.status_code != 200 or r_rb.get_json()["revision"] != 3:
+            raise RuntimeError(f"controlled rollback failed: {r_rb.status_code}")
+
+        # 5. Admin 吊销 CI 令牌后立即 401，且审计中心完整归因
+        r_rev = client.delete(f"{token_base}/{ci_token_id}", headers=adm_hdr)
+        r_after = client.get("/api/v1/projects", headers=ci_hdr)
+        if r_rev.status_code != 204 or r_after.status_code != 401:
+            raise RuntimeError(f"token revoke check failed: del={r_rev.status_code} after={r_after.status_code}")
+
+        r_aud = client.get(
+            f"/api/v1/projects/proj_wp47_e2e/audits?environment=prod&actor={ci_token_id}",
+            headers=adm_hdr,
+        )
+        aud_items = (r_aud.get_json() or {}).get("items", [])
+        if not any(i["action"] == "release.create" and i["role"] == "service_token" for i in aud_items):
+            raise RuntimeError("CI token release.create not attributed in governance audits")
+
+    return {
+        "ci_release_registered": True,
+        "ci_activate_blocked_403": True,
+        "rollback_candidate_id": "dep_v1",
+        "rollback_revision": 3,
+        "revoked_token_rejected_401": True,
+        "audit_attributed": True,
+    }
+
+
 def _check_live_redis_session_cas(redis_url: str) -> dict:
     from redis import Redis
 
@@ -467,6 +816,15 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("--mysql-url", default="", help="可选：实机 MySQL 8 SQLAlchemy DSN")
     parser.add_argument("--redis-url", default="", help="可选：实机业务 Redis URL（校验 Lua CAS 会话）")
+    parser.add_argument("--wheel", default="", help="可选：传入预制 Strider wheel 进行双摘要强校验")
+    parser.add_argument("--strider-repo", default="", help="可选：传入本地 Strider Git 仓库做逐文件源码溯源核验")
+    parser.add_argument("--check-remote", action="store_true", help="可选：只读核验远端 GitHub 标签与 wheel URL 可达性")
+    parser.add_argument(
+        "--require-published",
+        action="store_true",
+        help="可选：发布日硬门禁，要求 release-manifest.json 中 strider.published 为 true",
+    )
+    parser.add_argument("--write-evidence", default="", help="可选：将完整验收证据写入指定 JSON 文件")
     parser.add_argument("--json", action="store_true", help="输出紧凑 JSON 报告")
     args = parser.parse_args(argv)
 
@@ -475,11 +833,24 @@ def main(argv: list[str] | None = None) -> int:
     with tempfile.TemporaryDirectory(prefix="strider_e2e_") as tmp:
         work_dir = Path(tmp)
         steps = [
-            ("delivery_compatibility", lambda: _check_delivery()),
+            (
+                "delivery_compatibility",
+                lambda: _check_delivery(
+                    wheel=args.wheel.strip() or None,
+                    strider_repo=args.strider_repo.strip() or None,
+                    check_remote=args.check_remote,
+                    require_published=args.require_published,
+                ),
+            ),
+            ("web_process_isolation", lambda: _check_web_process_isolation()),
             ("mysql_migrations", lambda: _check_migrations(args.mysql_url.strip() or None)),
             ("task_a_strider_v2_telemetry", lambda: _check_task_a_strider_v2_telemetry()),
             ("task_b_zero_mod_python_script", lambda: _check_task_b_zero_mod_python_script(work_dir)),
             ("task_c_checkpoint_and_artifact_pipeline", lambda: _check_task_c_checkpoint_and_browser_artifact(work_dir)),
+            (
+                "wp45_wp46_release_and_service_tokens",
+                lambda: _check_wp45_wp46_release_and_service_tokens(work_dir),
+            ),
         ]
         if args.redis_url.strip():
             steps.append(
@@ -496,10 +867,16 @@ def main(argv: list[str] | None = None) -> int:
 
     report = {
         "passed": True,
+        "verified_at_utc": datetime.now(UTC).isoformat().replace("+00:00", "Z"),
+        "console": _console_git_state(),
         "mode": args.mode,
         "duration_sec": round(time.monotonic() - started, 3),
         "checks": results,
     }
+    if args.write_evidence.strip():
+        target = Path(args.write_evidence.strip())
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     if args.json:
         print(json.dumps(report, ensure_ascii=False, separators=(",", ":")))
     else:

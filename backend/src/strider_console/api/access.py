@@ -42,6 +42,8 @@ def authenticate():
         g.operator = access.authenticate(
             conn, request.headers.get("Authorization", ""), request.endpoint
         )
+    if g.operator.is_service_token:
+        access.touch_service_token(engine(), g.operator.token_hash)
 
 
 @api.after_request
@@ -192,6 +194,70 @@ def membership(project_id, environment, account_id):
         return {"error": "invalid_request"}, 400
     with engine().begin() as conn:
         access.set_role(conn, g.operator, project_id, environment, account_id, role)
+    return "", 204
+
+
+@api.get(
+    "/projects/<project_id>/environments/<environment>/service-tokens",
+    endpoint="list_tokens",
+)
+def list_service_tokens(project_id, environment):
+    if (
+        request.args
+        or not access.VALID_NAME.fullmatch(project_id)
+        or not access.VALID_NAME.fullmatch(environment)
+    ):
+        return {"error": "invalid_request"}, 400
+    with engine().begin() as conn:
+        return access.list_service_tokens(conn, g.operator, project_id, environment)
+
+
+@api.post(
+    "/projects/<project_id>/environments/<environment>/service-tokens",
+    endpoint="create_token",
+)
+def create_service_token(project_id, environment):
+    body = body_object()
+    if (
+        request.args
+        or not access.VALID_NAME.fullmatch(project_id)
+        or not access.VALID_NAME.fullmatch(environment)
+        or not body
+        or body.keys() != {"name", "profile", "expires_in_days"}
+        or not isinstance(body["name"], str)
+        or not isinstance(body["profile"], str)
+        or type(body["expires_in_days"]) is not int
+    ):
+        return {"error": "invalid_request"}, 400
+    # 使用 READ COMMITTED 防止并发签发在等待 project FOR UPDATE 后仍读到旧 MVCC 计数快照而突破 20 个上限
+    with engine().execution_options(isolation_level="READ COMMITTED").begin() as conn:
+        created = access.create_service_token(
+            conn,
+            g.operator,
+            project_id,
+            environment,
+            name=body["name"],
+            profile=body["profile"],
+            expires_in_days=body["expires_in_days"],
+        )
+    return created, 201
+
+
+@api.delete(
+    "/projects/<project_id>/environments/<environment>/service-tokens/<token_id>",
+    endpoint="revoke_token",
+)
+def revoke_service_token(project_id, environment, token_id):
+    if (
+        request.args
+        or request.get_data()
+        or not access.VALID_NAME.fullmatch(project_id)
+        or not access.VALID_NAME.fullmatch(environment)
+        or not access.VALID_NAME.fullmatch(token_id)
+    ):
+        return {"error": "invalid_request"}, 400
+    with engine().execution_options(isolation_level="READ COMMITTED").begin() as conn:
+        access.revoke_service_token(conn, g.operator, project_id, environment, token_id)
     return "", 204
 
 

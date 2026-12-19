@@ -1,12 +1,16 @@
 import { expect, test, type Page } from '@playwright/test'
 
-async function loginAsOperator(page: Page) {
+async function loginAs(page: Page, username: string, password: string) {
   await page.goto('/')
   await expect(page.getByRole('heading', { name: '登录控制台' })).toBeVisible()
-  await page.locator('input[autocomplete="username"]').fill('e2e_op')
-  await page.locator('input[autocomplete="current-password"]').fill('E2eOperPass_123456!')
+  await page.locator('input[autocomplete="username"]').fill(username)
+  await page.locator('input[autocomplete="current-password"]').fill(password)
   await page.getByRole('button', { name: '登录' }).click()
   await expect(page.getByRole('heading', { name: 'proj_e2e' })).toBeVisible()
+}
+
+async function loginAsOperator(page: Page) {
+  await loginAs(page, 'e2e_op', 'E2eOperPass_123456!')
 }
 
 test('desktop E2E: sessions -> job deep link -> dry-run schema drift prefill -> checkpoint timeline', async ({
@@ -59,6 +63,57 @@ test('desktop E2E: sessions -> job deep link -> dry-run schema drift prefill -> 
   await expect(page.locator('.alert-card').first()).toContainText('共享会话待人工介入')
   await page.getByRole('tab', { name: '操作审计日志' }).click()
   await expect(page.getByRole('button', { name: '查询' })).toBeVisible()
+
+  // 6. WP45：进入「版本与部署」视图，验证受控回滚入口与影响预检弹窗
+  await page.getByRole('button', { name: '版本与部署' }).click()
+  const rollbackBtn = page.getByRole('button', { name: /回滚至上一就绪版本/ })
+  await expect(rollbackBtn).toBeVisible()
+  await rollbackBtn.click()
+  const rbDialog = page.getByRole('dialog')
+  await expect(rbDialog).toContainText('回滚影响预检')
+  await expect(rbDialog).toContainText('预检通过，可安全切换')
+  await expect(rbDialog.getByRole('button', { name: '确认回滚' })).toBeVisible()
+  await rbDialog.getByRole('button', { name: '关闭', exact: true }).click()
+})
+
+test('desktop & mobile E2E (WP46): admin issues CI service token with one-time reveal, wipes on close, and revokes', async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 1280, height: 800 })
+  await loginAs(page, 'e2e_adm', 'E2eAdminPass_123456!')
+
+  await page.getByRole('button', { name: '成员与权限' }).click()
+  await expect(page.getByRole('heading', { name: /CI\/CD 服务令牌/ })).toBeVisible()
+
+  // 签发令牌
+  await page.getByRole('button', { name: '签发令牌' }).click()
+  const issueDialog = page.getByRole('dialog')
+  await issueDialog.getByLabel('令牌名称').fill('e2e-release-bot')
+  await issueDialog.getByRole('button', { name: '确认签发' }).click()
+
+  // 一次性展示完整明文令牌
+  const revealDialog = page.getByRole('dialog')
+  const secretEl = revealDialog.locator('.token-secret')
+  await expect(secretEl).toBeVisible()
+  const rawToken = (await secretEl.textContent())?.trim() ?? ''
+  expect(rawToken.startsWith('stc_')).toBe(true)
+  expect(rawToken.length).toBe(47)
+  await revealDialog.getByRole('button', { name: /我已妥善保存/ }).click()
+
+  // 关闭后页面任何区域不得残留完整明文
+  await expect(page.locator('body')).not.toContainText(rawToken)
+  await expect(page.getByLabel('服务令牌列表')).toContainText('e2e-release-bot')
+
+  // 390px 移动端检查成员与令牌页无水平溢出
+  await page.setViewportSize({ width: 390, height: 844 })
+  const membersOverflow = await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth)
+  expect(membersOverflow).toBeLessThanOrEqual(2)
+
+  // 切回桌面视口并立即吊销令牌
+  await page.setViewportSize({ width: 1280, height: 800 })
+  await page.getByLabel('服务令牌列表').getByRole('button', { name: '吊销' }).first().click()
+  await page.getByRole('dialog').getByRole('button', { name: '确认吊销' }).click()
+  await expect(page.getByLabel('服务令牌列表')).toContainText('已吊销')
 })
 
 test('mobile 390px layout guard: dry-run compare table & checkpoint timeline stay readable without overflow', async ({

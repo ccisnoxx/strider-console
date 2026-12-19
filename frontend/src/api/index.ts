@@ -30,13 +30,96 @@ export type Deployment = Build & {
   observed_at: number | null
 }
 export const roles = { admin: '管理员', operator: '运维者', viewer: '只读者', developer: '开发者' }
+export type RollbackCandidate = {
+  deployment_id: string
+  release_id: string
+  git_sha: string
+  ready: boolean
+  reason: string | null
+  source: 'previous_active' | 'latest_ready'
+}
 export type Detail = Pointer & {
   project_id: string
   repository: string | null
   environment: string
   role: keyof typeof roles
   can_publish: boolean
+  rollback_candidate?: RollbackCandidate | null
   deployments: Deployment[]
+}
+export type JobImpactIssue = {
+  code:
+    | 'entry_missing'
+    | 'invalid_manifest'
+    | 'invalid_parameters'
+    | 'unsupported_recovery_mode'
+    | 'incompatible_resource_profile'
+    | 'unsupported_settlement'
+  message: string
+}
+export type JobParameterDiff = {
+  added_defaults: Array<{ key: string; default: unknown }>
+  removed_keys: string[]
+  default_changed: Array<{ key: string; before: unknown; after: unknown }>
+  constraint_changed: Array<{ key: string; before: Record<string, unknown>; after: Record<string, unknown> }>
+}
+export type JobEntryChange = {
+  field: string
+  before: string | null
+  after: string | null
+}
+export type JobImpactItem = {
+  job_id: string
+  display_name: string | null
+  entry: string
+  compatible: boolean
+  has_diff: boolean
+  issues: JobImpactIssue[]
+  parameter_diff: JobParameterDiff
+  entry_changes: JobEntryChange[]
+}
+export type SessionBindingDiff = {
+  added: Array<{ ref: string; after: Record<string, unknown> }>
+  removed: Array<{ ref: string; before: Record<string, unknown> }>
+  changed: Array<{ ref: string; before: Record<string, unknown>; after: Record<string, unknown> }>
+}
+export type ActivationBlocker = {
+  code: 'deployment_not_ready' | 'cold_cutover_required' | 'incompatible_job'
+  reason?: string
+  causes?: string[]
+  count?: number
+}
+export type ActivationImpact = Pointer & {
+  deployment_id: string
+  release_id: string
+  environment: string
+  git_sha: string
+  git_ref: string | null
+  image_digest: string
+  framework_version: string
+  default_release_id: string | null
+  is_already_default: boolean
+  is_rollback: boolean
+  can_activate: boolean
+  can_publish: boolean
+  ready: boolean
+  reason: string | null
+  observed_at: number | null
+  capacity: number | null
+  route_conflict: { blocked: boolean; causes: string[] }
+  blockers: ActivationBlocker[]
+  summary: {
+    following_jobs_count: number
+    compatible_jobs_count: number
+    incompatible_jobs_count: number
+    jobs_with_diffs_count: number
+    unchanged_compatible_jobs_count?: number
+    pinned_other_jobs_count: number
+    already_on_target_jobs_count: number
+  }
+  session_binding_diff: SessionBindingDiff
+  jobs: JobImpactItem[]
+  jobs_truncated: boolean
 }
 export type Check = Omit<Deployment, 'framework_version'> & Pointer & {
   environment: string
@@ -126,6 +209,7 @@ const errors: Record<string, string> = {
   inventory_unverified: '业务队列或 Outbox 库存无法核验，拒绝释放业务占用。',
   in_flight_work_remaining: '业务队列或 Outbox 仍有在途处理中的租约，拒绝释放。',
   last_admin_protected: '当前环境至少需保留一位管理员，不能撤销或降级最后一位管理员。',
+  token_limit_reached: '当前项目环境的有效 CI 服务令牌数量已达上限（最多 20 个），请先吊销闲置令牌。',
   metadata_changed: '作业业务信息已被其他人修改，请刷新后重试。',
   invalid_owner: '所选负责人不是当前项目环境的有效成员。',
   invalid_metadata: '业务元数据格式或长度不符合要求（最多 10 个标签，单标签不超过 32 字符）。',
@@ -244,6 +328,8 @@ export const choices = (scope: Detail) =>
     projectPath(scope.project_id) + '/artifacts?environment=' + encodeURIComponent(scope.environment),
   )
 export const check = (id: string) => request<Check>(deploymentPath(id))
+export const deploymentImpact = (id: string) =>
+  request<ActivationImpact>(deploymentPath(id) + '/impact')
 
 export async function register(scope: Detail, build: Artifact, target: string) {
   const environment = scope.environment

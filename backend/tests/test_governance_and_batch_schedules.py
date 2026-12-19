@@ -826,7 +826,7 @@ def test_alembic_0018_widen_alert_notification_reason_roundtrip_and_guard(tmp_pa
     cfg = Config(str(repo_root / "backend" / "alembic.ini"))
     cfg.set_main_option("script_location", str(repo_root / "backend" / "migrations"))
     scripts = ScriptDirectory.from_config(cfg)
-    assert scripts.get_heads() == ["0018"]
+    assert scripts.get_heads() == ["0019"]
     rev = scripts.get_revision("0018")
     assert rev is not None and rev.down_revision == "0017"
 

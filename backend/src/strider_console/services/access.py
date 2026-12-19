@@ -17,6 +17,7 @@ from strider_console.models import (
     login_session,
     member,
     project,
+    service_token,
 )
 
 ROLES = ("viewer", "developer", "operator", "admin")
@@ -46,9 +47,54 @@ COMPENSATE = {
     "uncertain": "write.mark_completed",
 }
 PUBLISH = {"release.create", "deployment.create", "deployment.activate"}
-MEMBERSHIP = {"member.grant", "member.revoke", "member.audit.read", "member.account.search"}
+MEMBERSHIP = {
+    "member.grant",
+    "member.revoke",
+    "member.audit.read",
+    "member.account.search",
+    "token.list",
+    "token.create",
+    "token.revoke",
+}
 ROLE_ORDER = {"admin": 0, "operator": 1, "developer": 2, "viewer": 3}
 VALID_NAME = re.compile(r"[a-zA-Z0-9_.-]{1,64}")
+TOKEN_NAME_RE = re.compile(r"[a-zA-Z0-9\u4e00-\u9fff][a-zA-Z0-9\u4e00-\u9fff _.:-]{0,63}")
+SERVICE_TOKEN_ROLE = "service_token"
+SERVICE_TOKEN_MAX_ACTIVE = 20
+SERVICE_TOKEN_MAX_DAYS = 365
+SERVICE_TOKEN_TOUCH_INTERVAL_SECONDS = 60
+_READONLY_CI_ACTIONS = frozenset(
+    {
+        "project.list",
+        "project.read",
+        "deployment.read",
+        "job.list",
+        "run.list",
+        "run.read",
+        "metrics.read",
+        "alert.read",
+        "schedule.read",
+        "session.read",
+    }
+)
+SERVICE_TOKEN_PROFILES: dict[str, frozenset[str]] = {
+    "readonly_ci": _READONLY_CI_ACTIONS,
+    # release_publisher 允许 CI 登记制品与部署并查看预检，严格排除 deployment.activate（须由运维者人工激活）
+    "release_publisher": _READONLY_CI_ACTIONS
+    | frozenset({"artifact.list", "release.create", "deployment.create"}),
+}
+SERVICE_TOKEN_PROFILE_META = (
+    {
+        "profile": "readonly_ci",
+        "label": "只读观测（readonly_ci）",
+        "description": "仅允许只读查询当前项目环境的版本、影响预检、作业、运行摘要、监控与告警，禁止任何写入与日志/产物下载。",
+    },
+    {
+        "profile": "release_publisher",
+        "label": "CI 制品发布（release_publisher）",
+        "description": "允许登记 CI 制品（release.create）、登记部署（deployment.create）及只读预检，禁止直接激活默认版本（deployment.activate）或操作作业/成员。",
+    },
+)
 SESSION_SECONDS = 8 * 3600
 
 
@@ -56,6 +102,14 @@ SESSION_SECONDS = 8 * 3600
 class Session:
     caller: str
     token_hash: str = field(repr=False)
+    token_kind: str = "login"
+    token_project_id: str | None = None
+    token_environment: str | None = None
+    token_profile: str | None = None
+
+    @property
+    def is_service_token(self) -> bool:
+        return self.token_kind == "service_token"
 
 
 class NotFound(Exception):
@@ -96,7 +150,12 @@ class Grant:
     object_id: str | None
     role: str
 
-    def record(self, conn, result, *, reason="role_permits", **fields):
+    def record(self, conn, result, *, reason=None, **fields):
+        effective_reason = (
+            reason
+            if reason is not None
+            else ("token_permits" if self.actor.is_service_token else "role_permits")
+        )
         audit(
             conn,
             self.action,
@@ -105,7 +164,7 @@ class Grant:
             environment=self.environment,
             object_id=self.object_id,
             role=self.role,
-            reason=reason,
+            reason=effective_reason,
             result=result,
             **fields,
         )
@@ -177,6 +236,15 @@ def _active(key):
     )
 
 
+def _active_service_token(key):
+    st = service_token.c
+    return sa.select(st.id, st.project_id, st.environment, st.profile).where(
+        st.token_hash == key,
+        st.revoked_at.is_(None),
+        st.expires_at > sa.func.utc_timestamp(6),
+    )
+
+
 def authenticate(conn, header, action):
     match = re.fullmatch(r"(?i:Bearer) ([a-zA-Z0-9_-]{43})", header)
     if match:
@@ -184,10 +252,56 @@ def authenticate(conn, header, action):
         uid = conn.scalar(_active(key))
         if uid:
             return Session(uid, key)
+        raise Denied(401, action=action)
+    st_match = re.fullmatch(r"(?i:Bearer) (stc_[a-zA-Z0-9_-]{43})", header)
+    if st_match:
+        key = _digest(st_match[1])
+        row = conn.execute(_active_service_token(key)).one_or_none()
+        if row is not None:
+            return Session(
+                caller=row.id,
+                token_hash=key,
+                token_kind="service_token",
+                token_project_id=row.project_id,
+                token_environment=row.environment,
+                token_profile=row.profile,
+            )
     raise Denied(401, action=action)
 
 
+def touch_service_token(db, token_hash: str) -> None:
+    """独立短事务按分钟节流刷新服务令牌 last_used_at，避免在业务事务内触发 S->X 锁升级死锁。"""
+    st = service_token.c
+    cutoff = sa.func.timestampadd(
+        sa.text("SECOND"), -SERVICE_TOKEN_TOUCH_INTERVAL_SECONDS, sa.func.utc_timestamp(6)
+    )
+    try:
+        with db.begin() as conn:
+            conn.execute(
+                service_token.update()
+                .where(
+                    st.token_hash == token_hash,
+                    st.revoked_at.is_(None),
+                    sa.or_(st.last_used_at.is_(None), st.last_used_at < cutoff),
+                )
+                .values(last_used_at=sa.func.utc_timestamp(6))
+            )
+    except sa.exc.SQLAlchemyError:
+        # 最近使用时间属于非关键观测字段，不应因短暂锁争用阻断有效 CI 请求。
+        return
+
+
 def logout(conn, session):
+    if session.is_service_token:
+        raise Denied(
+            403,
+            reason="token_profile_forbidden",
+            action="logout",
+            account_id=session.caller,
+            project_id=session.token_project_id,
+            environment=session.token_environment,
+            role=SERVICE_TOKEN_ROLE,
+        )
     conn.execute(login_session.delete().where(login_session.c.token_hash == session.token_hash))
     audit(conn, "logout", session.caller, reason="signed_out", result="closed")
 
@@ -210,6 +324,39 @@ def permits(role, environment, action):
 
 
 def visible_projects(conn, actor):
+    if actor.is_service_token:
+        row = conn.execute(
+            _active_service_token(actor.token_hash).with_for_update(read=True)
+        ).one_or_none()
+        if row is None or row.id != actor.caller:
+            raise Denied(
+                401,
+                reason="token_revoked_or_expired",
+                action="project.list",
+                account_id=actor.caller,
+            )
+        if "project.list" not in SERVICE_TOKEN_PROFILES.get(row.profile, frozenset()):
+            raise Denied(
+                403,
+                reason="token_profile_forbidden",
+                action="project.list",
+                account_id=actor.caller,
+                project_id=row.project_id,
+                environment=row.environment,
+                role=SERVICE_TOKEN_ROLE,
+            )
+        audit(
+            conn,
+            "project.list",
+            actor.caller,
+            role=SERVICE_TOKEN_ROLE,
+            project_id=row.project_id,
+            environment=row.environment,
+            reason="token_permits",
+            result="read",
+        )
+        return [{"project_id": row.project_id, "environments": [row.environment]}]
+
     if conn.scalar(_active(actor.token_hash).with_for_update(read=True)) != actor.caller:
         raise Denied(401, action="project.list", account_id=actor.caller)
     scopes = conn.execute(
@@ -234,6 +381,18 @@ def authorize(conn, actor: Session, action, project_id, environment, object_id, 
         "object_id": object_id,
         "pool": pool,
     }
+    if actor.is_service_token:
+        row = conn.execute(
+            _active_service_token(actor.token_hash).with_for_update(read=True)
+        ).one_or_none()
+        if row is None or row.id != actor.caller:
+            raise Denied(401, reason="token_revoked_or_expired", **event)
+        if row.project_id != project_id or row.environment != environment:
+            raise Denied(404, reason="outside_scope", role=SERVICE_TOKEN_ROLE, **event)
+        if action not in SERVICE_TOKEN_PROFILES.get(row.profile, frozenset()):
+            raise Denied(403, reason="token_profile_forbidden", role=SERVICE_TOKEN_ROLE, **event)
+        return Grant(actor, action, project_id, environment, object_id, SERVICE_TOKEN_ROLE)
+
     # 加锁读不沿用入口时刻的快照。撤权或退出先提交则拒绝，否则等本事务结束。
     if conn.scalar(_active(actor.token_hash).with_for_update(read=True)) != actor.caller:
         raise Denied(401, **event)
@@ -479,3 +638,248 @@ def set_role(conn, actor, project_id, environment, account_id, role):
     else:
         conn.execute(member.insert().values(**scope, account_id=target, role=role))
     grant.record(conn, "granted" if role else "revoked", previous_role=previous, new_role=role)
+
+
+def _naive_utc(value):
+    if isinstance(value, str):
+        from datetime import datetime as _dt
+
+        return _dt.fromisoformat(value.replace("Z", "")).replace(tzinfo=None)
+    return value.replace(tzinfo=None) if getattr(value, "tzinfo", None) is not None else value
+
+
+def _token_status(row, now_db) -> str:
+    if row.revoked_at is not None:
+        return "revoked"
+    if _naive_utc(row.expires_at) <= now_db:
+        return "expired"
+    return "active"
+
+
+def list_service_tokens(conn, actor: Session, project_id: str, environment: str) -> dict:
+    """列出指定项目/环境的 CI 服务令牌元数据（仅 admin 可访问，绝不返回哈希或明文）。"""
+    environment = known_environment(conn, project_id, environment)
+    grant = authorize(conn, actor, "token.list", project_id, environment, project_id)
+    st = service_token.c
+    now_db = _naive_utc(conn.scalar(sa.select(sa.func.utc_timestamp(6))))
+    is_active_expr = sa.and_(st.revoked_at.is_(None), st.expires_at > sa.func.utc_timestamp(6))
+    # 精确统计全表活跃令牌数（与签发配额口径一致），并在 SQL 层将活跃令牌优先置顶，避免 >100 条历史截断活跃凭据
+    active_count = int(
+        conn.scalar(
+            sa.select(sa.func.count())
+            .select_from(service_token)
+            .where(st.project_id == project_id, st.environment == environment, is_active_expr)
+        )
+        or 0
+    )
+    rows = conn.execute(
+        sa.select(
+            st.id,
+            st.name,
+            st.profile,
+            st.token_prefix,
+            st.created_by,
+            st.expires_at,
+            st.revoked_at,
+            st.revoked_by,
+            st.last_used_at,
+            st.created_at,
+        )
+        .where(st.project_id == project_id, st.environment == environment)
+        .order_by(sa.case((is_active_expr, 0), else_=1), st.created_at.desc(), st.id.desc())
+        .limit(100)
+    ).all()
+    account_ids = {
+        aid for row in rows for aid in (row.created_by, row.revoked_by) if aid
+    }
+    usernames = {}
+    if account_ids:
+        usernames = dict(
+            conn.execute(
+                sa.select(account.c.id, account.c.username).where(account.c.id.in_(account_ids))
+            )
+            .tuples()
+            .all()
+        )
+    items = [
+        {
+            "token_id": row.id,
+            "name": row.name,
+            "profile": row.profile,
+            "token_prefix": row.token_prefix,
+            "status": _token_status(row, now_db),
+            "created_by": row.created_by,
+            "created_by_username": usernames.get(row.created_by) if row.created_by else None,
+            "created_at": _utc_text(row.created_at),
+            "expires_at": _utc_text(row.expires_at),
+            "last_used_at": _utc_text(row.last_used_at),
+            "revoked_at": _utc_text(row.revoked_at),
+            "revoked_by": row.revoked_by,
+            "revoked_by_username": usernames.get(row.revoked_by) if row.revoked_by else None,
+        }
+        for row in rows
+    ]
+    grant.record(conn, "read")
+    return {
+        "project_id": project_id,
+        "environment": environment,
+        "can_manage": True,
+        "active_count": active_count,
+        "max_active_tokens": SERVICE_TOKEN_MAX_ACTIVE,
+        "profiles": list(SERVICE_TOKEN_PROFILE_META),
+        "items": items,
+    }
+
+
+def create_service_token(
+    conn,
+    actor: Session,
+    project_id: str,
+    environment: str,
+    *,
+    name: str,
+    profile: str,
+    expires_in_days: int,
+) -> dict:
+    """创建单作用域 CI 服务令牌（仅 admin，仅在 201 响应中明文展示一次，数据库仅存 SHA-256 哈希）。"""
+    environment = known_environment(conn, project_id, environment)
+    conn.scalar(sa.select(project.c.id).where(project.c.id == project_id).with_for_update())
+    grant = authorize(conn, actor, "token.create", project_id, environment, project_id)
+
+    clean_name = name.strip() if isinstance(name, str) else ""
+    if (
+        not clean_name
+        or len(clean_name) > 64
+        or not clean_name.isprintable()
+        or "\r" in clean_name
+        or "\n" in clean_name
+        or clean_name.startswith("stc_")
+        or not TOKEN_NAME_RE.fullmatch(clean_name)
+        or profile not in SERVICE_TOKEN_PROFILES
+        or type(expires_in_days) is not int
+        or not 1 <= expires_in_days <= SERVICE_TOKEN_MAX_DAYS
+    ):
+        raise Denied(
+            400,
+            reason="invalid_request",
+            action="token.create",
+            account_id=actor.caller,
+            project_id=project_id,
+            environment=environment,
+            object_id=project_id,
+            role=grant.role,
+        )
+
+    st = service_token.c
+    active_count = int(
+        conn.scalar(
+            sa.select(sa.func.count())
+            .select_from(service_token)
+            .where(
+                st.project_id == project_id,
+                st.environment == environment,
+                st.revoked_at.is_(None),
+                st.expires_at > sa.func.utc_timestamp(6),
+            )
+        )
+        or 0
+    )
+    if active_count >= SERVICE_TOKEN_MAX_ACTIVE:
+        raise Denied(
+            409,
+            reason="token_limit_reached",
+            action="token.create",
+            account_id=actor.caller,
+            project_id=project_id,
+            environment=environment,
+            object_id=project_id,
+            role=grant.role,
+        )
+
+    token_id = "tok_" + uuid4().hex
+    raw_token = "stc_" + secrets.token_urlsafe(32)
+    token_prefix = raw_token[:12]
+    token_hash = _digest(raw_token)
+    expires_seconds = expires_in_days * 86400
+
+    conn.execute(
+        service_token.insert().values(
+            id=token_id,
+            project_id=project_id,
+            environment=environment,
+            name=clean_name,
+            profile=profile,
+            token_prefix=token_prefix,
+            token_hash=token_hash,
+            created_by=actor.caller,
+            expires_at=sa.func.timestampadd(
+                sa.text("SECOND"), expires_seconds, sa.func.utc_timestamp(6)
+            ),
+        )
+    )
+    saved = conn.execute(
+        sa.select(st.created_at, st.expires_at).where(st.id == token_id)
+    ).one()
+    audit(
+        conn,
+        "token.create",
+        actor.caller,
+        role=grant.role,
+        project_id=project_id,
+        environment=environment,
+        object_id=token_id,
+        reason="role_permits",
+        result="created",
+    )
+    return {
+        "token_id": token_id,
+        "project_id": project_id,
+        "environment": environment,
+        "name": clean_name,
+        "profile": profile,
+        "token_prefix": token_prefix,
+        "token": raw_token,
+        "created_at": _utc_text(saved.created_at),
+        "expires_at": _utc_text(saved.expires_at),
+    }
+
+
+def revoke_service_token(
+    conn, actor: Session, project_id: str, environment: str, token_id: str
+) -> None:
+    """吊销指定项目/环境的服务令牌（仅 admin，立即生效且幂等）。"""
+    environment = known_environment(conn, project_id, environment)
+    conn.scalar(sa.select(project.c.id).where(project.c.id == project_id).with_for_update())
+    grant = authorize(conn, actor, "token.revoke", project_id, environment, token_id)
+    st = service_token.c
+    row = conn.execute(
+        sa.select(st.id, st.revoked_at)
+        .where(
+            st.id == token_id,
+            st.project_id == project_id,
+            st.environment == environment,
+        )
+        .with_for_update()
+    ).one_or_none()
+    if row is None:
+        raise NotFound
+    if row.revoked_at is None:
+        conn.execute(
+            service_token.update()
+            .where(st.id == token_id)
+            .values(revoked_at=sa.func.utc_timestamp(6), revoked_by=actor.caller)
+        )
+        result = "revoked"
+    else:
+        result = "already_revoked"
+    audit(
+        conn,
+        "token.revoke",
+        actor.caller,
+        role=grant.role,
+        project_id=project_id,
+        environment=environment,
+        object_id=token_id,
+        reason="role_permits",
+        result=result,
+    )

@@ -24,6 +24,7 @@ from strider_console.api import create_app  # noqa: E402
 from strider_console.manifest import parse_manifest  # noqa: E402
 from strider_console.models import (  # noqa: E402
     alert_state,
+    audit_log,
     crawl_run,
     deployment,
     deployment_default,
@@ -38,6 +39,7 @@ from strider_console.models import (  # noqa: E402
     trigger_record,
 )
 from strider_console.services import access, resources  # noqa: E402
+from strider_console.services.settlement import expected_script_contract  # noqa: E402
 from strider_console.services.run_directives import (  # noqa: E402
     canonical_json_bytes,
     canonical_json_sha256,
@@ -133,15 +135,19 @@ entries:
 
 
 def _seed_db(db_path: Path):
-    parse_manifest(MANIFEST_E2E, framework_version="1.0.0a2+st402.1")
+    parsed_manifest = parse_manifest(MANIFEST_E2E, framework_version="1.0.0a2+st402.1")
+    e2e_contracts = {
+        name: expected_script_contract(entry)
+        for name, entry in parsed_manifest.entries.items()
+    }
     engine = make_sqlite_engine(db_path)
     now = datetime.now(UTC).replace(tzinfo=None)
 
     with engine.begin() as conn:
-        # 写入 alembic_version='0018' 使真实 /healthz 端点返回 200 ok
+        # 写入 alembic_version='0019' 使真实 /healthz 端点返回 200 ok
         conn.execute(sa.text("CREATE TABLE IF NOT EXISTS alembic_version (version_num VARCHAR(32) NOT NULL PRIMARY KEY)"))
         conn.execute(sa.text("DELETE FROM alembic_version"))
-        conn.execute(sa.text("INSERT INTO alembic_version (version_num) VALUES ('0018')"))
+        conn.execute(sa.text("INSERT INTO alembic_version (version_num) VALUES ('0019')"))
 
         conn.execute(project.insert().values(id="proj_e2e", repository="https://example.com/proj_e2e.git"))
         conn.execute(
@@ -178,6 +184,48 @@ def _seed_db(db_path: Path):
             },
         }
         conn.execute(
+            release.insert().values(
+                id="rel_e2e_prev",
+                project_id="proj_e2e",
+                git_sha="0" * 40,
+                image_digest="sha256:" + "0" * 64,
+                lock_digest="sha256:" + "0" * 64,
+                manifest=MANIFEST_E2E,
+                registry={
+                    "resumable_script": "e2e_pkg._entries:build_resumable",
+                    "partner_sync": "e2e_pkg._entries:build_partner",
+                },
+                framework_version="1.0.0a2+st402.1",
+                validation={"verified": True, "git_ref": "refs/tags/v0.9"},
+                created_at=now - timedelta(hours=4),
+            )
+        )
+        conn.execute(
+            deployment.insert().values(
+                id="dep_e2e_prev",
+                project_id="proj_e2e",
+                release_id="rel_e2e_prev",
+                environment="prod",
+                pool="default",
+                control_ref="ctrl-e2e-prev",
+                namespace="proj_e2e:prod:rel_e2e_prev:default:dep_e2e_prev",
+                config_revision="cfg-0",
+                binding_revision="bind-0",
+                bindings={},
+                readiness={
+                    "ready": True,
+                    "strict": True,
+                    "backend": "docker",
+                    "identity": "e2e-prev-id",
+                    "resources": {},
+                    "entries": {"resumable_script": "PythonScript", "partner_sync": "PythonScript"},
+                    "entry_contracts": e2e_contracts,
+                    "session_bindings": session_bindings,
+                },
+                created_at=now - timedelta(hours=3),
+            )
+        )
+        conn.execute(
             deployment.insert().values(
                 id="dep_e2e_prod",
                 project_id="proj_e2e",
@@ -189,7 +237,17 @@ def _seed_db(db_path: Path):
                 config_revision="cfg-1",
                 binding_revision="bind-1",
                 bindings={},
-                readiness={"ready": True, "backend": "docker", "session_bindings": session_bindings},
+                readiness={
+                    "ready": True,
+                    "strict": True,
+                    "backend": "docker",
+                    "identity": "e2e-prod-id",
+                    "resources": {},
+                    "entries": {"resumable_script": "PythonScript", "partner_sync": "PythonScript"},
+                    "entry_contracts": e2e_contracts,
+                    "session_bindings": session_bindings,
+                },
+                created_at=now - timedelta(hours=1),
             )
         )
         conn.execute(
@@ -238,6 +296,20 @@ def _seed_db(db_path: Path):
         adm_tok = access.login(conn, "e2e_adm", "E2eAdminPass_123456!")["access_token"]
         adm_sess = access.authenticate(conn, f"Bearer {adm_tok}", "member.grant")
         access.set_role(conn, adm_sess, "proj_e2e", "prod", op_id, "operator")
+        conn.execute(
+            audit_log.insert().values(
+                action="deployment.activate",
+                account_id=op_id,
+                role="operator",
+                project_id="proj_e2e",
+                environment="prod",
+                object_id="dep_e2e_prev",
+                decision="ALLOW",
+                reason="role_permits",
+                result="activated",
+                created_at=now - timedelta(hours=2),
+            )
+        )
 
         # 1. 多尝试检查点失败运行 run_cp_e2e_1（Attempt #1 COMMITTED 锚点 + Attempt #2 MISSING）
         cp_payload = {"page": 42, "last_sku": "SKU-42", "raw_secret_value": "DO_NOT_LEAK_E2E"}
@@ -579,17 +651,23 @@ def main() -> int:
     os.environ["CONSOLE_UI_ROOT"] = str(ui_root)
     with tempfile.TemporaryDirectory(prefix="strider_e2e_") as tmp_dir:
         engine = _seed_db(Path(tmp_dir) / "e2e.db")
-        with patch("strider_console.api.platform_engine", return_value=engine):
+        with (
+            patch("strider_console.api.platform_engine", return_value=engine),
+            patch(
+                "strider_console.services.publications.heartbeat",
+                return_value={"observed_at": int(datetime.now(UTC).timestamp()), "capacity": 4},
+            ),
+        ):
             app = create_app()
-        server = make_server("127.0.0.1", port, app, threaded=True)
+            server = make_server("127.0.0.1", port, app, threaded=True)
 
-        def _stop(_sig, _frame):
-            server.shutdown()
+            def _stop(_sig, _frame):
+                server.shutdown()
 
-        signal.signal(signal.SIGTERM, _stop)
-        signal.signal(signal.SIGINT, _stop)
-        print(f"Strider Console E2E server listening on http://127.0.0.1:{port}", flush=True)
-        server.serve_forever()
+            signal.signal(signal.SIGTERM, _stop)
+            signal.signal(signal.SIGINT, _stop)
+            print(f"Strider Console E2E server listening on http://127.0.0.1:{port}", flush=True)
+            server.serve_forever()
     return 0
 
 

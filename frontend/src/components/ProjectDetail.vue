@@ -2,7 +2,7 @@
 import { computed, defineAsyncComponent, onMounted, onUnmounted, ref, watch } from 'vue'
 import { ElButton } from 'element-plus'
 import {
-  BookMarked, Box, ChevronDown, GitBranch, Layers, Plus, RefreshCw, Server,
+  BookMarked, Box, ChevronDown, GitBranch, Layers, Plus, RefreshCw, RotateCcw, Server,
 } from 'lucide-vue-next'
 import { detail, message, reason, roles, type Detail, type Project } from '../api'
 import type { WorkspaceSection } from './shared/AppShell.vue'
@@ -47,7 +47,7 @@ const scope = ref<Detail>()
 const current = computed(() => scope.value?.deployments.find(
   row => row.deployment_id === scope.value?.default_deployment_id,
 ))
-const dialog = ref<{ id?: string; confirm?: boolean }>()
+const dialog = ref<{ id?: string; confirm?: boolean; rollback?: boolean }>()
 const errorText = ref('')
 const notice = ref('')
 const scopeLoading = ref(false)
@@ -90,10 +90,10 @@ async function loadScope() {
   }
 }
 
-function open(id?: string, confirm = false) {
+function open(id?: string, confirm = false, rollback = false) {
   clearPollTimer()
   notice.value = ''
-  dialog.value = { id, confirm }
+  dialog.value = { id, confirm, rollback }
 }
 
 function close(result = '') {
@@ -256,6 +256,40 @@ onUnmounted(() => {
           <strong>{{ current?.release_id ?? '尚未设置' }}</strong>
           <span v-if="current" class="status" :class="{ ready: current.ready }">
             {{ current.ready ? '已就绪' : '未就绪' }}
+          </span>
+          <ElButton
+            v-if="scope.can_publish && current && scope.rollback_candidate"
+            size="small"
+            plain
+            type="warning"
+            :disabled="!scope.rollback_candidate.ready"
+            :title="
+              scope.rollback_candidate.ready
+                ? `预检并${scope.rollback_candidate.source === 'previous_active' ? '回滚' : '切换'}至 ${scope.rollback_candidate.release_id}（${scope.rollback_candidate.deployment_id}）`
+                : `候选版本 ${scope.rollback_candidate.deployment_id} 未就绪：${reason(scope.rollback_candidate.reason ?? 'deployment_not_ready')}`
+            "
+            @click="
+              open(
+                scope.rollback_candidate.deployment_id,
+                true,
+                scope.rollback_candidate.source === 'previous_active',
+              )
+            "
+          >
+            <RotateCcw :size="14" />
+            <template v-if="scope.rollback_candidate.ready">
+              {{ scope.rollback_candidate.source === 'previous_active' ? '回滚至上一就绪版本' : '切换至候选就绪版本' }}（{{ scope.rollback_candidate.release_id }}）
+            </template>
+            <template v-else>
+              上一版本未就绪（{{ scope.rollback_candidate.release_id }}）
+            </template>
+          </ElButton>
+          <span
+            v-if="scope.can_publish && current && scope.rollback_candidate && !scope.rollback_candidate.ready"
+            class="sub"
+            style="color: var(--status-warn)"
+          >
+            {{ reason(scope.rollback_candidate.reason ?? 'deployment_not_ready') }}
           </span>
         </div>
         <div v-if="current" class="facts">

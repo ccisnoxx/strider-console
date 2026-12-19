@@ -82,7 +82,7 @@ def _synthetic_manifest(wheel: Path, commit: str, version: str) -> dict:
 
 def test_release_manifest_is_valid_and_matches_installed_strider_capabilities():
     manifest = load_release_manifest(REPO_ROOT / "release-manifest.json")
-    assert manifest["console"]["schema_revision"] == "0018"
+    assert manifest["console"]["schema_revision"] == "0019"
     assert manifest["strider"]["commit"] == "6f96104d0bd863a8d477f34138f6746d617b8b1f"
     assert manifest["strider"]["version"] == "1.0.0a2+st402.1"
 
@@ -313,7 +313,7 @@ def test_verify_delivery_cli_and_evidence_generation(tmp_path):
     )
     assert proc.returncode == 0, proc.stderr
     report = json.loads(evidence_path.read_text(encoding="utf-8"))
-    assert report["console"]["schema_revision"] == "0018"
+    assert report["console"]["schema_revision"] == "0019"
     if (REPO_ROOT / ".git").exists():
         assert report["console"]["git_sha"]
     else:
@@ -321,6 +321,30 @@ def test_verify_delivery_cli_and_evidence_generation(tmp_path):
     assert report["strider"]["commit"] == "6f96104d0bd863a8d477f34138f6746d617b8b1f"
     assert report["installed_probe"]["compatible"] is True
     assert report["installed_probe"]["installed_version"] == "1.0.0a2+st402.1"
+
+
+def test_web_api_import_isolation_does_not_load_dispatcher():
+    """Web 进程导入 strider_console.api 时绝不得拉入控制派发与执行端模块。"""
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            (
+                "import sys, strider_console.api; "
+                "bad = [m for m in ("
+                "'strider_console.adapters.strider.dispatch', "
+                "'strider_console.adapters.strider.output', "
+                "'strider_console.dispatcher'"
+                ") if m in sys.modules]; "
+                "assert not bad, f'unexpected import: {bad}'"
+            ),
+        ],
+        env={**os.environ, "PYTHONPATH": str(REPO_ROOT / "backend" / "src")},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr + proc.stdout
 
 
 def test_prepare_delivery_explains_unpublished_strider_without_local_input(tmp_path):

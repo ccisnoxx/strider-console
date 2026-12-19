@@ -13,7 +13,6 @@ from uuid import uuid4
 import sqlalchemy as sa
 from sqlalchemy.dialects.mysql import insert
 
-from strider_console.dispatcher.isolation import engine_db_lock
 from strider_console.models import (
     account,
     alert_notification,
@@ -35,6 +34,13 @@ DEFAULT_AM_RESYNC_INTERVAL_SEC = 60.0
 DEFAULT_AM_ALERT_TTL_SEC = 240.0
 DEFAULT_AM_RESOLVED_WINDOW_SEC = 180.0
 ALERT_CONDITION_SCHEMA_VERSION = 2
+
+
+def _engine_db_lock(engine):
+    # 懒加载避免 Web 进程只读读取告警元信息时拉入 dispatcher 与控制派发模块。
+    from strider_console.dispatcher.isolation import engine_db_lock
+
+    return engine_db_lock(engine)
 
 
 def _iso_utc(dt: datetime) -> str:
@@ -363,7 +369,7 @@ def migrate_legacy_alert_states(
 ) -> dict[str, int]:
     """扫描并持久化升级旧版 alert_state.conditions JSON；无法恢复必需身份时明确报告 migration_incomplete。"""
     stats = {"migrated": 0, "incomplete": 0, "newly_incomplete": 0, "already_v2": 0}
-    with engine_db_lock(engine), engine.connect() as conn:
+    with _engine_db_lock(engine), engine.connect() as conn:
         if now_utc is None:
             db_now = conn.scalar(sa.select(NOW))
             utc_now = (
@@ -395,7 +401,7 @@ def migrate_legacy_alert_states(
             )
 
     for job_id, environment in keys_to_upgrade:
-        with engine_db_lock(engine), engine.begin() as conn:
+        with _engine_db_lock(engine), engine.begin() as conn:
             conditions = conn.scalar(
                 sa.select(alert_state.c.conditions)
                 .filter_by(job_id=job_id, environment=environment)
@@ -860,7 +866,7 @@ def sync_script_stage_alerts(
 def scan(engine, limit=32):
     ex = execution.c
     for _ in range(limit):
-        with engine_db_lock(engine), engine.begin() as conn:
+        with _engine_db_lock(engine), engine.begin() as conn:
             worker = conn.execute(
                 sa.select(execution, NOW.label("checked_at"))
                 .where(ex.alert_due_at <= NOW)
@@ -920,7 +926,7 @@ def _claim(engine):
         )
         .exists()
     )
-    with engine_db_lock(engine), engine.begin() as conn:
+    with _engine_db_lock(engine), engine.begin() as conn:
         row = conn.execute(
             sa.select(alert_notification)
             .where(notice.sent_at.is_(None), notice.retry_at <= NOW, ~pending)
@@ -1190,7 +1196,7 @@ class Webhook:
             if not self.send(row.payload):
                 log.warning("告警通知等待重试：%s", row.payload["event_id"])
                 continue
-            with engine_db_lock(engine), engine.begin() as conn:
+            with _engine_db_lock(engine), engine.begin() as conn:
                 conn.execute(
                     alert_notification.update()
                     .filter_by(id=row.id, attempts=row.attempts + 1)
@@ -1214,7 +1220,7 @@ class Webhook:
             return 0
         mono_now = time.monotonic() if monotonic_now is None else float(monotonic_now)
 
-        with engine_db_lock(engine), engine.connect() as conn:
+        with _engine_db_lock(engine), engine.connect() as conn:
             if now_utc is None:
                 db_now = conn.scalar(sa.select(NOW))
                 utc_now = (
@@ -1268,7 +1274,7 @@ class Webhook:
             self.legacy_migration_failures_total += mig["newly_incomplete"]
             if retry_incomplete_due or mig["incomplete"] > 0:
                 self._last_incomplete_retry_mono = mono_now
-            with engine_db_lock(engine), engine.connect() as conn:
+            with _engine_db_lock(engine), engine.connect() as conn:
                 rows = conn.execute(
                     sa.select(
                         alert_state.c.job_id,

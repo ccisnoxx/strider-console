@@ -22,12 +22,14 @@ from strider_console.models import (
     deployment,
     job,
     member,
+    service_token,
 )
 from strider_console.services import access, alerts as alerts_svc, history
 from strider_console.services.history import utc_text
 
 _ACTION_RE = re.compile(r"[a-zA-Z0-9_.-]{1,32}")
 _REASON_RE = re.compile(r"[a-z0-9_]{1,64}")
+_SERVICE_TOKEN_ID_RE = re.compile(r"tok_[0-9a-f]{32}")
 _ACCOUNT_OBJECT_ACTIONS = frozenset({"member.grant", "member.revoke", "member.bootstrap"})
 _MAX_BIGINT_SIGNED = (2**63) - 1
 _NOISY_READ_ACTIONS = frozenset(
@@ -39,6 +41,7 @@ _NOISY_READ_ACTIONS = frozenset(
         "artifact.list",
         "node.list",
         "project.list",
+        "token.list",
     }
 )
 
@@ -158,23 +161,29 @@ def list_project_audits(
     if cursor is not None:
         conds.append(al.id < cursor)
 
-    # 若指定操作人用户名，先解析对应 account_id；未命中直接返回空页，绝不泄漏跨项目账号存在性
+    # 若指定操作人用户名或精确格式服务令牌 ID（tok_<32hex>），解析为对应主体；避免误拦 tok_ 前缀合法人类用户名
     if actor_filter is not None:
         matched_uid = conn.scalar(
             sa.select(account.c.id).where(account.c.username == actor_filter)
         )
-        if matched_uid is None:
-            grant.record(conn, "read")
-            return {
-                "project_id": project_id,
-                "environment": environment,
-                "role": grant.role,
-                "include_reads": include_reads,
-                "items": [],
-                "has_more": False,
-                "next_cursor": None,
-            }
-        conds.append(al.account_id == matched_uid)
+        if _SERVICE_TOKEN_ID_RE.fullmatch(actor_filter):
+            if matched_uid is not None:
+                conds.append(al.account_id.in_((actor_filter, matched_uid)))
+            else:
+                conds.append(al.account_id == actor_filter)
+        else:
+            if matched_uid is None:
+                grant.record(conn, "read")
+                return {
+                    "project_id": project_id,
+                    "environment": environment,
+                    "role": grant.role,
+                    "include_reads": include_reads,
+                    "items": [],
+                    "has_more": False,
+                    "next_cursor": None,
+                }
+            conds.append(al.account_id == matched_uid)
 
     rows = conn.execute(
         sa.select(
@@ -229,7 +238,8 @@ def list_project_audits(
             ).all()
         )
     allowed_obj_lookup_ids = allow_member_obj_ids | scoped_denied_obj_ids
-    account_ids = actor_ids | allowed_obj_lookup_ids
+    token_actor_ids = {aid for aid in actor_ids if _SERVICE_TOKEN_ID_RE.fullmatch(aid)}
+    account_ids = (actor_ids - token_actor_ids) | allowed_obj_lookup_ids
     usernames: dict[str, str] = {}
     if account_ids:
         usernames = dict(
@@ -239,6 +249,17 @@ def list_project_audits(
             .tuples()
             .all()
         )
+    if token_actor_ids:
+        # 严格限定只反查当前项目/环境作用域内的服务令牌名称，防止跨项目令牌名称泄露
+        st = service_token.c
+        for tid, tname, tprefix in conn.execute(
+            sa.select(st.id, st.name, st.token_prefix).where(
+                st.project_id == project_id,
+                st.environment == environment,
+                st.id.in_(token_actor_ids),
+            )
+        ).all():
+            usernames[tid] = f"[令牌] {tname} ({tprefix}…)"
 
     grant.record(conn, "read")
     items = [

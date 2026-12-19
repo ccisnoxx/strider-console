@@ -304,6 +304,28 @@ login_session = table(
     created_at(),
 )
 
+service_token = table(
+    "service_token",
+    sa.Column("id", ID, primary_key=True),
+    sa.Column("project_id", ID, sa.ForeignKey(project.c.id), nullable=False),
+    sa.Column("environment", ID, nullable=False),
+    sa.Column("name", sa.String(64), nullable=False),
+    sa.Column("profile", sa.String(32), nullable=False),
+    sa.Column("token_prefix", sa.String(16), nullable=False),
+    sa.Column("token_hash", ID, nullable=False, unique=True),
+    sa.Column("created_by", ID, sa.ForeignKey(account.c.id, ondelete="SET NULL")),
+    sa.Column("expires_at", TIME, nullable=False),
+    sa.Column("revoked_at", TIME),
+    sa.Column("revoked_by", ID, sa.ForeignKey(account.c.id, ondelete="SET NULL")),
+    sa.Column("last_used_at", TIME),
+    created_at(),
+    sa.CheckConstraint(
+        "profile IN ('readonly_ci','release_publisher')",
+        name="ck_service_token_profile",
+    ),
+    sa.Index("ix_service_token_scope", "project_id", "environment", "revoked_at", "expires_at"),
+)
+
 audit_log = table(
     "audit_log",
     sa.Column("id", sa.BigInteger, primary_key=True),
@@ -322,6 +344,7 @@ audit_log = table(
     sa.Column("trigger_id", sa.String(64)),
     created_at(),
     sa.Index("ix_audit_scope", "project_id", "environment", "created_at"),
+    sa.Index("ix_audit_scope_action", "project_id", "environment", "action", "id"),
 )
 
 alert_state = table(
