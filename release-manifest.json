@@ -16,7 +16,7 @@
     "content_sha256": "sha256:653bf37271c4e4532959dc4da97bd2987c37907a12a98f2ef570644302f664a9",
     "file_count": 145,
     "wheel_url": "https://github.com/ccisnoxx/strider/releases/download/master/strider-1.0.0a2-py3-none-any.whl",
-    "published": false
+    "published": true
   },
   "protocols": {
     "manifest_api_version": "strider.console/v1",
