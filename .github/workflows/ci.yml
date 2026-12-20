@@ -58,7 +58,7 @@ jobs:
           wheel-url: ${{ secrets.STRIDER_WHEEL_URL }}
           wheel-auth-header: ${{ secrets.STRIDER_WHEEL_AUTH_HEADER }}
           strider-repo-url: ${{ vars.STRIDER_REPO_URL }}
-          strider-repo-token: ${{ secrets.STRIDER_REPO_TOKEN }}
+          strider-repo-token: ${{ secrets.STRIDER_REPO_TOKEN || github.token }}
 
       - name: Setup Node.js
         uses: actions/setup-node@v4
@@ -92,7 +92,7 @@ jobs:
           wheel-url: ${{ secrets.STRIDER_WHEEL_URL }}
           wheel-auth-header: ${{ secrets.STRIDER_WHEEL_AUTH_HEADER }}
           strider-repo-url: ${{ vars.STRIDER_REPO_URL }}
-          strider-repo-token: ${{ secrets.STRIDER_REPO_TOKEN }}
+          strider-repo-token: ${{ secrets.STRIDER_REPO_TOKEN || github.token }}
 
       - name: Verify MySQL 8 Alembic offline SQL
         run: python scripts/verify-mysql-migrations --check-sql-offline
@@ -162,7 +162,7 @@ jobs:
           wheel-url: ${{ secrets.STRIDER_WHEEL_URL }}
           wheel-auth-header: ${{ secrets.STRIDER_WHEEL_AUTH_HEADER }}
           strider-repo-url: ${{ vars.STRIDER_REPO_URL }}
-          strider-repo-token: ${{ secrets.STRIDER_REPO_TOKEN }}
+          strider-repo-token: ${{ secrets.STRIDER_REPO_TOKEN || github.token }}
 
       - name: Configure MySQL 8 collation and UTC session defaults
         run: |
