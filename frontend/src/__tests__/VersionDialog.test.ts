@@ -57,7 +57,7 @@ function makeCheck(depId = 'dep_v3'): Check {
     reason: null,
     capacity: 4,
     observed_at: 1766000000,
-    checks: { python: '3.12', strider: '1.0.0a2+st402.1', entries: { script_sync: 'PythonScript' } },
+    checks: { python: '3.12', strider: '1.0.0a2', entries: { script_sync: 'PythonScript' } },
   }
 }
 
@@ -69,7 +69,7 @@ function makeImpact(overrides: Partial<ActivationImpact> = {}): ActivationImpact
     git_sha: '3'.repeat(40),
     git_ref: 'refs/tags/v3',
     image_digest: 'sha256:' + '3'.repeat(64),
-    framework_version: '1.0.0a2+st402.1',
+    framework_version: '1.0.0a2',
     default_deployment_id: 'dep_v2',
     default_release_id: 'rel_v2',
     default_revision: 2,

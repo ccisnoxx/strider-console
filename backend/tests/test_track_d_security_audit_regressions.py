@@ -247,7 +247,7 @@ def test_p1_1_and_p2_7_download_gate_proxy_401_and_tamper_audit(console_engine, 
                     lock_digest="sha256:" + "2" * 64,
                     manifest="apiVersion: strider.console/v1\n",
                     registry={"e": "m:f"},
-                    framework_version="1.0.0a2+st402.1",
+                    framework_version="1.0.0a2",
                     validation={"verified": True},
                 )
             )

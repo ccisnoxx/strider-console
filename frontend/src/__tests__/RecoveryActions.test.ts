@@ -31,7 +31,7 @@ function makeRun(overrides: Partial<Detail> = {}): Detail {
     release: {
       id: 'rel_1',
       git_sha: '1'.repeat(40),
-      framework_version: '1.0.0a2+st402.1',
+      framework_version: '1.0.0a2',
       image_digest: 'sha256:' + 'a'.repeat(64),
     },
     runtime_run_id: 'rt_1',

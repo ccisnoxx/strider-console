@@ -22,7 +22,7 @@ from strider_console.runners.bundler import (
 from strider_console.services import publications
 from strider_console.services.publications import Rejected
 
-FW = "1.0.0a2+st402.1"
+FW = "1.0.0a2"
 SHA256_A = "sha256:" + "a" * 64
 SHA256_B = "sha256:" + "b" * 64
 GIT_SHA = "1" * 40

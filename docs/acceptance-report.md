@@ -12,7 +12,7 @@
 | 分支 | `main` |
 | 远端 | `origin/main` |
 | `migration_revision` | `0020` |
-| `strider_release` | `v1.0.0a2-st402.1` / `6f96104d0bd863a8d477f34138f6746d617b8b1f` |
+| `strider_release` | `master` / `7bd66bc3775b9b49b5985d5795030dcdb4ac876f` |
 | `strider_wheel_sha256` | `sha256:68aa9c58d675e4132e5568f69e477d57b20c8c3346e4d0ec4f8fe88eec2f8602` |
 | `image_digest` | `NOT_CAPTURED` |
 | `workflow_run_id` | `NOT_CAPTURED` |

@@ -39,7 +39,7 @@ MANIFEST_V2 = """apiVersion: strider.console/v1
 project: proj_d2
 framework:
   name: strider
-  version: "1.0.0a2+st402.1"
+  version: "1.0.0a2"
 entries:
   - name: resumable_script
     kind: PythonScript
@@ -127,7 +127,7 @@ MANIFEST_OTHER = """apiVersion: strider.console/v1
 project: proj_other
 framework:
   name: strider
-  version: "1.0.0a2+st402.1"
+  version: "1.0.0a2"
 entries:
   - name: other_script
     kind: PythonScript
@@ -165,8 +165,8 @@ entries:
 
 def _setup_d2_env(tmp_path: Path):
     # 验证测试清单本身完全合法，防止静默跳过
-    parse_manifest(MANIFEST_V2, framework_version="1.0.0a2+st402.1")
-    parse_manifest(MANIFEST_OTHER, framework_version="1.0.0a2+st402.1")
+    parse_manifest(MANIFEST_V2, framework_version="1.0.0a2")
+    parse_manifest(MANIFEST_OTHER, framework_version="1.0.0a2")
     engine = make_sqlite_engine(tmp_path / "d2.db")
     with engine.begin() as conn:
         conn.execute(project.insert().values(id="proj_d2", repository="https://example.com/d2.git"))
@@ -183,7 +183,7 @@ def _setup_d2_env(tmp_path: Path):
                     "resumable_script": "d2_pkg._entries:build_resumable",
                     "partner_sync": "d2_pkg._entries:build_partner",
                 },
-                framework_version="1.0.0a2+st402.1",
+                framework_version="1.0.0a2",
                 validation={"verified": True},
             )
         )
@@ -196,7 +196,7 @@ def _setup_d2_env(tmp_path: Path):
                 lock_digest="sha256:" + "d" * 64,
                 manifest=MANIFEST_OTHER,
                 registry={"other_script": "other_pkg._entries:build_other"},
-                framework_version="1.0.0a2+st402.1",
+                framework_version="1.0.0a2",
                 validation={"verified": True},
             )
         )
@@ -411,7 +411,7 @@ def _insert_run_and_exec(
         "release": {
             "id": rel_id,
             "git_sha": git_sha,
-            "framework_version": "1.0.0a2+st402.1",
+            "framework_version": "1.0.0a2",
             "image_digest": "sha256:" + "a" * 64,
         },
         "deployment": {

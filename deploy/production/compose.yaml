@@ -30,7 +30,7 @@ services:
       context: ../..
       dockerfile: deploy/compose/console.Dockerfile
       args:
-        STRIDER_WHEEL: ${STRIDER_WHEEL:-.delivery/strider-1.0.0a2+st402.1-py3-none-any.whl}
+        STRIDER_WHEEL: ${STRIDER_WHEEL:-.delivery/strider-1.0.0a2-py3-none-any.whl}
     image: ${CONSOLE_IMAGE:-strider-console:prod}
     restart: "no"
     depends_on:

@@ -1,6 +1,6 @@
 # RFC-002：统一任务执行与多运行时扩展契约（程序入口、脚本运行器、结果与监控能力）
 
-> **基线提交**：`strider-console@8a7913d`（Alembic 修订 `0015`，已完成 [RFC-001](./rfc-001-roadmap.md) P1–P4；联合发布清单 [release-manifest.json](../release-manifest.json) 固定 `strider==1.0.0a2+st402.1` / `6f96104d`）  
+> **基线提交**：`strider-console@8a7913d`（Alembic 修订 `0015`，已完成 [RFC-001](./rfc-001-roadmap.md) P1–P4；联合发布清单 [release-manifest.json](../release-manifest.json) 固定 `strider==1.0.0a2` / `7bd66bc3`）  
 > **文档状态**：Phase 1–Phase 3 (Track A / Track B / Track C) Implemented（WP1–WP27 已在单仓交付并通过全量回归、交付校验与安全审计；Alembic 修订推进至 `0017`）  
 > **适用范围**：在现有 `Job → Run → Execution` 权威内核上，统一承载 Strider 原生爬虫、零改造普通 Python 脚本以及 Python + Node.js / Browser 混合采集任务
 
@@ -88,7 +88,7 @@ apiVersion: strider.console/v1
 project: commerce_crawler
 framework:
   name: strider
-  version: "1.0.0a2+st402.1"
+  version: "1.0.0a2"
 
 entries:
   - name: daily_price_sync
@@ -172,9 +172,9 @@ entries:
 
 ### 2.3 不可变制品绑定与 `worker_entry` 零改兼容方案
 
-> **实证约束**：已锁定 `strider==1.0.0a2+st402.1` 的 `strider.control.worker_entry`（`worker_entry.py:344`）在非协作、非恢复模式下仅以 `target(run_id=run_id, parameters=parameters, stop_event=stop_event)` 调用 `registry[entry_name]` 指定的 `module:callable`，不会透传 `entry_name` 或外部脚本路径。同时 Console 严禁将脚本路径、解释器或命令混入业务 `parameters`。
+> **实证约束**：已锁定 `strider==1.0.0a2` 的 `strider.control.worker_entry`（`worker_entry.py:344`）在非协作、非恢复模式下仅以 `target(run_id=run_id, parameters=parameters, stop_event=stop_event)` 调用 `registry[entry_name]` 指定的 `module:callable`，不会透传 `entry_name` 或外部脚本路径。同时 Console 严禁将脚本路径、解释器或命令混入业务 `parameters`。
 
-为实现**业务脚本零改造 + `strider==1.0.0a2+st402.1` 内核零改动即可落地 Phase 1**，制品绑定采用如下不可变协议：
+为实现**业务脚本零改造 + `strider==1.0.0a2` 内核零改动即可落地 Phase 1**，制品绑定采用如下不可变协议：
 
 1. **构建期生成受控入口绑定模块（CI 侧）**：
    - CI 校验清单后，自动向不可变容器镜像内生成只读绑定模块（如 `_strider_script_entries.py`），为每个 `PythonScript` 入口生成一个绑定好不可变 `ScriptSpec` 的工厂函数：
@@ -285,7 +285,7 @@ class PythonScriptRunner:
 #### 构造与状态约束
 1. **构造期零副作用**：工厂调用后 `state == "created"`，不启动子进程、不创建网络/数据库连接、不提前写产物目录。
 2. **单次执行幂等保护**：`run_blocking()` 只允许从 `created` 转入 `running`，重复调用抛 `RuntimeError`。
-3. **退出码与异常映射硬规则**（针对 `strider==1.0.0a2+st402.1` 中 `worker_entry.py:368-382` 丢弃返回值的实证陷阱）：
+3. **退出码与异常映射硬规则**（针对 `strider==1.0.0a2` 中 `worker_entry.py:368-382` 丢弃返回值的实证陷阱）：
 
 | 子进程实际结果 | `stop_event` 状态 | `run_blocking()` 行为 | `worker_entry` 持久化终态回执 |
 |---|---|---|---|
@@ -520,7 +520,7 @@ flowchart LR
 
 | 阶段 | 核心交付 | 是否依赖升级上游 `strider` |
 |---|---|---|
-| **Phase 1（单仓 MVP）** | `entries:` / `PythonScript` 清单解析与预检分流、`PythonScriptRunner`（进程组停止、管道排空、退出码映射、`structured_only`/`redacted_lines` 日志投影）、`script.process_exit` 结算适配器、`NOT_CONFIGURED` 验收态、无连接资源锁、前端能力摘要与动态显隐 | **否**（完全基于已锁定 `1.0.0a2+st402.1` 单仓交付） |
+| **Phase 1（单仓 MVP）** | `entries:` / `PythonScript` 清单解析与预检分流、`PythonScriptRunner`（进程组停止、管道排空、退出码映射、`structured_only`/`redacted_lines` 日志投影）、`script.process_exit` 结算适配器、`NOT_CONFIGURED` 验收态、无连接资源锁、前端能力摘要与动态显隐 | **否**（完全基于已锁定 `1.0.0a2` 单仓交付） |
 | **Phase 2（能力增强）** | `script.artifact_check` 独立产物核验（含防路径逃逸、SHA-256 与格式/条数抽检）、`strider.script_metric.json` 轻量 SDK 与 `not_instrumented` 监控汇总（Alembic `0016`）、`runtime_attestation`（Node/Browser 镜像预检与标签联动）、外部 `session_binding` 引用契约 | **否**（如需 Docker 原地 `recover` 或框架自动打点，另行合流上游 `strider` 发版） |
 
 ### 5.3 端到端代表性任务与硬验收门禁

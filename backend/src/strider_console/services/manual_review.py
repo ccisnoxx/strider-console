@@ -116,7 +116,7 @@ def ticket_view(conn, run) -> dict:
         .where(resource_claim.c.crawl_run_id == run.id)
         .order_by(resource_claim.c.resource_key)
     ).all()
-    held_claims = [
+    all_held_claims = [
         {
             "resource_key": key,
             "kind": _kind(key, task_tables),
@@ -125,7 +125,8 @@ def ticket_view(conn, run) -> dict:
         }
         for key, generation, reason in held_rows
     ]
-    expected_generations = {item["resource_key"]: item["generation"] for item in held_claims}
+    held_claims = [item for item in all_held_claims if item["kind"] != "compute"]
+    expected_generations = {item["resource_key"]: item["generation"] for item in all_held_claims}
 
     ev = run_event.c
     assess_cond = sa.and_(

@@ -30,7 +30,7 @@ MANIFEST_YAML = """apiVersion: strider.console/v1
 project: p3_rollup
 framework:
   name: strider
-  version: 1.0.0a2+st402.1
+  version: 1.0.0a2
 spiders:
   - name: books
     kind: Spider
@@ -98,7 +98,7 @@ def _setup_db(tmp_path: Path):
                     "books": "p3_rollup.workers:build_books",
                     "tasks_job": "p3_rollup.workers:build_tasks",
                 },
-                framework_version="1.0.0a2+st402.1",
+                framework_version="1.0.0a2",
                 validation={"verified": True},
             )
         )

@@ -29,7 +29,7 @@ MANIFEST_V1 = """apiVersion: strider.console/v1
 project: proj_rel
 framework:
   name: strider
-  version: "1.0.0a2+st402.1"
+  version: "1.0.0a2"
 entries:
   - name: script_sync
     kind: PythonScript
@@ -102,7 +102,7 @@ MANIFEST_V2_COMPAT = """apiVersion: strider.console/v1
 project: proj_rel
 framework:
   name: strider
-  version: "1.0.0a2+st402.1"
+  version: "1.0.0a2"
 entries:
   - name: script_sync
     kind: PythonScript
@@ -179,7 +179,7 @@ MANIFEST_V3_BREAKING = """apiVersion: strider.console/v1
 project: proj_rel
 framework:
   name: strider
-  version: "1.0.0a2+st402.1"
+  version: "1.0.0a2"
 entries:
   - name: script_sync
     kind: PythonScript
@@ -250,10 +250,10 @@ def _setup_impact_env(tmp_path: Path):
         conn.execute(project.insert().values(id="proj_secret", repository="repo_secret"))
 
         for rel_id, sha, manifest_text, fw in (
-            ("rel_v1", "1" * 40, MANIFEST_V1, "1.0.0a2+st402.1"),
-            ("rel_v2", "2" * 40, MANIFEST_V2_COMPAT, "1.0.0a2+st402.1"),
-            ("rel_v3_break", "3" * 40, MANIFEST_V3_BREAKING, "1.0.0a2+st402.1"),
-            ("rel_v4_proto", "4" * 40, MANIFEST_V1.replace("1.0.0a2+st402.1", "2.0.0"), "2.0.0"),
+            ("rel_v1", "1" * 40, MANIFEST_V1, "1.0.0a2"),
+            ("rel_v2", "2" * 40, MANIFEST_V2_COMPAT, "1.0.0a2"),
+            ("rel_v3_break", "3" * 40, MANIFEST_V3_BREAKING, "1.0.0a2"),
+            ("rel_v4_proto", "4" * 40, MANIFEST_V1.replace("1.0.0a2", "2.0.0"), "2.0.0"),
         ):
             conn.execute(
                 release.insert().values(
@@ -278,7 +278,7 @@ def _setup_impact_env(tmp_path: Path):
                 lock_digest="sha256:" + "8" * 64,
                 manifest=MANIFEST_V1.replace("proj_rel", "proj_secret"),
                 registry={"script_sync": "pkg:build_sync"},
-                framework_version="1.0.0a2+st402.1",
+                framework_version="1.0.0a2",
                 validation={"verified": True, "git_ref": "refs/heads/main"},
                 created_at=t0,
             )
@@ -643,7 +643,7 @@ def test_wp45_audit_regressions_default_only_diff_and_invalid_target_manifest(tm
                         "lock_digest": "sha256:" + "5" * 64,
                         "manifest": manifest_default_only,
                         "registry": {"script_sync": "pkg:build_sync"},
-                        "framework_version": "1.0.0a2+st402.1",
+                        "framework_version": "1.0.0a2",
                         "validation": {"verified": True, "git_ref": "refs/tags/def"},
                         "created_at": t_now,
                     },
@@ -655,7 +655,7 @@ def test_wp45_audit_regressions_default_only_diff_and_invalid_target_manifest(tm
                         "lock_digest": "sha256:" + "6" * 64,
                         "manifest": "apiVersion: broken/v0\ninvalid: [",
                         "registry": {},
-                        "framework_version": "1.0.0a2+st402.1",
+                        "framework_version": "1.0.0a2",
                         "validation": {"verified": True, "git_ref": "refs/tags/bad"},
                         "created_at": t_now,
                     },

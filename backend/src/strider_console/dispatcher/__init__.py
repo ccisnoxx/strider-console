@@ -643,10 +643,9 @@ def _deliver_stop(engine, control, row, ticket, *, runtime_metrics=None) -> str:
                 db_now = conn.scalar(sa.select(sa.func.utc_timestamp(6)))
                 if db_now is not None:
                     metric_events.append(("stop_confirm", worker.id, db_now, stop.created_at))
-                    if was_stop_unverified:
-                        post_exit = conn.scalar(sa.select(ex.exit_status).where(ex.id == worker.id))
-                        if post_exit == "VERIFIED":
-                            metric_events.append(("stop_exit", worker.id, db_now, stop.created_at))
+                    post_exit = conn.scalar(sa.select(ex.exit_status).where(ex.id == worker.id))
+                    if post_exit == "VERIFIED":
+                        metric_events.append(("stop_exit", worker.id, db_now, stop.created_at))
     if runtime_metrics is not None:
         for ev in metric_events:
             if ev[0] == "stop_confirm":

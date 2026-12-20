@@ -6,7 +6,7 @@ from importlib.metadata import version
 from redis import Redis, RedisError
 from redis.backoff import NoBackoff
 from redis.retry import Retry
-from strider import control
+from strider_console import control_compat as control
 
 from strider_console.adapters.strider.evidence import execution_observation, settlement
 from strider_console.io_deadline import IoDeadlineExceeded, remaining_io_timeout

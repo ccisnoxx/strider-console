@@ -25,7 +25,7 @@ def _script_entry():
         {
             "apiVersion": "strider.console/v1",
             "project": "commerce",
-            "framework": {"name": "strider", "version": "1.0.0a2+st402.1"},
+            "framework": {"name": "strider", "version": "1.0.0a2"},
             "entries": [
                 {
                     "name": "daily_sync",

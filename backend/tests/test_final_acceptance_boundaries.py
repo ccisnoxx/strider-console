@@ -608,7 +608,7 @@ def test_fault_recovery_with_partition_lock_redis_restart_and_manual_closure(
         "project: rec_part\n"
         "framework:\n"
         "  name: strider\n"
-        "  version: 1.0.0a2+st402.1\n"
+        "  version: 1.0.0a2\n"
         "spiders:\n"
         "  - name: sync_part\n"
         "    kind: Spider\n"
@@ -653,7 +653,7 @@ def test_fault_recovery_with_partition_lock_redis_restart_and_manual_closure(
             "source_digest": digest,
             "lock_digest": digest,
             "python_version": "3.12.11",
-            "framework_version": "1.0.0a2+st402.1",
+            "framework_version": "1.0.0a2",
             "manifest": manifest_text,
             "registry": {"sync_part": "rec_part.workers:build_sync"},
             "passed": True,
@@ -680,7 +680,7 @@ def test_fault_recovery_with_partition_lock_redis_restart_and_manual_closure(
         "entries": {"sync_part": "Spider"},
         "image_id": digest,
         "python": "3.12.11",
-        "strider": "1.0.0a2+st402.1",
+        "strider": "1.0.0a2",
         "registry_digest": request_digest(artifacts["rel_rec_1"]["registry"]),
         "bindings": bindings,
         "redis_generations": {"app_redis": 1},

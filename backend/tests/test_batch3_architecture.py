@@ -133,7 +133,7 @@ def _seed_console_run_for_sinks(conn, run_id: str, runtime_id: str, sink_targets
                 lock_digest="sha256:" + "9" * 64,
                 manifest="apiVersion: strider.console/v1",
                 registry={"s": "m:f"},
-                framework_version="1.0.0a2+st402.1",
+                framework_version="1.0.0a2",
                 validation={"verified": True},
             )
         )

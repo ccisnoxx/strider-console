@@ -17,7 +17,7 @@ def _base_manifest(entries, *, key="entries"):
         {
             "apiVersion": "strider.console/v1",
             "project": "commerce",
-            "framework": {"name": "strider", "version": "1.0.0a2+st402.1"},
+            "framework": {"name": "strider", "version": "1.0.0a2"},
             key: entries,
         },
         sort_keys=False,
@@ -71,7 +71,7 @@ def _spider_entry(name="catalog"):
 
 def test_parse_mixed_entries_with_python_script_and_spider():
     text = _base_manifest([_script_entry(), _spider_entry()])
-    m = parse_manifest(text, framework_version="1.0.0a2+st402.1")
+    m = parse_manifest(text, framework_version="1.0.0a2")
 
     assert set(m.entries) == {"daily_sync", "catalog"}
     assert m.spiders is m.entries
@@ -162,7 +162,7 @@ def test_reject_spiders_and_entries_together_or_script_in_spiders():
         {
             "apiVersion": "strider.console/v1",
             "project": "commerce",
-            "framework": {"name": "strider", "version": "1.0.0a2+st402.1"},
+            "framework": {"name": "strider", "version": "1.0.0a2"},
             "spiders": [_spider_entry()],
             "entries": [_script_entry()],
         }

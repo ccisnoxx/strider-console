@@ -38,7 +38,7 @@ MANIFEST_DOCKER_REC = """apiVersion: strider.console/v1
 project: p4_drec
 framework:
   name: strider
-  version: 1.0.0a2+st402.1
+  version: 1.0.0a2
 spiders:
   - name: books
     kind: Spider
@@ -134,7 +134,7 @@ def test_docker_same_node_multislot_recover_and_cross_node_failover_rerun(tmp_pa
     checks = {
         "image_id": "sha256:" + "1" * 64,
         "python": "3.12.11",
-        "strider": "1.0.0a2+st402.1",
+        "strider": "1.0.0a2",
         "strict": True,
     }
     checks_digest = publications.node_checks(checks)
@@ -152,7 +152,7 @@ def test_docker_same_node_multislot_recover_and_cross_node_failover_rerun(tmp_pa
                 lock_digest="sha256:" + "2" * 64,
                 manifest=MANIFEST_DOCKER_REC,
                 registry={"books": "p4_drec.workers:build_books"},
-                framework_version="1.0.0a2+st402.1",
+                framework_version="1.0.0a2",
                 validation={"verified": True},
             )
         )
@@ -174,7 +174,7 @@ def test_docker_same_node_multislot_recover_and_cross_node_failover_rerun(tmp_pa
                     "delivery": ["transactional"],
                     "backend": "docker",
                     "identity": ident,
-                    "strider": "1.0.0a2+st402.1",
+                    "strider": "1.0.0a2",
                     "node_checks": checks_digest,
                     "sink_targets": {"books_sink": "books_tbl"},
                     "recovery": {"books": {"modes": ["checkpoint", "consume_only"], "plan": rec_plan}},
@@ -385,7 +385,7 @@ def test_cooperative_rerun_dispatch_consumer_seeder_profile_and_digest_guard(tmp
 project: p4_coop
 framework:
   name: strider
-  version: 1.0.0a2+st402.1
+  version: 1.0.0a2
 spiders:
   - name: books
     kind: Spider
@@ -407,7 +407,7 @@ spiders:
       additionalProperties: false
       properties: {}
 """
-    checks = {"image_id": "sha256:" + "1" * 64, "python": "3.12.11", "strider": "1.0.0a2+st402.1", "strict": True}
+    checks = {"image_id": "sha256:" + "1" * 64, "python": "3.12.11", "strider": "1.0.0a2", "strict": True}
     checks_digest = publications.node_checks(checks)
     ident = "ident_coop1"
     with engine.begin() as conn:
@@ -421,7 +421,7 @@ spiders:
                 lock_digest="sha256:" + "2" * 64,
                 manifest=manifest_coop,
                 registry={"books": "p4_coop.workers:build_books"},
-                framework_version="1.0.0a2+st402.1",
+                framework_version="1.0.0a2",
                 validation={"verified": True},
             )
         )
@@ -443,7 +443,7 @@ spiders:
                     "delivery": ["transactional"],
                     "backend": "docker",
                     "identity": ident,
-                    "strider": "1.0.0a2+st402.1",
+                    "strider": "1.0.0a2",
                     "node_checks": checks_digest,
                     "sink_targets": {"books_sink": "books_tbl"},
                     "cooperation": {"entry": "books", "consumers": 1, "binding_id": "b1", "snapshot_id": "s1"},

@@ -35,7 +35,7 @@ MANIFEST_YAML = """apiVersion: strider.console/v1
 project: p2_overlap
 framework:
   name: strider
-  version: 1.0.0a2+st402.1
+  version: 1.0.0a2
 spiders:
   - name: books
     kind: Spider
@@ -100,7 +100,7 @@ def _setup_env(tmp_path: Path):
                     "books": "p2_overlap.workers:build_books",
                     "books_alt": "p2_overlap.workers:build_books_alt",
                 },
-                framework_version="1.0.0a2+st402.1",
+                framework_version="1.0.0a2",
                 validation={"verified": True},
             )
         )

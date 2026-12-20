@@ -265,7 +265,7 @@ apiVersion: strider.console/v1
 project: demo
 framework:
   name: strider
-  version: "1.0.0a2+st402.1"
+  version: "1.0.0a2"
 entries:
   - name: price_job
     kind: PythonScript

@@ -53,7 +53,7 @@ def _seed_cooperative_run(engine: sa.Engine, log_root: Path):
             "git_sha": "a" * 40,
             "image_digest": "sha256:" + "b" * 64,
             "lock_digest": "sha256:" + "c" * 64,
-            "framework_version": "1.0.0a2+st402.1",
+            "framework_version": "1.0.0a2",
             "manifest_digest": "d" * 64,
             "registry_digest": "e" * 64,
         },
@@ -118,7 +118,7 @@ def _seed_cooperative_run(engine: sa.Engine, log_root: Path):
                 lock_digest="sha256:" + "c" * 64,
                 manifest="apiVersion: strider.console/v1",
                 registry={"books": "books:build"},
-                framework_version="1.0.0a2+st402.1",
+                framework_version="1.0.0a2",
                 validation={"verified": True},
             )
         )

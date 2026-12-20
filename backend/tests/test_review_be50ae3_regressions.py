@@ -101,7 +101,7 @@ def _seed_basic_run(
         "release": {
             "id": rel_id,
             "git_sha": "a" * 40,
-            "framework_version": "1.0.0a2+st402.1",
+            "framework_version": "1.0.0a2",
             "image_digest": "sha256:" + "b" * 64,
         },
         "deployment": {
@@ -136,7 +136,7 @@ def _seed_basic_run(
                 lock_digest="sha256:" + "c" * 64,
                 manifest="apiVersion: strider.console/v1",
                 registry={"demo_spider": "mod:cls"},
-                framework_version="1.0.0a2+st402.1",
+                framework_version="1.0.0a2",
                 validation={"verified": True},
             )
         )

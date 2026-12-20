@@ -330,7 +330,7 @@ def test_prometheus_exporter_cardinality_guard_platform_metrics_and_http_server(
                 lock_digest="sha256:" + "1" * 64,
                 manifest="apiVersion: strider.console/v1",
                 registry={"s": "m:f"},
-                framework_version="1.0.0a2+st402.1",
+                framework_version="1.0.0a2",
                 validation={"verified": True},
             )
         )
@@ -697,7 +697,7 @@ def test_authorized_loki_reader_enforces_rbac_pagination_and_safe_logql(
                     lock_digest="sha256:" + "2" * 64,
                     manifest="apiVersion: strider.console/v1",
                     registry={"s": "m:f"},
-                    framework_version="1.0.0a2+st402.1",
+                    framework_version="1.0.0a2",
                     validation={"verified": True},
                 )
             )
@@ -760,7 +760,7 @@ def test_authorized_loki_reader_enforces_rbac_pagination_and_safe_logql(
                     "id": "rel_lk_1",
                     "git_sha": "2" * 40,
                     "image_digest": "sha256:" + "2" * 64,
-                    "framework_version": "1.0.0a2+st402.1",
+                    "framework_version": "1.0.0a2",
                 },
                 "deployment": {
                     "id": "dep_lk_1",

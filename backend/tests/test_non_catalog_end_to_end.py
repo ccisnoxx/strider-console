@@ -33,7 +33,7 @@ def _build_manifest(project_id: str, entry_name: str, redis_alias: str, mysql_al
         f"project: {project_id}\n"
         "framework:\n"
         "  name: strider\n"
-        "  version: 1.0.0a2+st402.1\n"
+        "  version: 1.0.0a2\n"
         "spiders:\n"
         f"  - name: {entry_name}\n"
         "    kind: Spider\n"
@@ -102,7 +102,7 @@ def _setup_project(
         "source_digest": digest,
         "lock_digest": digest,
         "python_version": "3.12.13",
-        "framework_version": "1.0.0a2+st402.1",
+        "framework_version": "1.0.0a2",
         "manifest": manifest_text,
         "registry": registry,
         "passed": True,
@@ -136,7 +136,7 @@ def _setup_project(
                     "entries": {entry_name: "Spider"},
                     "image_id": digest,
                     "python": "3.12.13",
-                    "strider": "1.0.0a2+st402.1",
+                    "strider": "1.0.0a2",
                     "registry_digest": request_digest(registry),
                     "bindings": plan_bindings,
                     "redis_generations": {redis_alias: 1},

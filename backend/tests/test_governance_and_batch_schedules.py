@@ -30,7 +30,7 @@ MANIFEST_GOV = """apiVersion: strider.console/v1
 project: proj_gov
 framework:
   name: strider
-  version: "1.0.0a2+st402.1"
+  version: "1.0.0a2"
 entries:
   - name: sync_script
     kind: PythonScript
@@ -71,7 +71,7 @@ def _setup_gov_env(tmp_path: Path):
                 lock_digest="sha256:" + "b" * 64,
                 manifest=MANIFEST_GOV,
                 registry={"sync_script": "gov_pkg._entries:build_sync"},
-                framework_version="1.0.0a2+st402.1",
+                framework_version="1.0.0a2",
                 validation={"verified": True},
             )
         )
@@ -84,7 +84,7 @@ def _setup_gov_env(tmp_path: Path):
                 lock_digest="sha256:" + "d" * 64,
                 manifest=MANIFEST_GOV.replace("proj_gov", "proj_other"),
                 registry={"sync_script": "other_pkg._entries:build_sync"},
-                framework_version="1.0.0a2+st402.1",
+                framework_version="1.0.0a2",
                 validation={"verified": True},
             )
         )

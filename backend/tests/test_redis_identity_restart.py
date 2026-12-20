@@ -106,7 +106,7 @@ def _seed_single_run_with_redis(engine, redis_inst, *, dataset_id="ds_books", re
         "project: books\n"
         "framework:\n"
         "  name: strider\n"
-        "  version: 1.0.0a2+st402.1\n"
+        "  version: 1.0.0a2\n"
         "spiders:\n"
         "  - name: books_sync\n"
         "    kind: Spider\n"
@@ -183,7 +183,7 @@ def _seed_single_run_with_redis(engine, redis_inst, *, dataset_id="ds_books", re
                 lock_digest="sha256:" + "c" * 64,
                 manifest=manifest_text,
                 registry={"books_sync": "books.workers:build"},
-                framework_version="1.0.0a2+st402.1",
+                framework_version="1.0.0a2",
                 validation={"verified": True},
             )
         )
@@ -537,7 +537,7 @@ def test_cooperative_group_settlement_survives_real_redis_restart_and_releases_a
             "git_sha": "4" * 40,
             "image_digest": "sha256:" + "d" * 64,
             "lock_digest": "sha256:" + "d" * 64,
-            "framework_version": "1.0.0a2+st402.1",
+            "framework_version": "1.0.0a2",
             "manifest_digest": "m" * 64,
             "registry_digest": "r" * 64,
         },
@@ -601,7 +601,7 @@ def test_cooperative_group_settlement_survives_real_redis_restart_and_releases_a
                 lock_digest="sha256:" + "d" * 64,
                 manifest="x",
                 registry={"orders_sync": "orders.workers:build"},
-                framework_version="1.0.0a2+st402.1",
+                framework_version="1.0.0a2",
                 validation={"verified": True},
             )
         )
@@ -1021,7 +1021,7 @@ def test_cooperative_group_old_backup_restore_blocks_settlement_and_keeps_claims
             "git_sha": "4" * 40,
             "image_digest": "sha256:" + "d" * 64,
             "lock_digest": "sha256:" + "d" * 64,
-            "framework_version": "1.0.0a2+st402.1",
+            "framework_version": "1.0.0a2",
             "manifest_digest": "m" * 64,
             "registry_digest": "r" * 64,
         },
@@ -1083,7 +1083,7 @@ def test_cooperative_group_old_backup_restore_blocks_settlement_and_keeps_claims
                 lock_digest="sha256:" + "d" * 64,
                 manifest="x",
                 registry={"orders_sync": "orders.workers:build"},
-                framework_version="1.0.0a2+st402.1",
+                framework_version="1.0.0a2",
                 validation={"verified": True},
             )
         )
@@ -1337,7 +1337,7 @@ def test_idempotent_deployment_reregistration_succeeds_after_redis_restart(
         "project: books\n"
         "framework:\n"
         "  name: strider\n"
-        "  version: 1.0.0a2+st402.1\n"
+        "  version: 1.0.0a2\n"
         "spiders:\n"
         "  - name: books_sync\n"
         "    kind: Spider\n"
@@ -1380,7 +1380,7 @@ def test_idempotent_deployment_reregistration_succeeds_after_redis_restart(
                     "source_digest": digest,
                     "lock_digest": digest,
                     "python_version": "3.12.13",
-                    "framework_version": "1.0.0a2+st402.1",
+                    "framework_version": "1.0.0a2",
                     "manifest": manifest_text,
                     "registry": registry,
                     "passed": True,
@@ -1420,7 +1420,7 @@ def test_idempotent_deployment_reregistration_succeeds_after_redis_restart(
             "entries": {"books_sync": "Spider"},
             "image_id": digest,
             "python": "3.12.13",
-            "strider": "1.0.0a2+st402.1",
+            "strider": "1.0.0a2",
             "registry_digest": request_digest(registry),
             "bindings": plan_bindings,
             "redis_generations": {"books_redis": 1},

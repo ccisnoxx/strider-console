@@ -70,7 +70,7 @@ def _script_manifest_yaml(project_id: str) -> str:
         {
             "apiVersion": "strider.console/v1",
             "project": project_id,
-            "framework": {"name": "strider", "version": "1.0.0a2+st402.1"},
+            "framework": {"name": "strider", "version": "1.0.0a2"},
             "entries": [
                 {
                     "name": "daily_sync",
@@ -124,7 +124,7 @@ def _write_script_publication(pub_root, *, project_id: str, build_id: str, targe
             "source_digest": digest,
             "lock_digest": digest,
             "python_version": "3.12.13",
-            "framework_version": "1.0.0a2+st402.1",
+            "framework_version": "1.0.0a2",
             "manifest": manifest_text,
             "registry": registry,
             "passed": True,
@@ -154,14 +154,14 @@ def _write_script_publication(pub_root, *, project_id: str, build_id: str, targe
     plan = publications._target(target_id, targets[target_id], ver, "test")
     proof = publications.identity(plan, ver)
 
-    parsed = parse_manifest(manifest_text, framework_version="1.0.0a2+st402.1")
+    parsed = parse_manifest(manifest_text, framework_version="1.0.0a2")
     entry = parsed.entries["daily_sync"]
     checks = {
         "entries": {"daily_sync": "PythonScript"},
         "entry_contracts": {"daily_sync": expected_script_contract(entry)},
         "image_id": digest,
         "python": "3.12.13",
-        "strider": "1.0.0a2+st402.1",
+        "strider": "1.0.0a2",
         "registry_digest": request_digest(registry),
         "bindings": {},
         "strict": True,
@@ -417,7 +417,7 @@ def test_browser_script_profile_enforcement_and_diagnostics_denial(console_engin
         {
             "apiVersion": "strider.console/v1",
             "project": project_id,
-            "framework": {"name": "strider", "version": "1.0.0a2+st402.1"},
+            "framework": {"name": "strider", "version": "1.0.0a2"},
             "entries": [
                 {
                     "name": "browser_job",
@@ -446,7 +446,7 @@ def test_browser_script_profile_enforcement_and_diagnostics_denial(console_engin
                     "source_digest": digest,
                     "lock_digest": digest,
                     "python_version": "3.12.13",
-                    "framework_version": "1.0.0a2+st402.1",
+                    "framework_version": "1.0.0a2",
                     "manifest": manifest_text,
                     "registry": registry,
                     "passed": True,
@@ -480,7 +480,7 @@ def test_browser_script_profile_enforcement_and_diagnostics_denial(console_engin
     ver = publications.artifact("rel_b1", project_id, f"https://example.com/{project_id}.git")
     plan = publications.target("dep_b1", ver, "test")
     proof = publications.identity(plan, ver)
-    parsed = parse_manifest(manifest_text, framework_version="1.0.0a2+st402.1")
+    parsed = parse_manifest(manifest_text, framework_version="1.0.0a2")
     entry = parsed.entries["browser_job"]
     live_dir = tmp_path / "live" / "dep_b1"
     live_dir.mkdir(parents=True, exist_ok=True)
@@ -495,7 +495,7 @@ def test_browser_script_profile_enforcement_and_diagnostics_denial(console_engin
                     "entry_contracts": {"browser_job": expected_script_contract(entry)},
                     "image_id": digest,
                     "python": "3.12.13",
-                    "strider": "1.0.0a2+st402.1",
+                    "strider": "1.0.0a2",
                     "registry_digest": request_digest(registry),
                     "bindings": {},
                     "strict": True,

@@ -64,7 +64,7 @@ def _manifest_yaml(project_id: str, entry: str) -> str:
         f"project: {project_id}\n"
         "framework:\n"
         "  name: strider\n"
-        "  version: 1.0.0a2+st402.1\n"
+        "  version: 1.0.0a2\n"
         "spiders:\n"
         f"  - name: {entry}\n"
         "    kind: Spider\n"
@@ -128,7 +128,7 @@ def _setup_local_project(
         "source_digest": digest,
         "lock_digest": digest,
         "python_version": "3.12.11",
-        "framework_version": "1.0.0a2+st402.1",
+        "framework_version": "1.0.0a2",
         "manifest": manifest_text,
         "registry": registry,
         "passed": True,
@@ -154,7 +154,7 @@ def _setup_local_project(
         "entries": {entry: "Spider"},
         "image_id": digest,
         "python": "3.12.11",
-        "strider": "1.0.0a2+st402.1",
+        "strider": "1.0.0a2",
         "registry_digest": request_digest(registry),
         "bindings": bindings,
         "redis_generations": {"app_redis": 1},
@@ -405,7 +405,7 @@ def test_stage5_node_agent_log_proxy_metrics_and_alertmanager_closed_loop(
             "source_digest": digest,
             "lock_digest": digest,
             "python_version": "3.12.11",
-            "framework_version": "1.0.0a2+st402.1",
+            "framework_version": "1.0.0a2",
             "manifest": _manifest_yaml(project_id, entry),
             "registry": registry,
             "passed": True,
@@ -430,7 +430,7 @@ def test_stage5_node_agent_log_proxy_metrics_and_alertmanager_closed_loop(
         "entries": {entry: "Spider"},
         "image_id": digest,
         "python": "3.12.11",
-        "strider": "1.0.0a2+st402.1",
+        "strider": "1.0.0a2",
         "registry_digest": request_digest(registry),
         "bindings": bindings,
         "redis_generations": {"app_redis": 1},
@@ -695,7 +695,7 @@ def test_stage5_mysql_innodb_migration_and_concurrent_locks_gate():
                     lock_digest="sha256:" + "a" * 64,
                     manifest="apiVersion: strider.console/v1",
                     registry={"s": "m:f"},
-                    framework_version="1.0.0a2+st402.1",
+                    framework_version="1.0.0a2",
                     validation={"verified": True},
                 )
             )

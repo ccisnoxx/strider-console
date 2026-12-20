@@ -6,7 +6,7 @@ import sqlalchemy as sa
 from redis import Redis, RedisError
 from strider import RedisEventOutboxStore
 from strider.control import AdminRunView
-from strider.diagnostics import event_inventory, queue_inventory
+from strider_console.diagnostics_compat import event_inventory, queue_inventory
 from strider.queue import QueueConnectionError, RedisLeaseQueue
 
 from strider_console.adapters.strider.commits import (
@@ -63,7 +63,7 @@ def _result(raw):
 def execution_observation(record):
     view = AdminRunView(record)
     observation = {
-        key: view[key]
+        key: view.get(key)
         for key in (
             "activation_stage",
             "launch_pending",
@@ -74,6 +74,11 @@ def execution_observation(record):
         )
     }
     observation["identity"] = {key: view[key] for key in IDENTITY if view[key] is not None}
+    # 1.0.0a2 AdminRunView omits compatibility fields retained by Console's
+    # RunRecord shim. Read them from the record when the view has no value.
+    for key in ("exit_proof", "exit_code", "finished_at", "termination_unverified", "launch_pending"):
+        if observation.get(key) is None and hasattr(record, key):
+            observation[key] = getattr(record, key)
     if getattr(record, "execution_backend", None) == "docker":
         if view["launch_pending"]:
             # 创建前落库的是计划名，只有实际容器 ID 才能用于对照退出证明。

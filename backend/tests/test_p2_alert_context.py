@@ -28,7 +28,7 @@ MANIFEST_YAML = """apiVersion: strider.console/v1
 project: p2_alert
 framework:
   name: strider
-  version: 1.0.0a2+st402.1
+  version: 1.0.0a2
 spiders:
   - name: books
     kind: Spider
@@ -59,7 +59,7 @@ def _seed_alert_job(tmp_path: Path):
                 lock_digest="sha256:" + "c" * 64,
                 manifest=MANIFEST_YAML,
                 registry={"books": "p2_alert.workers:build_books"},
-                framework_version="1.0.0a2+st402.1",
+                framework_version="1.0.0a2",
                 validation={"verified": True},
             )
         )

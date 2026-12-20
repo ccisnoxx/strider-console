@@ -187,7 +187,7 @@ def test_flask_artifact_preview_download_rbac_proxy_audit_and_tamper_detection(
                     lock_digest="sha256:" + "2" * 64,
                     manifest="apiVersion: strider.console/v1\n",
                     registry={"export_prices": "m:f"},
-                    framework_version="1.0.0a2+st402.1",
+                    framework_version="1.0.0a2",
                     validation={"verified": True},
                 )
             )

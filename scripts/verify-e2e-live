@@ -281,7 +281,7 @@ def _check_task_b_zero_mod_python_script(work_dir: Path) -> dict:
             "--image-id",
             "sha256:" + "a" * 64,
             "--framework-version",
-            "1.0.0a2+st402.1",
+            "1.0.0a2",
             "--artifact-out",
             str(pub / "artifacts.json"),
             "--baked-out",
@@ -411,7 +411,7 @@ def _check_task_c_checkpoint_and_browser_artifact(work_dir: Path) -> dict:
             "--image-id",
             "sha256:" + "b" * 64,
             "--framework-version",
-            "1.0.0a2+st402.1",
+            "1.0.0a2",
             "--browser-engine",
             "chromium",
             "--browser-version",
@@ -499,7 +499,7 @@ def _check_wp45_wp46_release_and_service_tokens(work_dir: Path) -> dict:
 project: proj_wp47_e2e
 framework:
   name: strider
-  version: "1.0.0a2+st402.1"
+  version: "1.0.0a2"
 entries:
   - name: sync_script
     kind: PythonScript
@@ -530,10 +530,10 @@ entries:
 """
     manifest_v2 = manifest_v1.replace("default: 20", "default: 50")
     c_v1 = expected_script_contract(
-        parse_manifest(manifest_v1, framework_version="1.0.0a2+st402.1").entries["sync_script"]
+        parse_manifest(manifest_v1, framework_version="1.0.0a2").entries["sync_script"]
     )
     c_v2 = expected_script_contract(
-        parse_manifest(manifest_v2, framework_version="1.0.0a2+st402.1").entries["sync_script"]
+        parse_manifest(manifest_v2, framework_version="1.0.0a2").entries["sync_script"]
     )
 
     engine = make_sqlite_engine(work_dir / "wp45_wp46.db")
@@ -548,7 +548,7 @@ entries:
                 lock_digest="sha256:" + "a" * 64,
                 manifest=manifest_v1,
                 registry={"sync_script": "pkg:build_sync"},
-                framework_version="1.0.0a2+st402.1",
+                framework_version="1.0.0a2",
                 validation={"verified": True, "git_ref": "refs/tags/v1"},
             )
         )
@@ -625,7 +625,7 @@ entries:
         "lock_digest": "sha256:" + "b" * 64,
         "manifest": manifest_v2,
         "registry": {"sync_script": "pkg:build_sync"},
-        "framework_version": "1.0.0a2+st402.1",
+        "framework_version": "1.0.0a2",
         "validation": {"verified": True, "git_ref": "refs/tags/v2"},
     }
     fake_dep_v2 = {

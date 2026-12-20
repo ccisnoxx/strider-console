@@ -1,6 +1,6 @@
 # RFC-001：Strider Console 产品化演进路线图（P1–P5）与 P1 详细实施方案
 
-> **基线提交**：`strider-console@2f02f01`（起始 Alembic 修订 `0011`，P1–P4 实施后推进至 `0015`；联合发布清单 [release-manifest.json](../release-manifest.json) 固定 `strider 1.0.0a2+st402.1`）  
+> **基线提交**：`strider-console@2f02f01`（起始 Alembic 修订 `0011`，P1–P4 实施后推进至 `0015`；联合发布清单 [release-manifest.json](../release-manifest.json) 固定 `strider 1.0.0a2`）  
 > **文档状态**：P1–P4 Implemented（P1 `0012` / P2 `0013` / P3 `0014` / P4 `0015` 均已在单仓交付并通过回归与独立安全审计；P5 待业务诉求确认后立项）  
 > **参考输入**：`feaplat` 产品操作流对照分析 + 当前代码库实证校准
 
@@ -64,7 +64,7 @@ flowchart LR
 
 #### P3：业务监控自动面板、严格字段质量与时效分析（Alembic `0014`）
 - **范围**：
-  1. **双通道字段质量与遥测协议（Telemetry v2）**：在 Console 侧 [telemetry.py](../backend/src/strider_console/telemetry.py) 先行交付 `FieldQualityTracker` 与 `TelemetryEmitter` 扩展（严格区分 `missing`、`null`、合法 `0`/`False`、空字符串/空集合、类型不匹配；标注提取/校验/已提交阶段与抽样率），存量 `strider 1.0.0a2+st402.1` 爬虫无需改动即可由通道 1 自动获得请求、权威产出与批次/任务时效视图；待上游 `strider` 发版后自动挂载通道 2。
+  1. **双通道字段质量与遥测协议（Telemetry v2）**：在 Console 侧 [telemetry.py](../backend/src/strider_console/telemetry.py) 先行交付 `FieldQualityTracker` 与 `TelemetryEmitter` 扩展（严格区分 `missing`、`null`、合法 `0`/`False`、空字符串/空集合、类型不匹配；标注提取/校验/已提交阶段与抽样率），存量 `strider 1.0.0a2` 爬虫无需改动即可由通道 1 自动获得请求、权威产出与批次/任务时效视图；待上游 `strider` 发版后自动挂载通道 2。
   2. **Console 侧跨运行时序聚合与自动业务看板**：提供请求与解析、数据产出、字段质量、任务与批次四组自动视图及自定义业务指标声明渲染；Prometheus 仅暴露低基数维度。
   3. **异常诊断下钻链路**：支持从指标异常时段定位版本、受影响运行、实例日志及**脱敏结构化校验摘要**（字段名、规则码、期望/实际类型、脱敏记录哈希，不回传明文正文或 URL 参数）。
   4. **批次进度与 ETA 分析**：在 [BatchMonitor.vue](../frontend/src/components/BatchMonitor.vue) / [TaskMonitor.vue](../frontend/src/components/TaskMonitor.vue) 补充有效处理速率、最后有进度时间、预计完成时间与停滞提示；总量未知或样本不足时显式标注无法估算及原因。
@@ -79,7 +79,7 @@ flowchart LR
   3. **Docker 节点分层 `diagnostics` 与跨节点 `rerun`**：
      - 放开 Docker 4 类只读诊断扫描及 `command` 回放、`uncertain` 核对；运行中 `request`/`event` 热重投因远程容器无本地 `.drain` 文件锁保守拦截（`remote_drain_unsupported`）；
      - 放开 Docker 单机、协作组及 `TaskSpider`/`BatchSpider` 跨故障节点漂移独立 `rerun`；
-     - **实证框架硬边界**：已锁定 `strider==1.0.0a2+st402.1` 的 `WorkerSupervisor`（`supervisor.py:382-383`）硬拒绝在 `DockerExecutionBackend` 携带 `run_context` 且 `docker_worker.py` 未透传 `run_context`。因此在升级上游 `strider` 前，Docker 部署明确仅暴露 `["diagnostics", "rerun"]` 并拒绝 `recovery_mode != "none"`（本地进程后端保持完整原地 `recover` + `rerun`；Console 侧同节点多槽重占底座已预留）。
+     - **实证框架硬边界**：已锁定 `strider==1.0.0a2` 的 `WorkerSupervisor`（`supervisor.py:382-383`）硬拒绝在 `DockerExecutionBackend` 携带 `run_context` 且 `docker_worker.py` 未透传 `run_context`。因此在升级上游 `strider` 前，Docker 部署明确仅暴露 `["diagnostics", "rerun"]` 并拒绝 `recovery_mode != "none"`（本地进程后端保持完整原地 `recover` + `rerun`；Console 侧同节点多槽重占底座已预留）。
   4. **受控作业级自动恢复**：配置允许异常类型、最大重试次数、指数退避与上限、时间窗重启预算、以及 `auto_recovery_exhausted`/`auto_recovery_blocked` 告警；严格限定仅在 `exit_status == "VERIFIED"`（瞬态 `UNVERIFIED` 设 30s 宽限后阻断）且 `evidence_status != "CONFLICT"`、非用户主动 `STOP`、未转入 `manual_review` 时触发。
 - **依赖**：P1.1 协作组视图、P2 策略与通知底座。
 - **验收标准**：混合标签节点按高约束成员优先装箱且受控容器参数精确渲染；Docker 节点完成分层诊断与跨节点 `rerun`；自动恢复严格遵守预算、指数退避、安全硬闸门与并发精确一次语义。

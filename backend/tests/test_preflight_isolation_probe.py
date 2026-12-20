@@ -269,7 +269,7 @@ def test_preflight_observe_readiness_and_publications_end_to_end_auto_probe(redi
         "project: auto_iso\n"
         "framework:\n"
         "  name: strider\n"
-        "  version: 1.0.0a2+st402.1\n"
+        "  version: 1.0.0a2\n"
         "spiders:\n"
         "  - name: sync_orders\n"
         "    kind: Spider\n"
@@ -309,7 +309,7 @@ def test_preflight_observe_readiness_and_publications_end_to_end_auto_probe(redi
         "git_sha": "3" * 40,
         "manifest": manifest_text,
         "registry": registry,
-        "framework_version": "1.0.0a2+st402.1",
+        "framework_version": "1.0.0a2",
         "lock_digest": readiness_mod.installed_lock(),
         "validation": {
             "image_id": digest,
@@ -352,7 +352,7 @@ def test_preflight_observe_readiness_and_publications_end_to_end_auto_probe(redi
             "actual": {
                 **obs_ok,
                 "python_version": preflight_mod.platform.python_version(),
-                "strider": "1.0.0a2+st402.1",
+                "strider": "1.0.0a2",
             },
         },
     ):
@@ -375,7 +375,7 @@ def test_preflight_observe_readiness_and_publications_end_to_end_auto_probe(redi
                     "source_digest": digest,
                     "lock_digest": build["lock_digest"],
                     "python_version": build["validation"]["python_version"],
-                    "framework_version": "1.0.0a2+st402.1",
+                    "framework_version": "1.0.0a2",
                     "manifest": manifest_text,
                     "registry": registry,
                     "passed": True,

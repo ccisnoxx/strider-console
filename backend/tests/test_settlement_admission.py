@@ -38,7 +38,7 @@ def _manifest_yaml(
     project_name: str,
     spiders_block: str,
     *,
-    framework_version: str = "1.0.0a2+st402.1",
+    framework_version: str = "1.0.0a2",
 ) -> str:
     return (
         "apiVersion: strider.console/v1\n"
@@ -116,7 +116,7 @@ def _write_publication_files(
     plan_bindings: dict,
     checks_extra: dict | None = None,
     environment: str = "prod",
-    framework_version: str = "1.0.0a2+st402.1",
+    framework_version: str = "1.0.0a2",
 ):
     artifacts_path = pub_root / "artifacts.json"
     targets_path = pub_root / "targets.json"
@@ -271,7 +271,7 @@ def test_unregistered_settlement_adapter_rejected_at_deployment_job_activation_a
                 lock_digest="sha256:" + "a" * 64,
                 manifest=manifest_text,
                 registry={"metrics_sync": "analytics.worker:build"},
-                framework_version="1.0.0a2+st402.1",
+                framework_version="1.0.0a2",
                 validation={"verified": True},
             )
         )

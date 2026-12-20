@@ -18,7 +18,7 @@ from redis.retry import Retry
 from strider import RedisEventOutboxStore
 from strider.control.models import RunCommand
 from strider.core.serialization import deserialize_request_v2
-from strider.diagnostics import command_inventory, event_inventory, queue_inventory
+from strider_console.diagnostics_compat import command_inventory, event_inventory, queue_inventory
 from strider.queue import RedisLeaseQueue
 
 from strider_console.adapters.strider.commits import read_inputs

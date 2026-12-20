@@ -38,7 +38,7 @@ MANIFEST_YAML = """apiVersion: strider.console/v1
 project: p4_prof
 framework:
   name: strider
-  version: 1.0.0a2+st402.1
+  version: 1.0.0a2
 spiders:
   - name: browser_spider
     kind: Spider
@@ -90,12 +90,12 @@ def _write_node_heartbeat(
 
 
 def test_profile_catalog_overrides_manifest_and_docker_args_injection(tmp_path: Path):
-    parsed = parse_manifest(MANIFEST_YAML, framework_version="1.0.0a2+st402.1")
+    parsed = parse_manifest(MANIFEST_YAML, framework_version="1.0.0a2")
     assert parsed.spiders["browser_spider"].resource_profile == "browser-medium"
 
     bad_manifest = MANIFEST_YAML.replace("browser-medium", "privileged-root")
     with pytest.raises(ManifestError):
-        parse_manifest(bad_manifest, framework_version="1.0.0a2+st402.1")
+        parse_manifest(bad_manifest, framework_version="1.0.0a2")
 
     assert normalize_node_labels(["browser", "http", "browser"]) == ("browser", "http")
     with pytest.raises(ValueError):
@@ -162,7 +162,7 @@ def test_multislot_label_placement_structured_block_reasons_and_quota(tmp_path: 
     node_checks_dict = {
         "image_id": "sha256:" + "1" * 64,
         "python": "3.12.11",
-        "strider": "1.0.0a2+st402.1",
+        "strider": "1.0.0a2",
         "strict": True,
     }
     checks_digest = publications.node_checks(node_checks_dict)
@@ -179,7 +179,7 @@ def test_multislot_label_placement_structured_block_reasons_and_quota(tmp_path: 
                 lock_digest="sha256:" + "2" * 64,
                 manifest=MANIFEST_YAML,
                 registry={"browser_spider": "p4_prof.workers:build_browser"},
-                framework_version="1.0.0a2+st402.1",
+                framework_version="1.0.0a2",
                 validation={"verified": True},
             )
         )
@@ -199,7 +199,7 @@ def test_multislot_label_placement_structured_block_reasons_and_quota(tmp_path: 
                     "ready": True,
                     "backend": "docker",
                     "identity": ident,
-                    "strider": "1.0.0a2+st402.1",
+                    "strider": "1.0.0a2",
                     "node_checks": checks_digest,
                     "sink_targets": {"s1": "tbl_s1"},
                     "resources": {
@@ -304,7 +304,7 @@ def test_cross_pool_project_slot_quota_concurrent_barrier(tmp_path: Path, monkey
     node_checks_dict = {
         "image_id": "sha256:" + "1" * 64,
         "python": "3.12.11",
-        "strider": "1.0.0a2+st402.1",
+        "strider": "1.0.0a2",
         "strict": True,
     }
     checks_digest = publications.node_checks(node_checks_dict)
@@ -321,7 +321,7 @@ def test_cross_pool_project_slot_quota_concurrent_barrier(tmp_path: Path, monkey
                 lock_digest="sha256:" + "2" * 64,
                 manifest=MANIFEST_YAML,
                 registry={"fast": "p4_prof.workers:build_fast", "browser_spider": "p4_prof.workers:build_browser"},
-                framework_version="1.0.0a2+st402.1",
+                framework_version="1.0.0a2",
                 validation={"verified": True},
             )
         )
@@ -342,7 +342,7 @@ def test_cross_pool_project_slot_quota_concurrent_barrier(tmp_path: Path, monkey
                         "ready": True,
                         "backend": "docker",
                         "identity": ident,
-                        "strider": "1.0.0a2+st402.1",
+                        "strider": "1.0.0a2",
                         "node_checks": checks_digest,
                         "sink_targets": {"s1": "tbl_s1"},
                         "resources": {

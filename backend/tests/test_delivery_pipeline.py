@@ -86,12 +86,12 @@ def _synthetic_manifest(wheel: Path, commit: str, version: str) -> dict:
 def test_release_manifest_is_valid_and_matches_installed_strider_capabilities():
     manifest = load_release_manifest(REPO_ROOT / "release-manifest.json")
     assert manifest["console"]["schema_revision"] == PLATFORM_SCHEMA_REVISION
-    assert manifest["strider"]["commit"] == "6f96104d0bd863a8d477f34138f6746d617b8b1f"
-    assert manifest["strider"]["version"] == "1.0.0a2+st402.1"
+    assert manifest["strider"]["commit"] == "7bd66bc3775b9b49b5985d5795030dcdb4ac876f"
+    assert manifest["strider"]["version"] == "1.0.0a2"
 
     probe = probe_installed_strider(manifest, require_exact_version=True)
     assert probe["compatible"] is True
-    assert probe["installed_version"] == "1.0.0a2+st402.1"
+    assert probe["installed_version"] == "1.0.0a2"
     for cap in manifest["protocols"]["required_capabilities"]:
         assert probe["capabilities"][cap] is True
 
@@ -330,9 +330,9 @@ def test_verify_delivery_cli_and_evidence_generation(tmp_path):
         assert report["console"]["git_sha"]
     else:
         assert report["console"]["git_sha"] is None
-    assert report["strider"]["commit"] == "6f96104d0bd863a8d477f34138f6746d617b8b1f"
+    assert report["strider"]["commit"] == "7bd66bc3775b9b49b5985d5795030dcdb4ac876f"
     assert report["installed_probe"]["compatible"] is True
-    assert report["installed_probe"]["installed_version"] == "1.0.0a2+st402.1"
+    assert report["installed_probe"]["installed_version"] == "1.0.0a2"
 
 
 def test_web_api_import_isolation_does_not_load_dispatcher():

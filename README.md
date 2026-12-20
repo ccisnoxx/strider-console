@@ -19,7 +19,7 @@
 
 ```sh
 # 使用已归档 wheel 或本地 Strider Git 仓库（公开发布后可直接无参运行）
-./scripts/prepare-delivery --wheel /path/to/strider-1.0.0a2+st402.1-py3-none-any.whl
+./scripts/prepare-delivery --wheel /path/to/strider-1.0.0a2-py3-none-any.whl
 # 或：./scripts/prepare-delivery --strider-repo /path/to/strider
 ```
 
@@ -27,7 +27,7 @@
 
 ```sh
 .venv/bin/python scripts/verify-delivery \
-  --wheel .delivery/strider-1.0.0a2+st402.1-py3-none-any.whl \
+  --wheel .delivery/strider-1.0.0a2-py3-none-any.whl \
   --installed --require-exact-version
 ```
 

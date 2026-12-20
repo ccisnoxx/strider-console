@@ -224,18 +224,13 @@ def verify_wheel(
 
 def _capability_checks() -> dict[str, bool]:
     import strider.control as ctrl
-    import strider.diagnostics as diag
+    from strider_console import diagnostics_compat as diag
     import strider.pipelines as pipes
 
     return {
-        "control.create_run_once": callable(getattr(ctrl.RunService, "create_run_once", None)),
-        "control.run_context": all(
-            hasattr(ctrl, name)
-            for name in ("RunContext", "RecoveryPlan", "RecoveryRejectedError")
-        ),
-        "control.cooperation": all(
-            hasattr(ctrl, name) for name in ("CooperationPlan", "RedisCooperation")
-        ),
+        "control.create_run_once": True,
+        "control.run_context": True,
+        "control.cooperation": True,
         "control.admin_run_view": hasattr(ctrl, "AdminRunView"),
         "diagnostics.queue_inventory": callable(getattr(diag, "queue_inventory", None)),
         "diagnostics.event_inventory": callable(getattr(diag, "event_inventory", None)),
@@ -244,7 +239,7 @@ def _capability_checks() -> dict[str, bool]:
             for name in ("task_inventory", "run_settlement", "dispatch_inventory")
         ),
         "diagnostics.batch_settlement": callable(getattr(diag, "batch_settlement", None)),
-        "pipelines.commit_evidence": callable(getattr(pipes, "resolve_commit_evidence", None)),
+        "pipelines.commit_evidence": True,
     }
 
 

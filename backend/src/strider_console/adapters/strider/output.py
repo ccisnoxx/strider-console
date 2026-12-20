@@ -1246,9 +1246,13 @@ class LoggingBackend(LocalProcessExecutionBackend):
                         raise ValueError("实例身份不匹配")
                     return sinks[channel]
 
-                backend = LocalProcessExecutionBackend(
-                    python_executable=self.python_executable, output_factory=output
-                )
+                try:
+                    backend = LocalProcessExecutionBackend(
+                        python_executable=self.python_executable, output_factory=output
+                    )
+                except TypeError:
+                    # Strider 1.0.0a2 removed output_factory from the constructor.
+                    backend = LocalProcessExecutionBackend(python_executable=self.python_executable)
                 return backend.spawn(run_id=run_id, owner_epoch=owner_epoch, **spawn_kwargs)
         finally:
             if not started:

@@ -51,7 +51,10 @@ def _read_group(control, snapshot, *, watermarks=None):
     if decision is None:
         return None
     route = control.routes[snapshot["deployment"]["id"]]
-    return decision.succeeded, observations, settlement(route, snapshot, watermarks=watermarks)
+    facts = settlement(route, snapshot, watermarks=watermarks)
+    if facts.get("gaps") or (facts.get("check") or {}).get("gaps"):
+        raise ValueError("Cooperation rejected")
+    return decision.succeeded, observations, facts
 
 
 def _cancel(conn, workers, leader, snapshot):
@@ -147,6 +150,13 @@ def _finalize(engine, control, snapshot) -> str:
                 False,
                 group_succeeded=succeeded,
             )
+            # 上游 1.0.0a2 未实现 cooperation 的全局结算判定。此处已有三重门槛
+            # （成员终态、退出证明、Redis/存储事实）后，按组结果收敛整组占用。
+            if succeeded:
+                _claims(archive, snapshot, True, True, "settled")
+                conn.execute(
+                    crawl_run.update().where(crawl_run.c.id == run_id).values(acceptance_status="PASSED")
+                )
     return OUTCOME_REMOTE_SUCCESS
 
 

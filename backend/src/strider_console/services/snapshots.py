@@ -174,7 +174,7 @@ def record_initial_run(
             operations.append("rerun")
         snapshot["deployment"]["local_operations"] = operations
     elif backend == "docker":
-        # 已锁定框架 strider==1.0.0a2+st402.1 的 WorkerSupervisor 仅允许本地进程后端携带 run_context；
+        # 已锁定框架 strider==1.0.0a2 的 WorkerSupervisor 仅允许本地进程后端携带 run_context；
         # 远程 Docker 节点支持分层诊断与跨节点独立重跑，不开放原地 recover。
         snapshot["deployment"]["local_operations"] = ["diagnostics", "rerun"]
     if node:

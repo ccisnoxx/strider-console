@@ -64,7 +64,7 @@ CHECKPOINT_EXAMPLE_DIR = REPO_ROOT / "examples" / "python-checkpoint-script"
 
 def test_manifest_bundler_and_docker_policy_for_file_cursor(console_engine, tmp_path: Path):
     manifest_text = (CHECKPOINT_EXAMPLE_DIR / "manifest.yaml").read_text(encoding="utf-8")
-    parsed = parse_manifest(manifest_text, framework_version="1.0.0a2+st402.1")
+    parsed = parse_manifest(manifest_text, framework_version="1.0.0a2")
     entry = parsed.entries["resumable_sync"]
     assert entry.capabilities.checkpoint_mode == "file_cursor"
     assert entry.capabilities.checkpoint_max_bytes == 65536
@@ -73,11 +73,11 @@ def test_manifest_bundler_and_docker_policy_for_file_cursor(console_engine, tmp_
     # 非法 checkpoint 配置被拒绝
     bad_size = manifest_text.replace("max_bytes: 65536", "max_bytes: 9999999")
     with pytest.raises(ManifestError, match="max_bytes"):
-        parse_manifest(bad_size, framework_version="1.0.0a2+st402.1")
+        parse_manifest(bad_size, framework_version="1.0.0a2")
 
     bad_fmt = manifest_text.replace("format: json", "format: pickle")
     with pytest.raises(ManifestError, match="format"):
-        parse_manifest(bad_fmt, framework_version="1.0.0a2+st402.1")
+        parse_manifest(bad_fmt, framework_version="1.0.0a2")
 
     # CI 打包脚手架成功生成包含 checkpoint_mode='file_cursor' 的只读绑定模块
     art_out = tmp_path / "artifacts.json"
@@ -143,7 +143,7 @@ def test_manifest_bundler_and_docker_policy_for_file_cursor(console_engine, tmp_
                 lock_digest="sha256:" + "b" * 64,
                 manifest=manifest_text,
                 registry={"resumable_sync": "_strider_script_entries:resumable_sync"},
-                framework_version="1.0.0a2+st402.1",
+                framework_version="1.0.0a2",
                 validation={"kind": "local", "verified": True},
             )
         )
@@ -164,7 +164,7 @@ def test_manifest_bundler_and_docker_policy_for_file_cursor(console_engine, tmp_
                     "strict": True,
                     "resources": {},
                     "backend": "docker",
-                    "strider": "1.0.0a2+st402.1",
+                    "strider": "1.0.0a2",
                     "entries": {"resumable_sync": "PythonScript"},
                     "entry_contracts": {"resumable_sync": expected_script_contract(entry)},
                     "identity": "ident_cp_d1",
@@ -383,7 +383,7 @@ class _FakeControl:
 
 def _seed_docker_checkpoint_env(conn, *, auto_policy: dict | None = None):
     manifest_text = (CHECKPOINT_EXAMPLE_DIR / "manifest.yaml").read_text(encoding="utf-8")
-    parsed = parse_manifest(manifest_text, framework_version="1.0.0a2+st402.1")
+    parsed = parse_manifest(manifest_text, framework_version="1.0.0a2")
     entry = parsed.entries["resumable_sync"]
 
     conn.execute(project.insert().values(id="demo_checkpoint_script", repository="https://example.com/cp.git"))
@@ -409,7 +409,7 @@ def _seed_docker_checkpoint_env(conn, *, auto_policy: dict | None = None):
             lock_digest="sha256:" + "e" * 64,
             manifest=manifest_text,
             registry={"resumable_sync": "_strider_script_entries:resumable_sync"},
-            framework_version="1.0.0a2+st402.1",
+            framework_version="1.0.0a2",
             validation={"kind": "local", "verified": True},
         )
     )
@@ -430,7 +430,7 @@ def _seed_docker_checkpoint_env(conn, *, auto_policy: dict | None = None):
                 "strict": True,
                 "resources": {},
                 "backend": "docker",
-                "strider": "1.0.0a2+st402.1",
+                "strider": "1.0.0a2",
                 "entries": {"resumable_sync": "PythonScript"},
                 "entry_contracts": {"resumable_sync": expected_script_contract(entry)},
                 "identity": "ident_cp_e2e",

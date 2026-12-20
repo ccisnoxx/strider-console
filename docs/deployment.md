@@ -37,7 +37,7 @@
 在仓库根目录执行（离线/预发布时传入 `--wheel` 或 `--strider-repo`，参见 `docs/delivery.md`）：
 
 ```sh
-./scripts/prepare-delivery --wheel /path/to/strider-1.0.0a2+st402.1-py3-none-any.whl
+./scripts/prepare-delivery --wheel /path/to/strider-1.0.0a2-py3-none-any.whl
 ```
 
 构建镜像时，`deploy/compose/console.Dockerfile` 会在镜像内再次运行 `scripts/verify-delivery --wheel` 与 `--installed --require-exact-version`，拒绝任何摘要或能力不符的制品。

@@ -27,7 +27,7 @@ def _manifest_with_monitoring(block: str) -> str:
 project: p3_mon
 framework:
   name: strider
-  version: 1.0.0a2+st402.1
+  version: 1.0.0a2
 spiders:
   - name: books
     kind: Spider

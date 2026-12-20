@@ -29,7 +29,7 @@ MANIFEST_YAML = """apiVersion: strider.console/v1
 project: proj_meta
 framework:
   name: strider
-  version: 1.0.0a2+st402.1
+  version: 1.0.0a2
 spiders:
   - name: books
     kind: Spider
@@ -69,7 +69,7 @@ def _setup_meta_env(tmp_path: Path):
                 lock_digest="sha256:" + "c" * 64,
                 manifest=MANIFEST_YAML,
                 registry={"books": "proj_meta.workers:build_books"},
-                framework_version="1.0.0a2+st402.1",
+                framework_version="1.0.0a2",
                 validation={"verified": True},
             )
         )
@@ -305,7 +305,7 @@ def test_job_metadata_lifecycle_pause_reason_and_active_run_projection(tmp_path:
                             "id": "rel_meta_1",
                             "git_sha": "a" * 40,
                             "image_digest": "sha256:" + "b" * 64,
-                            "framework_version": "1.0.0a2+st402.1",
+                            "framework_version": "1.0.0a2",
                         },
                         "deployment": {
                             "id": "dep_meta_prod",

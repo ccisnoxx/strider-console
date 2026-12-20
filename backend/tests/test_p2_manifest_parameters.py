@@ -22,7 +22,7 @@ def _manifest_with_params(props_yaml: str, resources_yaml: str = "") -> str:
         "project: p2_params\n"
         "framework:\n"
         "  name: strider\n"
-        "  version: 1.0.0a2+st402.1\n"
+        "  version: 1.0.0a2\n"
         "spiders:\n"
         "  - name: books\n"
         "    kind: Spider\n"

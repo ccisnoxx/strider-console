@@ -49,7 +49,7 @@ def _seed_base(conn) -> tuple[str, str]:
             lock_digest="sha256:" + "2" * 64,
             manifest="apiVersion: strider.console/v1\n",
             registry={"e": "m:f"},
-            framework_version="1.0.0a2+st402.1",
+            framework_version="1.0.0a2",
             validation={"verified": True},
         )
     )

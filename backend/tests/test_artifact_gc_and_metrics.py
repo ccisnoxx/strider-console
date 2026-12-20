@@ -135,7 +135,7 @@ def test_node_config_artifacts_and_metrics_exposure(tmp_path, console_engine):
         "worker_image": "worker:test",
         "capacity": 2,
         "log_proxy": {"host": "127.0.0.1", "port": 0, "token": "StrongProxyToken_123456"},
-        "checks": {"image_id": "sha256:" + "1" * 64, "strict": True, "strider": "1.0.0a2+st402.1"},
+        "checks": {"image_id": "sha256:" + "1" * 64, "strict": True, "strider": "1.0.0a2"},
         "artifacts": {
             "max_total_bytes": 10_485_760,
             "max_age_seconds": 86400,
@@ -211,7 +211,7 @@ def test_node_config_artifacts_and_metrics_exposure(tmp_path, console_engine):
                 git_sha="1" * 40,
                 image_digest="sha256:" + "1" * 64,
                 lock_digest="sha256:" + "2" * 64,
-                framework_version="1.0.0a2+st402.1",
+                framework_version="1.0.0a2",
                 manifest="",
                 registry={},
                 validation={},

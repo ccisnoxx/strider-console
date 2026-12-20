@@ -160,7 +160,7 @@ def test_task_spider_and_batch_spider_assessment_preserve_safety_guards():
 
 
 def test_task_spider_and_batch_spider_zero_count_runresult_compatibility():
-    """以固定 Strider 1.0.0a2+st402.1 的真实 RunResult.to_dict() 核实零计数省略兼容边界。"""
+    """以固定 Strider 1.0.0a2 的真实 RunResult.to_dict() 核实零计数省略兼容边界。"""
     from strider.core.runtime import RunResult
 
     zero_dict = RunResult(
@@ -311,7 +311,7 @@ def test_cross_observation_process_run_id_change_triggers_restart_continuity_che
             "git_sha": "5" * 40,
             "image_digest": "sha256:" + "e" * 64,
             "lock_digest": "sha256:" + "e" * 64,
-            "framework_version": "1.0.0a2+st402.1",
+            "framework_version": "1.0.0a2",
             "manifest_digest": "m" * 64,
             "registry_digest": "r" * 64,
         },
@@ -344,7 +344,7 @@ def test_cross_observation_process_run_id_change_triggers_restart_continuity_che
                 lock_digest="sha256:" + "e" * 64,
                 manifest="x",
                 registry={"items_sync": "leg.w:b"},
-                framework_version="1.0.0a2+st402.1",
+                framework_version="1.0.0a2",
                 validation={"verified": True},
             )
         )

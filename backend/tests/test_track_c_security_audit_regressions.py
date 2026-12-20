@@ -304,7 +304,7 @@ def test_p1_1_script_checkpoint_not_started_releases_session_slot(console_engine
             "restore_strategy": "storage_state",
         }
         updated_manifest = yaml.safe_dump(m_doc, sort_keys=False)
-        parsed = parse_manifest(updated_manifest, framework_version="1.0.0a2+st402.1")
+        parsed = parse_manifest(updated_manifest, framework_version="1.0.0a2")
         conn.execute(
             release.update().where(release.c.id == rel_id).values(manifest=updated_manifest)
         )

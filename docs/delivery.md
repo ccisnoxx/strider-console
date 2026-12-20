@@ -33,7 +33,7 @@
 
 ```sh
 ./scripts/prepare-delivery \
-  --wheel /path/to/strider-1.0.0a2+st402.1-py3-none-any.whl \
+  --wheel /path/to/strider-1.0.0a2-py3-none-any.whl \
   --write-evidence .delivery/verification.json
 ```
 
@@ -47,17 +47,17 @@
   --write-evidence .delivery/verification.json
 ```
 
-脚本会验证指定仓库中存在 `strider.commit`（`6f96104d0bd863a8d477f34138f6746d617b8b1f`），通过 `git archive` 导出纯净源码树并用 `uv --no-cache build --wheel` 构建，再以显式源码重建溯源模式（`--strider-repo ... --allow-source-rebuild`）与该提交的 `git archive` 逐文件比对、核验 `content_sha256` 并在核验证据中记录新制品的完整 `wheel_sha256`。
+脚本会验证指定仓库中存在 `strider.commit`（`7bd66bc3775b9b49b5985d5795030dcdb4ac876f`），通过 `git archive` 导出纯净源码树并用 `uv --no-cache build --wheel` 构建，再以显式源码重建溯源模式（`--strider-repo ... --allow-source-rebuild`）与该提交的 `git archive` 逐文件比对、核验 `content_sha256` 并在核验证据中记录新制品的完整 `wheel_sha256`。
 
 ## 3. 单独执行交付核验（`scripts/verify-delivery`）
 
 ```sh
 # 1. 核验预制 wheel（默认同时强校验整包 wheel_sha256 与确定性 content_sha256）
-python3 scripts/verify-delivery --wheel .delivery/strider-1.0.0a2+st402.1-py3-none-any.whl
+python3 scripts/verify-delivery --wheel .delivery/strider-1.0.0a2-py3-none-any.whl
 
 # 1b. 若为本地从固定 Git 提交重建的 wheel，必须同时指定 --strider-repo 与 --allow-source-rebuild
 python3 scripts/verify-delivery \
-  --wheel .delivery/strider-1.0.0a2+st402.1-py3-none-any.whl \
+  --wheel .delivery/strider-1.0.0a2-py3-none-any.whl \
   --strider-repo /path/to/strider \
   --allow-source-rebuild
 
@@ -69,7 +69,7 @@ python3 scripts/verify-delivery --check-remote
 
 # 4. 生成绑定当前 Console 提交与制品摘要的复验证据
 .venv/bin/python scripts/verify-delivery \
-  --wheel .delivery/strider-1.0.0a2+st402.1-py3-none-any.whl \
+  --wheel .delivery/strider-1.0.0a2-py3-none-any.whl \
   --installed --require-exact-version \
   --write-evidence .delivery/verification.json
 ```
@@ -90,7 +90,7 @@ python3 scripts/verify-delivery --check-remote
 | 人工核对与受控结案 | 工单化只读视图（有界读取最新 `assessment`）与 `reverify` / `release_verified_exit`；强校验 `expected_owner_epoch`、`expected_generations`、`evidence_ref` 与在途租约，不伪造 `acceptance_status=PASSED` | `backend/tests/test_manual_review_closure.py`；`backend/tests/test_final_acceptance_boundaries.py` |
 | 证据增量化、封口与双向分页 | `adapters/strider/commits.py` 同只读快照游标分页与 `(COUNT, MIN, MAX)` 封口证明（未封口必报 `evidence_scan_incomplete`）；紧凑摘要（50 条内联预览、`commit_digest`、`receipt_digest`）；`detail()` 返回 `events_before_cursor`（配合 `direction=desc` 精准回翻截断历史）与 `events_next_cursor`（配合 `direction=asc` 增量尾随）；`/commits` 支持含冒号 `sink_id` 并拒绝跨 `sink_id` 游标；五重守卫 `prune_settled_evidence()` | `backend/tests/test_evidence_incremental_pagination.py`；`backend/tests/test_final_acceptance_boundaries.py`；真实 MySQL 8.4.6 350 条提交 5 批增量封口、双向事件分页与触发器/外键约束下受控清理实测 |
 | 受信任细粒度资源锁与 InnoDB 并发 | `exclusive_table` / `partition_mutex` / `concurrent_write` 清单声明；`preflight.py` 自动查询 MySQL `information_schema.COLUMNS` / `STATISTICS` 与 `MysqlPipeline.insert_policy` 签发 `sink_isolation` 证明（经 `readiness.py` 与 `publications.py` 透传并拒绝 HTTP 422 `isolation_unverified`）；任务源与批次协调器永远独占、结算期核验实际 `write_policy`；`resources.reserve()` 按作业槽 -> 排序表锚点 -> 剩余键加锁并优先 `SELECT ... FOR UPDATE`，配合触发入口对冷启动 InnoDB 1213 死锁的有界重试 | `backend/tests/test_resource_lock_policies.py`、`backend/tests/test_preflight_isolation_probe.py`、`backend/tests/test_final_acceptance_boundaries.py`；真实 MySQL 8.4.6 9 种 DDL `information_schema` 探测实测、InnoDB 12 线程全向跨模式锁竞争与 15 轮双表反序并发压测零死锁、零双授 |
-| TaskSpider / BatchSpider 零计数兼容 | 实证对齐 Strider `1.0.0a2+st402.1` 的 `RunResult.to_dict()` 双零省略行为：保留 `task.no_run_receipts` 与 `missing_evidence=source_settlement` 护栏，显式零账本下与 `BatchSpider` 共用统一源计数核对 | `backend/tests/test_core_contracts.py` |
+| TaskSpider / BatchSpider 零计数兼容 | 实证对齐 Strider `1.0.0a2` 的 `RunResult.to_dict()` 双零省略行为：保留 `task.no_run_receipts` 与 `missing_evidence=source_settlement` 护栏，显式零账本下与 `BatchSpider` 共用统一源计数核对 | `backend/tests/test_core_contracts.py` |
 | 统一任务执行与检查点/产物/会话闭环（RFC-002） | 零改造普通 Python 脚本 Runner、受控脚本产物独立核验/脱敏预览/摘要下载、Opt-in 检查点断点续跑时间线、受控共享会话池（Redis Lua CAS + 单刷新者）与样本试运行 Schema 漂移安全预填 | `backend/tests/test_verify_e2e_live.py`、`frontend/e2e/console-smoke.spec.ts`；`scripts/verify-e2e-live` |
 | 生产治理与告警审计中心（WP42–WP44） | 单作用域操作审计中心、活跃/已恢复告警与三态通知投递中心（`0018` 扩宽 `reason VARCHAR(64)`）、作业定时计划受控批量暂停/恢复（`READ COMMITTED` + 逐作业修订 CAS） | `backend/tests/test_governance_and_batch_schedules.py`、`frontend/src/__tests__/Governance.test.ts` |
 | 激活影响预检、受控回滚与 CI 服务令牌（WP45–WP46） | 预检与 `_activate()` 单源复用（`GET /api/v1/deployments/<id>/impact`）、受控回滚候选与 CAS 回滚；`0019` 新增单作用域 `service_token` 表（仅存 SHA-256 哈希，严禁 `deployment.activate`）与 `ix_audit_scope_action` 复合索引 | `backend/tests/test_activation_impact_and_rollback.py`、`backend/tests/test_service_tokens_0019.py`、`frontend/src/__tests__/VersionDialog.test.ts`、`frontend/src/__tests__/Members.test.ts` |
@@ -117,7 +117,7 @@ print('Web isolation OK')
 # 4. 联合发布清单、预制 wheel 与实机/本地端到端验收（支持叠加 --mysql-url / --redis-url / --check-remote / --require-published）
 .venv/bin/python scripts/verify-e2e-live \
   --mode local-smoke \
-  --wheel .delivery/strider-1.0.0a2+st402.1-py3-none-any.whl \
+  --wheel .delivery/strider-1.0.0a2-py3-none-any.whl \
   --write-evidence .delivery/e2e-acceptance.json
 ```
 
@@ -131,10 +131,10 @@ print('Web isolation OK')
 
 1. 在 Strider 上游仓库为固定提交打不可变注解标签并推送：
    ```sh
-   git -C /path/to/strider tag -a v1.0.0a2-st402.1 6f96104d0bd863a8d477f34138f6746d617b8b1f -m "Strider 1.0.0a2+st402.1"
-   git -C /path/to/strider push origin v1.0.0a2-st402.1
+   git -C /path/to/strider tag -a master 7bd66bc3775b9b49b5985d5795030dcdb4ac876f -m "Strider 1.0.0a2"
+   git -C /path/to/strider push origin master
    ```
-2. 创建对应 GitHub Release `v1.0.0a2-st402.1`，上传经 `verify-delivery --verify-file-sha256` 校验通过的 `strider-1.0.0a2+st402.1-py3-none-any.whl`（如需从全新构建重新生成，请同步更新 `release-manifest.json` 中的 `wheel_sha256`；`content_sha256` 保持不变）。
+2. 创建对应 GitHub Release `master`，上传经 `verify-delivery --verify-file-sha256` 校验通过的 `strider-1.0.0a2-py3-none-any.whl`（如需从全新构建重新生成，请同步更新 `release-manifest.json` 中的 `wheel_sha256`；`content_sha256` 保持不变）。
 3. 将 `release-manifest.json` 中 `strider.published` 改为 `true`，运行只读验证确认公网可达：
    ```sh
    python3 scripts/verify-delivery --check-remote

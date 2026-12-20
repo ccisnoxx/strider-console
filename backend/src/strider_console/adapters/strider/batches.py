@@ -5,7 +5,7 @@ from dataclasses import asdict
 import pymysql
 from strider.core.task_dispatch import MysqlTaskDispatchStore
 from strider.core.task_runtime import MysqlBatchCoordinator
-from strider.diagnostics import batch_settlement, dispatch_inventory
+from strider_console.diagnostics_compat import batch_settlement, dispatch_inventory
 
 from strider_console.adapters.strider.commits import ReadConnection
 from strider_console.manifest import valid_batch_config

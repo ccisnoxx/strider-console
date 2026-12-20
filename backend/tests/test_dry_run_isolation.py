@@ -104,7 +104,7 @@ def _seed_script_job(
         {
             "apiVersion": "strider.console/v1",
             "project": project_id,
-            "framework": {"name": "strider", "version": "1.0.0a2+st402.1"},
+            "framework": {"name": "strider", "version": "1.0.0a2"},
             "entries": [
                 {
                     "name": "sample_sync",
@@ -149,7 +149,7 @@ def _seed_script_job(
         },
         sort_keys=False,
     )
-    parsed = parse_manifest(manifest_yaml, framework_version="1.0.0a2+st402.1")
+    parsed = parse_manifest(manifest_yaml, framework_version="1.0.0a2")
     entry = parsed.entries["sample_sync"]
     rel_id = f"rel_{project_id}"
     dep_id = f"dep_{project_id}"
@@ -162,7 +162,7 @@ def _seed_script_job(
             lock_digest="sha256:" + "c" * 64,
             manifest=manifest_yaml,
             registry={"sample_sync": "_strider_script_entries:sample_sync"},
-            framework_version="1.0.0a2+st402.1",
+            framework_version="1.0.0a2",
             validation={"kind": "local", "verified": True},
         )
     )
@@ -183,7 +183,7 @@ def _seed_script_job(
                 "strict": True,
                 "resources": {},
                 "backend": "local",
-                "strider": "1.0.0a2+st402.1",
+                "strider": "1.0.0a2",
                 "entries": {"sample_sync": "PythonScript"},
                 "entry_contracts": {"sample_sync": expected_script_contract(entry)},
             },

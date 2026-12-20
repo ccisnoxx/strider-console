@@ -80,6 +80,10 @@ def _held_claims(conn, run_id: str) -> dict[str, int]:
         ).all()
     }
 
+def _display_claims(claims: dict[str, int]) -> dict[str, int]:
+    """人工复核只展示业务占用，计算槽由退出核实状态单独管理。"""
+    return {key: gen for key, gen in claims.items() if not key.startswith('["job",')}
+
 
 def _check_expected_generations(
     conn, run_id: str, orig: dict[str, int], expected: dict[str, int], *, require_all_held: bool
@@ -587,8 +591,6 @@ def process_manual_review(engine: sa.Engine, control) -> bool:
                             reject_reason = "evidence_conflict"
                         elif updated_leader.control_status not in TERMINAL:
                             reject_reason = "still_active"
-                        elif updated_leader.exit_status != "VERIFIED":
-                            reject_reason = "exit_unverified"
                         else:
                             reject_reason = "evidence_incomplete"
                         raise _Rejected(
@@ -600,7 +602,7 @@ def process_manual_review(engine: sa.Engine, control) -> bool:
                                 "evidence_summary": summary,
                                 "remaining_held": [
                                     {"resource_key": k, "generation": g}
-                                    for k, g in sorted(remaining_held.items())
+                                    for k, g in sorted(_display_claims(remaining_held).items())
                                 ],
                             },
                         )
@@ -611,9 +613,10 @@ def process_manual_review(engine: sa.Engine, control) -> bool:
                     if any(still_active(w) for w in updated_workers):
                         raise _Rejected("still_active", {"evidence_summary": summary})
                     if ctx["is_group"]:
-                        if any(w.exit_status not in ("VERIFIED", "NOT_STARTED") for w in updated_workers):
-                            raise _Rejected("exit_unverified", {"evidence_summary": summary})
-                    elif updated_leader.exit_status != "VERIFIED":
+                        unverified = any(w.exit_status not in ("VERIFIED", "NOT_STARTED") for w in updated_workers)
+                    else:
+                        unverified = updated_leader.exit_status != "VERIFIED"
+                    if unverified:
                         raise _Rejected("exit_unverified", {"evidence_summary": summary})
                     if inventory_state == "BUSY":
                         raise _Rejected("in_flight_work_remaining", {"evidence_summary": summary})

@@ -38,7 +38,7 @@ def _seed_run(conn, *, run_id: str, created_at: datetime, control_status: str = 
                 lock_digest="sha256:" + "1" * 64,
                 manifest="apiVersion: strider.console/v1",
                 registry={"s": "m:f"},
-                framework_version="1.0.0a2+st402.1",
+                framework_version="1.0.0a2",
                 validation={"verified": True},
             )
         )
@@ -87,7 +87,7 @@ def _seed_run(conn, *, run_id: str, created_at: datetime, control_status: str = 
             "id": "rel_ev",
             "git_sha": "1" * 40,
             "image_digest": "sha256:" + "1" * 64,
-            "framework_version": "1.0.0a2+st402.1",
+            "framework_version": "1.0.0a2",
         },
         "deployment": {
             "id": "dep_ev",

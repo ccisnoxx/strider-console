@@ -40,7 +40,7 @@ MANIFEST_CI = """apiVersion: strider.console/v1
 project: proj_ci
 framework:
   name: strider
-  version: "1.0.0a2+st402.1"
+  version: "1.0.0a2"
 entries:
   - name: sync_job
     kind: PythonScript
@@ -80,7 +80,7 @@ def _setup_ci_env(tmp_path: Path):
                 lock_digest="sha256:" + "2" * 64,
                 manifest=MANIFEST_CI,
                 registry={"sync_job": "ci_pkg:build"},
-                framework_version="1.0.0a2+st402.1",
+                framework_version="1.0.0a2",
                 validation={"verified": True, "git_ref": "refs/tags/v1"},
             )
         )
@@ -93,7 +93,7 @@ def _setup_ci_env(tmp_path: Path):
                 lock_digest="sha256:" + "8" * 64,
                 manifest=MANIFEST_CI.replace("proj_ci", "proj_other"),
                 registry={"sync_job": "other_pkg:build"},
-                framework_version="1.0.0a2+st402.1",
+                framework_version="1.0.0a2",
                 validation={"verified": True, "git_ref": "refs/tags/v1"},
             )
         )
@@ -312,7 +312,7 @@ def test_wp46_token_scopes_profiles_revocation_expiry_and_audit(tmp_path: Path):
             "lock_digest": "sha256:" + "3" * 64,
             "manifest": MANIFEST_CI,
             "registry": {"sync_job": "ci_pkg:build"},
-            "framework_version": "1.0.0a2+st402.1",
+            "framework_version": "1.0.0a2",
             "validation": {"verified": True, "git_ref": "refs/tags/v2"},
         }
         fake_dep = {

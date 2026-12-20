@@ -51,7 +51,7 @@ MANIFEST_E2E = """apiVersion: strider.console/v1
 project: proj_e2e
 framework:
   name: strider
-  version: "1.0.0a2+st402.1"
+  version: "1.0.0a2"
 entries:
   - name: resumable_script
     kind: PythonScript
@@ -136,7 +136,7 @@ entries:
 
 
 def _seed_db(db_path: Path):
-    parsed_manifest = parse_manifest(MANIFEST_E2E, framework_version="1.0.0a2+st402.1")
+    parsed_manifest = parse_manifest(MANIFEST_E2E, framework_version="1.0.0a2")
     e2e_contracts = {
         name: expected_script_contract(entry)
         for name, entry in parsed_manifest.entries.items()
@@ -166,7 +166,7 @@ def _seed_db(db_path: Path):
                     "resumable_script": "e2e_pkg._entries:build_resumable",
                     "partner_sync": "e2e_pkg._entries:build_partner",
                 },
-                framework_version="1.0.0a2+st402.1",
+                framework_version="1.0.0a2",
                 validation={"verified": True},
             )
         )
@@ -199,7 +199,7 @@ def _seed_db(db_path: Path):
                     "resumable_script": "e2e_pkg._entries:build_resumable",
                     "partner_sync": "e2e_pkg._entries:build_partner",
                 },
-                framework_version="1.0.0a2+st402.1",
+                framework_version="1.0.0a2",
                 validation={"verified": True, "git_ref": "refs/tags/v0.9"},
                 created_at=now - timedelta(hours=4),
             )
@@ -362,7 +362,7 @@ def _seed_db(db_path: Path):
                     "release": {
                         "id": "rel_e2e_1",
                         "git_sha": "1" * 40,
-                        "framework_version": "1.0.0a2+st402.1",
+                        "framework_version": "1.0.0a2",
                         "image_digest": "sha256:" + "a" * 64,
                     },
                     "deployment": {
@@ -577,7 +577,7 @@ def _seed_db(db_path: Path):
                     "release": {
                         "id": "rel_e2e_1",
                         "git_sha": "1" * 40,
-                        "framework_version": "1.0.0a2+st402.1",
+                        "framework_version": "1.0.0a2",
                         "image_digest": "sha256:" + "a" * 64,
                     },
                     "deployment": {

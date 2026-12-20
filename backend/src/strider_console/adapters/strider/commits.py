@@ -227,7 +227,10 @@ def read_inputs(
 ):
     from strider.pipelines.receipt import MysqlReceiptStore
 
-    store = MysqlReceiptStore(ReadConnection(conn), commit_table="strider_sink_commits")
+    try:
+        store = MysqlReceiptStore(ReadConnection(conn), receipt_table="strider_sink_receipts")
+    except TypeError:
+        store = MysqlReceiptStore(ReadConnection(conn), commit_table="strider_sink_commits")
     run = snapshot["runtime_run_id"]
     inputs = ReadInputsResult()
 

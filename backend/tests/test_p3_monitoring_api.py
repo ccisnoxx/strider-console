@@ -31,7 +31,7 @@ MANIFEST_YAML = """apiVersion: strider.console/v1
 project: p3_api
 framework:
   name: strider
-  version: 1.0.0a2+st402.1
+  version: 1.0.0a2
 spiders:
   - name: books
     kind: Spider
@@ -86,7 +86,7 @@ def _setup_api_env(tmp_path: Path):
                     lock_digest="sha256:" + "c" * 64,
                     manifest=MANIFEST_YAML,
                     registry={"books": "p3_api.workers:build_books"},
-                    framework_version="1.0.0a2+st402.1",
+                    framework_version="1.0.0a2",
                     validation={"verified": True},
                 )
             )
@@ -182,7 +182,7 @@ def _seed_two_runs_with_regression(engine: sa.Engine, log_root: Path):
                 "id": rid,
                 "git_sha": sha,
                 "image_digest": "sha256:" + sha + "0" * 24,
-                "framework_version": "1.0.0a2+st402.1",
+                "framework_version": "1.0.0a2",
             },
             "deployment": {
                 "id": dep_id,

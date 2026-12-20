@@ -21,7 +21,7 @@ def _manifest_for(project_id: str, entry: str = "books") -> str:
         f"project: {project_id}\n"
         "framework:\n"
         "  name: strider\n"
-        "  version: 1.0.0a2+st402.1\n"
+        "  version: 1.0.0a2\n"
         "spiders:\n"
         f"  - name: {entry}\n"
         "    kind: Spider\n"
@@ -53,7 +53,7 @@ def _valid_artifact_entry(project_id: str, repository: str) -> dict:
         "source_digest": "sha256:" + "3" * 64,
         "lock_digest": "sha256:" + "4" * 64,
         "python_version": "3.12.11",
-        "framework_version": "1.0.0a2+st402.1",
+        "framework_version": "1.0.0a2",
         "manifest": _manifest_for(project_id),
         "registry": {"books": f"{project_id}.workers:build_books"},
         "passed": True,

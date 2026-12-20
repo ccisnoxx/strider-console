@@ -391,7 +391,7 @@ def test_docker_node_proxy_routing_capabilities_and_revocation(console_engine, t
                     lock_digest="sha256:" + "1" * 64,
                     manifest="apiVersion: strider.console/v1",
                     registry={"s": "m:f"},
-                    framework_version="1.0.0a2+st402.1",
+                    framework_version="1.0.0a2",
                     validation={"verified": True},
                 )
             )
@@ -437,7 +437,7 @@ def test_docker_node_proxy_routing_capabilities_and_revocation(console_engine, t
                     "id": "rel_d1",
                     "git_sha": "1" * 40,
                     "image_digest": "sha256:" + "1" * 64,
-                    "framework_version": "1.0.0a2+st402.1",
+                    "framework_version": "1.0.0a2",
                 },
                 "deployment": {
                     "id": "dep_d1",

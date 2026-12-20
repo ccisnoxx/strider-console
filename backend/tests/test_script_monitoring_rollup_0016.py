@@ -42,7 +42,7 @@ from strider_console.services import (
 )
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-FW = "1.0.0a2+st402.1"
+FW = "1.0.0a2"
 SHA_A = "sha256:" + "a" * 64
 
 

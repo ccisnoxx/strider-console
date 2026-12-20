@@ -45,7 +45,7 @@ MANIFEST_AR = """apiVersion: strider.console/v1
 project: p4_ar
 framework:
   name: strider
-  version: 1.0.0a2+st402.1
+  version: 1.0.0a2
 spiders:
   - name: books
     kind: Spider
@@ -102,7 +102,7 @@ def _setup_env(tmp_path: Path, monkeypatch, *, environment: str = "prod"):
         "ready": True,
         "backend": "local",
         "identity": "ident_ar1",
-        "strider": "1.0.0a2+st402.1",
+        "strider": "1.0.0a2",
         "strict": True,
         "delivery": ["transactional"],
         "entries": {"air": "AirSpider"},
@@ -150,7 +150,7 @@ def _setup_env(tmp_path: Path, monkeypatch, *, environment: str = "prod"):
                 lock_digest="sha256:" + "2" * 64,
                 manifest=MANIFEST_AR,
                 registry={"books": "p4_ar.workers:build_books", "air": "p4_ar.workers:build_air"},
-                framework_version="1.0.0a2+st402.1",
+                framework_version="1.0.0a2",
                 validation={"verified": True},
             )
         )

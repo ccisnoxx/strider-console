@@ -35,7 +35,7 @@ def _manifest_with_resources(project_id: str, entry: str, *, resources_yaml: str
         f"project: {project_id}\n"
         "framework:\n"
         "  name: strider\n"
-        "  version: 1.0.0a2+st402.1\n"
+        "  version: 1.0.0a2\n"
         "spiders:\n"
         f"  - name: {entry}\n"
         "    kind: Spider\n"
@@ -104,7 +104,7 @@ def _register_project(
         "source_digest": digest,
         "lock_digest": digest,
         "python_version": "3.12.11",
-        "framework_version": "1.0.0a2+st402.1",
+        "framework_version": "1.0.0a2",
         "manifest": manifest_text,
         "registry": registry,
         "passed": True,
@@ -130,7 +130,7 @@ def _register_project(
         "entries": {entry: "Spider"},
         "image_id": digest,
         "python": "3.12.11",
-        "strider": "1.0.0a2+st402.1",
+        "strider": "1.0.0a2",
         "registry_digest": request_digest(registry),
         "bindings": bindings,
         "redis_generations": {"app_redis": 1},
