@@ -1,0 +1,104 @@
+#!/usr/bin/env python3
+"""Enforce that ``0019`` appears only in historical migration compatibility material.
+
+The current platform schema is 0020.  Revision 0019 remains part of the Alembic
+history and its compatibility tests, but it must not reappear in current release
+configuration or runtime documentation.
+"""
+
+from __future__ import annotations
+
+import argparse
+import re
+import sys
+from pathlib import Path
+
+
+TOKEN = re.compile(r"(?<![0-9])0019(?![0-9])")
+HEALTHZ_CALL = re.compile(r"\b[A-Za-z_][A-Za-z0-9_]*\s*=\s*client\.get\(\s*\"/healthz\"\s*\)")
+EXCLUDED_DIRS = {
+    ".git",
+    ".delivery",
+    ".pytest_cache",
+    ".venv",
+    "__pycache__",
+    "dist",
+    "node_modules",
+}
+
+ALLOWED_CONTEXTS = {
+    Path("docs/delivery.md"): re.compile(r"`0019` 新增.*service_token"),
+    Path("scripts/verify-migration-references"): re.compile(
+        r"historical|Revision 0019|TOKEN|0019_service_tokens|allowed.*0019|OK: 0019|"
+        r"docs/delivery|0018->0019|0019->0018|0019->0020|0020->0019|down_revision|mig_0019|"
+        r"alembic_version|schema_revision|test_service_tokens_0019|migration_required|revision"
+    ),
+    Path("scripts/verify-mysql-migrations"): re.compile(
+        r"rev_0019|0019_service_tokens|0018->0019|0019->0018|0019->0020|0020->0019|"
+        r"0015 -> 0016 -> 0017 -> 0018 -> 0019 -> 0020|Missing 0019 table|down_revision == \"0019\""
+    ),
+    Path("backend/migrations/versions/0019_service_tokens.py"): re.compile(r'^revision = "0019"$'),
+    Path("backend/migrations/versions/0020_platform_metric_rollup.py"): re.compile(
+        r'^down_revision = "0019"$'
+    ),
+    Path("backend/tests/test_service_tokens_0019.py"): re.compile(
+        r"0019 迁移|test_alembic_0019|revision\(\"0019\"\)|0019_service_tokens|"
+        r"mig_0019|mig0019|0018 -> 0019"
+    ),
+    Path("backend/tests/test_p1_job_metadata.py"): re.compile(
+        r"UPDATE alembic_version.*0019|"
+        r"get_json\(\)\s*==\s*\{\s*\"database\"\s*:\s*\"migration_required\"\s*,"
+        r"\s*\"revision\"\s*:\s*\"0019\"\s*\}"
+    ),
+    Path("backend/tests/test_migration_reference_scan.py"): re.compile(
+        r"historical|test_.*0019|schema_revision.*0019|0019_service_tokens|docs/delivery|"
+        r"rev_0020|down_revision|alembic_version|response.*revision|payload.*revision|get_json.*revision"
+    ),
+}
+
+
+def _files(root: Path):
+    for path in root.rglob("*"):
+        if not path.is_file() or any(part in EXCLUDED_DIRS for part in path.relative_to(root).parts):
+            continue
+        yield path
+
+
+def scan(root: Path) -> list[str]:
+    violations: list[str] = []
+    for path in _files(root):
+        try:
+            text = path.read_text(encoding="utf-8")
+        except (UnicodeDecodeError, OSError):
+            continue
+        relative = path.relative_to(root)
+        allowed_context = ALLOWED_CONTEXTS.get(relative)
+        lines = text.splitlines()
+        for line_no, line in enumerate(lines, 1):
+            allowed = allowed_context is not None and allowed_context.search(line)
+            if relative == Path("backend/tests/test_p1_job_metadata.py") and '"revision"' in line and "0019" in line:
+                allowed = bool(allowed and HEALTHZ_CALL.search("\n".join(lines[:line_no])))
+            if TOKEN.search(line) and not allowed:
+                violations.append(
+                    f"{relative}:{line_no}: 0019 is only allowed in historical migration "
+                    "chain or compatibility-test context"
+                )
+    return violations
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--root", type=Path, default=Path(__file__).resolve().parents[1])
+    args = parser.parse_args()
+    root = args.root.resolve()
+    violations = scan(root)
+    if violations:
+        print("ERROR: unexpected historical migration references found:", file=sys.stderr)
+        print("\n".join(violations), file=sys.stderr)
+        return 1
+    print("OK: 0019 references are limited to historical migration and compatibility material.")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

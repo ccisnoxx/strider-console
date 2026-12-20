@@ -421,8 +421,8 @@ def test_monitoring_overview_field_trend_drilldown_and_rbac(tmp_path: Path):
                 builder.add_metric("strider_bad", "gauge", "bad", [({bad_label: "price"}, 1)])
 
         text = collect_platform_metrics(engine)
-        assert 'strider_business_runs_total{acceptance_status="PASSED",environment="prod",project_id="p3_api"} 2' in text
-        assert 'strider_business_items_committed_total{environment="prod",job_id="job_books",project_id="p3_api"} 200' in text
+        assert 'strider_business_runs_current{acceptance_status="PASSED",environment="prod",project_id="p3_api"} 2' in text
+        assert 'strider_business_items_committed_current{environment="prod",job_id="job_books",project_id="p3_api"} 200' in text
         assert 'strider_business_field_anomaly_jobs{environment="prod",project_id="p3_api"} 1' in text
         assert "field_name=" not in text
         assert run2_id not in text

@@ -436,7 +436,7 @@ def test_alembic_0019_service_tokens_roundtrip_and_mysql_offline(tmp_path: Path)
     cfg = Config(str(repo_root / "backend" / "alembic.ini"))
     cfg.set_main_option("script_location", str(repo_root / "backend" / "migrations"))
     scripts = ScriptDirectory.from_config(cfg)
-    assert scripts.get_heads() == ["0019"]
+    assert scripts.get_heads() == ["0020"]
     rev = scripts.get_revision("0019")
     assert rev is not None and rev.down_revision == "0018"
 

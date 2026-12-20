@@ -16,7 +16,7 @@ from strider_console.api.recovery import api as recovery
 from strider_console.api.releases import api as releases
 from strider_console.api.schedules import api as schedules
 from strider_console.api.triggers import api as triggers
-from strider_console.db import platform_engine
+from strider_console.db import PLATFORM_SCHEMA_REVISION, platform_engine
 
 api.register_blueprint(triggers)
 api.register_blueprint(diagnostics)
@@ -64,7 +64,7 @@ def create_app() -> Flask:
             return {"database": "unavailable"}, 503
         if revision is None:
             return {"database": "unmigrated"}, 503
-        if revision != "0019":
+        if revision != PLATFORM_SCHEMA_REVISION:
             return {"database": "migration_required", "revision": revision}, 503
         return {"database": "ok", "revision": revision}
 

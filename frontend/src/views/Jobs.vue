@@ -37,6 +37,7 @@ import {
 import type { ActiveRunSummary, AutoRecoveryPolicy, DryRunHistoryItem, Job, JobPage, MutexRules, ParamValue, Schedule, Scope } from '../api/jobs'
 import { states, stopRun, verdicts } from '../api/runs'
 import { dryRunParamDiffs, initialRawParams, prefillFromDryRun, validateRawParams } from '../utils/params'
+import { reasonLabel } from '../utils/reasonCodes'
 import ActionDialog from '../components/shared/ActionDialog.vue'
 import ParameterFields, { type RawParamMap } from '../components/shared/ParameterFields.vue'
 import CreateJob from '../components/CreateJob.vue'
@@ -551,6 +552,13 @@ onUnmounted(() => {
       <p v-if="data.creation && 'reason' in data.creation" class="warning">
         {{ data.creation.reason === 'no_default' ? '请先在版本页设置默认部署。' : '默认部署未就绪，请在版本页检查。' }}
       </p>
+      <ul v-if="data.creation && 'diagnostics' in data.creation && data.creation.diagnostics?.length" class="readiness-diagnostics">
+        <li v-for="item in data.creation.diagnostics" :key="`${item.name}:${item.reason}`">
+          <strong>{{ item.name }}</strong>
+          <span>{{ item.kind ? ` · ${item.kind}` : '' }} · {{ reasonLabel(item.reason) }}</span>
+          <small v-if="item.next_action"> · {{ item.next_action }}</small>
+        </li>
+      </ul>
 
       <div v-if="data.jobs.length" class="job-filter-bar">
         <div class="job-presets" role="group" aria-label="快捷筛选">
@@ -797,8 +805,18 @@ onUnmounted(() => {
           <template v-else>
             <strong>单槽合并等待中：</strong>
             来源 {{ current.pending_trigger.source === 'manual' ? '手动' : '计划' }}
+            <span v-if="current.pending_trigger.caller"> · 调用方 {{ current.pending_trigger.caller }}</span>
             <span v-if="current.pending_trigger.coalesced_count > 0">
               · 已合并 {{ current.pending_trigger.coalesced_count }} 次重叠触发
+            </span>
+            <span v-if="current.pending_trigger.parameter_digest">
+              · 参数摘要 <code>{{ current.pending_trigger.parameter_digest.slice(0, 12) }}</code>
+            </span>
+            <span v-if="current.pending_trigger.parameter_keys?.length">
+              · 覆盖字段 {{ current.pending_trigger.parameter_keys.join('、') }}
+            </span>
+            <span v-if="current.pending_trigger.origin_trigger_id">
+              · 原触发 <code>{{ current.pending_trigger.origin_trigger_id }}</code>
             </span>
             · 截止 {{ formatUtcShort(current.pending_trigger.deadline_at) }}。
           </template>

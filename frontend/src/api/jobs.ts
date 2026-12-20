@@ -84,10 +84,23 @@ export type PendingTrigger = {
   mode: 'COALESCE_ONE' | 'REPLACE'
   state: 'WAITING' | 'STOPPING_OLD'
   source: 'manual' | 'schedule' | 'rerun'
+  caller?: string
+  origin_trigger_id?: string
+  promoted_trigger_id?: string | null
+  promoted_run_id?: string | null
+  parameter_digest?: string
+  parameter_keys?: string[]
   target_run_id: string | null
   coalesced_count: number
   deadline_at: string
   created_at: string
+}
+export type ReadinessDiagnostic = {
+  name: string
+  kind?: string
+  stage: string
+  reason: string
+  next_action?: string
 }
 export type ArtifactSpec = {
   id: string
@@ -284,7 +297,7 @@ export type JobPage = {
   can_stop?: boolean
   can_schedule: boolean
   can_edit_metadata?: boolean
-  creation: Creation | { reason: string } | null
+  creation: Creation | { reason: string; diagnostics?: ReadinessDiagnostic[] } | null
   jobs: Job[]
   selected_job_id: string | null
   recent: (Decision & {

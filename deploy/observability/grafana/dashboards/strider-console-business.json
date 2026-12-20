@@ -100,7 +100,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "sum by (project_id, environment, acceptance_status) (increase(strider_business_runs_total[1h]))",
+          "expr": "sum by (project_id, environment, acceptance_status) (strider_business_runs_current)",
           "legendFormat": "{{project_id}}/{{environment}} {{acceptance_status}}"
         }
       ],
@@ -115,7 +115,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "sum by (project_id, environment, job_id) (rate(strider_business_items_committed_total[5m]))",
+          "expr": "sum by (project_id, environment, job_id) (strider_business_items_committed_current)",
           "legendFormat": "{{project_id}}/{{environment}} {{job_id}}"
         }
       ],

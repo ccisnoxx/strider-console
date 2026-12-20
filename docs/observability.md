@@ -24,10 +24,11 @@
 
 `/runs/<id>/metrics` 保留为单次运行的 Journal 过滤 JSON API；Prometheus 抓取使用独立文本格式（0.0.4）exporter：
 
-- **平台侧（Dispatcher）**：设置 `CONSOLE_METRICS_BIND=0.0.0.0:9108` 启动 `MetricsServer`（`GET /metrics`），默认通过 `MetricsSnapshotCache`（`CONSOLE_METRICS_REFRESH_SEC=10`）在后台定时生成快照，避免高频抓取冲击平台 MySQL，并同步暴露 `strider_metrics_snapshot_timestamp_seconds`、`strider_metrics_snapshot_age_seconds`、`strider_metrics_collection_duration_seconds`、`strider_metrics_collection_errors_total` 与 `strider_metrics_snapshot_stale` 自监控指标。
+- **平台侧（Dispatcher）**：设置 `CONSOLE_METRICS_BIND=0.0.0.0:9108` 与非空 `CONSOLE_METRICS_TOKEN` 启动 `MetricsServer`（`GET /metrics`）。非 loopback 监听缺少 token 时 Dispatcher 拒绝启动。默认通过 `MetricsSnapshotCache`（`CONSOLE_METRICS_REFRESH_SEC=10`）在后台定时生成快照，避免高频抓取冲击平台 MySQL，并同步暴露 `strider_metrics_snapshot_timestamp_seconds`、`strider_metrics_snapshot_age_seconds`、`strider_metrics_collection_duration_seconds`、`strider_metrics_collection_errors_total` 与 `strider_metrics_snapshot_stale` 自监控指标。
+- **维护通道健康**：Dispatcher 为 diagnostics、recovery、auto-recovery、manual-review、monitoring-rollup 和 retention 记录最近开始、最近成功、最近失败及连续失败次数，暴露 `strider_maintenance_task_*` 指标。维护池同时暴露 `strider_maintenance_queue_depth`、`strider_maintenance_queue_running`、`strider_maintenance_queue_capacity` 和 `strider_maintenance_queue_lag_seconds`，其中滞后值表示最老排队任务等待 worker 的秒数。维护任务健康独立于业务运行状态，不能只依赖 Dispatcher 日志判断。
 - **节点侧（Node Agent）**：复用 `NodeLogProxyServer` 的 `GET /metrics`（强制 Bearer Token 鉴权，配置 `metrics_refresh_interval_sec` 启用快照缓存隔离目录扫描），暴露节点容量、活跃采集器、重启续采数、背压丢弃、写入失败、采集中断、最新采样时间戳、本地 Journal 磁盘占用，以及活跃/历史双层去重累计的 `strider_worker_requests_succeeded_total` / `failed_total`。
 - **低基数护栏**：`metrics.py` 显式禁止将 `crawl_run_id`、`execution_id`、`control_run_id`、`request_id`、`container_id`、`trace_id`、`url`、`error_message`、`field_name`、`parser_name`、`target_name` 写入指标标签；缺失数据仅暴露新鲜度时间戳与缺口，不填零掩盖。
-- **业务监控有界汇总（Alembic `0014`）**：`run_business_metrics`、`run_field_quality`（单运行上限 64 字段，严格区分 `missing`/`null`/`empty`/`type_error`/`rule_error`/`valid` 且 `0`/`False` 计为合法）与 `run_quality_samples`（单运行上限 20 条脱敏结构化摘要，绝不存原始正文/值）由 Dispatcher 在事务外采摘、短事务落库，用于业务四视图与 6 步异常下钻；Prometheus 仅暴露作业/环境级低基数业务汇总指标（`strider_business_runs_total`、`strider_business_items_committed_total`、`strider_business_stalled_runs`、`strider_business_field_anomaly_jobs`）。
+- **业务监控有界汇总（Alembic `0014`）**：`run_business_metrics`、`run_field_quality`（单运行上限 64 字段，严格区分 `missing`/`null`/`empty`/`type_error`/`rule_error`/`valid` 且 `0`/`False` 计为合法）与 `run_quality_samples`（单运行上限 20 条脱敏结构化摘要，绝不存原始正文/值）由 Dispatcher 在事务外采摘、短事务落库，用于业务四视图与 6 步异常下钻；Prometheus 仅暴露作业/环境级低基数业务当前快照指标（`strider_business_runs_current`、`strider_business_items_committed_current`、`strider_business_stalled_runs`、`strider_business_field_anomaly_jobs`），默认排除 dry-run。
 
 ## 4. 日志采集、全局清理与授权 Loki 检索
 
@@ -35,6 +36,8 @@
 - **节点总容量清理**：在 `node-agent.json` 中配置 `logs.max_total_bytes` 与 `logs.max_age_seconds`，由 `prune_node_journals()` 周期清理历史目录；清理前通过非阻塞目录文件锁跳过活跃写入中的实例。
 - **本地缓冲容量估算**：`缓冲容量 = 峰值日志字节率 × 可容忍下游中断时长 × 安全余量`（例如 100 条/秒 × 800 字节/条 × 3600 秒 ≈ 288 MB/小时原始增量，实测后按需调整 `max_total_bytes`）。
 - **授权检索**：在 `web` 容器配置 `CONSOLE_LOKI_URL`（可选 `CONSOLE_LOKI_TOKEN`/`CONSOLE_LOKI_TENANT`）后，`GET /api/v1/runs/<id>/logs` 仍先经过 `logs.instance()` 项目/环境权限与审计校验，再由后端按已授权运行的 `control_run_id`、`owner_epoch` 与 `run_created_at` 构造受限 LogQL，绝不向前端暴露裸 Loki 查询入口。`LokiReader` 基于单调 `seq` 校验多段乱序补采完整性，缺段时返回 `closed=false`、`source_ended=true`、`ingestion_complete=false`，绝不过早封口。
+- **实时日志传输**：`LogViewport.vue` 使用同一授权日志端点的 SSE 流接收历史页和后续事件，带 `Last-Event-ID` 游标恢复与 Bearer 鉴权。HTTP JSON 读取保留给外部历史查询，前端实时跟随不再以固定间隔轮询。
+- **Loki 生产基线**：`deploy/observability/loki.yaml` 显式启用 `auth_enabled`、TSDB、compactor retention、7 天留存、查询条数/序列上限、摄取速率和文件系统容量边界。Alloy 与 Grafana 通过 `X-Scope-OrgID` 使用默认或显式租户 `strider-console`，Compose 将配置文件以只读方式挂载，避免回落到镜像默认配置。
 - **前端三维状态语义**：`LogViewport.vue` 显式拆分传输状态（未配置/等待/跟随/暂停/不可达/已封口）、数据完整性（完整/日志缺口/指标缺样，即使封口或超 500 条窗口裁剪仍持久保留缺口事实）与指标新鲜度（最后采样时间与过期提示）。
 
 ## 5. 告警分级与 Alertmanager 适配

@@ -3,6 +3,17 @@
 groups:
   - name: strider_console_progression
     rules:
+      - alert: StriderDispatcherExporterDown
+        expr: up{job="strider-dispatcher"} == 0
+        for: 1m
+        labels:
+          service: strider-console
+          source: metrics
+          severity: critical
+        annotations:
+          summary: "Dispatcher Prometheus exporter 不可达"
+          next_step: "检查 dispatcher 容器、CONSOLE_METRICS_BIND 与 metrics 鉴权配置。"
+
       - alert: StriderSchedulerStalled
         expr: (time() - strider_scheduler_last_tick_timestamp_seconds) > 60
         for: 1m
@@ -13,6 +24,17 @@ groups:
         annotations:
           summary: "Strider 计划推进循环超过 60s 未刷新"
           next_step: "检查 dispatcher 容器健康状态、数据库锁与独立 scheduler 线程日志。"
+
+      - alert: StriderSchedulerMetricAbsent
+        expr: absent(strider_scheduler_last_tick_timestamp_seconds)
+        for: 2m
+        labels:
+          service: strider-console
+          source: metrics
+          severity: critical
+        annotations:
+          summary: "未采集到 Strider scheduler 心跳指标"
+          next_step: "检查 dispatcher 是否完成启动核对、metrics 快照采集是否失败。"
 
       - alert: StriderDispatchPendingBacklog
         expr: strider_dispatch_pending_oldest_age_seconds > 120
@@ -35,6 +57,17 @@ groups:
         annotations:
           summary: "派发器 normal 池触发有界队列背压拒绝"
           next_step: "检查慢路由与控制端延迟，确认独立 stop 池未受影响并评估扩容 CONSOLE_DISPATCH_MAX_WORKERS。"
+
+      - alert: StriderMaintenanceQueueBacklog
+        expr: strider_maintenance_queue_depth > 0 and strider_maintenance_queue_lag_seconds > 60
+        for: 2m
+        labels:
+          service: strider-console
+          source: metrics
+          severity: warning
+        annotations:
+          summary: "维护任务队列存在超过 60s 的排队滞后"
+          next_step: "检查 maintenance worker 是否被慢任务占满、维护任务连续失败和数据库 I/O 延迟。"
 
       - alert: StriderRouteProlongedBackoff
         expr: strider_route_backed_off_count > 0 and strider_route_consecutive_failures_max >= 5
@@ -79,6 +112,17 @@ groups:
         annotations:
           summary: "部署 {{ $labels.deployment }} 存在节点心跳过期（>15s）"
           next_step: "检查 node-agent 进程、宿主机网络及 publications 共享卷挂载状态。"
+
+      - alert: StriderNodeHeartbeatMetricAbsent
+        expr: absent(strider_node_heartbeat_max_age_seconds)
+        for: 2m
+        labels:
+          service: strider-console
+          source: metrics
+          severity: critical
+        annotations:
+          summary: "未采集到 Strider 节点心跳指标"
+          next_step: "检查 node-agent publication、Prometheus token 文件挂载与目标列表。"
 
       - alert: StriderTelemetryCollectorInterrupted
         expr: increase(strider_telemetry_collector_interrupted_total[5m]) > 0

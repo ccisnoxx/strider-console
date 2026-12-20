@@ -10,9 +10,7 @@
 from __future__ import annotations
 
 import csv
-import errno
 import hashlib
-import importlib.util
 import io
 import json
 import os
@@ -24,23 +22,23 @@ from pathlib import Path
 from typing import Any, Callable
 from uuid import uuid4
 
-try:
-    import fcntl
-except ImportError:  # pragma: no cover - Windows fallback
-    fcntl = None  # type: ignore[assignment]
-
-from strider_console.manifest import (
-    ARTIFACT_FIELD_NAME_RE,
-    ARTIFACT_FORMATS,
-    ARTIFACT_MAX_BYTES_LIMIT,
-    ARTIFACT_MAX_FIELDS,
-    ARTIFACT_MAX_ITEMS,
-    MAX_SAFE_INT,
-    PARAM_SECRET_VALUE_RE,
-    PARAM_SENSITIVE_KEY_RE,
-    SAFE_ID_RE,
-    ManifestError,
-    _validate_relative_path,
+from strider_console.manifest import PARAM_SECRET_VALUE_RE, PARAM_SENSITIVE_KEY_RE, SAFE_ID_RE
+from strider_console.services.artifact_contract import (
+    artifact_run_directory,
+    parquet_support_available,
+    prepare_artifact_run_directory,
+    validate_frozen_artifact_contract,
+)
+from strider_console.services.artifact_io import (
+    CHUNK_SIZE,
+    _ArtifactError,
+    _HashingLimitedReader,
+    _JsonTooLarge,
+    _SizeLimitExceeded,
+    _VerifyTimeout,
+    _bounded_line_iter,
+    _safe_open_regular_file,
+    fcntl,
 )
 
 CONTAINER_ARTIFACT_MOUNT = "/var/strider/artifacts"
@@ -50,8 +48,6 @@ MAX_CSV_LINE_CHARS = 4 * 1024 * 1024
 MAX_CSV_COLUMNS = 4096
 MAX_OWNER_EPOCH = 999_999_999_999_999_999
 DEFAULT_TIME_BUDGET_SEC = 10.0
-CHUNK_SIZE = 65536
-
 _CONTROL_RUN_ID_RE = re.compile(r"run_[0-9a-f]{32}")
 _NODE_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}")
 _EPOCH_DIR_RE = re.compile(r"[1-9][0-9]{0,17}")
@@ -73,283 +69,24 @@ _PREVIEW_EXTRA_SECRET_RE = re.compile(
 )
 
 
-class _SizeLimitExceeded(Exception):
-    pass
 
 
-class _JsonTooLarge(Exception):
-    pass
 
 
-class _VerifyTimeout(Exception):
-    pass
 
 
-class _ArtifactError(Exception):
-    def __init__(self, code: str, *, is_gap: bool = False) -> None:
-        self.code = code
-        self.is_gap = is_gap
-        super().__init__(code)
 
 
-def parquet_support_available() -> bool:
-    """探测当前运行环境是否安装了 pyarrow.parquet（不主动导入重型模块）。"""
-    try:
-        return importlib.util.find_spec("pyarrow.parquet") is not None
-    except (ImportError, ValueError):
-        return False
 
 
-def artifact_run_directory(
-    root: str | Path,
-    control_run_id: str,
-    owner_epoch: int,
-    *,
-    node_id: str | None = None,
-) -> Path:
-    """计算受控单运行隔离产物目录：<root>/[node_id/]<control_run_id>/<owner_epoch>。"""
-    if not isinstance(control_run_id, str) or not _CONTROL_RUN_ID_RE.fullmatch(control_run_id):
-        raise ValueError("invalid_control_run_id")
-    if type(owner_epoch) is not int or not 1 <= owner_epoch <= MAX_OWNER_EPOCH:
-        raise ValueError("invalid_owner_epoch")
-    base = Path(root).resolve()
-    parts: list[str] = []
-    if node_id is not None:
-        if not isinstance(node_id, str) or not _NODE_ID_RE.fullmatch(node_id):
-            raise ValueError("invalid_node_id")
-        parts.append(node_id)
-    parts.extend([control_run_id, str(owner_epoch)])
-    candidate = base.joinpath(*parts)
-    resolved = candidate.resolve()
-    if resolved == base or not resolved.is_relative_to(base):
-        raise ValueError("artifact_dir_escape")
-    return resolved
 
 
-def prepare_artifact_run_directory(
-    root: str | Path,
-    control_run_id: str,
-    owner_epoch: int,
-    *,
-    node_id: str | None = None,
-) -> Path:
-    """预先创建单运行专属产物目录并校验路径上无符号链接逃逸。"""
-    base = Path(root).resolve()
-    base.mkdir(parents=True, exist_ok=True)
-    target = artifact_run_directory(base, control_run_id, owner_epoch, node_id=node_id)
-    cur = base
-    for seg in target.relative_to(base).parts:
-        cur = cur / seg
-        if cur.is_symlink():
-            raise ValueError("artifact_dir_symlink")
-        cur.mkdir(exist_ok=True)
-    if not target.resolve().is_relative_to(base):
-        raise ValueError("artifact_dir_escape")
-    return target
 
 
-def validate_frozen_artifact_contract(contract: Any) -> list[dict[str, Any]]:
-    """严格白名单校验冻结产物契约（供控制面与节点代理边界入口复用）。"""
-    if not isinstance(contract, dict):
-        raise ValueError("invalid_artifact_contract")
-    raw_items = contract.get("artifacts")
-    if not isinstance(raw_items, list) or not 1 <= len(raw_items) <= ARTIFACT_MAX_ITEMS:
-        raise ValueError("invalid_artifact_contract")
-    allowed = {
-        "id",
-        "resolved_relative_path",
-        "format",
-        "required_fields",
-        "min_records",
-        "max_bytes",
-    }
-    required = {"id", "resolved_relative_path", "format", "min_records", "max_bytes"}
-    normalized: list[dict[str, Any]] = []
-    seen_ids: set[str] = set()
-    for item in raw_items:
-        if not isinstance(item, dict) or not required <= item.keys() or item.keys() - allowed:
-            raise ValueError("invalid_artifact_contract")
-        aid = item["id"]
-        if type(aid) is not str or not SAFE_ID_RE.fullmatch(aid) or aid in seen_ids:
-            raise ValueError("invalid_artifact_contract")
-        seen_ids.add(aid)
-        fmt = item["format"]
-        if fmt not in ARTIFACT_FORMATS:
-            raise ValueError("invalid_artifact_contract")
-        try:
-            rel_path = _validate_relative_path(
-                item["resolved_relative_path"],
-                require_py=False,
-                allow_dot=False,
-                label=f"artifact.{aid}.resolved_relative_path",
-            )
-        except ManifestError as exc:
-            raise ValueError("invalid_artifact_contract") from exc
-        raw_fields = item.get("required_fields", [])
-        if (
-            not isinstance(raw_fields, list)
-            or len(raw_fields) > ARTIFACT_MAX_FIELDS
-            or any(type(f) is not str or not ARTIFACT_FIELD_NAME_RE.fullmatch(f) for f in raw_fields)
-            or len(set(raw_fields)) != len(raw_fields)
-        ):
-            raise ValueError("invalid_artifact_contract")
-        if fmt == "file" and raw_fields:
-            raise ValueError("invalid_artifact_contract")
-        min_records = item["min_records"]
-        max_bytes = item["max_bytes"]
-        if type(min_records) is not int or not 0 <= min_records <= MAX_SAFE_INT:
-            raise ValueError("invalid_artifact_contract")
-        if type(max_bytes) is not int or not 1 <= max_bytes <= ARTIFACT_MAX_BYTES_LIMIT:
-            raise ValueError("invalid_artifact_contract")
-        normalized.append(
-            {
-                "id": aid,
-                "resolved_relative_path": rel_path,
-                "format": fmt,
-                "required_fields": list(raw_fields),
-                "min_records": min_records,
-                "max_bytes": max_bytes,
-            }
-        )
-    return normalized
 
 
-class _HashingLimitedReader(io.RawIOBase):
-    """封装底层只读文件描述符：流式计算 SHA-256、强制字节上限与截止时间预算。"""
-
-    def __init__(
-        self,
-        fd: int,
-        *,
-        max_bytes: int,
-        deadline: float,
-        parse_limit: int | None = None,
-    ) -> None:
-        self._fd = fd
-        self._max_bytes = int(max_bytes)
-        self._parse_limit = int(parse_limit) if parse_limit is not None else None
-        self._deadline = float(deadline)
-        self._hasher = hashlib.sha256()
-        self.size_bytes = 0
-        self._closed = False
-
-    def readable(self) -> bool:
-        return True
-
-    def readinto(self, b) -> int:
-        if self._closed:
-            return 0
-        if time.monotonic() > self._deadline:
-            raise _VerifyTimeout()
-        view = memoryview(b).cast("B")
-        want = min(len(view), CHUNK_SIZE)
-        chunk = os.read(self._fd, want)
-        if not chunk:
-            return 0
-        self.size_bytes += len(chunk)
-        if self.size_bytes > self._max_bytes:
-            raise _SizeLimitExceeded()
-        if self._parse_limit is not None and self.size_bytes > self._parse_limit:
-            raise _JsonTooLarge()
-        self._hasher.update(chunk)
-        view[: len(chunk)] = chunk
-        return len(chunk)
-
-    def hexdigest(self) -> str:
-        return "sha256:" + self._hasher.hexdigest()
-
-    def close(self) -> None:
-        if not self._closed:
-            self._closed = True
-            try:
-                os.close(self._fd)
-            finally:
-                super().close()
 
 
-def _safe_open_regular_file(run_dir: Path, relative_path: str) -> int:
-    """使用 dir_fd + O_NOFOLLOW + O_NONBLOCK 逐级防符号链接 TOCTOU 与 FIFO 阻塞，返回普通文件 fd。"""
-    try:
-        resolved_root = run_dir.resolve(strict=True)
-    except OSError as exc:
-        raise _ArtifactError("artifact_root_unavailable", is_gap=True) from exc
-    if not resolved_root.is_dir():
-        raise _ArtifactError("artifact_root_unavailable", is_gap=True)
-
-    parts = relative_path.split("/")
-    for seg in parts:
-        if not seg or seg in (".", "..") or "\\" in seg:
-            raise _ArtifactError("path_escape")
-
-    dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
-    try:
-        dfd = os.open(str(resolved_root), dir_flags)
-    except OSError as exc:
-        raise _ArtifactError("artifact_root_unavailable", is_gap=True) from exc
-
-    try:
-        root_st = os.fstat(dfd)
-        if not stat.S_ISDIR(root_st.st_mode):
-            raise _ArtifactError("artifact_root_unavailable", is_gap=True)
-
-        for seg in parts[:-1]:
-            try:
-                next_dfd = os.open(seg, dir_flags, dir_fd=dfd)
-            except FileNotFoundError as exc:
-                raise _ArtifactError("artifact_missing") from exc
-            except OSError as exc:
-                if exc.errno in (errno.ELOOP, getattr(errno, "EMLINK", -1)):
-                    raise _ArtifactError("path_escape") from exc
-                if exc.errno == errno.ENOTDIR:
-                    try:
-                        seg_st = os.lstat(seg, dir_fd=dfd)
-                    except OSError:
-                        raise _ArtifactError("artifact_missing") from exc
-                    if stat.S_ISLNK(seg_st.st_mode):
-                        raise _ArtifactError("path_escape") from exc
-                    raise _ArtifactError("artifact_missing") from exc
-                raise _ArtifactError("artifact_read_error", is_gap=True) from exc
-            try:
-                if not stat.S_ISDIR(os.fstat(next_dfd).st_mode):
-                    raise _ArtifactError("artifact_missing")
-            except Exception:
-                os.close(next_dfd)
-                raise
-            os.close(dfd)
-            dfd = next_dfd
-
-        leaf = parts[-1]
-        leaf_flags = (
-            os.O_RDONLY
-            | getattr(os, "O_NOFOLLOW", 0)
-            | getattr(os, "O_NONBLOCK", 0)
-        )
-        try:
-            fd = os.open(leaf, leaf_flags, dir_fd=dfd)
-        except FileNotFoundError as exc:
-            raise _ArtifactError("artifact_missing") from exc
-        except OSError as exc:
-            if exc.errno in (errno.ELOOP, getattr(errno, "EMLINK", -1)):
-                raise _ArtifactError("path_escape") from exc
-            raise _ArtifactError("artifact_read_error", is_gap=True) from exc
-
-        try:
-            st = os.fstat(fd)
-            if not stat.S_ISREG(st.st_mode):
-                raise _ArtifactError("not_regular_file")
-            if fcntl is not None and hasattr(os, "O_NONBLOCK"):
-                cur_flags = fcntl.fcntl(fd, fcntl.F_GETFL)
-                if cur_flags & os.O_NONBLOCK:
-                    fcntl.fcntl(fd, fcntl.F_SETFL, cur_flags & ~os.O_NONBLOCK)
-        except Exception:
-            os.close(fd)
-            raise
-        return fd
-    finally:
-        try:
-            os.close(dfd)
-        except OSError:
-            pass
 
 
 def _field_present(record: dict[str, Any], field: str) -> bool:
@@ -374,18 +111,6 @@ def _verify_file_format(
         return reader.hexdigest(), reader.size_bytes, (1 if reader.size_bytes > 0 else 0), 0
 
 
-def _bounded_line_iter(
-    text_stream: io.TextIOWrapper, *, max_chars: int, deadline: float, error_code: str
-):
-    while True:
-        if time.monotonic() > deadline:
-            raise _VerifyTimeout()
-        raw_line = text_stream.readline(max_chars + 1)
-        if not raw_line:
-            break
-        if len(raw_line) > max_chars and not raw_line.endswith(("\n", "\r")):
-            raise _ArtifactError(error_code)
-        yield raw_line
 
 
 def _verify_jsonl_format(
@@ -740,68 +465,23 @@ def verify_run_artifacts(
 
 
 def _redact_preview_str(text: str) -> str:
-    if PARAM_SECRET_VALUE_RE.search(text) or _PREVIEW_EXTRA_SECRET_RE.search(text):
-        return "[redacted]"
-    if len(text) > PREVIEW_MAX_CELL_CHARS:
-        return text[:PREVIEW_MAX_CELL_CHARS] + "…"
-    return text
+    from strider_console.services.artifact_access import _redact_preview_str as impl
+    return impl(text)
 
 
 def _redact_preview_value(value: Any, *, depth: int = 0) -> Any:
-    if depth >= 4:
-        return "[nested]"
-    if value is None or type(value) in (bool, int, float):
-        return value
-    if isinstance(value, str):
-        return _redact_preview_str(value)
-    if isinstance(value, dict):
-        out: dict[str, Any] = {}
-        for idx, (k, v) in enumerate(value.items()):
-            if idx >= 32:
-                out["_truncated_keys"] = True
-                break
-            full_key = str(k)
-            ks = full_key[:64]
-            if PARAM_SENSITIVE_KEY_RE.search(full_key):
-                out[ks] = "[redacted]"
-            else:
-                out[ks] = _redact_preview_value(v, depth=depth + 1)
-        return out
-    if isinstance(value, list):
-        items = [_redact_preview_value(v, depth=depth + 1) for v in value[:16]]
-        if len(value) > 16:
-            items.append("[truncated]")
-        return items
-    return _redact_preview_str(str(value))
+    from strider_console.services.artifact_access import _redact_preview_value as impl
+    return impl(value, depth=depth)
 
 
 def safe_artifact_filename(relative_path: str, artifact_id: str) -> str:
-    leaf = Path(relative_path).name
-    cleaned = _SAFE_FILENAME_RE.sub("_", leaf).strip("._-")[:96]
-    if cleaned:
-        return cleaned
-    safe_aid = _SAFE_FILENAME_RE.sub("_", artifact_id).strip("._-")[:64] or "artifact"
-    return f"{safe_aid}.bin"
+    from strider_console.services.artifact_access import safe_artifact_filename as impl
+    return impl(relative_path, artifact_id)
 
 
 def _open_dir_shared_lock(target_dir: Path) -> int | None:
-    if fcntl is None:
-        return None
-    lock_fd: int | None = None
-    try:
-        lock_fd = os.open(
-            str(target_dir.resolve(strict=True)),
-            os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0),
-        )
-        fcntl.flock(lock_fd, fcntl.LOCK_SH)
-        return lock_fd
-    except OSError:
-        if lock_fd is not None:
-            try:
-                os.close(lock_fd)
-            except OSError:
-                pass
-        raise
+    from strider_console.services.artifact_access import _open_dir_shared_lock as impl
+    return impl(target_dir)
 
 
 def preview_run_artifact(
@@ -811,204 +491,14 @@ def preview_run_artifact(
     max_rows: int = PREVIEW_MAX_ROWS_DEFAULT,
     time_budget_sec: float = 5.0,
 ) -> dict[str, Any]:
-    """持目录共享锁安全读取冻结产物前 N 行并严格脱敏（防符号链接逃逸、防 OOM 与防凭据泄露）。"""
-    specs = validate_frozen_artifact_contract({"artifacts": [spec]})
-    clean_spec = specs[0]
-    aid = clean_spec["id"]
-    rel_path = clean_spec["resolved_relative_path"]
-    fmt = clean_spec["format"]
-    limit = max(1, min(PREVIEW_MAX_ROWS_LIMIT, int(max_rows)))
-    target_dir = Path(run_dir)
+    from strider_console.services import artifact_access
 
-    try:
-        lock_fd = _open_dir_shared_lock(target_dir)
-    except OSError:
-        return {
-            "ok": False,
-            "status_code": 404,
-            "error": "artifact_not_found",
-            "id": aid,
-        }
-
-    try:
-        try:
-            fd = _safe_open_regular_file(target_dir, rel_path)
-        except _ArtifactError as exc:
-            status_code = 404 if exc.code in ("artifact_missing", "artifact_root_unavailable") else 400
-            err_code = "artifact_not_found" if exc.code == "artifact_missing" else exc.code
-            return {
-                "ok": False,
-                "status_code": status_code,
-                "error": err_code,
-                "id": aid,
-            }
-
-        fd_owned = True
-        try:
-            st = os.fstat(fd)
-            size_bytes = int(st.st_size)
-            if fmt in ("parquet", "file"):
-                return {
-                    "ok": True,
-                    "id": aid,
-                    "format": fmt,
-                    "resolved_relative_path": rel_path,
-                    "size_bytes": size_bytes,
-                    "preview_supported": False,
-                    "reason": "binary_format_not_previewable",
-                    "rows": [],
-                    "truncated": False,
-                    "redacted": True,
-                }
-
-            deadline = time.monotonic() + max(0.5, float(time_budget_sec))
-            rows: list[Any] = []
-            truncated = False
-
-            if fmt == "jsonl":
-                reader = _HashingLimitedReader(fd, max_bytes=PREVIEW_MAX_BYTES, deadline=deadline)
-                fd_owned = False
-                try:
-                    with io.BufferedReader(reader, buffer_size=CHUNK_SIZE) as raw_buf:
-                        text_stream = io.TextIOWrapper(raw_buf, encoding="utf-8", errors="replace")
-                        try:
-                            for raw_line in _bounded_line_iter(
-                                text_stream,
-                                max_chars=MAX_JSONL_LINE_CHARS,
-                                deadline=deadline,
-                                error_code="invalid_jsonl",
-                            ):
-                                line = raw_line.strip()
-                                if not line:
-                                    continue
-                                if len(rows) >= limit:
-                                    truncated = True
-                                    break
-                                try:
-                                    obj = json.loads(line)
-                                except (ValueError, RecursionError):
-                                    rows.append({"_raw_parse_error": True})
-                                else:
-                                    rows.append(_redact_preview_value(obj))
-                        except _SizeLimitExceeded:
-                            truncated = True
-                        finally:
-                            text_stream.detach()
-                finally:
-                    reader.close()
-            elif fmt == "csv":
-                reader = _HashingLimitedReader(fd, max_bytes=PREVIEW_MAX_BYTES, deadline=deadline)
-                fd_owned = False
-                try:
-                    with io.BufferedReader(reader, buffer_size=CHUNK_SIZE) as raw_buf:
-                        text_stream = io.TextIOWrapper(
-                            raw_buf, encoding="utf-8-sig", errors="replace", newline=""
-                        )
-                        try:
-                            csv_reader = csv.DictReader(text_stream)
-                            for idx, row in enumerate(csv_reader):
-                                if time.monotonic() > deadline:
-                                    truncated = True
-                                    break
-                                if idx >= limit:
-                                    truncated = True
-                                    break
-                                clean_row = {
-                                    str(k).strip(): v for k, v in row.items() if k is not None
-                                }
-                                rows.append(_redact_preview_value(clean_row))
-                        except (_SizeLimitExceeded, csv.Error):
-                            truncated = True
-                        finally:
-                            text_stream.detach()
-                finally:
-                    reader.close()
-            elif fmt == "json":
-                if size_bytes > PREVIEW_MAX_BYTES:
-                    return {
-                        "ok": True,
-                        "id": aid,
-                        "format": fmt,
-                        "resolved_relative_path": rel_path,
-                        "size_bytes": size_bytes,
-                        "preview_supported": False,
-                        "reason": "json_preview_too_large",
-                        "rows": [],
-                        "truncated": True,
-                        "redacted": True,
-                    }
-                reader = _HashingLimitedReader(fd, max_bytes=PREVIEW_MAX_BYTES, deadline=deadline)
-                fd_owned = False
-                try:
-                    with reader:
-                        raw = reader.read()
-                except _SizeLimitExceeded:
-                    return {
-                        "ok": True,
-                        "id": aid,
-                        "format": fmt,
-                        "resolved_relative_path": rel_path,
-                        "size_bytes": size_bytes,
-                        "preview_supported": False,
-                        "reason": "json_preview_too_large",
-                        "rows": [],
-                        "truncated": True,
-                        "redacted": True,
-                    }
-                finally:
-                    reader.close()
-                try:
-                    parsed = json.loads(raw.decode("utf-8", errors="replace"))
-                except (ValueError, RecursionError):
-                    return {
-                        "ok": False,
-                        "status_code": 422,
-                        "error": "invalid_json",
-                        "id": aid,
-                    }
-                if isinstance(parsed, list):
-                    truncated = len(parsed) > limit
-                    rows = [_redact_preview_value(item) for item in parsed[:limit]]
-                else:
-                    rows = [_redact_preview_value(parsed)]
-            else:
-                return {
-                    "ok": False,
-                    "status_code": 400,
-                    "error": "unsupported_format",
-                    "id": aid,
-                }
-
-            return {
-                "ok": True,
-                "id": aid,
-                "format": fmt,
-                "resolved_relative_path": rel_path,
-                "size_bytes": size_bytes,
-                "preview_supported": True,
-                "rows": rows,
-                "truncated": truncated,
-                "redacted": True,
-            }
-        except _VerifyTimeout:
-            return {
-                "ok": False,
-                "status_code": 504,
-                "error": "preview_timeout",
-                "id": aid,
-            }
-        finally:
-            if fd_owned:
-                try:
-                    os.close(fd)
-                except OSError:
-                    pass
-    finally:
-        if lock_fd is not None:
-            try:
-                os.close(lock_fd)
-            except OSError:
-                pass
+    # Preserve the historical monkeypatch/configuration seam on artifact_verifier.
+    artifact_access.PREVIEW_MAX_BYTES = PREVIEW_MAX_BYTES
+    artifact_access.PREVIEW_MAX_ROWS_DEFAULT = PREVIEW_MAX_ROWS_DEFAULT
+    artifact_access.PREVIEW_MAX_ROWS_LIMIT = PREVIEW_MAX_ROWS_LIMIT
+    impl = artifact_access.preview_run_artifact
+    return impl(run_dir, spec, max_rows=max_rows, time_budget_sec=time_budget_sec)
 
 
 def read_run_artifact_bytes(
@@ -1018,77 +508,12 @@ def read_run_artifact_bytes(
     max_bytes: int = DOWNLOAD_MAX_BYTES,
     time_budget_sec: float = 10.0,
 ) -> dict[str, Any]:
-    """持目录共享锁安全读取有界产物原始字节并实时计算 SHA-256（防符号链接与 OOM）。"""
-    specs = validate_frozen_artifact_contract({"artifacts": [spec]})
-    clean_spec = specs[0]
-    aid = clean_spec["id"]
-    rel_path = clean_spec["resolved_relative_path"]
-    cap = min(max(1, int(max_bytes)), int(clean_spec["max_bytes"]))
-    target_dir = Path(run_dir)
+    from strider_console.services import artifact_access
 
-    try:
-        lock_fd = _open_dir_shared_lock(target_dir)
-    except OSError:
-        return {"ok": False, "status_code": 404, "error": "artifact_not_found"}
-
-    try:
-        try:
-            fd = _safe_open_regular_file(target_dir, rel_path)
-        except _ArtifactError as exc:
-            status_code = 404 if exc.code in ("artifact_missing", "artifact_root_unavailable") else 400
-            err_code = "artifact_not_found" if exc.code == "artifact_missing" else exc.code
-            return {"ok": False, "status_code": status_code, "error": err_code}
-
-        fd_owned = True
-        try:
-            st = os.fstat(fd)
-            if st.st_size > cap:
-                return {
-                    "ok": False,
-                    "status_code": 413,
-                    "error": "artifact_too_large_for_download",
-                }
-            deadline = time.monotonic() + max(1.0, float(time_budget_sec))
-            reader = _HashingLimitedReader(fd, max_bytes=cap, deadline=deadline)
-            fd_owned = False
-            try:
-                with reader:
-                    chunks: list[bytes] = []
-                    while True:
-                        chunk = reader.read(CHUNK_SIZE)
-                        if not chunk:
-                            break
-                        chunks.append(chunk)
-                    content = b"".join(chunks)
-                    return {
-                        "ok": True,
-                        "content": content,
-                        "sha256": reader.hexdigest(),
-                        "size_bytes": reader.size_bytes,
-                        "filename": safe_artifact_filename(rel_path, aid),
-                    }
-            finally:
-                reader.close()
-        except _SizeLimitExceeded:
-            return {
-                "ok": False,
-                "status_code": 413,
-                "error": "artifact_too_large_for_download",
-            }
-        except _VerifyTimeout:
-            return {"ok": False, "status_code": 504, "error": "artifact_download_timeout"}
-        finally:
-            if fd_owned:
-                try:
-                    os.close(fd)
-                except OSError:
-                    pass
-    finally:
-        if lock_fd is not None:
-            try:
-                os.close(lock_fd)
-            except OSError:
-                pass
+    # Preserve the historical monkeypatch/configuration seam on artifact_verifier.
+    artifact_access.DOWNLOAD_MAX_BYTES = DOWNLOAD_MAX_BYTES
+    impl = artifact_access.read_run_artifact_bytes
+    return impl(run_dir, spec, max_bytes=max_bytes, time_budget_sec=time_budget_sec)
 
 
 def _iter_artifact_run_dirs(root: str | Path, *, node_id: str | None = None) -> list[Path]:

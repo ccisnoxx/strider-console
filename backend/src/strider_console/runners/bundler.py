@@ -80,6 +80,8 @@ def generate_script_entries_source(
                 "    session_restore_strategy="
                 f"{_py_literal(entry.capabilities.session_restore_strategy)},"
             )
+        if entry.capabilities.secret_ref is not None:
+            lines.append(f"    secret_ref={_py_literal(entry.capabilities.secret_ref)},")
         if entry.capabilities.checkpoint_mode == "file_cursor":
             cp_max = entry.capabilities.checkpoint_max_bytes or 65536
             lines.append(f"    checkpoint_mode={_py_literal('file_cursor')},")

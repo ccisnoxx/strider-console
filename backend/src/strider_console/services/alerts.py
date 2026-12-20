@@ -34,6 +34,8 @@ DEFAULT_AM_RESYNC_INTERVAL_SEC = 60.0
 DEFAULT_AM_ALERT_TTL_SEC = 240.0
 DEFAULT_AM_RESOLVED_WINDOW_SEC = 180.0
 ALERT_CONDITION_SCHEMA_VERSION = 2
+MAX_ALERT_DELIVERY_ATTEMPTS = 8
+MAX_ALERT_RETRY_DELAY_SEC = 3600
 
 
 def _engine_db_lock(engine):
@@ -929,7 +931,12 @@ def _claim(engine):
     with _engine_db_lock(engine), engine.begin() as conn:
         row = conn.execute(
             sa.select(alert_notification)
-            .where(notice.sent_at.is_(None), notice.retry_at <= NOW, ~pending)
+            .where(
+                notice.sent_at.is_(None),
+                notice.reason != "dead_letter",
+                notice.retry_at <= NOW,
+                ~pending,
+            )
             .order_by(notice.retry_at, notice.id)
             .limit(1)
             .with_for_update(skip_locked=True)
@@ -1165,7 +1172,7 @@ class Webhook:
             )
         return payload
 
-    def _post_json(self, body_obj, *, idempotency_key: str) -> bool:
+    def _post_json_result(self, body_obj, *, idempotency_key: str) -> str:
         client = self.connection(self.host, self.port, timeout=2)
         try:
             body = json.dumps(body_obj, ensure_ascii=False).encode("utf-8")
@@ -1176,14 +1183,27 @@ class Webhook:
                 {"Content-Type": "application/json", "Idempotency-Key": idempotency_key},
             )
             with client.getresponse() as response:
-                return 200 <= response.status < 300
+                if 200 <= response.status < 300:
+                    return "sent"
+                if 400 <= response.status < 500 and response.status not in (408, 429):
+                    return "dead_letter"
+                return "retry"
         except (OSError, http.client.HTTPException):
-            return False
+            return "retry"
         finally:
             client.close()
 
+    def _post_json(self, body_obj, *, idempotency_key: str) -> bool:
+        return self._post_json_result(body_obj, idempotency_key=idempotency_key) == "sent"
+
     def send(self, payload, *, ends_at: str | None = None):
         return self._post_json(
+            self.encode_payload(payload, ends_at=ends_at),
+            idempotency_key=payload["event_id"],
+        )
+
+    def send_result(self, payload, *, ends_at: str | None = None) -> str:
+        return self._post_json_result(
             self.encode_payload(payload, ends_at=ends_at),
             idempotency_key=payload["event_id"],
         )
@@ -1193,15 +1213,40 @@ class Webhook:
             row = _claim(engine)
             if row is None:
                 break
-            if not self.send(row.payload):
-                log.warning("告警通知等待重试：%s", row.payload["event_id"])
+            result = self.send_result(row.payload)
+            if result == "sent":
+                with _engine_db_lock(engine), engine.begin() as conn:
+                    conn.execute(
+                        alert_notification.update()
+                        .filter_by(id=row.id, attempts=row.attempts + 1)
+                        .values(sent_at=NOW)
+                    )
                 continue
+            if result == "dead_letter" or row.attempts >= MAX_ALERT_DELIVERY_ATTEMPTS:
+                payload = dict(row.payload or {})
+                payload.update(
+                    {
+                        "delivery_status": "dead_letter",
+                        "original_reason": row.reason,
+                        "delivery_attempts": int(row.attempts) + 1,
+                    }
+                )
+                with _engine_db_lock(engine), engine.begin() as conn:
+                    conn.execute(
+                        alert_notification.update()
+                        .filter_by(id=row.id, attempts=row.attempts + 1)
+                        .values(reason="dead_letter", payload=payload)
+                    )
+                log.error("告警通知进入 dead letter：%s", row.payload["event_id"])
+                continue
+            delay = min(MAX_ALERT_RETRY_DELAY_SEC, 30 * (2 ** max(0, row.attempts - 1)))
             with _engine_db_lock(engine), engine.begin() as conn:
                 conn.execute(
                     alert_notification.update()
                     .filter_by(id=row.id, attempts=row.attempts + 1)
-                    .values(sent_at=NOW)
+                    .values(retry_at=NOW + sa.text(f"INTERVAL {delay} SECOND"))
                 )
+            log.warning("告警通知等待重试：%s", row.payload["event_id"])
 
     def sync_alertmanager(
         self,

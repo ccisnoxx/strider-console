@@ -83,5 +83,8 @@ loki.source.file "strider_journals" {
 loki.write "default" {
   endpoint {
     url = coalesce(sys.env("LOKI_PUSH_URL"), "http://loki:3100/loki/api/v1/push")
+    headers = {
+      "X-Scope-OrgID" = coalesce(sys.env("LOKI_TENANT_ID"), "strider-console"),
+    }
   }
 }

@@ -298,7 +298,8 @@ def test_unregistered_settlement_adapter_rejected_at_deployment_job_activation_a
 
         # 作业创建页不暴露不可结算入口，创建接口直接返回 422 unsupported_settlement。
         view = jobs.page(conn, actor, "analytics", "prod", None)
-        assert view["creation"] == {"reason": "entry_not_ready"}
+        assert view["creation"]["reason"] == "entry_not_ready"
+        assert view["creation"]["diagnostics"][0]["name"] == "metrics_sync"
         body, status = schedules.create_job(
             conn,
             actor,

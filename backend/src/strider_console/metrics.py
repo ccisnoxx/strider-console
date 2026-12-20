@@ -29,11 +29,14 @@ from strider_console.models import (
     execution,
     execution_node,
     resource_claim,
-    run_business_metrics,
     trigger_record,
 )
 from strider_console.services import artifact_verifier, logs, publications
 from strider_console.services.evidence import open_manual_review_clause
+from strider_console.services.platform_metrics_rollup import (
+    read_platform_metric_rollup,
+    refresh_platform_metric_rollup,
+)
 
 LOG = logging.getLogger(__name__)
 PROMETHEUS_CONTENT_TYPE = "text/plain; version=0.0.4; charset=utf-8"
@@ -129,6 +132,30 @@ class RuntimeMetrics:
         }
         self._retention_errors_total: int = 0
         self._retention_last_success_ts: float | None = None
+        self._maintenance: dict[str, dict[str, Any]] = {}
+
+    def record_maintenance_start(self, task_id: str, timestamp: float | None = None) -> None:
+        ts = time.time() if timestamp is None else float(timestamp)
+        with self._lock:
+            state = self._maintenance.setdefault(task_id, {})
+            state["last_started_ts"] = ts
+
+    def record_maintenance_finish(
+        self, task_id: str, *, success: bool, timestamp: float | None = None
+    ) -> None:
+        ts = time.time() if timestamp is None else float(timestamp)
+        with self._lock:
+            state = self._maintenance.setdefault(task_id, {})
+            if success:
+                state["last_success_ts"] = ts
+                state["consecutive_failures"] = 0
+            else:
+                state["last_error_ts"] = ts
+                state["consecutive_failures"] = int(state.get("consecutive_failures", 0)) + 1
+
+    def maintenance_snapshot(self) -> dict[str, dict[str, Any]]:
+        with self._lock:
+            return {key: dict(value) for key, value in self._maintenance.items()}
 
     def record_retention_pass(
         self,
@@ -283,6 +310,13 @@ def collect_platform_metrics(
     now_dt = datetime.fromtimestamp(now_ts, UTC).replace(tzinfo=None)
     builder = PrometheusTextBuilder()
 
+    # 业务指标先推进受水位保护的低基数投影。后续查询只读取投影表，避免每次
+    # Prometheus scrape 对 run_business_metrics 历史全表执行聚合。
+    try:
+        refresh_platform_metric_rollup(engine, now=now_dt)
+    except Exception:
+        LOG.exception("平台业务指标增量 rollup 刷新失败")
+
     with engine_db_lock(engine):
         with engine.connect() as conn:
             # 1. 计划与触发统计
@@ -389,77 +423,38 @@ def collect_platform_metrics(
             # 5. 告警 Outbox 积压与重试
             pending_alerts = conn.execute(
                 sa.select(alert_notification.c.attempts, alert_notification.c.payload).where(
-                    alert_notification.c.sent_at.is_(None)
+                    alert_notification.c.sent_at.is_(None),
+                    alert_notification.c.reason != "dead_letter",
                 )
             ).all()
 
-            # 6. 业务监控严格低基数汇总（仅项目/环境/作业/终态验收态，严禁字段名与运行 ID）
-            rbm = run_business_metrics.c
+            # 6. 业务监控严格低基数汇总从增量投影读取，不扫描 run_business_metrics 历史表。
+            rollup_rows = read_platform_metric_rollup(conn)
             biz_scopes = sorted(
-                {
-                    (str(p), str(e))
-                    for p, e in conn.execute(
-                        sa.select(rbm.project_id, rbm.environment).distinct()
-                    ).all()
-                }
+                (str(row.project_id), str(row.environment))
+                for row in rollup_rows
+                if row.metric_name == "business_scope"
             )
-            biz_run_rows = conn.execute(
-                sa.select(
-                    rbm.project_id,
-                    rbm.environment,
-                    rbm.acceptance_status,
-                    sa.func.count(),
-                )
-                .where(rbm.finalized.is_(True))
-                .group_by(rbm.project_id, rbm.environment, rbm.acceptance_status)
-            ).all()
-            biz_committed_rows = conn.execute(
-                sa.select(
-                    rbm.project_id,
-                    rbm.environment,
-                    rbm.job_id,
-                    sa.func.coalesce(sa.func.sum(rbm.items_committed), 0),
-                )
-                .where(rbm.items_committed.is_not(None))
-                .group_by(rbm.project_id, rbm.environment, rbm.job_id)
-            ).all()
-            biz_stalled_rows = conn.execute(
-                sa.select(
-                    rbm.project_id,
-                    rbm.environment,
-                    sa.func.count(),
-                )
-                .where(rbm.finalized.is_(False), rbm.eta_status == "stalled")
-                .group_by(rbm.project_id, rbm.environment)
-            ).all()
-            latest_per_job = (
-                sa.select(
-                    rbm.job_id,
-                    rbm.environment,
-                    sa.func.max(rbm.started_at).label("max_started"),
-                )
-                .group_by(rbm.job_id, rbm.environment)
-                .subquery()
-            )
-            biz_anomaly_rows = conn.execute(
-                sa.select(
-                    rbm.project_id,
-                    rbm.environment,
-                    sa.func.count(sa.distinct(rbm.job_id)),
-                )
-                .select_from(
-                    run_business_metrics.join(
-                        latest_per_job,
-                        sa.and_(
-                            rbm.job_id == latest_per_job.c.job_id,
-                            rbm.environment == latest_per_job.c.environment,
-                            rbm.started_at == latest_per_job.c.max_started,
-                        ),
-                    )
-                )
-                .where(rbm.field_anomaly_count > 0)
-                .group_by(rbm.project_id, rbm.environment)
-            ).all()
+            biz_run_rows = [
+                (row.project_id, row.environment, row.acceptance_status, row.value)
+                for row in rollup_rows
+                if row.metric_name == "business_runs"
+            ]
+            biz_committed_rows = [
+                (row.project_id, row.environment, row.job_id, row.value)
+                for row in rollup_rows
+                if row.metric_name == "business_items_committed"
+            ]
+            biz_stalled_rows = [
+                (row.project_id, row.environment, row.value)
+                for row in rollup_rows
+                if row.metric_name == "business_stalled_runs"
+            ]
+            biz_anomaly_rows = [
+                (row.project_id, row.environment, row.value)
+                for row in rollup_rows
+                if row.metric_name == "business_field_anomaly_jobs"
+            ]
 
     # 计划指标
     if runtime_metrics is not None:
@@ -512,6 +507,44 @@ def collect_platform_metrics(
                 "gauge",
                 "Unix timestamp of the most recent error-free platform retention pass.",
                 [(None, float(ret_snap["last_success_ts"]))],
+            )
+        maintenance = runtime_metrics.maintenance_snapshot()
+        if maintenance:
+            builder.add_metric(
+                "strider_maintenance_task_consecutive_failures",
+                "gauge",
+                "Consecutive failures for each bounded maintenance task.",
+                [
+                    ({"task": task}, int(state.get("consecutive_failures", 0)))
+                    for task, state in sorted(maintenance.items())
+                ],
+            )
+            builder.add_metric(
+                "strider_maintenance_task_last_started_timestamp_seconds",
+                "gauge",
+                "Unix timestamp of the most recent maintenance task start.",
+                [
+                    ({"task": task}, float(state.get("last_started_ts") or 0.0))
+                    for task, state in sorted(maintenance.items())
+                ],
+            )
+            builder.add_metric(
+                "strider_maintenance_task_last_success_timestamp_seconds",
+                "gauge",
+                "Unix timestamp of the most recent successful maintenance task run.",
+                [
+                    ({"task": task}, float(state.get("last_success_ts") or 0.0))
+                    for task, state in sorted(maintenance.items())
+                ],
+            )
+            builder.add_metric(
+                "strider_maintenance_task_last_error_timestamp_seconds",
+                "gauge",
+                "Unix timestamp of the most recent failed maintenance task run.",
+                [
+                    ({"task": task}, float(state.get("last_error_ts") or 0.0))
+                    for task, state in sorted(maintenance.items())
+                ],
             )
 
     builder.add_metric(
@@ -578,6 +611,37 @@ def collect_platform_metrics(
             "Currently queued tasks per isolated dispatcher pool.",
             [({"pool": name}, info["queued"]) for name, info in sorted(pools.items())],
         )
+        maintenance_pool = pools.get("maintenance")
+        if maintenance_pool is not None:
+            builder.add_metric(
+                "strider_maintenance_queue_depth",
+                "gauge",
+                "Current number of maintenance tasks waiting for a worker.",
+                [(None, int(maintenance_pool["queued"]))],
+            )
+            builder.add_metric(
+                "strider_maintenance_queue_running",
+                "gauge",
+                "Current number of maintenance tasks running.",
+                [(None, int(maintenance_pool["running"]))],
+            )
+            builder.add_metric(
+                "strider_maintenance_queue_capacity",
+                "gauge",
+                "Configured maintenance worker and queue capacity.",
+                [
+                    (
+                        None,
+                        int(maintenance_pool["max_workers"] + maintenance_pool["max_queued"]),
+                    )
+                ],
+            )
+            builder.add_metric(
+                "strider_maintenance_queue_lag_seconds",
+                "gauge",
+                "Age in seconds of the oldest queued maintenance task.",
+                [(None, float(maintenance_pool["queued_oldest_age_seconds"]))],
+            )
         builder.add_metric(
             "strider_dispatch_pool_rejected_queue_full_total",
             "counter",
@@ -751,9 +815,9 @@ def collect_platform_metrics(
     # 告警 Outbox 指标
     if biz_run_rows:
         builder.add_metric(
-            "strider_business_runs_total",
-            "counter",
-            "Total finalized runs grouped by project, environment, and acceptance status.",
+            "strider_business_runs_current",
+            "gauge",
+            "Current finalized production runs grouped by project, environment, and acceptance status.",
             [
                 (
                     {"project_id": str(p), "environment": str(e), "acceptance_status": str(acc)},
@@ -764,9 +828,9 @@ def collect_platform_metrics(
         )
     if biz_committed_rows:
         builder.add_metric(
-            "strider_business_items_committed_total",
-            "counter",
-            "Total authoritative committed items grouped by project, environment, and job.",
+            "strider_business_items_committed_current",
+            "gauge",
+            "Current authoritative committed items grouped by project, environment, and job.",
             [
                 ({"project_id": str(p), "environment": str(e), "job_id": str(jid)}, int(total or 0))
                 for p, e, jid, total in biz_committed_rows

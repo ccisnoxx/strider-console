@@ -1199,13 +1199,18 @@ def test_4_2_frontend_log_viewport_separates_transient_ingestion_lag_from_perman
     assert '@click="resumeFollow"' in vue_src
     assert 'v-if="ingestionWaiting && !paused && !error && !closed"' in vue_src
     assert 'v-else-if="!ingestionComplete && (paused || error) && !closed"' in vue_src
-    # 3. 消费 page.history_complete 并将永久缺口范围去重展示（含无序号游标键、非永久/永久分离与瞬时传输不污染）
+    # 3. SSE 消费日志帧，并将永久缺口范围去重展示（含无序号游标键、非永久/永久分离与瞬时传输不污染）
     assert "historyComplete" in vue_src
-    assert "page.history_complete !== undefined" in vue_src
+    assert "subscribeLogs" in vue_src
+    assert "Accept: 'text/event-stream'" in runs_ts
+    assert "reconnectAttempt = Math.min(reconnectAttempt + 1, 5)" in vue_src
+    assert "timer = window.setTimeout(follow, delay)" in vue_src
+    assert "let keepIngestionWaiting = false" in vue_src
+    assert "if (!keepIngestionWaiting)" in vue_src
     assert "hasHistoryIncomplete" in vue_src
     assert "PERMANENT_LOG_GAP_REASONS = new Set([" in vue_src
     assert "(!closed.value && !ingestionComplete.value)" in vue_src
-    assert "if (!(isTransientTransport && page.events.length === 0))" in vue_src
+    assert "if (TRANSIENT_TRANSPORT_GAPS.has(event.reason))" in vue_src
     assert "`cur:${event.cursor}`" in vue_src
     assert "permanent_gaps?: PermanentLogGap[]" in runs_ts
     assert "lost_seq_from?: number" in runs_ts

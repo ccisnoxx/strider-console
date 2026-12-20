@@ -93,7 +93,7 @@ docker compose -f deploy/production/compose.yaml --env-file deploy/production/.e
 curl -fsS http://127.0.0.1:8080/healthz
 ```
 
-预期返回 `{"database": "ok", "revision": "0019"}`。同时可通过 `docker compose -f deploy/production/compose.yaml ps` 确认 `mysql`、`web`、`dispatcher` 均为 `healthy`。
+预期返回 `{"database": "ok", "revision": "0020"}`。同时可通过 `docker compose -f deploy/production/compose.yaml ps` 确认 `mysql`、`web`、`dispatcher` 均为 `healthy`。
 
 ## 4. 新业务项目接入检查项
 
@@ -109,6 +109,41 @@ curl -fsS http://127.0.0.1:8080/healthz
    - `partition_mutex`：声明已定义的有界整数 `partition_param` 与合法列名 `partition_column`。自动探测要求：`partition_column` 为 `NOT NULL`、至少存在一个全列覆盖该列的唯一索引（非前缀索引 `SUB_PART IS NULL`），且表上不得存在未包含 `partition_column` 的非自增代理唯一索引或函数唯一索引；否则预检与部署登记以 `isolation_unverified` 拒绝。
    - `concurrent_write`：仅允许幂等 `write_policy`（`upsert` 或 `ignore_duplicate`，禁止 `strict`）。自动探测要求 `MysqlPipeline.insert_policy` 与清单声明一致，且目标表除单列 `AUTO_INCREMENT PRIMARY KEY` 外至少存在一个业务唯一索引；结算期同时逐条核对实际提交的 `write_policy`，不符即以 `write_policy_mismatch` 拒绝结算。
    - 无论输出表采用何种策略，`TaskSpider` 的任务源表与 `BatchSpider` 的任务源表/批次协调器始终保持独占锁，不降级。
+
+### 任务源和批次边界
+
+`TaskSource` 与 `BatchCoordinator` 的库存、认领、死信、开批和关批由业务系统负责。Console 通过只读 settlement adapter 读取库存、派发和批次证据，负责调度、执行观察、结算和审计。任务源修复命令不混入只读结算路径，避免控制面在没有明确幂等键、权限和审计记录时修改业务数据。
+
+### 会话和凭据提供方
+
+Worker 通过 `SessionStoreAdapter` 对接外部会话提供方。Console 只保存 `provider`、`session_ref`、版本和能力元数据，不保存 Cookie、Token 或密钥。provider 必须实现 metadata-only 的 `fetch_metadata()`，`SessionCoordinator.preflight()` 不调用 `fetch()`，只返回 provider 可达性、引用是否存在、版本、过期时间、人工介入标记和能力列表，绝不读取或返回会话 state。部署 readiness 需要在节点 checks 中提供 `session_providers`，Console 会核验 provider、引用、可达性、过期时间、人工介入状态和能力。文件 CAS 和 Redis CAS 实现必须通过相同的租约、版本 CAS 和人工介入契约测试。
+
+长期凭据使用 `SecretProviderAdapter` 对接外部 Secret Provider。预检只调用 `fetch_metadata()`，返回 provider、引用存在性、版本、过期时间和能力，不读取 secret 正文。运行期才允许调用 `resolve()`，返回值只能保留在 worker 的受控内存或文件描述符中，不能写入 Console 数据库、日志、遥测或运行快照。平台不会把 Secret Provider 当作会话存储，也不会在 readiness 报告中回传 secret 值。普通 PythonScript 可声明 `capabilities.secret.ref`，节点将 `STRIDER_SECRET_PROVIDER_METADATA_FILE`、`STRIDER_SECRET_PROVIDER_VALUE_DIR` 和 `STRIDER_SECRET_PROVIDER_NAME` 作为 worker 环境注入，runner 在启动脚本前读取正文并通过 `STRIDER_SECRET_FILE` 提供受控文件路径。metadata 文件和值目录必须以相同的容器路径同时挂载到 NodeAgent 和 Worker，`worker_env` 只传环境变量，不会自动创建 Docker volume。
+
+节点配置可用 `secret_provider_mounts` 将这两个路径作为只读 bind mount 传给每个 Docker Worker。`source` 是 Docker daemon 所在主机可见的绝对路径，`target` 必须与 `worker_env` 中的容器路径一致。例如：
+
+`STRIDER_SECRET_PROVIDER_METADATA_FILE`、`STRIDER_SECRET_PROVIDER_VALUE_DIR` 以及对应的两个 mount 必须成对配置。NodeAgent 会在启动前拒绝缺少任一项或 target 不一致的配置，避免 readiness 使用一组路径而 Worker 使用另一组路径。
+
+```json
+{
+  "secret_provider_mounts": [
+    {
+      "source": "/srv/strider/secrets/metadata.json",
+      "target": "/run/strider-secrets/metadata.json"
+    },
+    {
+      "source": "/srv/strider/secrets/values",
+      "target": "/run/strider-secrets/values"
+    }
+  ],
+  "worker_env": {
+    "STRIDER_SECRET_PROVIDER_METADATA_FILE": "/run/strider-secrets/metadata.json",
+    "STRIDER_SECRET_PROVIDER_VALUE_DIR": "/run/strider-secrets/values"
+  }
+}
+```
+
+NodeAgent readiness 和 Docker Worker 使用同一组 `worker_env`。挂载参数由 `DockerLoggingBackend` 以只读 `--mount type=bind` 形式加入每次 Worker 启动命令，路径缺失仍由 readiness 和运行期 SecretProvider resolver 报告具体 reason。
 
 ## 5. 远程 Docker 执行节点部署与运维（`node_agent`）
 
@@ -177,7 +212,7 @@ python -m strider_console.adapters.strider.redis_identity \
 
 1. 按 `docs/delivery.md` 准备并核验新版本 `release-manifest.json` 对应的 Strider wheel；仓库已内置 `.github/workflows/ci.yml`（前端构建、后端全量回归 + 离线 DDL，以及基于实机 `mysql:8.4.6` + `redis:7.4.5-bookworm` Service Container 的迁移往返、`verify-e2e-live` 与留存清理干跑门禁）。
 2. 备份平台 MySQL，构建新镜像并运行一次性 `migrate`（或先在测试库执行 `CONSOLE_MYSQL_HOST=... CONSOLE_MYSQL_PORT=3306 CONSOLE_MYSQL_USER=... CONSOLE_MYSQL_PASSWORD=... CONSOLE_MYSQL_DATABASE=... ./scripts/verify-mysql-migrations` 验证实机往返）。
-3. 滚动重建 `web` 与 `dispatcher`，确认 `/healthz` 返回 `200`（`revision: "0019"`）且 `dispatcher` 心跳文件持续刷新。
+3. 滚动重建 `web` 与 `dispatcher`，确认 `/healthz` 返回 `200`（`revision: "0020"`）且 `dispatcher` 心跳文件持续刷新。
 4. 若本地部署需通过控制台提供已验收脚本产物的脱敏预览与审计下载，为 `web` 进程配置只读可访问的 `CONSOLE_ARTIFACT_ROOT`；Docker 节点池模式自动经 `CONSOLE_NODE_LOG_PROXIES` 访问节点代理的 `/internal/artifacts/{preview,download}` 端点。多节点共享外部会话使用 `RedisCasSessionStore` 时，必须对接独立业务会话 Redis，严禁复用 Console 控制 Redis。
 5. 上线前可运行 `./scripts/verify-e2e-live --mode local-smoke`（可按需追加 `--mysql-url <dsn> --redis-url <url>`）执行交付兼容、三类代表任务与实机往返一站式门禁核验。
 6. 若新部署与旧版本共享业务存储且发生协议切换，遵循平台 `cold_cutover_required` 保护：先排空并结算旧版本运行，再隔离存储完成冷切换。

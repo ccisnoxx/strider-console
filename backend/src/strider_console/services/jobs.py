@@ -4,6 +4,7 @@ import sqlalchemy as sa
 
 from strider_console.manifest import ManifestError, parse_manifest, uses_nodes
 from strider_console.profiles import DEFAULT_PROFILE_NAME, get_profile
+from strider_console.reason_codes import reason_info
 from strider_console.models import (
     account,
     crawl_run,
@@ -23,11 +24,72 @@ from strider_console.services import access, history
 from strider_console.services.resources import NotReady, job_slot
 from strider_console.services.settlement import (
     UnsupportedSettlement,
+    entry_script_contract,
     entry_sink_targets,
+    expected_script_contract,
     resolve_settlement,
 )
 from strider_console.services.stops import TERMINAL
+from strider_console.services.snapshots import request_digest
 from strider_console.services.triggers import verified_entries
+
+
+def _readiness_diagnostics(conn, target) -> list[dict]:
+    """Return bounded, entry-level reasons for a deployment that cannot create a job."""
+    readiness = target.readiness if isinstance(target.readiness, dict) else {}
+    diagnostics: list[dict] = []
+    try:
+        version = conn.execute(sa.select(release).where(release.c.id == target.release_id)).one()
+        manifest = parse_manifest(version.manifest, framework_version=version.framework_version)
+    except (ManifestError, sa.exc.NoResultFound):
+        info = reason_info("manifest_invalid")
+        return [
+            {
+                "name": "<deployment>",
+                "stage": info["stage"],
+                "reason": "manifest_invalid",
+                "next_action": info["next_action"],
+            }
+        ]
+
+    base_reason = None
+    if readiness.get("ready") is not True:
+        base_reason = "deployment_not_ready"
+    elif not readiness.get("identity"):
+        base_reason = "identity_missing"
+    elif not isinstance(version.validation, dict) or version.validation.get("verified") is not True:
+        base_reason = "release_unverified"
+
+    try:
+        verified = verified_entries(conn, target)
+    except NotReady:
+        verified = {}
+    registry = version.registry if isinstance(version.registry, dict) else {}
+    reported_entries = readiness.get("entries") if isinstance(readiness.get("entries"), dict) else {}
+    for name, entry in manifest.entries.items():
+        reason = base_reason
+        if reason is None and name in verified:
+            continue
+        if reason is None and registry.get(name) != entry.factory and not entry.is_script:
+            reason = "registry_mismatch"
+        if reason is None and entry.is_script:
+            if reported_entries.get(name) != entry.kind:
+                reason = "entry_kind_mismatch"
+            elif expected_script_contract(entry) != entry_script_contract(readiness, name):
+                reason = "script_contract_mismatch"
+        if reason is None:
+            reason = "entry_not_ready"
+        info = reason_info(reason)
+        diagnostics.append(
+            {
+                "name": name,
+                "kind": entry.kind,
+                "stage": info["stage"],
+                "reason": reason,
+                "next_action": info["next_action"],
+            }
+        )
+    return diagnostics[:50]
 
 
 def _creation(conn, project_id, environment):
@@ -47,11 +109,22 @@ def _creation(conn, project_id, environment):
         )
     ).one_or_none()
     if not target:
-        return {"reason": "entry_not_ready"}
+        info = reason_info("deployment_missing")
+        return {
+            "reason": "entry_not_ready",
+            "diagnostics": [
+                {
+                    "name": "<deployment>",
+                    "stage": info["stage"],
+                    "reason": "deployment_missing",
+                    "next_action": info["next_action"],
+                }
+            ],
+        }
     try:
         entries = verified_entries(conn, target)
     except NotReady:
-        return {"reason": "entry_not_ready"}
+        return {"reason": "entry_not_ready", "diagnostics": _readiness_diagnostics(conn, target)}
     settleable = []
     sink_ids = set()
     for entry in entries.values():
@@ -105,7 +178,7 @@ def _creation(conn, project_id, environment):
             }
         )
     if not settleable:
-        return {"reason": "entry_not_ready"}
+        return {"reason": "entry_not_ready", "diagnostics": _readiness_diagnostics(conn, target)}
     return {
         "deployment_id": target.id,
         "default_revision": current.revision,
@@ -457,6 +530,16 @@ def _jobs(conn, project_id, environment, role):
                 "mode": prow.mode,
                 "state": prow.state,
                 "source": prow.source,
+                "caller": prow.caller,
+                "origin_trigger_id": prow.origin_trigger_id,
+                "promoted_trigger_id": prow.promoted_trigger_id,
+                "promoted_run_id": prow.promoted_run_id,
+                "parameter_digest": request_digest(
+                    {"pending_id": prow.id, "parameters": prow.supplied_parameters}
+                ),
+                "parameter_keys": sorted(prow.supplied_parameters)
+                if isinstance(prow.supplied_parameters, dict)
+                else [],
                 "target_run_id": prow.target_run_id,
                 "coalesced_count": prow.coalesced_count,
                 "deadline_at": utc_text(prow.deadline_at),

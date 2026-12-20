@@ -3,7 +3,7 @@
 
 覆盖统一任务执行三类代表性任务与发布治理门禁：
 1. 交付版本与协议兼容校验（verify-delivery --installed --require-exact-version，可选 --wheel/--strider-repo/--check-remote/--require-published）
-2. MySQL 8 Alembic 迁移校验（离线 DDL 校验；传入 --mysql-url 时执行实机 0001->0019->0018->0019 往返）
+2. MySQL 8 Alembic 迁移校验（离线 DDL 校验；传入 --mysql-url 时执行实机 0001->0020->0018->0020 往返）
 3. 代表任务 A（Strider Runtime V2 自动遥测适配器）：构造期零副作用、stats/HookEvent/字段质量桥接
 4. 代表任务 B（零改造普通 Python 脚本 pure-python-script）：真实 worker_entry 退出码 0/非零映射与构建解耦
 5. 代表任务 C（检查点断点恢复 + 浏览器会话模板 + 产物独立核验/脱敏预览/摘要下载）

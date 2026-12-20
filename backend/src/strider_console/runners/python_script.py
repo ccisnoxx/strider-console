@@ -13,6 +13,7 @@
 
 from __future__ import annotations
 
+import base64
 import json
 import os
 import re
@@ -41,6 +42,18 @@ from strider_console.manifest import (
     _script_spec,
 )
 from strider_console.telemetry import TelemetryEmitter, TelemetryIdentity
+from strider_console.runners.secret_provider import (
+    SecretProviderAdapter,
+    SecretProviderError,
+    secret_provider_from_environment,
+)
+from strider_console.runners.python_script_utils import (
+    _TokenBucket,
+    _pgid_alive,
+    _relative_frame_file,
+    redact_script_line,
+    resolve_script_paths,
+)
 
 MAX_LINE_BYTES = 8192
 MAX_PROJECTED_LINE_CHARS = 256
@@ -80,6 +93,11 @@ _TB_EXC_RE = re.compile(
     r"^([A-Za-z_][A-Za-z0-9_.]*(?:Error|Exception|Warning|Interrupt|Exit|Fault|Failure))(?::\s*(.*))?$"
 )
 _COMPONENT_PREFIX_RE = re.compile(r"^\[(node|browser)\]\s+(.*)$", re.IGNORECASE)
+_SENSITIVE_LOG_KEY_RE = re.compile(
+    r"(?:password|passwd|pwd|secret|token|api[_-]?key|access[_-]?key|authorization|cookie|credential|dsn|private[_-]?key)",
+    re.IGNORECASE,
+)
+_PASSTHROUGH_JSON_PREFIXES = tuple(prefix for prefix in _PASSTHROUGH_PREFIXES if prefix.endswith(" "))
 
 _ALLOWED_ENV_EXACT = frozenset(
     {
@@ -134,150 +152,16 @@ _SENSITIVE_EXTRA_ENV_RE = re.compile(
 )
 
 
-def redact_script_line(text: str, *, max_len: int = MAX_PROJECTED_LINE_CHARS) -> str:
-    """对单行普通脚本输出执行凭据与高熵令牌脱敏并截断。"""
-    normalized = " ".join(text.replace("\r", " ").replace("\n", " ").split())
-    cleaned = _SECRET_VALUE_RE.sub("[redacted]", normalized)
-    cleaned = _HIGH_ENTROPY_HEX_RE.sub("[redacted]", cleaned)
-    cleaned = _HIGH_ENTROPY_TOKEN_RE.sub("[redacted]", cleaned)
-    if len(cleaned) > max_len:
-        return cleaned[: max_len - 1] + "…"
-    return cleaned
 
 
-def _relative_frame_file(raw_path: str, root: Path) -> str:
-    try:
-        resolved = Path(raw_path).resolve()
-        if resolved.is_relative_to(root):
-            return resolved.relative_to(root).as_posix()
-    except OSError:
-        pass
-    return Path(raw_path).name[:64]
 
 
-def _resolve_module_under_root(module_name: str, *, workdir: Path, root: Path) -> Path:
-    """纯文件系统解析 Python 模块（不 import、不改 sys.path），逐级验证无符号链接逃逸。"""
-    parts = module_name.split(".")
-    bases = [workdir] if workdir == root else [workdir, root]
-    saw_escape = False
-    for base in bases:
-        cur = base
-        parents_ok = True
-        for seg in parts[:-1]:
-            pkg_dir = cur / seg
-            if not pkg_dir.exists() or not pkg_dir.is_dir():
-                parents_ok = False
-                break
-            resolved_dir = pkg_dir.resolve()
-            if not resolved_dir.is_relative_to(root):
-                saw_escape = True
-                parents_ok = False
-                break
-            init_file = pkg_dir / "__init__.py"
-            if init_file.exists():
-                if not init_file.resolve().is_relative_to(root):
-                    saw_escape = True
-                    parents_ok = False
-                    break
-            cur = pkg_dir
-        if not parents_ok:
-            continue
-
-        last = parts[-1]
-        # 情况 1：<parent>/<last>.py
-        mod_file = cur / f"{last}.py"
-        if mod_file.exists():
-            resolved_file = mod_file.resolve()
-            if not resolved_file.is_relative_to(root):
-                saw_escape = True
-            elif resolved_file.is_file():
-                return resolved_file
-
-        # 情况 2：<parent>/<last>/__main__.py（可执行包）
-        pkg_dir = cur / last
-        main_file = pkg_dir / "__main__.py"
-        if pkg_dir.is_dir() and main_file.exists():
-            resolved_dir = pkg_dir.resolve()
-            resolved_main = main_file.resolve()
-            if not resolved_dir.is_relative_to(root) or not resolved_main.is_relative_to(root):
-                saw_escape = True
-            elif resolved_main.is_file():
-                init_file = pkg_dir / "__init__.py"
-                if init_file.exists() and not init_file.resolve().is_relative_to(root):
-                    saw_escape = True
-                else:
-                    return resolved_main
-
-    if saw_escape:
-        raise ValueError("script_module_escape")
-    raise ValueError("script_module_missing")
 
 
-def resolve_script_paths(
-    spec: ScriptSpec,
-    project_root: str | Path,
-) -> tuple[Path, Path | None]:
-    """核验 workdir 与 script.path / script.module 严格位于发布根内且不存在符号链接逃逸。"""
-    root = Path(project_root).resolve()
-    if not root.is_dir():
-        raise ValueError("project_root_missing")
-    workdir = (root / spec.workdir).resolve()
-    if workdir != root and not workdir.is_relative_to(root):
-        raise ValueError("workdir_escape")
-    if not workdir.is_dir():
-        raise ValueError("workdir_missing")
-
-    if spec.path is not None:
-        candidate = (root / spec.path).resolve()
-        if not candidate.is_relative_to(root):
-            raise ValueError("script_path_escape")
-        if not candidate.is_file() or candidate.suffix != ".py":
-            raise ValueError("script_path_missing")
-        return workdir, candidate
-    if spec.module is not None:
-        _resolve_module_under_root(spec.module, workdir=workdir, root=root)
-        return workdir, None
-    raise ValueError("script_target_missing")
 
 
-def _pgid_alive(pgid: int) -> bool:
-    if pgid <= 0:
-        return False
-    try:
-        os.killpg(pgid, 0)
-        return True
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        return True
 
 
-class _TokenBucket:
-    def __init__(self, rate: float = RATE_LIMIT_PER_SEC, burst: float = RATE_LIMIT_BURST) -> None:
-        self._rate = float(rate)
-        self._burst = float(burst)
-        self._tokens = float(burst)
-        self._last = time.monotonic()
-        self._lock = threading.Lock()
-        self.dropped = 0
-
-    def allow(self) -> bool:
-        now = time.monotonic()
-        with self._lock:
-            elapsed = max(0.0, now - self._last)
-            self._last = now
-            self._tokens = min(self._burst, self._tokens + elapsed * self._rate)
-            if self._tokens >= 1.0:
-                self._tokens -= 1.0
-                return True
-            self.dropped += 1
-            return False
-
-    def take_dropped(self) -> int:
-        with self._lock:
-            n = self.dropped
-            self.dropped = 0
-            return n
 
 
 @dataclass(frozen=True)
@@ -292,6 +176,8 @@ class ScriptRuntimeConfig:
     artifact_specs: tuple[dict[str, Any], ...] = ()
     session_ref: str | None = None
     session_restore_strategy: str | None = None
+    secret_ref: str | None = None
+    secret_provider: SecretProviderAdapter | None = None
     checkpoint_mode: str = "none"
     checkpoint_max_bytes: int | None = None
 
@@ -329,6 +215,10 @@ class PythonScriptRunner:
         self.artifact_specs = config.artifact_specs
         self.session_ref = config.session_ref
         self.session_restore_strategy = config.session_restore_strategy
+        self.secret_ref = config.secret_ref
+        self.secret_provider = config.secret_provider or (
+            secret_provider_from_environment() if config.secret_ref else None
+        )
         self.checkpoint_mode = config.checkpoint_mode
         self.checkpoint_max_bytes = (
             config.checkpoint_max_bytes
@@ -349,6 +239,9 @@ class PythonScriptRunner:
         self._pgid: int | None = None
         self._termination_done = False
         self._temp_dir: Path | None = None
+        self._secret_file: Path | None = None
+        self._secret_values: tuple[str, ...] = ()
+        self._secret_raw_values: tuple[bytes, ...] = ()
         self._rate_limiter = _TokenBucket()
         self.pid: int | None = None
         self.returncode: int | None = None
@@ -394,6 +287,83 @@ class PythonScriptRunner:
         # 复用 TelemetryEmitter 的输出锁，防止直通行与 emit_event 并发交错损坏 stdout。
         self._emitter._write_line(line)
 
+    def _replace_runtime_secrets(self, text: str) -> str:
+        for secret in self._secret_values:
+            if secret:
+                text = text.replace(secret, "[redacted]")
+        return text
+
+    def _secret_tokens(self, raw_value: bytes) -> tuple[str, ...]:
+        decoded = raw_value.decode("utf-8", "replace")
+        byte_list = list(raw_value)
+        candidates = {
+            decoded,
+            repr(raw_value),
+            str(raw_value),
+            raw_value.hex(),
+            raw_value.hex().upper(),
+            base64.b64encode(raw_value).decode("ascii"),
+            base64.urlsafe_b64encode(raw_value).decode("ascii"),
+            json.dumps(byte_list),
+            json.dumps(byte_list, separators=(",", ":")),
+            "".join(f"\\x{byte:02x}" for byte in raw_value),
+            "".join(f"\\x{byte:02X}" for byte in raw_value),
+        }
+        try:
+            candidates.add(raw_value.decode("latin-1"))
+        except UnicodeDecodeError:
+            pass
+        candidates.update(part for part in decoded.splitlines() if part)
+        for value in tuple(candidates):
+            if value:
+                candidates.add(json.dumps(value, ensure_ascii=True)[1:-1])
+                candidates.add(json.dumps(value, ensure_ascii=False)[1:-1])
+        return tuple(sorted((value for value in candidates if value), key=len, reverse=True))
+
+    def _sanitize_passthrough_value(self, value: Any, *, depth: int = 0) -> Any:
+        if depth > 8:
+            return "[redacted]"
+        if isinstance(value, dict):
+            sanitized: dict[str, Any] = {}
+            for key, item in value.items():
+                if isinstance(key, str) and _SENSITIVE_LOG_KEY_RE.search(key):
+                    safe_key = "[redacted]"
+                    sanitized[safe_key] = "[redacted]"
+                else:
+                    safe_key = (
+                        self._replace_runtime_secrets(key) if isinstance(key, str) else key
+                    )
+                    sanitized[safe_key] = self._sanitize_passthrough_value(item, depth=depth + 1)
+            return sanitized
+        if isinstance(value, list):
+            if all(type(item) is int and 0 <= item <= 255 for item in value):
+                raw_value = bytes(value)
+                if any(raw_value == secret for secret in self._secret_raw_values):
+                    return "[redacted]"
+            return [self._sanitize_passthrough_value(item, depth=depth + 1) for item in value[:128]]
+        if isinstance(value, str):
+            return redact_script_line(self._replace_runtime_secrets(value))
+        return value
+
+    def _redact_passthrough(self, text: str) -> str:
+        """保留结构化前缀和 JSON 形状，同时执行字段级和运行期 Secret 脱敏。"""
+        for prefix in _PASSTHROUGH_JSON_PREFIXES:
+            if not text.startswith(prefix):
+                continue
+            try:
+                payload = json.loads(text[len(prefix) :])
+            except (ValueError, RecursionError):
+                break
+            sanitized = self._sanitize_passthrough_value(payload)
+            return prefix + json.dumps(
+                sanitized,
+                ensure_ascii=False,
+            )
+        safe = self._replace_runtime_secrets(text)
+        safe = _HIGH_ENTROPY_HEX_RE.sub("[redacted]", safe)
+        safe = _HIGH_ENTROPY_TOKEN_RE.sub("[redacted]", safe)
+        return safe
+
     def _build_child_env(
         self, workdir: Path, root: Path, params_file: Path | None
     ) -> dict[str, str]:
@@ -432,6 +402,8 @@ class PythonScriptRunner:
             env["STRIDER_SESSION_REF"] = self.config.session_ref
         if self.config.session_restore_strategy:
             env["STRIDER_SESSION_RESTORE_STRATEGY"] = self.config.session_restore_strategy
+        if self.secret_ref and self._secret_file is not None:
+            env["STRIDER_SECRET_FILE"] = str(self._secret_file)
         if self.spec.module is not None:
             existing_pp = env.get("PYTHONPATH", "")
             prefixes = [str(workdir)]
@@ -465,9 +437,7 @@ class PythonScriptRunner:
         return argv
 
     def _create_params_file(self) -> Path:
-        tmp = Path(tempfile.mkdtemp(prefix="strider_params_"))
-        os.chmod(tmp, 0o700)
-        self._temp_dir = tmp
+        tmp = self._ensure_temp_dir()
         params_path = tmp / "params.json"
         params_path.write_text(
             json.dumps(self.parameters, ensure_ascii=False, sort_keys=True, separators=(",", ":")),
@@ -476,12 +446,62 @@ class PythonScriptRunner:
         os.chmod(params_path, 0o400)
         return params_path
 
+    def _ensure_temp_dir(self) -> Path:
+        if self._temp_dir is None:
+            self._temp_dir = Path(tempfile.mkdtemp(prefix="strider_runtime_"))
+            os.chmod(self._temp_dir, 0o700)
+        return self._temp_dir
+
+    def secret_provider_preflight(self) -> dict[str, Any] | None:
+        if self.secret_ref is None:
+            return None
+        if self.secret_provider is None:
+            raise SecretProviderError(
+                "Secret Provider is not configured",
+                error_code="secret_provider_unavailable",
+            )
+        probe = self.secret_provider.preflight(self.secret_ref)
+        if probe.get("secret_ref_exists") is not True:
+            raise SecretProviderError(
+                "Secret Provider secret reference is missing",
+                error_code="secret_ref_missing",
+            )
+        runtime_error = self.secret_provider.runtime_error(self.secret_ref)
+        if runtime_error is not None:
+            raise SecretProviderError(
+                "Secret Provider runtime channel is unavailable",
+                error_code=runtime_error,
+            )
+        return probe
+
+    def _prepare_secret_file(self) -> Path | None:
+        if self.secret_ref is None:
+            return None
+        if self.secret_provider is None:
+            raise SpiderRuntimeError("secret_provider_unavailable", exit_code=78)
+        try:
+            value = self.secret_provider.resolve(self.secret_ref)
+        except SecretProviderError as exc:
+            raise SpiderRuntimeError(exc.error_code, exit_code=78) from exc
+        except Exception:
+            raise SpiderRuntimeError("secret_provider_unavailable", exit_code=78) from None
+        path = self._ensure_temp_dir() / "secret.value"
+        raw_value = value.encode("utf-8") if isinstance(value, str) else value
+        path.write_bytes(raw_value)
+        os.chmod(path, 0o400)
+        self._secret_values = self._secret_tokens(raw_value)
+        self._secret_raw_values = (raw_value,)
+        self._secret_file = path
+        return path
+
     def _cleanup_temp_dir(self) -> None:
         if self._temp_dir is not None:
             try:
                 shutil.rmtree(self._temp_dir, ignore_errors=True)
             finally:
                 self._temp_dir = None
+                self._secret_values = ()
+                self._secret_raw_values = ()
 
     def _flush_rate_dropped(self) -> None:
         dropped = self._rate_limiter.take_dropped()
@@ -498,13 +518,13 @@ class PythonScriptRunner:
         if not self._rate_limiter.allow():
             return
         self._flush_rate_dropped()
-        safe_exc = exc_type[:64]
+        safe_exc = self._replace_runtime_secrets(exc_type[:64])
         if _HIGH_ENTROPY_HEX_RE.search(safe_exc) or _HIGH_ENTROPY_TOKEN_RE.search(safe_exc):
             safe_exc = "RedactedError"
-        trimmed_frames = frames[-MAX_TRACEBACK_FRAMES:]
+        trimmed_frames = [self._replace_runtime_secrets(frame) for frame in frames[-MAX_TRACEBACK_FRAMES:]]
         summary_frames = " -> ".join(trimmed_frames) if trimmed_frames else "unknown"
         if self.spec.log_mode == "redacted_lines" and exc_detail:
-            safe_detail = redact_script_line(exc_detail, max_len=120)
+            safe_detail = redact_script_line(self._replace_runtime_secrets(exc_detail), max_len=120)
             msg = f"{safe_exc}: {safe_detail} ({summary_frames})"
         else:
             msg = f"{safe_exc} ({summary_frames})"
@@ -541,7 +561,7 @@ class PythonScriptRunner:
                     if channel == "stdout" and text.startswith(_PASSTHROUGH_PREFIXES):
                         if self._rate_limiter.allow():
                             self._flush_rate_dropped()
-                            self._write_passthrough(text)
+                            self._write_passthrough(self._redact_passthrough(text))
                         continue
 
                     if channel == "stderr":
@@ -591,7 +611,7 @@ class PythonScriptRunner:
                         body = comp_match.group(2)
                     self._emitter.emit_event(
                         "script.log",
-                        redact_script_line(body),
+                        redact_script_line(self._replace_runtime_secrets(body)),
                         level=default_level,
                         component=component,
                     )
@@ -666,192 +686,8 @@ class PythonScriptRunner:
         self._terminate_process_group("stopped")
 
     def run_blocking(self) -> None:
-        with self._state_lock:
-            if self._state != "created":
-                raise RuntimeError(f"PythonScriptRunner 状态无效，不能重复启动: {self._state}")
-            self._state = "running"
-
-        root = self.config.resolved_root()
-        try:
-            workdir, script_file = resolve_script_paths(self.spec, root)
-        except ValueError as exc:
-            self.termination_reason = str(exc)
-            self._set_state("exited")
-            raise SpiderRuntimeError(f"script_spawn_failed:{exc}", exit_code=127) from exc
-
-        params_file: Path | None = None
-        started_at = time.monotonic()
-        stdout_thread: threading.Thread | None = None
-        stderr_thread: threading.Thread | None = None
-        timed_out = False
-        stopped = False
-
-        try:
-            if self.spec.arg_mode == "json_file":
-                params_file = self._create_params_file()
-            argv = self._build_argv(script_file)
-            child_env = self._build_child_env(workdir, root, params_file)
-
-            effective_timeout = self._effective_timeout_seconds()
-            is_dry_run = self._is_dry_run_env()
-            self._emitter.emit_event(
-                "script.started",
-                f"starting python script entry {self.entry_name}",
-                level="INFO",
-                component="runner",
-                fields={
-                    "arg_mode": self.spec.arg_mode,
-                    "log_mode": self.spec.log_mode,
-                    "runtime_stack": self.runtime_stack,
-                    "timeout_seconds": effective_timeout,
-                    **({"dry_run": True} if is_dry_run else {}),
-                },
-            )
-
-            # 在 _stop_lock 内执行停止复核与 Popen，消除启停 TOCTOU。
-            with self._stop_lock:
-                if self.stop_event.is_set() or self._stop_requested.is_set():
-                    self.termination_reason = "stopped"
-                    self._termination_done = True
-                    self._set_state("exited")
-                    return
-                try:
-                    proc = subprocess.Popen(
-                        argv,
-                        cwd=str(workdir),
-                        env=child_env,
-                        stdout=subprocess.PIPE,
-                        stderr=subprocess.PIPE,
-                        stdin=subprocess.DEVNULL,
-                        shell=False,
-                        start_new_session=True,
-                    )
-                except OSError as exc:
-                    self.termination_reason = "spawn_failed"
-                    self._termination_done = True
-                    self._set_state("exited")
-                    raise SpiderRuntimeError(
-                        f"script_spawn_failed:{type(exc).__name__}", exit_code=127
-                    ) from exc
-
-                self._proc = proc
-                self.pid = proc.pid
-                try:
-                    self._pgid = os.getpgid(proc.pid)
-                except OSError:
-                    self._pgid = proc.pid
-
-            stdout_thread = threading.Thread(
-                target=self._drain_stream,
-                args=("stdout", proc.stdout, root),
-                name=f"script-stdout-{self.entry_name}",
-                daemon=True,
-            )
-            stderr_thread = threading.Thread(
-                target=self._drain_stream,
-                args=("stderr", proc.stderr, root),
-                name=f"script-stderr-{self.entry_name}",
-                daemon=True,
-            )
-            stdout_thread.start()
-            stderr_thread.start()
-
-            deadline = started_at + float(effective_timeout)
-            while True:
-                rc = proc.poll()
-                if rc is not None:
-                    break
-                if self.stop_event.is_set() or self._stop_requested.is_set():
-                    stopped = True
-                    self._terminate_process_group("stopped")
-                    break
-                if time.monotonic() >= deadline:
-                    timed_out = True
-                    self._terminate_process_group("timeout")
-                    break
-                time.sleep(0.05)
-
-            # 主进程已退出后，若进程组内仍有遗留孙进程（如未关闭的 Node helper/浏览器），强制回收并封口 PGID。
-            if self._pgid is not None and _pgid_alive(self._pgid):
-                self._terminate_process_group(self.termination_reason or "orphan_cleanup")
-
-            rc = proc.wait()
-            with self._stop_lock:
-                self.returncode = rc
-                self._termination_done = True
-                self._pgid = None
-                self._proc = None
-                self._set_state("exited")
-        finally:
-            if stdout_thread is not None:
-                stdout_thread.join(timeout=5.0)
-            if stderr_thread is not None:
-                stderr_thread.join(timeout=5.0)
-            self._flush_rate_dropped()
-            self._cleanup_temp_dir()
-            with self._stop_lock:
-                self._termination_done = True
-                self._pgid = None
-                self._proc = None
-                self._set_state("exited")
-
-        duration_ms = int((time.monotonic() - started_at) * 1000)
-        rc = int(self.returncode if self.returncode is not None else 1)
-
-        if timed_out:
-            self.termination_reason = "timeout"
-            self._emitter.emit_event(
-                "script.timeout",
-                f"script exceeded timeout {effective_timeout}s",
-                level="ERROR",
-                component="runner",
-                fields={
-                    "exit_code": 124,
-                    "duration_ms": duration_ms,
-                    "timeout_seconds": effective_timeout,
-                },
-            )
-            raise SpiderRuntimeError("script_timeout", exit_code=124)
-
-        # 仅当确实因停止信号中止（或正常退出 0 时收到迟到停止）才归类为 STOPPED，绝不掩盖已发生的非零崩溃。
-        if stopped or (rc == 0 and (self.stop_event.is_set() or self._stop_requested.is_set())):
-            self.termination_reason = "stopped"
-            self._emitter.emit_event(
-                "script.stopped",
-                "script stopped by control signal",
-                level="WARNING",
-                component="runner",
-                fields={"exit_code": rc, "duration_ms": duration_ms},
-            )
-            return
-
-        if rc == 0:
-            self.termination_reason = "normal"
-            fields: dict[str, Any] = {"exit_code": 0, "duration_ms": duration_ms}
-            with self._counter_lock:
-                suppressed = self.suppressed_lines
-            if suppressed:
-                fields["suppressed_lines"] = suppressed
-            self._emitter.emit_event(
-                "script.exited",
-                "script completed with exit code 0",
-                level="INFO",
-                component="runner",
-                fields=fields,
-            )
-            return
-
-        normalized_rc = (128 + abs(rc)) if rc < 0 else rc
-        reason = f"script_signal:{abs(rc)}" if rc < 0 else f"script_exit:{rc}"
-        self.termination_reason = reason
-        self._emitter.emit_event(
-            "script.exited",
-            f"script failed ({reason})",
-            level="ERROR",
-            component="runner",
-            fields={"exit_code": normalized_rc, "duration_ms": duration_ms},
-        )
-        raise SpiderRuntimeError(reason, exit_code=normalized_rc)
+        from strider_console.runners.python_script_executor import run_blocking as impl
+        return impl(self)
 
     def close(self) -> None:
         self._terminate_process_group("closed")
@@ -876,6 +712,8 @@ def make_script_factory(
     artifact_specs: tuple[dict[str, Any], ...] | list[dict[str, Any]] = (),
     session_ref: str | None = None,
     session_restore_strategy: str | None = None,
+    secret_ref: str | None = None,
+    secret_provider: SecretProviderAdapter | None = None,
     checkpoint_mode: str = "none",
     checkpoint_max_bytes: int | None = None,
 ) -> Callable[..., PythonScriptRunner]:
@@ -927,6 +765,8 @@ def make_script_factory(
         artifact_specs=normalized_artifacts,
         session_ref=session_ref,
         session_restore_strategy=session_restore_strategy,
+        secret_ref=secret_ref,
+        secret_provider=secret_provider,
         checkpoint_mode=checkpoint_mode,
         checkpoint_max_bytes=resolved_cp_max,
     )
@@ -946,6 +786,7 @@ def make_script_factory(
     _factory.__strider_settlement_adapter__ = settlement_adapter
     _factory.__strider_artifact_specs__ = normalized_artifacts
     _factory.__strider_session_ref__ = session_ref
+    _factory.__strider_secret_ref__ = secret_ref
     _factory.__strider_checkpoint_mode__ = checkpoint_mode
     _factory.__strider_checkpoint_max_bytes__ = resolved_cp_max
     return _factory

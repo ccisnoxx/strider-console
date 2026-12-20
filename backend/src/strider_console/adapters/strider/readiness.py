@@ -14,7 +14,11 @@ from pathlib import Path
 
 from strider_console.adapters.strider.preflight import PreflightError, preflight
 from strider_console.manifest import parse_manifest, validate_runtime_attestation
-from strider_console.services.publications import Rejected, identity
+from strider_console.services.publications import (
+    Rejected,
+    _validate_session_provider_checks,
+    identity,
+)
 from strider_console.services.snapshots import request_digest
 
 
@@ -153,7 +157,17 @@ def _hash_regular_file(path_str: str, *, max_bytes: int) -> str:
             pass
 
 
-def inspect(plan, build, *, image_id, baked, registry, env, runtime_command_runner=None):
+def inspect(
+    plan,
+    build,
+    *,
+    image_id,
+    baked,
+    registry,
+    env,
+    runtime_command_runner=None,
+    session_provider_checks=None,
+):
     """image_id 由部署控制器读取实际容器提供；baked 和 registry 来自镜像内。"""
     validation = build["validation"]
     if image_id != validation["image_id"] or baked["id"] != build["id"]:
@@ -210,7 +224,13 @@ def inspect(plan, build, *, image_id, baked, registry, env, runtime_command_runn
             )
         except PreflightError as exc:
             errs = exc.report["errors"]
-            if "bindings" in errs:
+            secret_reason = next(
+                (item.removeprefix("reason:") for item in errs if item.startswith("reason:")),
+                None,
+            )
+            if secret_reason:
+                reason = secret_reason
+            elif "bindings" in errs:
                 reason = "binding_mismatch"
             elif "sink_isolation" in errs:
                 reason = "isolation_unverified"
@@ -289,8 +309,19 @@ def inspect(plan, build, *, image_id, baked, registry, env, runtime_command_runn
             cooperation[name] = actual["cooperation_binding"]
 
     capabilities = {"entries": kinds}
+    if plan.get("session_bindings") is not None:
+        capabilities["session_providers"] = _validate_session_provider_checks(
+            plan["session_bindings"], {"session_providers": session_provider_checks}
+        )
     if entry_contracts:
         capabilities["entry_contracts"] = entry_contracts
+        secret_providers = {
+            name: results[name]["actual"]["secret_provider"]
+            for name in entry_contracts
+            if isinstance(results[name]["actual"].get("secret_provider"), dict)
+        }
+        if secret_providers:
+            capabilities["secret_providers"] = secret_providers
     if task_tables:
         capabilities["task_tables"] = task_tables
     if batches:

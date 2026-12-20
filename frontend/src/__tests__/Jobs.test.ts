@@ -26,7 +26,7 @@ const ActionDialogStub = {
   emits: ['close'],
 }
 
-function makeJobPage(): JobPage {
+function makeJobPage(pending_trigger: JobPage['jobs'][number]['pending_trigger'] = null): JobPage {
   return {
     role: 'operator',
     can_start: true,
@@ -70,7 +70,7 @@ function makeJobPage(): JobPage {
         },
         active_run: null,
         last_run: null,
-        pending_trigger: null,
+        pending_trigger,
       },
     ],
     recent: [],
@@ -240,5 +240,39 @@ describe('Jobs.vue dry-run promote, drift guard, idempotency, and initialJobId',
     await pausedPresetBtn.trigger('click')
     await flushPromises()
     expect(wrapper.find('.batch-actions').exists()).toBe(false)
+  })
+
+  it('renders pending trigger source, digest, parameter keys and original trigger', async () => {
+    jobsMock.mockResolvedValue(
+      makeJobPage({
+        id: 'pt_waiting_1',
+        mode: 'COALESCE_ONE',
+        state: 'WAITING',
+        source: 'manual',
+        caller: 'ops-console',
+        origin_trigger_id: 'tr_original_1',
+        promoted_trigger_id: null,
+        promoted_run_id: null,
+        parameter_digest: 'abcdef1234567890',
+        parameter_keys: ['biz_date', 'limit'],
+        target_run_id: null,
+        coalesced_count: 2,
+        deadline_at: '2026-12-19T01:00:00Z',
+        created_at: '2026-12-19T00:30:00Z',
+      }),
+    )
+
+    const wrapper = mount(Jobs, {
+      props: { projectId: 'proj_d2', environment: 'prod' },
+      global: { stubs: { ActionDialog: ActionDialogStub } },
+    })
+    await flushPromises()
+
+    expect(wrapper.text()).toContain('来源 手动')
+    expect(wrapper.text()).toContain('调用方 ops-console')
+    expect(wrapper.text()).toContain('参数摘要 abcdef123456')
+    expect(wrapper.text()).toContain('覆盖字段 biz_date、limit')
+    expect(wrapper.text()).toContain('原触发 tr_original_1')
+    expect(wrapper.text()).toContain('已合并 2 次重叠触发')
   })
 })

@@ -21,6 +21,7 @@ sys.path.insert(0, str(REPO_ROOT / "backend" / "src"))
 sys.path.insert(0, str(REPO_ROOT / "backend"))
 
 from strider_console.api import create_app  # noqa: E402
+from strider_console.db import PLATFORM_SCHEMA_REVISION  # noqa: E402
 from strider_console.manifest import parse_manifest  # noqa: E402
 from strider_console.models import (  # noqa: E402
     alert_state,
@@ -144,10 +145,13 @@ def _seed_db(db_path: Path):
     now = datetime.now(UTC).replace(tzinfo=None)
 
     with engine.begin() as conn:
-        # 写入 alembic_version='0019' 使真实 /healthz 端点返回 200 ok
+        # 写入当前平台迁移版本，使真实 /healthz 端点返回 200 ok
         conn.execute(sa.text("CREATE TABLE IF NOT EXISTS alembic_version (version_num VARCHAR(32) NOT NULL PRIMARY KEY)"))
         conn.execute(sa.text("DELETE FROM alembic_version"))
-        conn.execute(sa.text("INSERT INTO alembic_version (version_num) VALUES ('0019')"))
+        conn.execute(
+            sa.text("INSERT INTO alembic_version (version_num) VALUES (:revision)"),
+            {"revision": PLATFORM_SCHEMA_REVISION},
+        )
 
         conn.execute(project.insert().values(id="proj_e2e", repository="https://example.com/proj_e2e.git"))
         conn.execute(

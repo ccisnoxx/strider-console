@@ -30,6 +30,9 @@
 .job-list h2 { display: flex; align-items: center; gap: 10px; }
 .job-list { margin-bottom: 18px; }
 .job-list .warning { margin: 0 0 14px; }
+.readiness-diagnostics { margin: -4px 0 14px; padding-left: 24px; color: var(--text-secondary); font-size: 12px; }
+.readiness-diagnostics li { margin: 4px 0; }
+.readiness-diagnostics small { color: var(--text-muted); }
 .job-list table th:first-child { width: 29%; }
 .job-list table th:last-child { width: 26%; }
 .job-list tbody tr { cursor: pointer; }

@@ -13,6 +13,7 @@ services:
     volumes:
       - ../observability/prometheus.yml:/etc/prometheus/prometheus.yml:ro
       - ../observability/prometheus-alerts.yaml:/etc/prometheus/prometheus-alerts.yaml:ro
+      - ${NODE_METRICS_TOKEN_FILE:?NODE_METRICS_TOKEN_FILE is required}:/etc/prometheus/node-metrics.token:ro
       - prometheus_data:/prometheus
     ports:
       - "${PROMETHEUS_BIND:-127.0.0.1:9090}:9090"
@@ -20,8 +21,9 @@ services:
   loki:
     image: grafana/loki:3.4.2
     restart: unless-stopped
-    command: ["-config.file=/etc/loki/local-config.yaml"]
+    command: ["-config.file=/etc/loki/loki.yaml"]
     volumes:
+      - ../observability/loki.yaml:/etc/loki/loki.yaml:ro
       - loki_data:/loki
     ports:
       - "${LOKI_BIND:-127.0.0.1:3100}:3100"
@@ -34,6 +36,7 @@ services:
     environment:
       STRIDER_ENV: ${STRIDER_ENV:-prod}
       LOKI_PUSH_URL: http://loki:3100/loki/api/v1/push
+      LOKI_TENANT_ID: ${LOKI_TENANT_ID:-strider-console}
     command:
       - run
       - --storage.path=/var/lib/alloy/data

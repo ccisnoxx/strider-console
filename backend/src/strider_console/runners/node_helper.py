@@ -7,7 +7,7 @@
 3. 读写统一 deadline 与防短写：stdin 采用非阻塞 selectors 循环写满，与读响应共享同一 deadline，
    超时、错帧或非法帧立即强杀回收子进程，并在 max_restarts 预算内按需重启。
 4. 最小权限环境变量：严格白名单 + 凭据正则过滤，绝不向第三方 JS 子进程泄露宿主业务/云凭据。
-5. 进程组继承回收：不另开新 session，自动归属 PythonScriptRunner 进程组，stop() 时整树一并清理。
+5. 进程组回收：NodeHelperClient 自己创建独立 POSIX 进程组，关闭或超时会整树清理。
 """
 
 from __future__ import annotations
@@ -18,6 +18,7 @@ import os
 import queue
 import re
 import selectors
+import signal
 import subprocess
 import threading
 import time
@@ -48,6 +49,9 @@ _ERROR_CODE_RE = re.compile(r"[A-Za-z0-9_.-]{1,64}")
 _BUNDLED_HOST_PATH = Path(__file__).resolve().with_name("node_helper_host.mjs")
 
 _NODE_ALLOWED_ENV_EXACT = _ALLOWED_ENV_EXACT | frozenset({"NODE_EXTRA_CA_CERTS", "NODE_ENV"})
+_NODE_FORBIDDEN_DYNAMIC_ENV = frozenset(
+    {"NODE_OPTIONS", "NODE_PATH", "LD_PRELOAD", "LD_LIBRARY_PATH", "PYTHONPATH", "PYTHONHOME"}
+)
 
 
 class NodeHelperError(Exception):
@@ -86,7 +90,7 @@ def _filtered_node_env(extra: dict[str, str] | None, *, max_frame_bytes: int) ->
     if extra:
         for k, v in extra.items():
             key_str = str(k)
-            if _SENSITIVE_EXTRA_ENV_RE.search(key_str):
+            if key_str in _NODE_FORBIDDEN_DYNAMIC_ENV or _SENSITIVE_EXTRA_ENV_RE.search(key_str):
                 continue
             env[key_str] = str(v)
     env["STRIDER_NODE_HELPER_MAX_FRAME_BYTES"] = str(max_frame_bytes)
@@ -295,11 +299,17 @@ class NodeHelperClient:
             pass
         if proc.poll() is None:
             try:
-                proc.terminate()
+                if os.name == "posix":
+                    os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
+                else:
+                    proc.terminate()
                 proc.wait(timeout=1.0)
             except (OSError, subprocess.TimeoutExpired):
                 try:
-                    proc.kill()
+                    if os.name == "posix":
+                        os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+                    else:
+                        proc.kill()
                 except OSError:
                     pass
                 try:
@@ -387,6 +397,7 @@ class NodeHelperClient:
                 bufsize=0,
                 cwd=self._cwd,
                 env=self._env,
+                start_new_session=(os.name == "posix"),
             )
         except OSError as exc:
             self._record_failure("node_helper_spawn_failed")

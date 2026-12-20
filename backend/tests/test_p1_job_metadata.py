@@ -464,7 +464,9 @@ def test_job_metadata_lifecycle_pause_reason_and_active_run_projection(tmp_path:
         )
 
 
-def test_healthz_requires_schema_revision_0019(tmp_path: Path):
+def test_healthz_requires_current_schema_revision(tmp_path: Path):
+    from strider_console.db import PLATFORM_SCHEMA_REVISION
+
     engine = make_sqlite_engine(tmp_path / "health.db")
     with engine.begin() as conn:
         conn.execute(sa.text("CREATE TABLE alembic_version (version_num VARCHAR(32) NOT NULL)"))
@@ -478,6 +480,15 @@ def test_healthz_requires_schema_revision_0019(tmp_path: Path):
 
         with engine.begin() as conn:
             conn.execute(sa.text("UPDATE alembic_version SET version_num = '0019'"))
+        pre_rollup = client.get("/healthz")
+        assert pre_rollup.status_code == 503
+        assert pre_rollup.get_json() == {"database": "migration_required", "revision": "0019"}
+
+        with engine.begin() as conn:
+            conn.execute(
+                sa.text("UPDATE alembic_version SET version_num = :revision"),
+                {"revision": PLATFORM_SCHEMA_REVISION},
+            )
         ok = client.get("/healthz")
         assert ok.status_code == 200
-        assert ok.get_json() == {"database": "ok", "revision": "0019"}
+        assert ok.get_json() == {"database": "ok", "revision": PLATFORM_SCHEMA_REVISION}

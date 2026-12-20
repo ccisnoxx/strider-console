@@ -664,7 +664,7 @@ def test_stage5_mysql_innodb_migration_and_concurrent_locks_gate():
     from alembic import command
     from alembic.config import Config
     from sqlalchemy.exc import OperationalError
-    from strider_console.db import platform_engine
+    from strider_console.db import PLATFORM_SCHEMA_REVISION, platform_engine
 
     alembic_cfg = Config(str(REPO_ROOT / "backend" / "alembic.ini"))
     command.upgrade(alembic_cfg, "head")
@@ -674,7 +674,7 @@ def test_stage5_mysql_innodb_migration_and_concurrent_locks_gate():
         app = create_app()
         health = app.test_client().get("/healthz")
         assert health.status_code == 200
-        assert health.get_json() == {"database": "ok", "revision": "0019"}
+        assert health.get_json() == {"database": "ok", "revision": PLATFORM_SCHEMA_REVISION}
 
         # 准备满足 MySQL 8.4 外键与触发器约束的隔离测试父记录（仅在 finally 释放 resource_claim，不删除只追加表）
         from datetime import UTC, datetime
@@ -1069,13 +1069,26 @@ def test_stage5_mysql_innodb_migration_and_concurrent_locks_gate():
             with engine.begin() as conn:
                 _seed_fk_run(conn, diag_run, exec_id=f"ex_diag_{suffix}")
                 diag_uid = access.create_account(
-                    conn, f"s5_diag_{suffix}", "StrongPass_12345678!", [(proj_id, "prod")]
+                    conn, f"s5_diag_{suffix}", "StrongPass_12345678!"
+                )
+                diag_admin_name = f"s5_diag_admin_{suffix}"
+                access.create_account(
+                    conn,
+                    diag_admin_name,
+                    "StrongPass_Admin_12345678!",
+                    [(proj_id, "prod")],
+                )
+                diag_admin_tok = access.login(
+                    conn, diag_admin_name, "StrongPass_Admin_12345678!"
+                )["access_token"]
+                diag_admin_sess = access.authenticate(
+                    conn, f"Bearer {diag_admin_tok}", "member.grant"
                 )
             for round_idx in range(10):
                 with engine.begin() as conn:
+                    access.set_role(conn, diag_admin_sess, proj_id, "prod", diag_uid, "operator")
                     tok = access.login(conn, f"s5_diag_{suffix}", "StrongPass_12345678!")["access_token"]
                     sess = access.authenticate(conn, f"Bearer {tok}", "diagnosis.read")
-                    access.set_role(conn, sess, proj_id, "prod", diag_uid, "operator")
                     op_id = f"diag_{suffix}_{round_idx}"
                     conn.execute(
                         _diag_op.insert().values(

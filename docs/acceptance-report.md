@@ -1,32 +1,35 @@
 # 验收报告
 
-## 验收结论
+## 证据对象
 
-提交 `a8614f7` 已完成提交、推送及相关自动化验证。在本地相关回归、前端单测、生产构建和浏览器 E2E 范围内通过。
+本报告只描述当前 `main` 复核对象。旧报告中的测试结果不自动继承到当前提交。
 
 ## 提交与同步
 
 | 项目 | 结果 |
 | --- | --- |
-| 提交 | `a8614f7 feat: 完成交付治理与服务令牌能力` |
+| `commit_sha` | `bdfb8913c6eb26cdd46fa1d3dcc9235cb6fa63d6` |
 | 分支 | `main` |
 | 远端 | `origin/main` |
-| 同步状态 | 本地与远端均为 `a8614f7`，ahead/behind 为 `0/0` |
-| 工作区 | 干净 |
+| `migration_revision` | `0020` |
+| `strider_release` | `v1.0.0a2-st402.1` / `6f96104d0bd863a8d477f34138f6746d617b8b1f` |
+| `strider_wheel_sha256` | `sha256:68aa9c58d675e4132e5568f69e477d57b20c8c3346e4d0ec4f8fe88eec2f8602` |
+| `image_digest` | `NOT_CAPTURED` |
+| `workflow_run_id` | `NOT_CAPTURED` |
+| `artifact_digest` | `NOT_CAPTURED` |
 
-## 自动化验证
+## 当前状态
 
-| 验证项 | 结果 |
-| --- | --- |
-| 后端相关回归 | `41 passed, 1 skipped` |
-| 前端单测 | 7 个测试文件，`23 passed` |
-| 前端类型检查与构建 | `vue-tsc --noEmit && vite build` 成功，转换 3431 个模块 |
-| 浏览器 E2E | 3 个 Playwright 流程全部通过，耗时约 5.7 秒 |
+`NOT_CAPTURED`。本文件已绑定当前 GitHub `main` 提交，但完整后端、前端、浏览器、迁移和真实依赖验收证据仍需由 CI 生成。此前 `a8614f7` 的本地结果不能作为本提交的验收证明。
 
-浏览器 E2E 覆盖共享会话与作业深链、试运行参数漂移、检查点时间线、CI/CD 服务令牌签发与吊销，以及 390px 移动端布局检查。
+## 验收证据要求
 
-## 验收边界
+- `commit_sha`、`workflow_run_id` 和 `migration_revision`
+- Strider release、wheel `sha256` 与内容摘要
+- Console、NodeAgent 和 Worker 镜像摘要
+- 后端、前端、迁移和浏览器测试汇总
+- 每一项跳过测试的原因与风险
+- 测试报告和构建产物摘要
+- MySQL、Redis、Node 和浏览器版本
 
-- 后端有 1 项真实 Redis 重启测试因本机未安装 `redis-server` 被跳过。
-- 浏览器 E2E 首次运行因本机缺少 Playwright Chromium 未启动，补齐本机缓存后重新执行并全部通过。
-- 本报告覆盖本地自动化验证，不代表生产部署、真实数据库环境或 UAT 验收。
+跳过 Redis 重启、浏览器首次缺少缓存或只执行本地自动化时，报告必须保留这些边界，不能标记为生产或 UAT 已验收。

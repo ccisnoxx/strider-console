@@ -490,6 +490,7 @@ class EntryCapabilities:
     session_mode: str = "none"
     session_ref: str | None = None
     session_restore_strategy: str | None = None
+    secret_ref: str | None = None
     telemetry_mode: str = "strider"
     checkpoint_mode: str = "none"
     checkpoint_max_bytes: int | None = None
@@ -507,6 +508,8 @@ class EntryCapabilities:
             "telemetry_mode": self.telemetry_mode,
             "checkpoint_mode": self.checkpoint_mode,
         }
+        if self.secret_ref is not None:
+            out["secret"] = {"ref": self.secret_ref}
         if self.checkpoint_mode == "file_cursor":
             out["checkpoint_max_bytes"] = (
                 self.checkpoint_max_bytes
@@ -793,6 +796,7 @@ def _capabilities(raw, *, kind: str, entry_name: str) -> EntryCapabilities:
         "transport",
         "request_processor",
         "session",
+        "secret",
         "telemetry",
         "checkpoint",
     }
@@ -846,6 +850,22 @@ def _capabilities(raw, *, kind: str, entry_name: str) -> EntryCapabilities:
                 raise ManifestError(f"{entry_name}.capabilities.session.restore_strategy 无效")
             session_restore = raw_restore
 
+    secret_ref = None
+    if "secret" in raw and raw["secret"] is not None:
+        if kind != SCRIPT_KIND:
+            raise ManifestError(f"{entry_name}.capabilities.secret 仅支持 PythonScript 入口")
+        secret = raw["secret"]
+        if not isinstance(secret, dict) or secret.keys() != {"ref"}:
+            raise ManifestError(f"{entry_name}.capabilities.secret 只允许声明 ref")
+        raw_secret_ref = secret.get("ref")
+        if (
+            not isinstance(raw_secret_ref, str)
+            or not SAFE_ID_RE.fullmatch(raw_secret_ref)
+            or PARAM_SECRET_VALUE_RE.search(raw_secret_ref)
+        ):
+            raise ManifestError(f"{entry_name}.capabilities.secret.ref 必须为受控标识")
+        secret_ref = raw_secret_ref
+
     telemetry_mode = default_telemetry
     if "telemetry" in raw and raw["telemetry"] is not None:
         tel = raw["telemetry"]
@@ -898,6 +918,7 @@ def _capabilities(raw, *, kind: str, entry_name: str) -> EntryCapabilities:
         session_mode=session_mode,
         session_ref=session_ref,
         session_restore_strategy=session_restore,
+        secret_ref=secret_ref,
         telemetry_mode=telemetry_mode,
         checkpoint_mode=checkpoint_mode,
         checkpoint_max_bytes=checkpoint_max_bytes,

@@ -11,8 +11,11 @@ from unittest.mock import patch
 
 import pytest
 import yaml
+from alembic.config import Config
+from alembic.script import ScriptDirectory
 
 from strider_console.adapters.strider.dispatch import Control
+from strider_console.db import PLATFORM_SCHEMA_REVISION
 from strider_console.dispatcher.__main__ import _touch_health
 from strider_console.release_manifest import (
     DeliveryError,
@@ -82,7 +85,7 @@ def _synthetic_manifest(wheel: Path, commit: str, version: str) -> dict:
 
 def test_release_manifest_is_valid_and_matches_installed_strider_capabilities():
     manifest = load_release_manifest(REPO_ROOT / "release-manifest.json")
-    assert manifest["console"]["schema_revision"] == "0019"
+    assert manifest["console"]["schema_revision"] == PLATFORM_SCHEMA_REVISION
     assert manifest["strider"]["commit"] == "6f96104d0bd863a8d477f34138f6746d617b8b1f"
     assert manifest["strider"]["version"] == "1.0.0a2+st402.1"
 
@@ -91,6 +94,15 @@ def test_release_manifest_is_valid_and_matches_installed_strider_capabilities():
     assert probe["installed_version"] == "1.0.0a2+st402.1"
     for cap in manifest["protocols"]["required_capabilities"]:
         assert probe["capabilities"][cap] is True
+
+
+def test_release_manifest_schema_revision_matches_alembic_head():
+    manifest = load_release_manifest(REPO_ROOT / "release-manifest.json")
+    cfg = Config(str(REPO_ROOT / "backend" / "alembic.ini"))
+    cfg.set_main_option("script_location", str(REPO_ROOT / "backend" / "migrations"))
+    heads = ScriptDirectory.from_config(cfg).get_heads()
+    assert heads == [PLATFORM_SCHEMA_REVISION]
+    assert manifest["console"]["schema_revision"] == heads[0]
 
 
 def test_incompatible_strider_fails_fast_in_probe_and_control_init():
@@ -313,7 +325,7 @@ def test_verify_delivery_cli_and_evidence_generation(tmp_path):
     )
     assert proc.returncode == 0, proc.stderr
     report = json.loads(evidence_path.read_text(encoding="utf-8"))
-    assert report["console"]["schema_revision"] == "0019"
+    assert report["console"]["schema_revision"] == PLATFORM_SCHEMA_REVISION
     if (REPO_ROOT / ".git").exists():
         assert report["console"]["git_sha"]
     else:

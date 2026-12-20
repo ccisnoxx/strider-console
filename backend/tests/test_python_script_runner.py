@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import io
+import base64
 import json
 import os
 import stat
@@ -24,6 +25,7 @@ from strider_console.runners.python_script import (
     make_script_factory,
     resolve_script_paths,
 )
+from strider_console.runners.secret_provider import ExternalSecretProviderAdapter
 
 
 def _write_script(root: Path, rel: str, code: str) -> Path:
@@ -393,3 +395,180 @@ def test_integration_with_strider_worker_entry_detailed(tmp_path: Path, monkeypa
     assert status2 == RunStatus.FAILED
     assert "script_exit:7" in (err2 or "")
     assert res2 is None
+
+
+def test_secret_provider_is_resolved_only_at_runtime_and_passed_by_private_file(tmp_path: Path):
+    _write_script(
+        tmp_path,
+        "scripts/read_secret.py",
+        """
+print('strider.event {"level":"INFO","event":"secret.echo","message":"TOP_SECRET_VALUE"}')
+print('TOP_SECRET_VALUE')
+from pathlib import Path
+import os
+value = Path(os.environ['STRIDER_SECRET_FILE']).read_bytes()
+assert value == b'TOP_SECRET_VALUE'
+""",
+    )
+    calls: list[str] = []
+    provider = ExternalSecretProviderAdapter(
+        lambda ref: {"version": 1, "capabilities": ["read_once"]},
+        lambda ref: calls.append(ref) or b"TOP_SECRET_VALUE",
+        provider_name="test-vault",
+    )
+    stream = io.StringIO()
+    runner = PythonScriptRunner(
+        ScriptRuntimeConfig(
+            entry_name="read_secret",
+            spec=ScriptSpec(path="scripts/read_secret.py", log_mode="redacted_lines"),
+            project_root=tmp_path,
+            secret_ref="api_key",
+            secret_provider=provider,
+        ),
+        run_id="run_secret",
+        parameters={},
+        stream=stream,
+    )
+
+    assert runner.secret_provider_preflight() == {
+        "provider": "test-vault",
+        "reachable": True,
+        "secret_ref_exists": True,
+        "version": 1,
+        "expires_at": None,
+        "capabilities": ["read_once"],
+    }
+    runner.run_blocking()
+
+    assert calls == ["api_key"]
+    output = stream.getvalue()
+    assert "TOP_SECRET_VALUE" not in output
+    assert output.count("[redacted]") >= 2
+
+
+def test_secret_provider_unavailable_is_preserved_as_runtime_reason(tmp_path: Path):
+    _write_script(tmp_path, "scripts/read_secret.py", "raise SystemExit(0)\n")
+    runner = PythonScriptRunner(
+        ScriptRuntimeConfig(
+            entry_name="read_secret",
+            spec=ScriptSpec(path="scripts/read_secret.py"),
+            project_root=tmp_path,
+            secret_ref="api_key",
+        ),
+        run_id="run_secret_missing_provider",
+        parameters={},
+    )
+
+    with pytest.raises(SpiderRuntimeError, match="secret_provider_unavailable"):
+        runner.run_blocking()
+
+
+@pytest.mark.parametrize(
+    ("secret_value", "leaked_representations"),
+    [
+        (b"line1\nline2", ("line1", "line2")),
+        ("abc\"\u4e2d".encode("utf-8"), ("abc\"\u4e2d", "abc\\\"\\u4e2d")),
+        (b"Q7", ("Q7",)),
+        (b"\xff\x00AB", ("ff004142", "FF004142", "/wBBQg==")),
+    ],
+)
+def test_secret_provider_passthrough_redacts_multiline_escaped_low_entropy_and_binary_values(
+    tmp_path: Path, secret_value: bytes, leaked_representations: tuple[str, ...]
+):
+    _write_script(
+        tmp_path,
+        "scripts/emit_secret.py",
+        """
+import base64, json, os
+from pathlib import Path
+raw = Path(os.environ["STRIDER_SECRET_FILE"]).read_bytes()
+decoded = raw.decode("utf-8", "replace")
+print(decoded)
+print(raw.hex())
+print(base64.b64encode(raw).decode())
+print(repr(raw))
+print(json.dumps({"raw_bytes": list(raw)}))
+print("strider.event " + json.dumps({
+    "level": "INFO",
+    "event": "secret.echo",
+    "message": decoded,
+    "fields": {
+        "password": "short-password",
+        "api_token": "short-token",
+        "raw_bytes": list(raw),
+    },
+    decoded: "dynamic-value",
+}, ensure_ascii=True))
+""",
+    )
+    provider = ExternalSecretProviderAdapter(
+        lambda ref: {"version": 1, "capabilities": ["read_once"]},
+        lambda ref: secret_value,
+        provider_name="test-vault",
+    )
+    stream = io.StringIO()
+    runner = PythonScriptRunner(
+        ScriptRuntimeConfig(
+            entry_name="emit_secret",
+            spec=ScriptSpec(path="scripts/emit_secret.py", log_mode="redacted_lines"),
+            project_root=tmp_path,
+            secret_ref="api_key",
+            secret_provider=provider,
+        ),
+        run_id="run_secret_redaction",
+        parameters={},
+        stream=stream,
+    )
+
+    runner.run_blocking()
+    output = stream.getvalue()
+    derived_representations = {
+        *leaked_representations,
+        repr(secret_value),
+        str(secret_value),
+        json.dumps(list(secret_value)),
+        json.dumps(list(secret_value), separators=(",", ":")),
+        "".join(f"\\x{byte:02x}" for byte in secret_value),
+        "".join(f"\\x{byte:02X}" for byte in secret_value),
+        base64.urlsafe_b64encode(secret_value).decode("ascii"),
+    }
+    for representation in derived_representations:
+        assert representation not in output
+    assert "short-password" not in output
+    assert "short-token" not in output
+
+
+def test_secret_provider_redacts_traceback_exception_type_and_frames(tmp_path: Path):
+    _write_script(
+        tmp_path,
+        "scripts/traceback_secret.py",
+        """
+class Q7Error(ValueError):
+    pass
+def Q7():
+    raise Q7Error("safe detail")
+Q7()
+""",
+    )
+    provider = ExternalSecretProviderAdapter(
+        lambda ref: {"version": 1, "capabilities": ["read_once"]},
+        lambda ref: b"Q7",
+        provider_name="test-vault",
+    )
+    stream = io.StringIO()
+    runner = PythonScriptRunner(
+        ScriptRuntimeConfig(
+            entry_name="traceback_secret",
+            spec=ScriptSpec(path="scripts/traceback_secret.py", log_mode="redacted_lines"),
+            project_root=tmp_path,
+            secret_ref="api_key",
+            secret_provider=provider,
+        ),
+        run_id="run_traceback_secret",
+        parameters={},
+        stream=stream,
+    )
+
+    with pytest.raises(SpiderRuntimeError):
+        runner.run_blocking()
+    assert "Q7" not in stream.getvalue()

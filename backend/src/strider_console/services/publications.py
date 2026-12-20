@@ -41,6 +41,30 @@ class Rejected(Exception):
         super().__init__(reason)
 
 
+_EXPLICIT_NODE_ERRORS = (
+    "parquet_verifier_unavailable",
+    "runtime_mismatch",
+    "image_mismatch",
+    "registry_mismatch",
+    "binding_mismatch",
+    "preflight_failed",
+    "session_provider_probe_missing",
+    "session_provider_probe_invalid",
+    "session_provider_mismatch",
+    "session_provider_unreachable",
+    "session_ref_missing",
+    "session_expired",
+    "manual_verification_required",
+    "session_provider_capability_missing",
+    "secret_provider_probe_missing",
+    "secret_provider_probe_invalid",
+    "secret_provider_unavailable",
+    "secret_provider_unreachable",
+    "secret_provider_invalid_value",
+    "secret_ref_missing",
+)
+
+
 def read_file(name):
     root = os.environ.get("CONSOLE_PUBLICATIONS")
     if not root:
@@ -275,6 +299,52 @@ def _target(target_id, plan, version, environment):
     return result
 
 
+def _validate_session_provider_checks(session_bindings, checks):
+    """Validate runtime session-provider metadata without accepting credentials or state."""
+    if not session_bindings:
+        return {}
+    observed = checks.get("session_providers") if isinstance(checks, dict) else None
+    if not isinstance(observed, dict) or set(observed) != set(session_bindings):
+        raise Rejected("session_provider_probe_missing")
+    normalized = {}
+    now = time.time()
+    for ref, binding in session_bindings.items():
+        probe = observed.get(ref)
+        if not isinstance(probe, dict):
+            raise Rejected("session_provider_probe_invalid")
+        if probe.get("provider") != binding.get("provider"):
+            raise Rejected("session_provider_mismatch")
+        if probe.get("reachable") is not True:
+            raise Rejected("session_provider_unreachable")
+        if probe.get("session_ref_exists") is not True:
+            raise Rejected("session_ref_missing")
+        expires_at = probe.get("expires_at")
+        if type(expires_at) not in (int, float) or not float(expires_at) > now:
+            raise Rejected("session_expired")
+        if probe.get("requires_manual_intervention") is True:
+            raise Rejected("manual_verification_required")
+        capabilities = probe.get("capabilities")
+        if not isinstance(capabilities, list) or not all(
+            isinstance(item, str) and item for item in capabilities
+        ):
+            raise Rejected("session_provider_probe_invalid")
+        if binding.get("version_cas") is True and "cas_refresh" not in capabilities:
+            raise Rejected("session_provider_capability_missing")
+        version = probe.get("version")
+        if type(version) is not int or version < 0:
+            raise Rejected("session_provider_probe_invalid")
+        normalized[ref] = {
+            "provider": probe["provider"],
+            "reachable": True,
+            "session_ref_exists": True,
+            "version": version,
+            "expires_at": float(expires_at),
+            "requires_manual_intervention": False,
+            "capabilities": sorted(set(capabilities)),
+        }
+    return normalized
+
+
 def _artifact_belongs_to_project(item, project_id: str, repository: str) -> bool:
     if not isinstance(item, dict):
         return False
@@ -443,14 +513,7 @@ def _fresh(report, expected):
     if report.get("identity") != expected:
         raise Rejected("target_mismatch")
     error = report.get("error")
-    if error in (
-        "image_mismatch",
-        "registry_mismatch",
-        "runtime_mismatch",
-        "binding_mismatch",
-        "preflight_failed",
-        "parquet_verifier_unavailable",
-    ):
+    if error in _EXPLICIT_NODE_ERRORS:
         raise Rejected(error)
     observed = report.get("observed_at")
     if (
@@ -493,16 +556,6 @@ def node_report(target_id, expected, node_id):
         except ValueError as exc:
             raise Rejected("invalid_node_report") from exc
     return report
-
-
-_EXPLICIT_NODE_ERRORS = (
-    "parquet_verifier_unavailable",
-    "runtime_mismatch",
-    "image_mismatch",
-    "registry_mismatch",
-    "binding_mismatch",
-    "preflight_failed",
-)
 
 
 def heartbeat(target_id, expected):
@@ -568,6 +621,9 @@ def checked_deployment(target_id, version, environment):
     capabilities = {"backend": backend, "entries": expected_entries}
     if planned_sessions is not None:
         capabilities["session_bindings"] = planned_sessions
+        capabilities["session_providers"] = _validate_session_provider_checks(
+            planned_sessions, checks
+        )
     expected_att = version["validation"].get("runtime_attestation")
     if expected_att is not None:
         if checks.get("runtime_attestation") != expected_att:

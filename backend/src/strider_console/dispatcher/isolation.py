@@ -15,7 +15,7 @@ import threading
 import time
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import nullcontext
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import sqlalchemy as sa
 
@@ -193,6 +193,7 @@ class _PoolState:
     running: int = 0
     queued: int = 0
     rejected_queue_full: int = 0
+    queued_since: dict[str, float] = field(default_factory=dict)
 
 
 class RouteTracker:
@@ -477,10 +478,12 @@ class RouteTracker:
             state.in_flight += 1
             self._active_items.add(item_id)
             acct.queued += 1
+            acct.queued_since[item_id] = t
 
         def _run_wrapped() -> None:
             with self._lock:
                 acct.queued = max(0, acct.queued - 1)
+                acct.queued_since.pop(item_id, None)
                 acct.running += 1
             outcome = OUTCOME_NOOP
             try:
@@ -503,6 +506,7 @@ class RouteTracker:
         except Exception:
             with self._lock:
                 acct.queued = max(0, acct.queued - 1)
+                acct.queued_since.pop(item_id, None)
                 self._active_items.discard(item_id)
                 state = self._state(route)
                 state.in_flight = max(0, state.in_flight - 1)
@@ -514,6 +518,8 @@ class RouteTracker:
         self,
         item_id: str,
         fn,
+        *,
+        on_timeout=None,
     ) -> tuple[Future | None, str | None]:
         """在独立有界 maintenance 池中提交维护任务（诊断/恢复/人工核对），不阻塞主循环与 STOP 池。"""
         executor = self._maintenance_executor
@@ -528,10 +534,12 @@ class RouteTracker:
                 return None, "queue_full"
             self._active_items.add(item_id)
             acct.queued += 1
+            acct.queued_since[item_id] = self._clock()
 
         def _run_maint() -> None:
             with self._lock:
                 acct.queued = max(0, acct.queued - 1)
+                acct.queued_since.pop(item_id, None)
                 acct.running += 1
             try:
                 with operation_deadline(
@@ -539,6 +547,8 @@ class RouteTracker:
                 ):
                     fn()
             except IoDeadlineExceeded:
+                if on_timeout is not None:
+                    on_timeout()
                 log.warning("维护任务 %s 达到总 I/O 截止时间", item_id)
             except Exception:
                 log.exception("维护任务 %s 未捕获异常", item_id)
@@ -552,18 +562,25 @@ class RouteTracker:
         except Exception:
             with self._lock:
                 acct.queued = max(0, acct.queued - 1)
+                acct.queued_since.pop(item_id, None)
                 self._active_items.discard(item_id)
             raise
 
     def pool_snapshot(self) -> dict[str, dict]:
         """返回各隔离执行池的跨周期实时运行与排队总量，供监控与压测验收使用。"""
         with self._lock:
+            now = self._clock()
             return {
                 name: {
                     "max_workers": acct.max_workers,
                     "max_queued": acct.max_queued,
                     "running": acct.running,
                     "queued": acct.queued,
+                    "queued_oldest_age_seconds": (
+                        max(0.0, now - min(acct.queued_since.values()))
+                        if acct.queued_since
+                        else 0.0
+                    ),
                     "total_active": acct.running + acct.queued,
                     "rejected_queue_full": acct.rejected_queue_full,
                 }

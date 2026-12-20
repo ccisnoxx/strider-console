@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import platform
 import signal
 import subprocess
 import sys
@@ -11,6 +12,7 @@ import time
 import urllib.error
 import urllib.request
 from pathlib import Path
+from importlib.metadata import version
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -19,11 +21,13 @@ import yaml
 from strider.control import RedisRunStore, RunRecord, RunStatus
 
 from strider_console.adapters.strider.output import Capture
+from strider_console.adapters.strider.readiness import installed_lock
 from strider_console.adapters.strider.redis_identity import ensure_redis_identity
 from strider_console.models import project
 from strider_console.node_agent import NodeAgent, NodeConfig, NodeConfigError
 from strider_console.services import access, logs, nodes, publications, releases
 from strider_console.services.snapshots import request_digest
+from strider_console.runners.bundler import write_script_entries_bundle
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
@@ -124,6 +128,345 @@ def _prepare_remote_publication(pub_root: Path, biz_redis, *, project_id: str, e
         "repository": artifacts[build_id]["repository"],
         "checks": checks,
     }
+
+
+def test_node_agent_live_inspect_forwards_session_provider_checks():
+    provider_checks = {
+        "sess_live": {
+            "provider": "external_vault",
+            "reachable": True,
+            "session_ref_exists": True,
+            "version": 3,
+            "expires_at": time.time() + 3600,
+            "requires_manual_intervention": False,
+            "capabilities": ["refresh_lease", "cas_refresh", "manual_intervention"],
+        }
+    }
+    config = NodeConfig.from_dict(
+        {
+            "node_id": "node_live",
+            "deployment_id": "dep_live",
+            "publications_root": "/tmp/publications",
+            "log_root": "/tmp/logs",
+            "control_redis": {"host": "127.0.0.1", "port": 6379, "db": 0},
+            "capacity": 1,
+            "log_proxy": {"token": "node-live-token"},
+            "live_inspect": {
+                "image_id": "sha256:" + "a" * 64,
+                "baked": {},
+                "session_provider_checks": provider_checks,
+            },
+        }
+    )
+    agent = NodeAgent.__new__(NodeAgent)
+    agent.config = config
+    agent.context = SimpleNamespace(
+        plan={"session_bindings": {"sess_live": {"provider": "external_vault"}}},
+        build={},
+        registry={},
+        node_namespace="node_namespace",
+    )
+    agent.reporter = SimpleNamespace(
+        publish=lambda *args, **kwargs: (_ for _ in ()).throw(
+            AssertionError("live inspect should not publish a failure")
+        )
+    )
+
+    with patch(
+        "strider_console.node_agent.inspect_readiness",
+        return_value={"session_providers": provider_checks},
+    ) as inspect:
+        checks = agent._resolve_checks()
+
+    assert inspect.call_args.kwargs["session_provider_checks"] == provider_checks
+    assert checks["session_providers"] == provider_checks
+
+
+def test_node_agent_live_inspect_runs_secret_provider_readiness_chain(tmp_path: Path):
+    project_root = tmp_path / "worker"
+    (project_root / "scripts").mkdir(parents=True)
+    (project_root / "scripts/sync.py").write_text("print('ok')\n", encoding="utf-8")
+    framework_version = version("strider")
+    manifest_text = yaml.safe_dump(
+        {
+            "apiVersion": "strider.console/v1",
+            "project": "secret_node",
+            "framework": {"name": "strider", "version": framework_version},
+            "entries": [
+                {
+                    "name": "daily_sync",
+                    "kind": "PythonScript",
+                    "script": {"path": "scripts/sync.py"},
+                    "capabilities": {"secret": {"ref": "api_key"}},
+                    "execution": {"mode": "oneshot", "replicas": 1},
+                    "connections": [],
+                    "parameters": {
+                        "type": "object",
+                        "additionalProperties": False,
+                        "properties": {},
+                    },
+                }
+            ],
+        },
+        sort_keys=False,
+    )
+    registry = write_script_entries_bundle(
+        manifest_text,
+        project_root / "_strider_script_entries.py",
+        module_name="_strider_script_entries",
+        framework_version=framework_version,
+    )
+    metadata = tmp_path / "metadata.json"
+    metadata.write_text(
+        json.dumps({"api_key": {"version": 5, "capabilities": ["read_once"]}}), encoding="utf-8"
+    )
+    values = tmp_path / "secret-values"
+    values.mkdir()
+    (values / "api_key").write_bytes(b"TOP_SECRET_VALUE")
+    digest = "sha256:" + "a" * 64
+    build = {
+        "id": "rel_secret_node_1",
+        "git_sha": "1" * 40,
+        "manifest": manifest_text,
+        "registry": registry,
+        "framework_version": framework_version,
+        "lock_digest": installed_lock(),
+        "validation": {
+            "image_id": digest,
+            "source_digest": digest,
+            "python_version": platform.python_version(),
+            "lock_digest": installed_lock(),
+        },
+    }
+    env = dict(os.environ)
+    env["PYTHONPATH"] = os.pathsep.join(
+        [str(project_root), str(Path("backend/src").resolve()), env.get("PYTHONPATH", "")]
+    )
+    env["STRIDER_SECRET_PROVIDER_METADATA_FILE"] = str(metadata)
+    env["STRIDER_SECRET_PROVIDER_VALUE_DIR"] = str(values)
+    env["STRIDER_PROJECT_ROOT"] = str(project_root)
+    config = NodeConfig.from_dict(
+        {
+            "node_id": "node_secret",
+            "deployment_id": "dep_secret",
+            "publications_root": str(tmp_path / "pub"),
+            "log_root": str(tmp_path / "logs"),
+            "control_redis": {"host": "127.0.0.1", "port": 6379, "db": 0},
+            "capacity": 1,
+            "worker_env": env,
+            "secret_provider_mounts": [
+                {"source": str(metadata), "target": str(metadata)},
+                {"source": str(values), "target": str(values)},
+            ],
+            "log_proxy": {"token": "node-secret-token"},
+            "live_inspect": {
+                "image_id": digest,
+                "baked": {
+                    "id": build["id"],
+                    "git_sha": build["git_sha"],
+                    "source_digest": digest,
+                    "manifest": manifest_text,
+                },
+                "registry": registry,
+                "env": {
+                    "STRIDER_SECRET_PROVIDER_METADATA_FILE": str(tmp_path / "wrong-metadata.json"),
+                    "STRIDER_SECRET_PROVIDER_VALUE_DIR": str(tmp_path / "wrong-values"),
+                },
+            },
+        }
+    )
+    agent = NodeAgent.__new__(NodeAgent)
+    agent.config = config
+    agent.context = SimpleNamespace(
+        plan={"bindings": {}},
+        build=build,
+        registry=registry,
+        node_namespace="secret_node_namespace",
+    )
+    agent.reporter = SimpleNamespace(publish=lambda *args, **kwargs: None)
+
+    checks = agent._resolve_checks()
+
+    assert checks["secret_providers"]["daily_sync"] == {
+        "provider": "file",
+        "reachable": True,
+        "secret_ref_exists": True,
+        "version": 5,
+        "expires_at": None,
+        "capabilities": ["read_once"],
+    }
+
+    failures: list[dict] = []
+    agent.reporter = SimpleNamespace(publish=lambda *args, **kwargs: failures.append(kwargs))
+    config.worker_env.pop("STRIDER_SECRET_PROVIDER_METADATA_FILE")
+    with pytest.raises(NodeConfigError, match="成对配置"):
+        agent._resolve_checks()
+    assert failures == []
+
+    config.worker_env["STRIDER_SECRET_PROVIDER_METADATA_FILE"] = str(metadata)
+    config.worker_env.pop("STRIDER_SECRET_PROVIDER_VALUE_DIR")
+    failures.clear()
+    with pytest.raises(NodeConfigError, match="成对配置"):
+        agent._resolve_checks()
+    assert failures == []
+
+    config.worker_env["STRIDER_SECRET_PROVIDER_VALUE_DIR"] = str(values)
+    config.worker_env["STRIDER_SECRET_PROVIDER_VALUE_DIR"] = str(tmp_path / "missing-values")
+    failures.clear()
+    with pytest.raises(NodeConfigError, match="target"):
+        agent._resolve_checks()
+    assert failures == []
+
+    config.worker_env["STRIDER_SECRET_PROVIDER_VALUE_DIR"] = str(values)
+    metadata.write_text(json.dumps({}), encoding="utf-8")
+    failures.clear()
+    with pytest.raises(NodeConfigError, match="secret_ref_missing"):
+        agent._resolve_checks()
+    assert failures[-1]["error"] == "secret_ref_missing"
+
+
+def test_node_config_requires_secret_provider_worker_env_and_mounts_as_a_pair(tmp_path: Path):
+    base = {
+        "node_id": "node_secret_pair",
+        "deployment_id": "dep_secret_pair",
+        "publications_root": str(tmp_path / "pub"),
+        "log_root": str(tmp_path / "logs"),
+        "control_redis": {"host": "127.0.0.1", "port": 6379, "db": 0},
+        "log_proxy": {"token": "secret-pair-token"},
+        "live_inspect": {"image_id": "sha256:" + "a" * 64, "baked": {}},
+    }
+    metadata = tmp_path / "metadata.json"
+    values = tmp_path / "values"
+    values.mkdir()
+    mounts = [
+        {"source": str(metadata), "target": str(metadata)},
+        {"source": str(values), "target": str(values)},
+    ]
+
+    with pytest.raises(NodeConfigError, match="成对配置"):
+        NodeConfig.from_dict(
+            {
+                **base,
+                "worker_env": {"STRIDER_SECRET_PROVIDER_METADATA_FILE": str(metadata)},
+            }
+        )
+
+    direct_mounts = ((str(metadata), str(metadata)), (str(values), str(values)))
+    direct_base = {
+        "node_id": "node_direct_pair",
+        "deployment_id": "dep_direct_pair",
+        "publications_root": str(tmp_path / "direct-pub"),
+        "log_root": str(tmp_path / "direct-logs"),
+        "control_redis": {"host": "127.0.0.1", "port": 6379, "db": 0},
+        "log_proxy_token": "direct-pair-token",
+        "capacity": 1,
+        "secret_provider_mounts": direct_mounts,
+        "checks": {"ok": True},
+    }
+    for invalid_env in (None, []):
+        with pytest.raises(NodeConfigError, match="worker_env"):
+            NodeConfig(**direct_base, worker_env=invalid_env)
+
+    direct_config = NodeConfig(
+        **direct_base,
+        worker_env={
+            "STRIDER_SECRET_PROVIDER_METADATA_FILE": str(metadata),
+            "STRIDER_SECRET_PROVIDER_VALUE_DIR": str(values),
+        },
+    )
+    direct_config.worker_env.pop("STRIDER_SECRET_PROVIDER_VALUE_DIR")
+    with pytest.raises(NodeConfigError, match="成对配置"):
+        direct_config.validate_secret_provider_contract()
+    with pytest.raises(NodeConfigError, match="成对配置"):
+        NodeConfig.from_dict(
+            {
+                **base,
+                "secret_provider_mounts": mounts,
+            }
+        )
+    with pytest.raises(NodeConfigError, match="成对配置"):
+        NodeConfig.from_dict(
+            {
+                **base,
+                "worker_env": {
+                    "STRIDER_SECRET_PROVIDER_METADATA_FILE": str(metadata),
+                    "STRIDER_SECRET_PROVIDER_VALUE_DIR": str(values),
+                },
+                "secret_provider_mounts": [],
+            }
+        )
+    with pytest.raises(NodeConfigError, match="成对配置"):
+        NodeConfig.from_dict(
+            {
+                **base,
+                "worker_env": {
+                    "STRIDER_SECRET_PROVIDER_METADATA_FILE": str(metadata),
+                    "STRIDER_SECRET_PROVIDER_VALUE_DIR": str(metadata),
+                },
+                "secret_provider_mounts": [
+                    {"source": str(metadata), "target": str(metadata)},
+                ],
+            }
+        )
+
+
+def test_node_agent_init_runtime_passes_secret_env_and_mounts_to_real_components(tmp_path: Path):
+    metadata = tmp_path / "metadata.json"
+    values = tmp_path / "values"
+    values.mkdir()
+    config = NodeConfig.from_dict(
+        {
+            "node_id": "node_secret_runtime",
+            "deployment_id": "dep_secret_runtime",
+            "publications_root": str(tmp_path / "pub"),
+            "log_root": str(tmp_path / "logs"),
+            "control_redis": {"host": "127.0.0.1", "port": 6379, "db": 0},
+            "capacity": 1,
+            "worker_env": {
+                "STRIDER_SECRET_PROVIDER_METADATA_FILE": str(metadata),
+                "STRIDER_SECRET_PROVIDER_VALUE_DIR": str(values),
+            },
+            "secret_provider_mounts": [
+                {"source": str(metadata), "target": str(metadata)},
+                {"source": str(values), "target": str(values)},
+            ],
+            "log_proxy": {"token": "secret-runtime-token"},
+            "live_inspect": {"image_id": "sha256:" + "b" * 64, "baked": {}},
+        }
+    )
+    agent = NodeAgent.__new__(NodeAgent)
+    agent.config = config
+    agent.context = SimpleNamespace(
+        build={
+            "framework_version": version("strider"),
+            "validation": {"image_id": "sha256:" + "b" * 64},
+            "manifest": "",
+        },
+        registry={},
+        node_namespace="secret_runtime_namespace",
+    )
+    agent.reporter = SimpleNamespace(publish=lambda *args, **kwargs: None)
+    agent._command_runner = None
+    agent._log_stream_factory = lambda _ref: (None, None)
+    agent._resolve_checks = lambda: {}
+
+    with (
+        patch("strider_console.node_agent.Redis") as redis_cls,
+        patch("strider_console.node_agent.RedisRunStore") as store_cls,
+        patch("strider_console.node_agent.RedisCommandQueue") as queue_cls,
+        patch("strider_console.node_agent.DockerLoggingBackend") as backend_cls,
+        patch("strider_console.node_agent.WorkerSupervisor") as supervisor_cls,
+    ):
+        agent._init_runtime(with_proxy=False)
+
+    assert redis_cls.called
+    assert store_cls.called
+    assert queue_cls.called
+    backend_kwargs = backend_cls.call_args.kwargs
+    assert backend_kwargs["secret_provider_mounts"] == config.secret_provider_mounts
+    supervisor_kwargs = supervisor_cls.call_args.kwargs
+    assert supervisor_kwargs["env"] == config.worker_env
+    assert supervisor_kwargs["execution_backend"] is backend_cls.return_value
 
 
 def test_node_agent_heartbeat_registration_proxy_auth_and_restart_reattach(
@@ -412,6 +755,46 @@ def test_node_agent_cli_exits_cleanly_on_sigterm_and_templates_are_valid(redis_f
     )
     parsed = NodeConfig.from_dict(example_cfg)
     assert parsed.log_proxy_port == 9100 and parsed.capacity == 4
+
+    parsed_mounts = NodeConfig.from_dict(
+        {
+            **example_cfg,
+            "worker_env": {
+                "STRIDER_SECRET_PROVIDER_METADATA_FILE": "/run/secret/metadata.json",
+                "STRIDER_SECRET_PROVIDER_VALUE_DIR": "/run/secret/values",
+            },
+            "secret_provider_mounts": [
+                {"source": "/host/secret-metadata.json", "target": "/run/secret/metadata.json"},
+                {"source": "/host/secret-values", "target": "/run/secret/values"},
+            ],
+        }
+    )
+    assert parsed_mounts.secret_provider_mounts == (
+        ("/host/secret-metadata.json", "/run/secret/metadata.json"),
+        ("/host/secret-values", "/run/secret/values"),
+    )
+    with pytest.raises(NodeConfigError, match="可安全挂载"):
+        NodeConfig.from_dict(
+            {
+                **example_cfg,
+                "secret_provider_mounts": [
+                    {"source": "/host/secret,metadata.json", "target": "/run/secret/metadata.json"}
+                ],
+            }
+        )
+    with pytest.raises(NodeConfigError, match="必须指向 secret_provider_mounts"):
+        NodeConfig.from_dict(
+            {
+                **example_cfg,
+                "worker_env": {
+                    "STRIDER_SECRET_PROVIDER_METADATA_FILE": "/run/secret/wrong.json",
+                    "STRIDER_SECRET_PROVIDER_VALUE_DIR": "/run/secret/values",
+                },
+                "secret_provider_mounts": [
+                    {"source": "/host/secret-metadata.json", "target": "/run/secret/metadata.json"},
+                ],
+            }
+        )
 
     # 缺少 token 或非法 heartbeat_interval 时配置边界立拒
     with pytest.raises(NodeConfigError):

@@ -57,6 +57,74 @@ _LOG_QUERY_KEYS = frozenset({"control_run_id", "execution_id", "owner_epoch", "c
 _SUMMARY_QUERY_KEYS = frozenset({"control_run_id", "owner_epoch"})
 _CONTROL_RUN_ID_RE = re.compile(r"run_[0-9a-f]{32}")
 _EXEC_ID_RE = re.compile(r"[!-~]{1,64}")
+_SECRET_PROVIDER_ENV_PREFIX = "STRIDER_SECRET_PROVIDER_"
+_SECRET_PROVIDER_METADATA_ENV = "STRIDER_SECRET_PROVIDER_METADATA_FILE"
+_SECRET_PROVIDER_VALUE_ENV = "STRIDER_SECRET_PROVIDER_VALUE_DIR"
+_SECRET_PROVIDER_NAME_ENV = "STRIDER_SECRET_PROVIDER_NAME"
+
+
+def _validate_secret_provider_mounts(raw: Any) -> tuple[tuple[str, str], ...]:
+    if raw is None:
+        return ()
+    if not isinstance(raw, (list, tuple)):
+        raise NodeConfigError("secret_provider_mounts 必须为 source/target 对象列表")
+    mounts: list[tuple[str, str]] = []
+    for item in raw:
+        if isinstance(item, dict) and set(item) == {"source", "target"}:
+            source = item["source"]
+            target = item["target"]
+        elif isinstance(item, (list, tuple)) and len(item) == 2:
+            source, target = item
+        else:
+            raise NodeConfigError("secret_provider_mounts 每项只允许 source 和 target")
+        if (
+            not isinstance(source, str)
+            or not isinstance(target, str)
+            or not source.startswith("/")
+            or not target.startswith("/")
+            or not source.isprintable()
+            or not target.isprintable()
+            or any(ch.isspace() for ch in source)
+            or any(ch.isspace() for ch in target)
+            or "," in source
+            or "," in target
+        ):
+            raise NodeConfigError("secret_provider_mounts source/target 必须为绝对且可安全挂载的路径")
+        mounts.append((source, target))
+    return tuple(mounts)
+
+
+def _validate_secret_provider_contract(
+    worker_env: Any, mounts: tuple[tuple[str, str], ...]
+) -> dict[str, str]:
+    if not isinstance(worker_env, dict) or not all(
+        isinstance(key, str) and isinstance(value, str) for key, value in worker_env.items()
+    ):
+        raise NodeConfigError("worker_env 必须为字符串键值映射")
+    secret_keys = (
+        _SECRET_PROVIDER_METADATA_ENV,
+        _SECRET_PROVIDER_VALUE_ENV,
+        _SECRET_PROVIDER_NAME_ENV,
+    )
+    secret_env = {key: worker_env[key] for key in secret_keys if key in worker_env}
+    if secret_env and not mounts:
+        raise NodeConfigError("SecretProvider worker_env 必须与 secret_provider_mounts 成对配置")
+    if mounts and (
+        not {
+            _SECRET_PROVIDER_METADATA_ENV,
+            _SECRET_PROVIDER_VALUE_ENV,
+        }.issubset(secret_env)
+        or not secret_env.get(_SECRET_PROVIDER_METADATA_ENV)
+        or not secret_env.get(_SECRET_PROVIDER_VALUE_ENV)
+        or secret_env.get(_SECRET_PROVIDER_METADATA_ENV) == secret_env.get(_SECRET_PROVIDER_VALUE_ENV)
+    ):
+        raise NodeConfigError("secret_provider_mounts 必须与 metadata/value worker_env 成对配置")
+    mount_targets = {target for _, target in mounts}
+    for key in (_SECRET_PROVIDER_METADATA_ENV, _SECRET_PROVIDER_VALUE_ENV):
+        configured = secret_env.get(key)
+        if configured and configured not in mount_targets:
+            raise NodeConfigError(f"{key} 必须指向 secret_provider_mounts 的 target")
+    return dict(worker_env)
 
 
 class NodeConfigError(ValueError):
@@ -115,6 +183,7 @@ class NodeConfig:
     docker_bin: str = "docker"
     extra_run_args: tuple[str, ...] = ()
     worker_env: dict[str, str] = field(default_factory=dict)
+    secret_provider_mounts: tuple[tuple[str, str], ...] = ()
     checks: dict[str, Any] | None = None
     checks_file: str | None = None
     live_inspect: dict[str, Any] | None = None
@@ -149,6 +218,9 @@ class NodeConfig:
         if not isinstance(self.log_root, str) or not self.log_root.strip():
             raise NodeConfigError("log_root 不能为空")
         _validate_redis_endpoint(self.control_redis)
+        mounts = _validate_secret_provider_mounts(self.secret_provider_mounts)
+        object.__setattr__(self, "secret_provider_mounts", mounts)
+        object.__setattr__(self, "worker_env", _validate_secret_provider_contract(self.worker_env, mounts))
         if not isinstance(self.worker_image, str):
             raise NodeConfigError("worker_image 必须为字符串（留空或 auto 表示直接采用发布物不可变 image_id）")
         if type(self.capacity) is not int or not 1 <= self.capacity <= 256:
@@ -182,6 +254,10 @@ class NodeConfig:
         except ValueError as exc:
             raise NodeConfigError(str(exc)) from exc
 
+    def validate_secret_provider_contract(self) -> None:
+        mounts = _validate_secret_provider_mounts(self.secret_provider_mounts)
+        _validate_secret_provider_contract(self.worker_env, mounts)
+
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "NodeConfig":
         if not isinstance(data, dict):
@@ -211,10 +287,7 @@ class NodeConfig:
         if not isinstance(extra_args, (list, tuple)) or not all(isinstance(x, str) for x in extra_args):
             raise NodeConfigError("extra_run_args 必须为字符串列表")
         worker_env = data.get("worker_env") or {}
-        if not isinstance(worker_env, dict) or not all(
-            isinstance(k, str) and isinstance(v, str) for k, v in worker_env.items()
-        ):
-            raise NodeConfigError("worker_env 必须为字符串键值映射")
+        secret_provider_mounts = _validate_secret_provider_mounts(data.get("secret_provider_mounts"))
         raw_worker_image = data.get("worker_image")
         if raw_worker_image is not None and not isinstance(raw_worker_image, str):
             raise NodeConfigError("worker_image 必须为字符串")
@@ -235,6 +308,7 @@ class NodeConfig:
             docker_bin=str(data.get("docker_bin", "docker")),
             extra_run_args=tuple(extra_args),
             worker_env=dict(worker_env),
+            secret_provider_mounts=secret_provider_mounts,
             checks=data.get("checks"),
             checks_file=data.get("checks_file"),
             live_inspect=data.get("live_inspect"),
@@ -900,8 +974,27 @@ class NodeAgent:
         self._artifact_gc_skipped_last: int = 0
 
     def _resolve_checks(self) -> dict[str, Any]:
+        self.config.validate_secret_provider_contract()
         if self.config.live_inspect is not None:
             spec = self.config.live_inspect
+            inspect_env = dict(os.environ)
+            if isinstance(spec.get("env"), dict):
+                inspect_env.update(spec["env"])
+            # Secret Provider 配置必须与 WorkerSupervisor 使用同一份 worker_env。
+            # 父进程和 live_inspect.env 中同名变量不能影响 readiness，避免假绿。
+            for key in tuple(inspect_env):
+                if key.startswith(_SECRET_PROVIDER_ENV_PREFIX):
+                    inspect_env.pop(key, None)
+            for key, value in self.config.worker_env.items():
+                if key.startswith(_SECRET_PROVIDER_ENV_PREFIX):
+                    inspect_env[key] = value
+            inspect_env.update(
+                {
+                    key: value
+                    for key, value in self.config.worker_env.items()
+                    if not key.startswith(_SECRET_PROVIDER_ENV_PREFIX)
+                }
+            )
             try:
                 return inspect_readiness(
                     self.context.plan,
@@ -909,8 +1002,9 @@ class NodeAgent:
                     image_id=spec["image_id"],
                     baked=spec["baked"],
                     registry=spec.get("registry", self.context.registry),
-                    env=spec.get("env", os.environ),
+                    env=inspect_env,
                     runtime_command_runner=spec.get("runtime_command_runner"),
+                    session_provider_checks=spec.get("session_provider_checks"),
                 )
             except publications.Rejected as exc:
                 self.reporter.publish(
@@ -1066,6 +1160,7 @@ class NodeAgent:
         return parsed
 
     def _init_runtime(self, *, with_proxy: bool = True) -> None:
+        self.config.validate_secret_provider_contract()
         self._manifest_profile_by_factory: dict[str, str] = {}
         artifact_targets: set[str] = set()
         checkpoint_targets: set[str] = set()
@@ -1170,6 +1265,7 @@ class NodeAgent:
             checkpoint_targets=checkpoint_targets,
             directive_resolver=self._resolve_run_directives,
             init_targets=init_targets,
+            secret_provider_mounts=self.config.secret_provider_mounts,
         )
         self.supervisor = WorkerSupervisor(
             self.store,
@@ -1179,7 +1275,7 @@ class NodeAgent:
             max_concurrent_runs=self.config.capacity,
             owner_lease_seconds=self.config.owner_lease_seconds,
             grace_period_seconds=self._effective_grace_period_seconds,
-            env=self.config.worker_env or None,
+            env=(dict(self.config.worker_env) if self.config.worker_env else None),
             execution_backend=self.backend,
         )
         if with_proxy:

@@ -29,6 +29,13 @@ from strider_console.runners.session_client import (
     SessionRecord,
     SessionStoreAdapter,
 )
+from strider_console.runners.secret_provider import (
+    ExternalSecretProviderAdapter,
+    FileSecretProviderAdapter,
+    SecretProviderAdapter,
+    SecretProviderError,
+    secret_provider_from_environment,
+)
 
 __all__ = [
     "FileCasSessionStore",
@@ -46,6 +53,11 @@ __all__ = [
     "SessionManualInterventionRequired",
     "SessionRecord",
     "SessionStoreAdapter",
+    "ExternalSecretProviderAdapter",
+    "FileSecretProviderAdapter",
+    "SecretProviderAdapter",
+    "SecretProviderError",
+    "secret_provider_from_environment",
     "capture_browser_session_state",
     "make_script_factory",
     "open_restored_browser_context",

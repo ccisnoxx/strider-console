@@ -1,6 +1,7 @@
 """P2 #5 回归测试：Docker 日志与结构化指标采集、脱敏规则、非阻塞容错、受控节点代理与后端能力暴露。"""
 
 import json
+import io
 import os
 import threading
 import time
@@ -25,6 +26,48 @@ from strider_console.models import (
     trigger_record,
 )
 from strider_console.services import access, logs
+
+
+def test_docker_worker_mounts_secret_provider_metadata_and_value_directory_read_only(tmp_path):
+    metadata = tmp_path / "secret-metadata.json"
+    metadata.write_text("{}", encoding="utf-8")
+    values = tmp_path / "secret-values"
+    values.mkdir()
+    captured = {}
+
+    backend = DockerLoggingBackend(
+        "strider-worker:test",
+        tmp_path / "logs",
+        node_id="node_secret_mounts",
+        log_stream_factory=lambda _ref: (io.BytesIO(), io.BytesIO()),
+        secret_provider_mounts=(
+            (str(metadata), "/run/strider-secrets/metadata.json"),
+            (str(values), "/run/strider-secrets/values"),
+        ),
+    )
+
+    def _spawn(**kwargs):
+        captured["extra_run_args"] = backend.extra_run_args
+        return SimpleNamespace(execution_ref="docker:cid_secret_mounts")
+
+    with patch("strider.control.DockerExecutionBackend.spawn", side_effect=_spawn):
+        backend.spawn(
+            run_id="run_" + "a" * 32,
+            owner_epoch=1,
+            target="secret.worker:run",
+            bootstrap_envelope={},
+            activation_token="tok",
+            activation_timeout_seconds=10.0,
+            env={},
+        )
+
+    assert captured["extra_run_args"] == (
+        "--mount",
+        f"type=bind,src={metadata},dst=/run/strider-secrets/metadata.json,readonly",
+        "--mount",
+        f"type=bind,src={values},dst=/run/strider-secrets/values,readonly",
+    )
+    assert backend.flush(timeout=3.0) is True
 
 
 def test_docker_logging_backend_collects_structured_events_metrics_and_redacts_secrets(tmp_path):

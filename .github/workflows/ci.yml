@@ -41,6 +41,7 @@ jobs:
           npm --prefix frontend ci --no-audit --no-fund
           npm --prefix frontend run test
           npm --prefix frontend run build
+          python scripts/verify-migration-references --root frontend/dist
 
   frontend-e2e:
     name: Frontend Playwright E2E Smoke
@@ -71,6 +72,7 @@ jobs:
           npm --prefix frontend ci --no-audit --no-fund
           npx --prefix frontend playwright install --with-deps chromium
           npm --prefix frontend run build
+          python scripts/verify-migration-references --root frontend/dist
 
       - name: Run Playwright browser E2E & mobile layout smoke tests
         run: npm --prefix frontend run test:e2e
@@ -95,10 +97,26 @@ jobs:
       - name: Verify MySQL 8 Alembic offline SQL
         run: python scripts/verify-mysql-migrations --check-sql-offline
 
+      - name: Verify reason registry sync
+        run: python scripts/sync-reason-codes.py --check
+
+      - name: Verify historical migration reference policy
+        run: python scripts/verify-migration-references
+
       - name: Run full backend pytest regression suite
         env:
           PYTHONPATH: backend/src:backend
         run: pytest backend/tests -q
+
+      - name: Verify frontend E2E fixture schema revision
+        env:
+          PYTHONPATH: backend/src:backend
+        run: pytest backend/tests/test_frontend_e2e_fixture.py -q
+
+      - name: Verify release manifest schema revision
+        env:
+          PYTHONPATH: backend/src:backend
+        run: pytest backend/tests/test_delivery_pipeline.py::test_release_manifest_schema_revision_matches_alembic_head -q
 
       - name: Run local-smoke E2E acceptance gate
         run: python scripts/verify-e2e-live --mode local-smoke --json

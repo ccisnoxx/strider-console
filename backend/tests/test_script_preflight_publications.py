@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import json
+import importlib.util
 import os
 import platform
 import sys
+import threading
 import time
 from importlib.metadata import version
 from pathlib import Path
@@ -18,6 +20,7 @@ from strider_console.adapters.strider.readiness import Reporter, inspect as insp
 from strider_console.manifest import parse_manifest
 from strider_console.services import publications
 from strider_console.services.snapshots import request_digest
+from strider_console.runners.bundler import write_script_entries_bundle
 
 STRIDER_VER = version("strider")
 PY_VER = platform.python_version()
@@ -27,7 +30,7 @@ DIGEST_C = "sha256:" + "c" * 64
 GIT_SHA = "1" * 40
 
 
-def _script_manifest_yaml(*, path="scripts/sync.py", log_mode="structured_only", connections=None):
+def _script_manifest_yaml(*, path="scripts/sync.py", log_mode="structured_only", connections=None, secret_ref=None):
     return yaml.safe_dump(
         {
             "apiVersion": "strider.console/v1",
@@ -45,6 +48,7 @@ def _script_manifest_yaml(*, path="scripts/sync.py", log_mode="structured_only",
                         "grace_period_seconds": 10,
                     },
                     "execution": {"mode": "oneshot", "replicas": 1},
+                    **({"capabilities": {"secret": {"ref": secret_ref}}} if secret_ref else {}),
                     "connections": [] if connections is None else connections,
                     "parameters": {
                         "type": "object",
@@ -124,6 +128,7 @@ def test_preflight_and_readiness_for_zero_mod_python_script(tmp_path: Path, monk
         "settlement_adapter": "script.process_exit",
     }
 
+
     # 完整走通 publications -> readiness.inspect -> Reporter -> checked_deployment
     pubs = tmp_path / "pubs"
     pubs.mkdir()
@@ -195,6 +200,88 @@ def test_preflight_and_readiness_for_zero_mod_python_script(tmp_path: Path, monk
     assert checked["readiness"]["entry_contracts"]["daily_sync"]["runner"] == "python_script"
     assert "sink_targets" not in checked["readiness"]
 
+def test_preflight_runs_secret_provider_metadata_probe_through_generated_factory(tmp_path: Path):
+    project_root = tmp_path / "app"
+    project_root.mkdir()
+    (project_root / "scripts").mkdir()
+    (project_root / "scripts/sync.py").write_text("print('ok')\n", encoding="utf-8")
+    manifest_text = _script_manifest_yaml(secret_ref="api_key")
+    generated = project_root / "_strider_script_entries.py"
+    registry = write_script_entries_bundle(
+        manifest_text, generated, module_name="_strider_script_entries", framework_version=STRIDER_VER
+    )
+    metadata = tmp_path / "secret-metadata.json"
+    metadata.write_text(
+        json.dumps({"api_key": {"version": 7, "capabilities": ["read_once"]}}), encoding="utf-8"
+    )
+    env = dict(os.environ)
+    env["PYTHONPATH"] = os.pathsep.join(
+        [str(project_root), str(Path("backend/src").resolve()), env.get("PYTHONPATH", "")]
+    )
+    env["STRIDER_SECRET_PROVIDER_METADATA_FILE"] = str(metadata)
+    values = tmp_path / "secret-values"
+    values.mkdir()
+    (values / "api_key").write_bytes(b"TOP_SECRET_VALUE")
+    env["STRIDER_SECRET_PROVIDER_VALUE_DIR"] = str(values)
+    env["STRIDER_PROJECT_ROOT"] = str(project_root)
+    entry = parse_manifest(manifest_text, framework_version=STRIDER_VER).entries["daily_sync"]
+
+    report = preflight(
+        entry,
+        {},
+        registry=registry,
+        bindings={},
+        env=env,
+        python=sys.executable,
+        framework_version=STRIDER_VER,
+    )
+
+    assert report["errors"] == []
+    assert report["actual"]["script_contract"]["secret_ref"] == "api_key"
+    assert report["actual"]["secret_provider"] == {
+        "provider": "file",
+        "reachable": True,
+        "secret_ref_exists": True,
+        "version": 7,
+        "expires_at": None,
+        "capabilities": ["read_once"],
+    }
+
+
+def test_generated_factory_resolves_secret_from_worker_env_at_runtime(tmp_path: Path, monkeypatch):
+    project_root = tmp_path / "app"
+    (project_root / "scripts").mkdir(parents=True)
+    (project_root / "scripts/sync.py").write_text(
+        "from pathlib import Path\nimport os\nassert Path(os.environ['STRIDER_SECRET_FILE']).read_bytes() == b'ENV_SECRET'\n",
+        encoding="utf-8",
+    )
+    manifest_text = _script_manifest_yaml(secret_ref="api_key")
+    generated = project_root / "_strider_script_entries.py"
+    write_script_entries_bundle(
+        manifest_text, generated, module_name="_strider_script_entries", framework_version=STRIDER_VER
+    )
+    metadata = tmp_path / "secret-metadata.json"
+    metadata.write_text(
+        json.dumps({"api_key": {"version": 8, "capabilities": ["read_once"]}}), encoding="utf-8"
+    )
+    values = tmp_path / "secret-values"
+    values.mkdir()
+    (values / "api_key").write_bytes(b"ENV_SECRET")
+    monkeypatch.setenv("STRIDER_PROJECT_ROOT", str(project_root))
+    monkeypatch.setenv("STRIDER_SECRET_PROVIDER_METADATA_FILE", str(metadata))
+    monkeypatch.setenv("STRIDER_SECRET_PROVIDER_VALUE_DIR", str(values))
+
+    module_spec = importlib.util.spec_from_file_location("_strider_script_entries", generated)
+    assert module_spec is not None and module_spec.loader is not None
+    module = importlib.util.module_from_spec(module_spec)
+    module_spec.loader.exec_module(module)
+    runner = module.daily_sync(
+        run_id="run_generated_secret",
+        parameters={"biz_date": "2026-12-17"},
+        stop_event=threading.Event(),
+    )
+
+    runner.run_blocking()
 
 def test_preflight_rejects_missing_script_or_symlink_escape_or_non_runner(tmp_path: Path):
     project_root = tmp_path / "app"

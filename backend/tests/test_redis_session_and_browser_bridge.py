@@ -22,6 +22,7 @@ from strider_console.runners.session_client import (
     _LUA_RELEASE_LEASE,
     _LUA_TRY_ACQUIRE_LEASE,
     RedisCasSessionStore,
+    FileCasSessionStore,
     SessionCoordinator,
     SessionError,
     SessionManualInterventionRequired,
@@ -222,6 +223,31 @@ class _AtomicLuaFakeRedis:
             raise AssertionError("unexpected lua script")
 
 
+@pytest.mark.parametrize("store_kind", ["file", "redis"])
+def test_file_and_redis_session_stores_share_lease_contract(tmp_path, store_kind):
+    now = [1000.0]
+    if store_kind == "file":
+        store = FileCasSessionStore(tmp_path / "session", clock=lambda: now[0])
+    else:
+        store = RedisCasSessionStore(_AtomicLuaFakeRedis(), clock=lambda: now[0])
+
+    assert store.try_acquire_refresh_lease("shared", "owner_a", 0, 2.0) is True
+    assert store.try_acquire_refresh_lease("shared", "owner_b", 0, 2.0) is False
+
+    now[0] += 3.0
+    assert store.try_acquire_refresh_lease("shared", "owner_b", 0, 2.0) is True
+    assert store.commit_refresh("shared", "owner_a", 0, {"value": "late"}, now[0] + 60) is None
+    committed = store.commit_refresh("shared", "owner_b", 0, {"value": "fresh"}, now[0] + 60)
+    assert committed is not None and committed.version == 1
+
+    assert store.try_acquire_refresh_lease("shared", "owner_b", 1, 2.0) is True
+    now[0] += 3.0
+    assert store.flag_manual_intervention(
+        "shared", "expired", expected_version=1, owner_id="owner_b"
+    ) is False
+    assert store.try_acquire_refresh_lease("shared", "owner_c", 1, 2.0) is True
+
+
 def test_redis_cas_session_store_concurrent_single_refresher_and_envelope_encryption():
     """多节点并发刷新仅触发一次 refresher，Redis 仅保存信封密文，绝无明文 Cookie。"""
     fake_redis = _AtomicLuaFakeRedis()
@@ -281,6 +307,33 @@ def test_redis_cas_session_store_concurrent_single_refresher_and_envelope_encryp
     assert b"SUPER_SECRET_COOKIE_XYZ" not in raw_stored
     assert b'"__enc__"' in raw_stored
     assert "SUPER_SECRET_COOKIE_XYZ" not in repr(results[0])
+
+
+def test_redis_session_provider_preflight_reads_metadata_without_decrypting_state():
+    fake_redis = _AtomicLuaFakeRedis()
+    decrypt_calls: list[bytes] = []
+
+    def encrypt(raw: bytes) -> bytes:
+        return bytes(value ^ 0x5A for value in raw)
+
+    def decrypt(raw: bytes) -> bytes:
+        decrypt_calls.append(raw)
+        return bytes(value ^ 0x5A for value in raw)
+
+    store = RedisCasSessionStore(
+        fake_redis,
+        clock=lambda: 1000.0,
+        encrypt_state=encrypt,
+        decrypt_state=decrypt,
+    )
+    assert store.try_acquire_refresh_lease("probe_sess", "owner", 0, 30.0) is True
+    assert store.commit_refresh("probe_sess", "owner", 0, {"cookie": "secret"}, 2000.0) is not None
+
+    probe = SessionCoordinator(store, owner_id="probe").preflight("probe_sess")
+    assert probe["provider"] == "redis_cas"
+    assert probe["version"] == 1
+    assert probe["session_ref_exists"] is True
+    assert decrypt_calls == []
 
 
 def test_redis_cas_session_store_manual_intervention_cas_and_error_redaction():

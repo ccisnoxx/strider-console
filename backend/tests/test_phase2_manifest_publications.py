@@ -318,6 +318,17 @@ def test_publications_enforces_runtime_attestation_and_session_bindings(monkeypa
             }
         },
         "runtime_attestation": att,
+        "session_providers": {
+            "mall_east_session": {
+                "provider": "external_vault",
+                "reachable": True,
+                "session_ref_exists": True,
+                "version": 1,
+                "expires_at": time.time() + 3600,
+                "requires_manual_intervention": False,
+                "capabilities": ["refresh_lease", "cas_refresh", "manual_intervention"],
+            }
+        },
     }
     (status_dir / "status.json").write_text(
         json.dumps(
@@ -336,6 +347,24 @@ def test_publications_enforces_runtime_attestation_and_session_bindings(monkeypa
     assert "session_bindings" not in deployed  # 归入 readiness，不污染 deployment 表列
     assert deployed["readiness"]["runtime_attestation"] == att
     assert deployed["readiness"]["session_bindings"]["mall_east_session"]["allow_concurrent"] is False
+    assert deployed["readiness"]["session_providers"]["mall_east_session"]["version"] == 1
+
+    checks_missing_provider = {key: value for key, value in checks.items() if key != "session_providers"}
+    (status_dir / "status.json").write_text(
+        json.dumps(
+            {
+                "identity": proof,
+                "observed_at": int(time.time()),
+                "capacity": 2,
+                "checks": checks_missing_provider,
+                "error": None,
+            }
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(Rejected) as exc_info:
+        publications.checked_deployment("dep_1", version, "prod")
+    assert exc_info.value.reason == "session_provider_probe_missing"
 
     # checks 中 runtime_attestation 不一致必须判 runtime_mismatch
     checks_bad = {**checks, "runtime_attestation": {**att, "node_version": "20.11.0"}}

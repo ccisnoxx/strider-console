@@ -67,6 +67,31 @@ const triggerLabel = computed(() => {
   if (source === 'manual') return '手动触发'
   return '计划触发'
 })
+
+const dispatchLabel = computed(() => {
+  const labels: Record<string, string> = {
+    PENDING: '等待派发', CLAIMED: '已领取', SENDING: '正在发送', CONFIRMED: '已确认',
+    UNKNOWN: '派发待核对', FAILED: '派发失败',
+  }
+  return labels[props.run?.dispatch_phase ?? ''] ?? props.run?.dispatch_phase ?? '未观测'
+})
+
+const activationLabel = computed(() => {
+  const labels: Record<string, string> = {
+    pending: '等待激活', spawning: '正在创建', spawned: '已创建', activated: '已激活',
+    stopping: '停止中', stopped: '已停止', unknown: '激活待核对',
+  }
+  return labels[props.run?.activation_stage ?? ''] ?? props.run?.activation_stage ?? '未观测'
+})
+
+const nextStep = computed(() => {
+  const run = props.run
+  if (!run) return ''
+  if (run.dispatch_phase === 'UNKNOWN' || run.activation_stage === 'unknown') return '等待控制端确认，必要时进入人工核对'
+  if (run.dispatch_phase && !['CONFIRMED'].includes(run.dispatch_phase)) return '等待 Dispatcher 完成派发'
+  if (run.exit_status === 'UNVERIFIED' || run.evidence_status === 'CONFLICT') return '检查退出和交付证据，保留资源占用'
+  return ''
+})
 </script>
 
 <template>
@@ -123,6 +148,8 @@ const triggerLabel = computed(() => {
           规格 {{ run.resource_profile.name }} · {{ run.resource_profile.slots }} 槽 ({{ run.resource_profile.cpus }}C/{{ run.resource_profile.memory_mb }}MiB)
         </span>
         <span v-if="run.owner_epoch !== null">Owner <code>#{{ run.owner_epoch }}</code></span>
+        <span class="badge" :data-state="run.dispatch_phase">派发 {{ dispatchLabel }}</span>
+        <span class="badge" :data-state="run.activation_stage ?? 'unobserved'">激活 {{ activationLabel }}</span>
         <span v-if="run.dry_run_options?.timeout_seconds" class="badge mono">
           试运行超时上限 {{ run.dry_run_options.timeout_seconds }}s
         </span>
@@ -138,6 +165,8 @@ const triggerLabel = computed(() => {
         <span v-if="run.manual_closed" class="badge ok">已人工结案</span>
         <span v-else-if="run.settled" class="badge ok">已结算</span>
       </div>
+
+      <p v-if="nextStep" class="info-banner" role="status">下一步：{{ nextStep }}</p>
 
       <p v-if="run.freshness === 'stale'" class="warning">
         观测已陈旧 · {{ run.stale_reason === 'observation_failed' ? '后台核对失败' : '超过 30 秒未更新' }}。

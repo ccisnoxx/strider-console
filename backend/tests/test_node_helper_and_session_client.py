@@ -23,6 +23,7 @@ from strider_console.runners.node_helper import (
 from strider_console.runners.python_script import PythonScriptRunner, ScriptRuntimeConfig
 from strider_console.runners.session_client import (
     FileCasSessionStore,
+    SessionStoreAdapter,
     SessionCoordinator,
     SessionError,
     SessionManualInterventionRequired,
@@ -276,8 +277,73 @@ def test_session_record_redacts_state_and_file_cas_store_security(tmp_path):
     assert store.try_acquire_refresh_lease("mall_sess", "owner1", 0, 30.0) is True
     committed = store.commit_refresh("mall_sess", "owner1", 0, {"cookie": "c=1"}, time.time() + 600)
     assert committed is not None and committed.version == 1
+    store.fetch = lambda _ref: (_ for _ in ()).throw(
+        AssertionError("metadata-only preflight must not call fetch")
+    )
+    probe = SessionCoordinator(store, owner_id="probe").preflight("mall_sess")
+    assert probe["provider"] == "file_cas"
+    assert probe["session_ref_exists"] is True
+    assert "cookie" not in probe
     mode = stat.S_IMODE((tmp_path / "sess" / "mall_sess.json").stat().st_mode)
     assert mode == 0o600
+
+
+def test_file_session_store_rejects_expired_owner_commit_and_manual_flag(tmp_path):
+    now_box = [1_800_000_000.0]
+    store = FileCasSessionStore(tmp_path / "expired", clock=lambda: now_box[0])
+    assert store.try_acquire_refresh_lease("expired_sess", "owner1", 0, 2.0) is True
+    now_box[0] += 3.0
+    assert store.commit_refresh("expired_sess", "owner1", 0, {"cookie": "late"}, now_box[0] + 60) is None
+    assert store.flag_manual_intervention(
+        "expired_sess", "captcha_required", expected_version=0, owner_id="owner1"
+    ) is False
+    assert store.try_acquire_refresh_lease("expired_sess", "owner2", 0, 2.0) is True
+
+
+def test_external_session_provider_preflight_contract_hides_state():
+    class ExternalProvider(SessionStoreAdapter):
+        provider_name = "vault"
+
+        def fetch(self, ref):
+            raise AssertionError("metadata-only preflight must not call fetch")
+
+        def fetch_metadata(self, ref):
+            if ref != "external_sess":
+                return None
+            return {
+                "version": 7,
+                "expires_at": 1_900_000_000.0,
+                "requires_manual_intervention": True,
+                "capabilities": ["refresh_lease", "cas_refresh", "manual_intervention"],
+            }
+
+        def try_acquire_refresh_lease(self, ref, owner_id, expected_version, lease_seconds):
+            raise NotImplementedError
+
+        def commit_refresh(self, ref, owner_id, expected_version, new_state, expires_at):
+            raise NotImplementedError
+
+        def release_refresh_lease(self, ref, owner_id):
+            raise NotImplementedError
+
+        def flag_manual_intervention(self, ref, reason_code, *, expected_version=None, owner_id=None):
+            raise NotImplementedError
+
+        def clear_manual_intervention(self, ref, new_state, expires_at):
+            raise NotImplementedError
+
+    probe = SessionCoordinator(ExternalProvider(), owner_id="probe").preflight("external_sess")
+    assert probe == {
+        "provider": "vault",
+        "reachable": True,
+        "session_ref_exists": True,
+        "version": 7,
+        "expires_at": 1_900_000_000.0,
+        "requires_manual_intervention": True,
+        "capabilities": ["refresh_lease", "cas_refresh", "manual_intervention"],
+    }
+    assert "EXTERNAL_COOKIE_SECRET" not in repr(probe)
+    assert "EXTERNAL_TOKEN_SECRET" not in repr(probe)
 
 
 def test_session_coordinator_single_refresher_concurrent_and_cas_conflict(tmp_path):

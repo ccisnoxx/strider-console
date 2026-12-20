@@ -51,6 +51,53 @@ _HINT_SECRET_RE = re.compile(
     r")",
     re.IGNORECASE,
 )
+_MAX_TELEMETRY_BYTES = 64 * 1024
+_MAX_TELEMETRY_DEPTH = 4
+_MAX_TELEMETRY_ITEMS = 32
+_MAX_TELEMETRY_STRING = 512
+
+
+def _sanitize_value(value: Any, *, key: str | None = None, depth: int = 0) -> Any:
+    """Bound and redact caller-provided telemetry before it reaches stdout or a Journal."""
+    if key and _CUSTOM_SENSITIVE_KEY_RE.search(key):
+        return "[REDACTED]"
+    if depth >= _MAX_TELEMETRY_DEPTH:
+        return "[TRUNCATED]"
+    if value is None or isinstance(value, (bool, int, float)):
+        return value
+    if isinstance(value, str):
+        cleaned = " ".join(value.replace("\r", " ").replace("\n", " ").split())
+        if len(cleaned) > _MAX_TELEMETRY_STRING:
+            cleaned = cleaned[:_MAX_TELEMETRY_STRING] + "[TRUNCATED]"
+        cleaned = _HINT_SECRET_RE.sub("[REDACTED]", cleaned)
+        return cleaned[:_MAX_TELEMETRY_STRING]
+    if isinstance(value, dict):
+        result: dict[str, Any] = {}
+        for raw_key, raw_value in list(value.items())[:_MAX_TELEMETRY_ITEMS]:
+            name = str(raw_key)[:96]
+            if _CUSTOM_SENSITIVE_KEY_RE.search(name):
+                continue
+            result[name] = _sanitize_value(raw_value, key=name, depth=depth + 1)
+        if len(value) > _MAX_TELEMETRY_ITEMS:
+            result["_truncated_items"] = len(value) - _MAX_TELEMETRY_ITEMS
+        return result
+    if isinstance(value, (list, tuple)):
+        result = [_sanitize_value(item, depth=depth + 1) for item in value[:_MAX_TELEMETRY_ITEMS]]
+        if len(value) > _MAX_TELEMETRY_ITEMS:
+            result.append(f"[TRUNCATED {len(value) - _MAX_TELEMETRY_ITEMS} ITEMS]")
+        return result
+    return _sanitize_value(str(value), depth=depth + 1)
+
+
+def _bounded_line(prefix: str, payload: dict[str, Any]) -> str:
+    """Keep a single telemetry record bounded even when a caller supplies large nested data."""
+    line = prefix + json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+    if len(line.encode("utf-8")) <= _MAX_TELEMETRY_BYTES:
+        return line
+    payload.clear()
+    payload["telemetry_truncated"] = True
+    payload["reason"] = "max_bytes"
+    return prefix + json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
 
 
 def _clean_str(value: Any, *, max_len: int = 128) -> str | None:
@@ -154,7 +201,7 @@ class TelemetryEmitter:
         if comp := _clean_str(component, max_len=48):
             payload["component"] = comp
         if isinstance(fields, dict) and fields:
-            payload["fields"] = fields
+            payload["fields"] = _sanitize_value(fields)
         if tid := _clean_str(trace_id, max_len=64):
             payload["trace_id"] = tid
         if cid := _clean_str(commit_id, max_len=64):
@@ -164,7 +211,7 @@ class TelemetryEmitter:
         if eref := _clean_str(evidence_ref, max_len=128):
             payload["evidence_ref"] = eref
 
-        line = EVENT_PREFIX + json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+        line = _bounded_line(EVENT_PREFIX, payload)
         self._write_line(line)
         return payload
 
@@ -219,7 +266,7 @@ class TelemetryEmitter:
                 if key not in payload and type(val) is int and val >= 0:
                     payload[key] = val
         if isinstance(custom, dict) and custom:
-            payload["custom"] = custom
+            payload["custom"] = _sanitize_value(custom)
         if isinstance(parsers, dict) and parsers:
             clean_parsers: dict[str, dict[str, int | float]] = {}
             for pname, pstat in parsers.items():
@@ -246,7 +293,7 @@ class TelemetryEmitter:
                     clean_parsers[pname] = entry
             if clean_parsers:
                 payload["parsers"] = clean_parsers
-        line = METRIC_PREFIX + json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+        line = _bounded_line(METRIC_PREFIX, payload)
         self._write_line(line)
         return payload
 

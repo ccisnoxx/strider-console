@@ -544,6 +544,26 @@ run_business_metrics = table(
     sa.Index("ix_rbm_finalized_updated", "finalized", "updated_at"),
 )
 
+platform_metric_rollup = table(
+    "platform_metric_rollup",
+    sa.Column("scope_key", sa.String(320), primary_key=True),
+    sa.Column("metric_name", sa.String(64), nullable=False),
+    sa.Column("project_id", ID, nullable=False),
+    sa.Column("environment", ID, nullable=False),
+    sa.Column("job_id", ID),
+    sa.Column("acceptance_status", sa.String(24)),
+    sa.Column("value", sa.BigInteger(), nullable=False),
+    sa.Column("updated_at", TIME, nullable=False, server_default=NOW),
+    sa.Index("ix_platform_metric_rollup_scope", "project_id", "environment", "metric_name"),
+)
+
+platform_metric_rollup_state = table(
+    "platform_metric_rollup_state",
+    sa.Column("id", sa.Integer, primary_key=True),
+    sa.Column("watermark", TIME),
+    sa.Column("updated_at", TIME, nullable=False, server_default=NOW),
+)
+
 run_field_quality = table(
     "run_field_quality",
     sa.Column("id", sa.BigInteger(), primary_key=True, autoincrement=True),

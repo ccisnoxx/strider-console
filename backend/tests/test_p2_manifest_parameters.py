@@ -294,7 +294,7 @@ def test_review_regressions_redos_ast_safe_int_bounds_and_sensitive_keys():
         author_id:
           type: string
           maxLength: 32
-          pattern: '^[a-z]+(\.[a-z]+)?$'
+          pattern: '^[a-z]+(\\.[a-z]+)?$'
           default: "alice.wu"
 """
     )

@@ -1322,6 +1322,7 @@ class DockerLoggingBackend(DockerExecutionBackend):
         checkpoint_targets=None,
         directive_resolver=None,
         init_targets=None,
+        secret_provider_mounts=None,
         **kwargs,
     ):
         self._tls_extra_args = local()
@@ -1350,6 +1351,15 @@ class DockerLoggingBackend(DockerExecutionBackend):
         self._checkpoint_targets = frozenset(checkpoint_targets or ())
         self._directive_resolver = directive_resolver
         self._init_targets = frozenset(init_targets or ())
+        self._secret_provider_mounts = tuple(secret_provider_mounts or ())
+        for mount in self._secret_provider_mounts:
+            if (
+                not isinstance(mount, (tuple, list))
+                or len(mount) != 2
+                or not all(isinstance(path, str) and path.startswith("/") for path in mount)
+                or any(any(ch.isspace() for ch in path) or "," in path for path in mount)
+            ):
+                raise ValueError("secret_provider_mounts must contain safe absolute source/target paths")
         self._lock = Lock()
         self._writers: set[Capture] = set()
         self._attached: set[tuple[str, int]] = set()
@@ -1618,6 +1628,13 @@ class DockerLoggingBackend(DockerExecutionBackend):
                 )
         if target_spec in self._init_targets and "--init" not in extra_args:
             extra_args.append("--init")
+        for source, target in self._secret_provider_mounts:
+            extra_args.extend(
+                [
+                    "--mount",
+                    f"type=bind,src={source},dst={target},readonly",
+                ]
+            )
         if self.artifact_root and target_spec in self._artifact_targets:
             run_art_dir = prepare_artifact_run_directory(
                 self.artifact_root, run_id, int(owner_epoch), node_id=self.node_id

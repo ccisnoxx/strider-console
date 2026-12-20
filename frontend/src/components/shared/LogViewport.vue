@@ -3,7 +3,7 @@ import { computed, nextTick, onMounted, onUnmounted, ref } from 'vue'
 import { ElButton } from 'element-plus'
 import { Pause, Play } from 'lucide-vue-next'
 import { message } from '../../api'
-import { readLogs, type Detail, type LogCapability, type LogEvent, type PermanentLogGap } from '../../api/runs'
+import { subscribeLogs, type Detail, type LogCapability, type LogEvent, type PermanentLogGap } from '../../api/runs'
 
 // 父视图按执行和代次重建此组件。仅在整页读取成功后推进游标。
 const props = defineProps<{
@@ -45,7 +45,8 @@ let cursor: string | undefined
 let timer: number
 let clockTimer: number
 let sequence = 0
-let ingestionRetryAttempt = 0
+let streamAbort: AbortController | null = null
+let reconnectAttempt = 0
 
 const METRIC_GAP_REASONS = new Set(['metrics_missing', 'metrics_interrupted', 'metrics_unavailable'])
 const PERMANENT_LOG_GAP_REASONS = new Set([
@@ -269,12 +270,14 @@ function timeTooltip(item: LogEvent) {
 function pause() {
   sequence++
   clearTimeout(timer)
+  streamAbort?.abort()
+  streamAbort = null
   ingestionWaiting.value = false
   paused.value = true
 }
 
 function resumeFollow() {
-  ingestionRetryAttempt = 0
+  reconnectAttempt = 0
   follow()
 }
 
@@ -287,16 +290,24 @@ async function follow() {
   paused.value = false
   error.value = ''
   const current = ++sequence
+  streamAbort?.abort()
+  const controller = new AbortController()
+  streamAbort = controller
   try {
-    const page = await readLogs(props.run, cursor, {
+    await subscribeLogs(props.run, cursor, {
       execution_id: effectiveExecutionId.value,
       owner_epoch: effectiveOwnerEpoch.value,
-    })
-    if (current !== sequence) return
-    const box = output.value
-    const atBottom = !box || box.scrollHeight - box.scrollTop - box.clientHeight < 20
-    const pageSeqlessPermRecorded: Record<string, number> = {}
-    for (const event of page.events) {
+    }, (frame) => {
+      if (current !== sequence) return false
+      const event = frame.data
+      let keepIngestionWaiting = false
+      if (frame.id) {
+        cursor = frame.id
+        cursorLabel.value = cursor
+      } else if (event.cursor) {
+        cursor = event.cursor
+        cursorLabel.value = cursor
+      }
       records.value.push(event)
       if (event.type === 'metric') {
         metric.value = event
@@ -305,6 +316,11 @@ async function follow() {
         scriptMetric.value = event
         lastMetricAt.value = event.observed_at ?? event.at ?? Date.now() / 1000
       } else if (event.type === 'gap') {
+        // 传输层暂时不可达只影响连接状态，不把一次空流中断记为永久数据缺口。
+        if (TRANSIENT_TRANSPORT_GAPS.has(event.reason)) {
+          error.value = gaps[event.reason] ?? event.reason
+          return false
+        }
         if (isPermanentGapEvent(event)) {
           const fromSeq = event.lost_seq_from ?? event.seq
           const toSeq = event.lost_seq_to ?? event.seq
@@ -320,90 +336,52 @@ async function follow() {
             },
             hasSeq ? undefined : `cur:${event.cursor}`,
           )
-          if (!hasSeq) {
-            pageSeqlessPermRecorded[event.reason] = (pageSeqlessPermRecorded[event.reason] ?? 0) + 1
-          }
           if (event.metrics_lost && !METRIC_GAP_REASONS.has(event.reason)) {
             recordGap('metrics_missing')
           }
         } else {
           recordGap(event.reason, Boolean(event.metrics_lost))
         }
-      }
-    }
-    if (page.permanent_gaps?.length) {
-      const seqlessSeenInSummary: Record<string, number> = {}
-      for (const pg of page.permanent_gaps) {
-        const hasSeq = pg.from_seq !== undefined || pg.to_seq !== undefined
-        if (!hasSeq) {
-          const seen = (seqlessSeenInSummary[pg.reason] ?? 0) + 1
-          seqlessSeenInSummary[pg.reason] = seen
-          if (seen <= (pageSeqlessPermRecorded[pg.reason] ?? 0)) {
-            continue
-          }
+        if (TRANSIENT_INGESTION_GAPS.has(event.reason)) {
+          ingestionWaiting.value = true
+          ingestionComplete.value = false
+          keepIngestionWaiting = true
+        } else {
+          error.value = gaps[event.reason] ?? event.reason
+          pause()
+          return false
         }
-        recordPermanentRange(pg)
-      }
-    }
-    if (records.value.length > 500) {
-      records.value = records.value.slice(-500)
-      trimmed.value = true
-    }
-    cursor = page.next_cursor ?? undefined
-    cursorLabel.value = cursor
-    closed.value = page.closed
-    const isTransientTransport = Boolean(page.gap && TRANSIENT_TRANSPORT_GAPS.has(page.gap))
-    if (!(isTransientTransport && page.events.length === 0)) {
-      if (page.source_ended !== undefined) sourceEnded.value = page.source_ended
-      if (page.ingestion_complete !== undefined) {
-        ingestionComplete.value = page.ingestion_complete
-      } else if (!page.gap) {
+      } else if (event.type === 'end') {
+        closed.value = true
+        sourceEnded.value = true
         ingestionComplete.value = true
+        historyComplete.value = true
+        ingestionWaiting.value = false
       }
-      if (page.history_complete !== undefined) {
-        historyComplete.value = page.history_complete
-      } else if (!page.gap) {
-        historyComplete.value = null
+      if (records.value.length > 500) {
+        records.value = records.value.slice(-500)
+        trimmed.value = true
       }
-    }
-    if (page.confirmed_seq !== undefined) confirmedSeq.value = page.confirmed_seq
-    if (page.highest_seen_seq !== undefined) highestSeenSeq.value = page.highest_seen_seq
-
-    if (page.gap && TRANSIENT_INGESTION_GAPS.has(page.gap)) {
-      // 暂时性摄取延迟：保持等待态并自动退避重试，绝不写入永久缺口也不误置手动暂停。
-      ingestionWaiting.value = true
-      ingestionComplete.value = false
-      const delayMs = Math.min(8000, 1000 * Math.pow(2, ingestionRetryAttempt))
-      ingestionRetryAttempt = Math.min(ingestionRetryAttempt + 1, 4)
-      timer = window.setTimeout(follow, delayMs)
-    } else if (isTransientTransport && page.gap) {
-      // 后端存储/代理暂时不可达属于传输层中断，不应污染永久数据完整性状态。
-      ingestionWaiting.value = false
-      ingestionRetryAttempt = 0
-      error.value = gaps[page.gap] ?? page.gap
-      pause()
-    } else if (page.gap) {
-      ingestionWaiting.value = false
-      ingestionRetryAttempt = 0
-      recordGap(page.gap)
-      error.value = gaps[page.gap] ?? page.gap
-      pause()
-    } else {
-      ingestionWaiting.value = false
-      ingestionRetryAttempt = 0
-      if (!page.closed) {
-        timer = window.setTimeout(follow, page.events.length ? 250 : 1500)
+      if (!keepIngestionWaiting) {
+        ingestionWaiting.value = false
       }
-    }
-    if (atBottom && box) {
-      await nextTick()
-      box.scrollTop = box.scrollHeight
+      const box = output.value
+      const atBottom = !box || box.scrollHeight - box.scrollTop - box.clientHeight < 20
+      if (atBottom && box) void nextTick().then(() => { box.scrollTop = box.scrollHeight })
+      return event.type !== 'end'
+    }, controller.signal)
+    if (current === sequence && !closed.value && !paused.value) {
+      reconnectAttempt = 0
+      timer = window.setTimeout(follow, 500)
     }
   } catch (e) {
     if (current !== sequence) return
+    if (controller.signal.aborted) return
+    reconnectAttempt = Math.min(reconnectAttempt + 1, 5)
     ingestionWaiting.value = false
     error.value = message(e)
-    pause()
+    const delay = Math.min(8000, 500 * 2 ** (reconnectAttempt - 1))
+    timer = window.setTimeout(follow, delay)
   }
 }
 

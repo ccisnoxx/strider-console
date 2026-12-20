@@ -28,6 +28,7 @@ from strider_console.scheduler import tick as scheduler_tick
 from strider_console.scheduler.pending import promote as promote_pending_triggers
 from strider_console.services import alerts
 from strider_console.services.monitoring_rollup import rollup_runs
+from strider_console.services.platform_metrics_rollup import refresh_platform_metric_rollup
 from strider_console.services.retention import RetentionPolicy, RetentionRunner
 
 log = logging.getLogger(__name__)
@@ -70,6 +71,11 @@ def _parse_bind(raw: str) -> tuple[str, int]:
     return host or "127.0.0.1", port
 
 
+def _requires_metrics_token(host: str) -> bool:
+    """Require bearer authentication whenever metrics are reachable beyond loopback."""
+    return host not in {"127.0.0.1", "localhost", "::1"}
+
+
 def dispatch_maintenance(
     engine,
     control,
@@ -77,17 +83,36 @@ def dispatch_maintenance(
     *,
     sync: bool = False,
     retention_runner: RetentionRunner | None = None,
+    runtime_metrics: RuntimeMetrics | None = None,
 ) -> dict[str, str]:
     """将诊断、恢复、人工核对、监控汇总与节流留存清理提交到独立有界维护通道；常驻循环绝不同步等待慢维护。"""
-    tasks = [
+    raw_tasks = [
         ("maint:diagnostics", lambda: process_one(engine, control)),
         ("maint:recovery", lambda: process_recovery(engine, control)),
         ("maint:auto_recovery", lambda: process_auto_recovery(engine, control)),
         ("maint:manual_review", lambda: process_manual_review(engine, control)),
         ("maint:monitoring_rollup", lambda: rollup_runs(engine)),
+        ("maint:platform_metrics_rollup", lambda: refresh_platform_metric_rollup(engine)),
     ]
     if retention_runner is not None and retention_runner.is_due():
-        tasks.append(("maint:retention", lambda: retention_runner.run_if_due(engine)))
+        raw_tasks.append(("maint:retention", lambda: retention_runner.run_if_due(engine)))
+    tasks = []
+    for item_id, fn in raw_tasks:
+        def _wrapped(fn=fn, item_id=item_id):
+            if runtime_metrics is not None:
+                runtime_metrics.record_maintenance_start(item_id)
+            try:
+                result = fn()
+            except IoDeadlineExceeded:
+                raise
+            except Exception:
+                if runtime_metrics is not None:
+                    runtime_metrics.record_maintenance_finish(item_id, success=False)
+                raise
+            if runtime_metrics is not None:
+                runtime_metrics.record_maintenance_finish(item_id, success=True)
+            return result
+        tasks.append((item_id, _wrapped))
     results: dict[str, str] = {}
     if sync or tracker.executor_for("maintenance") is None:
         for item_id, fn in tasks:
@@ -98,12 +123,24 @@ def dispatch_maintenance(
                     fn()
                 results[item_id] = "sync_done"
             except IoDeadlineExceeded:
+                if runtime_metrics is not None:
+                    runtime_metrics.record_maintenance_finish(item_id, success=False)
                 log.warning("维护任务 %s 达到总 I/O 截止时间", item_id)
                 results[item_id] = "deadline_exceeded"
         return results
 
     for item_id, fn in tasks:
-        _, reason = tracker.submit_maintenance(item_id, fn)
+        _, reason = tracker.submit_maintenance(
+            item_id,
+            fn,
+            on_timeout=(
+                lambda item_id=item_id: runtime_metrics.record_maintenance_finish(
+                    item_id, success=False
+                )
+                if runtime_metrics is not None
+                else None
+            ),
+        )
         results[item_id] = "submitted" if reason is None else reason
     return results
 
@@ -146,6 +183,7 @@ def main():
     )
     health_file = os.environ.get("CONSOLE_DISPATCHER_HEALTH_FILE")
     metrics_bind = os.environ.get("CONSOLE_METRICS_BIND")
+    metrics_token = os.environ.get("CONSOLE_METRICS_TOKEN")
     metrics_refresh_sec = float(os.environ.get("CONSOLE_METRICS_REFRESH_SEC", "10"))
     publications_root = os.environ.get("CONSOLE_PUBLICATIONS")
     stop = threading.Event()
@@ -167,6 +205,10 @@ def main():
     try:
         if metrics_bind and not args.once:
             m_host, m_port = _parse_bind(metrics_bind)
+            if _requires_metrics_token(m_host) and not metrics_token:
+                raise RuntimeError(
+                    "CONSOLE_METRICS_TOKEN is required when CONSOLE_METRICS_BIND is not loopback"
+                )
             metrics_server = MetricsServer(
                 host=m_host,
                 port=m_port,
@@ -177,6 +219,7 @@ def main():
                     runtime_metrics=runtime_metrics,
                 ),
                 refresh_interval_sec=max(0.0, metrics_refresh_sec),
+                token=metrics_token,
                 scope="platform",
             )
             metrics_server.start()
@@ -191,7 +234,12 @@ def main():
         )
         runtime_metrics.record_scheduler_tick()
         dispatch_maintenance(
-            engine, control, tracker, sync=args.once, retention_runner=retention_runner
+            engine,
+            control,
+            tracker,
+            sync=args.once,
+            retention_runner=retention_runner,
+            runtime_metrics=runtime_metrics,
         )
         _touch_health(health_file)
         if not args.once:
@@ -223,7 +271,12 @@ def main():
                 runtime_metrics=runtime_metrics,
             )
             dispatch_maintenance(
-                engine, control, tracker, sync=False, retention_runner=retention_runner
+                engine,
+                control,
+                tracker,
+                sync=False,
+                retention_runner=retention_runner,
+                runtime_metrics=runtime_metrics,
             )
             _touch_health(health_file)
     finally:

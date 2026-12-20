@@ -15,7 +15,7 @@ from datetime import UTC, datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import pytest
 import sqlalchemy as sa
@@ -24,7 +24,10 @@ import yaml
 from strider_console.adapters.strider.output import DockerLoggingBackend
 from strider_console.adapters.strider.redis_identity import ensure_redis_identity
 from strider_console.api import create_app
+from strider_console.dispatcher import __main__ as dispatcher_main
 from strider_console.dispatcher.isolation import DispatchPolicy, RouteTracker
+from strider_console.dispatcher.__main__ import _requires_metrics_token
+from strider_console.io_deadline import remaining_io_timeout
 from strider_console.metrics import (
     FORBIDDEN_LABELS,
     MetricsServer,
@@ -55,6 +58,132 @@ from strider_console.telemetry import (
 )
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
+
+
+def test_p0_metrics_auth_and_telemetry_bounds():
+    assert _requires_metrics_token("0.0.0.0") is True
+    assert _requires_metrics_token("127.0.0.1") is False
+    assert _requires_metrics_token("::1") is False
+
+    buf = io.StringIO()
+    emitter = TelemetryEmitter(stream=buf)
+    payload = emitter.emit_event(
+        "test.large",
+        "safe",
+        fields={
+            "nested": {"cookie": "secret-cookie", "value": "x" * 2000},
+            "rows": list(range(100)),
+        },
+    )
+    assert "cookie" not in payload["fields"]["nested"]
+    assert len(buf.getvalue().encode("utf-8")) <= 64 * 1024
+
+    emitter.emit_event("test.huge", "safe", fields={"body": "x" * (128 * 1024)})
+    assert len(buf.getvalue().splitlines()[-1].encode("utf-8")) <= 64 * 1024
+
+
+def test_maintenance_runtime_metrics_projection():
+    runtime = RuntimeMetrics()
+    runtime.record_maintenance_start("maint:diagnostics", timestamp=100.0)
+    runtime.record_maintenance_finish("maint:diagnostics", success=False, timestamp=101.0)
+    runtime.record_maintenance_start("maint:diagnostics", timestamp=102.0)
+    runtime.record_maintenance_finish("maint:diagnostics", success=False, timestamp=103.0)
+    runtime.record_maintenance_finish("maint:diagnostics", success=True, timestamp=104.0)
+
+    snapshot = runtime.maintenance_snapshot()
+    assert snapshot["maint:diagnostics"]["last_started_ts"] == 102.0
+    assert snapshot["maint:diagnostics"]["last_success_ts"] == 104.0
+    assert snapshot["maint:diagnostics"]["last_error_ts"] == 103.0
+    assert snapshot["maint:diagnostics"]["consecutive_failures"] == 0
+
+
+def test_maintenance_queue_depth_and_oldest_lag_are_bounded():
+    entered = [threading.Event(), threading.Event()]
+    release = threading.Event()
+    policy = DispatchPolicy(max_workers=2, stop_workers=1, maintenance_workers=2, maintenance_max_queued=1)
+    tracker = RouteTracker(policy)
+
+    def blocking(index):
+        entered[index].set()
+        release.wait(timeout=3.0)
+
+    try:
+        assert tracker.submit_maintenance("maint:block-1", lambda: blocking(0))[1] is None
+        assert tracker.submit_maintenance("maint:block-2", lambda: blocking(1))[1] is None
+        assert all(event.wait(timeout=2.0) for event in entered)
+        assert tracker.submit_maintenance("maint:queued", lambda: None)[1] is None
+
+        snapshot = tracker.pool_snapshot()["maintenance"]
+        assert snapshot["running"] == 2
+        assert snapshot["queued"] == 1
+        assert snapshot["queued_oldest_age_seconds"] >= 0.0
+    finally:
+        release.set()
+        tracker.close(wait=True)
+
+
+def test_maintenance_timeout_exports_failure_metrics(console_engine):
+    policy = DispatchPolicy(
+        max_workers=2,
+        stop_workers=1,
+        maintenance_workers=2,
+        maintenance_max_queued=4,
+        maintenance_io_deadline_sec=0.01,
+    )
+    tracker = RouteTracker(policy)
+    runtime_metrics = RuntimeMetrics()
+
+    def slow_deadline_task(_engine, _control):
+        time.sleep(0.03)
+        remaining_io_timeout(1.0, minimum=0.001)
+
+    try:
+        with patch.object(dispatcher_main, "process_one", side_effect=slow_deadline_task), \
+             patch.object(dispatcher_main, "process_recovery", return_value=None), \
+             patch.object(dispatcher_main, "process_auto_recovery", return_value=None), \
+             patch.object(dispatcher_main, "process_manual_review", return_value=None), \
+             patch.object(dispatcher_main, "rollup_runs", return_value=None):
+            result = dispatcher_main.dispatch_maintenance(
+                MagicMock(),
+                MagicMock(),
+                tracker,
+                runtime_metrics=runtime_metrics,
+            )
+            assert result["maint:diagnostics"] == "submitted"
+            deadline = time.monotonic() + 2.0
+            while time.monotonic() < deadline:
+                state = runtime_metrics.maintenance_snapshot().get("maint:diagnostics", {})
+                if state.get("consecutive_failures") == 1:
+                    break
+                time.sleep(0.01)
+
+        text = collect_platform_metrics(
+            console_engine,
+            tracker=tracker,
+            runtime_metrics=runtime_metrics,
+            now=time.time(),
+        )
+
+        def metric_value(prefix: str) -> float:
+            line = next(line for line in text.splitlines() if line.startswith(prefix))
+            return float(line.rsplit(" ", 1)[1])
+
+        assert metric_value(
+            'strider_maintenance_task_consecutive_failures{task="maint:diagnostics"}'
+        ) == 1
+        started = metric_value(
+            'strider_maintenance_task_last_started_timestamp_seconds{task="maint:diagnostics"}'
+        )
+        errored = metric_value(
+            'strider_maintenance_task_last_error_timestamp_seconds{task="maint:diagnostics"}'
+        )
+        assert started > 0
+        assert errored > started
+        assert metric_value(
+            'strider_maintenance_task_last_success_timestamp_seconds{task="maint:diagnostics"}'
+        ) == 0
+    finally:
+        tracker.close(wait=True)
 
 
 def test_telemetry_sdk_emitter_handler_sampler_and_deduplicated_worker_deltas(tmp_path):
@@ -381,6 +510,8 @@ def test_prometheus_exporter_cardinality_guard_platform_metrics_and_http_server(
     assert "strider_dispatch_pending_oldest_age_seconds " in text
     assert "strider_stop_pending_count 1" in text
     assert 'strider_dispatch_pool_workers{pool="stop"} 2' in text
+    assert "strider_maintenance_queue_depth 0" in text
+    assert "strider_maintenance_queue_lag_seconds 0" in text
     assert 'strider_route_backed_off_count{control_ref="ctrl_obs"} 1' in text
     assert "strider_runs_exited_unsettled 1" in text
     assert "strider_cooperation_groups_waiting 1" in text
@@ -745,6 +876,10 @@ def test_alertmanager_webhook_adapter_and_observability_configs_are_valid():
             length = int(self.headers.get("Content-Length", "0"))
             body = json.loads(self.rfile.read(length).decode("utf-8"))
             received.append((self.headers.get("Idempotency-Key"), body))
+            if self.path == "/dead":
+                self.send_response(401)
+                self.end_headers()
+                return
             self.send_response(200)
             self.end_headers()
 
@@ -781,10 +916,12 @@ def test_alertmanager_webhook_adapter_and_observability_configs_are_valid():
 
         custom_hook = alerts.Webhook(f"http://127.0.0.1:{port}/webhook")
         assert custom_hook.send(base_payload) is True
+        dead_hook = alerts.Webhook(f"http://127.0.0.1:{port}/dead")
+        assert dead_hook.send_result(base_payload) == "dead_letter"
     finally:
         srv.shutdown()
 
-    assert len(received) == 3
+    assert len(received) == 4
     # firing
     key1, body1 = received[0]
     assert key1 == "evt_fire_1" and isinstance(body1, list) and len(body1) == 1
@@ -801,6 +938,7 @@ def test_alertmanager_webhook_adapter_and_observability_configs_are_valid():
     # custom format unchanged
     _, body3 = received[2]
     assert isinstance(body3, dict) and body3["event_id"] == "evt_fire_1"
+    assert received[3][0] == "evt_fire_1"
 
     # 校验可观测性配置文件语法与关键边界约束
     prom_cfg = yaml.safe_load((REPO_ROOT / "deploy" / "observability" / "prometheus.yml").read_text(encoding="utf-8"))

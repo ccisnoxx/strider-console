@@ -4,6 +4,9 @@ import os
 
 from sqlalchemy import URL, Engine, create_engine
 
+# Keep the health probe and integration gates aligned with the Alembic head.
+PLATFORM_SCHEMA_REVISION = "0020"
+
 
 def platform_engine() -> Engine:
     url = URL.create(

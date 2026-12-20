@@ -4,7 +4,7 @@
 1. `delivery_commit`：复用 `commits.prune_settled_evidence()`，仅删超期且已完结运行的原始提交明细，完整保留 `delivery_summary`。
 2. `run_checkpoint`：仅删超期且满足 7 项安全前提（无锁/全终态/无未结案人工核对/无待处理运维单/无活跃自动恢复/无活跃子运行）的历史检查点。
 3. `run_quality_samples`：仅删超期且所属 `run_business_metrics.finalized == True` 的脱敏校验样本。
-4. `alert_notification`：仅删 `sent_at IS NOT NULL` 且超期的历史已送达通知，绝不删除待投递 Outbox 行。
+4. `alert_notification`：仅删 `sent_at IS NOT NULL` 且超期的历史已送达通知，绝不删除待投递或 dead-letter Outbox 行。
 5. `login_session`：仅删过期超过宽限期且未被任何 `PENDING` 运维/诊断操作引用的失效会话行。
 
 用法：

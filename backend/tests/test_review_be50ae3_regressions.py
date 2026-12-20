@@ -39,6 +39,8 @@ from strider_console.dispatcher.isolation import (
     operation_deadline,
 )
 from strider_console.metrics import collect_platform_metrics
+from strider_console.metrics import RuntimeMetrics
+from strider_console.io_deadline import remaining_io_timeout
 from strider_console.models import (
     alert_state,
     crawl_run,
@@ -310,6 +312,53 @@ def test_f1_slow_maintenance_does_not_block_main_loop_or_healthy_stop():
         tracker.close(wait=True)
 
 
+@pytest.mark.parametrize("sync", [True, False])
+def test_f1_maintenance_deadline_records_runtime_failure(sync):
+    policy = DispatchPolicy(
+        max_workers=1 if sync else 2,
+        stop_workers=1,
+        maintenance_workers=2,
+        maintenance_max_queued=4,
+        maintenance_io_deadline_sec=0.01,
+    )
+    tracker = RouteTracker(policy)
+    runtime_metrics = RuntimeMetrics()
+
+    def slow_deadline_task(_engine, _control):
+        time.sleep(0.03)
+        remaining_io_timeout(1.0, minimum=0.001)
+
+    try:
+        with patch.object(dispatcher_main, "process_one", side_effect=slow_deadline_task), \
+             patch.object(dispatcher_main, "process_recovery", return_value=None), \
+             patch.object(dispatcher_main, "process_auto_recovery", return_value=None), \
+             patch.object(dispatcher_main, "process_manual_review", return_value=None), \
+             patch.object(dispatcher_main, "rollup_runs", return_value=None):
+            result = dispatcher_main.dispatch_maintenance(
+                MagicMock(),
+                MagicMock(),
+                tracker,
+                sync=sync,
+                runtime_metrics=runtime_metrics,
+            )
+            if sync:
+                assert result["maint:diagnostics"] == "deadline_exceeded"
+            else:
+                assert result["maint:diagnostics"] == "submitted"
+                deadline = time.monotonic() + 1.0
+                while time.monotonic() < deadline:
+                    if runtime_metrics.maintenance_snapshot().get("maint:diagnostics", {}).get(
+                        "consecutive_failures"
+                    ) == 1:
+                        break
+                    time.sleep(0.01)
+            state = runtime_metrics.maintenance_snapshot()["maint:diagnostics"]
+            assert state["consecutive_failures"] == 1
+            assert state["last_error_ts"] is not None
+    finally:
+        tracker.close(wait=True)
+
+
 def test_f1_drain_lock_is_non_blocking_and_respects_io_deadline(tmp_path):
     gate = tmp_path / "run_1.drain"
     gate.write_bytes(b"lock")
@@ -336,7 +385,7 @@ def test_f1_drain_lock_is_non_blocking_and_respects_io_deadline(tmp_path):
 
 def test_f1_diagnostics_external_io_runs_outside_platform_transaction(tmp_path):
     """验证 diagnostics.process_one 在调用 inspect_object 期间不持有平台数据库事务/写锁。"""
-    from _sqlite_compat import make_sqlite_engine
+    from tests._sqlite_compat import make_sqlite_engine
 
     db_file = tmp_path / "f1_diag.sqlite"
     engine = make_sqlite_engine(db_file)
@@ -410,7 +459,7 @@ def test_f1_diagnostics_external_io_runs_outside_platform_transaction(tmp_path):
 
 def test_f1_recovery_external_io_runs_outside_platform_transaction(tmp_path):
     """验证 recovery.process_recovery 外部只读核对期间不持有平台写锁，且代次变化后阶段 3 拒绝。"""
-    from _sqlite_compat import make_sqlite_engine
+    from tests._sqlite_compat import make_sqlite_engine
 
     db_file = tmp_path / "f1_rec.sqlite"
     engine = make_sqlite_engine(db_file)

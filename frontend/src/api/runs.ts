@@ -1,4 +1,5 @@
-import { request, requestBlob } from './index'
+import { request, requestBlob, RequestError } from './index'
+import { expired, session } from '../stores/session'
 import type {
   AutoRecoveryPolicy,
   EntryCapabilities,
@@ -449,4 +450,92 @@ export function readLogs(
   }>(
     path(run.crawl_run_id) + '/logs?' + args,
   )
+}
+
+export type LogStreamFrame = {
+  id?: string
+  event?: string
+  data: LogEvent
+}
+
+/** 使用带鉴权的 fetch 流读取 SSE。EventSource 无法携带控制台 Bearer token。 */
+export async function subscribeLogs(
+  run: Detail,
+  cursor: string | undefined,
+  target: { execution_id: string; owner_epoch: number },
+  onFrame: (frame: LogStreamFrame) => boolean | void,
+  signal: AbortSignal,
+) {
+  const args = new URLSearchParams({
+    execution_id: target.execution_id,
+    owner_epoch: String(target.owner_epoch),
+  })
+  if (cursor) args.set('cursor', cursor)
+  const actor = session.value
+  const response = await fetch('/api/v1/' + path(run.crawl_run_id) + '/logs?' + args, {
+    headers: {
+      Accept: 'text/event-stream',
+      ...(actor && { Authorization: 'Bearer ' + actor.token }),
+      ...(cursor && { 'Last-Event-ID': cursor }),
+    },
+    signal,
+  })
+  if (response.status === 401 && actor && actor === session.value) {
+    session.value = undefined
+    expired.value = true
+  }
+  if (response.status === 204) return
+  if (!response.ok || !response.body) {
+    throw new RequestError('实时日志流不可用。', undefined, response.status)
+  }
+  const reader = response.body.getReader()
+  const decoder = new TextDecoder()
+  let buffer = ''
+  let id: string | undefined
+  let event: string | undefined
+  let data: string[] = []
+  const dispatch = () => {
+    if (!data.length) return true
+    let payload: LogEvent
+    try {
+      payload = JSON.parse(data.join('\n')) as LogEvent
+    } catch {
+      data = []
+      return true
+    }
+    const keep = onFrame({ id, event, data: payload })
+    id = undefined
+    event = undefined
+    data = []
+    return keep !== false
+  }
+  try {
+    while (true) {
+      const result = await reader.read()
+      if (result.done) break
+      buffer += decoder.decode(result.value, { stream: true })
+      const lines = buffer.split(/\r?\n/)
+      buffer = lines.pop() ?? ''
+      for (const line of lines) {
+        if (line === '') {
+          if (!dispatch()) return
+        } else if (line.startsWith(':')) {
+          continue
+        } else if (line.startsWith('id:')) {
+          id = line.slice(3).trim()
+        } else if (line.startsWith('event:')) {
+          event = line.slice(6).trim()
+        } else if (line.startsWith('data:')) {
+          data.push(line.slice(5).trimStart())
+        }
+      }
+    }
+    buffer += decoder.decode()
+    if (buffer) {
+      data.push(buffer)
+      dispatch()
+    }
+  } finally {
+    reader.releaseLock()
+  }
 }

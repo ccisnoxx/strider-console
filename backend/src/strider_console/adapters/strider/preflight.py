@@ -106,6 +106,8 @@ def preflight(
             payload["artifacts"] = [a.as_dict() for a in entry.artifacts]
         if entry.capabilities.session_mode == "shared_ref" and entry.capabilities.session_ref:
             payload["session_ref"] = entry.capabilities.session_ref
+        if entry.capabilities.secret_ref:
+            payload["secret_ref"] = entry.capabilities.secret_ref
         if entry.capabilities.checkpoint_mode == "file_cursor":
             payload["checkpoint_mode"] = "file_cursor"
             payload["checkpoint_max_bytes"] = entry.capabilities.checkpoint_max_bytes or 65536
@@ -566,6 +568,9 @@ def _observe_script(runner, parameters: dict) -> dict:
         script_contract["artifacts"] = actual_artifacts
     if runner.session_ref:
         script_contract["session_ref"] = runner.session_ref
+    secret_probe = runner.secret_provider_preflight()
+    if runner.secret_ref:
+        script_contract["secret_ref"] = runner.secret_ref
     if runner.checkpoint_mode == "file_cursor":
         script_contract["checkpoint_mode"] = "file_cursor"
         script_contract["checkpoint_max_bytes"] = runner.checkpoint_max_bytes or 65536
@@ -581,6 +586,8 @@ def _observe_script(runner, parameters: dict) -> dict:
         "settlement_adapter": runner.settlement_adapter,
         "artifacts": actual_artifacts,
         "session_ref": runner.session_ref,
+        "secret_ref": runner.secret_ref,
+        "secret_provider": secret_probe,
         "checkpoint_mode": runner.checkpoint_mode,
         "checkpoint_max_bytes": runner.checkpoint_max_bytes,
         "parquet_support": parquet_ok,
@@ -608,6 +615,7 @@ def inspect_worker(*, run_id, parameters, stop_event):
             "settlement_adapter": parameters.get("settlement_adapter") or "script.process_exit",
             "artifacts": list(parameters.get("artifacts") or []),
             "session_ref": parameters.get("session_ref"),
+            "secret_ref": parameters.get("secret_ref"),
             "checkpoint_mode": parameters.get("checkpoint_mode", "none"),
             "checkpoint_max_bytes": parameters.get("checkpoint_max_bytes"),
             "parquet_support": True,
@@ -638,6 +646,10 @@ def inspect_worker(*, run_id, parameters, stop_event):
                 finally:
                     runner.close()
             except Exception as exc:  # noqa: BLE001 - 跨进程只传阶段和错误类型
+                error_code = getattr(exc, "error_code", None)
+                if isinstance(error_code, str):
+                    errors.append(f"reason:{error_code}")
+                    phase = "capabilities"
                 errors.append(f"{phase}:{type(exc).__name__}")
             else:
                 for k in expected:

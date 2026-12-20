@@ -67,8 +67,18 @@ def test_github_actions_ci_matches_release_manifest_and_security_invariants():
         "pytest backend/tests",
         "scripts/verify-e2e-live",
         "strider_console.services.retention --dry-run",
+        "scripts/sync-reason-codes.py --check",
+        "scripts/verify-migration-references",
+        "python scripts/verify-migration-references --root frontend/dist",
     ):
         assert required_cmd in ci_text
+
+    frontend_e2e_steps = jobs["frontend-e2e"]["steps"]
+    e2e_build_step = next(step for step in frontend_e2e_steps if step.get("name") == "Install frontend dependencies, Chromium, and build UI")
+    e2e_build_run = e2e_build_step["run"]
+    assert e2e_build_run.index("npm --prefix frontend run build") < e2e_build_run.index(
+        "python scripts/verify-migration-references --root frontend/dist"
+    )
 
 
 def test_grafana_dashboards_and_prometheus_alerts_reference_only_real_metrics():
@@ -120,7 +130,7 @@ def test_grafana_dashboards_and_prometheus_alerts_reference_only_real_metrics():
                     assert metric in exported, f"幽灵指标 {metric} 出现在 {path.name}"
 
     assert "strider_retention_pruned_rows_total" in referenced_metrics
-    assert "strider_business_runs_total" in referenced_metrics
+    assert "strider_business_runs_current" in referenced_metrics
 
     # 4. 校验 prometheus-alerts.yaml 中所有 strider_* 指标同样 100% 真实存在
     alerts_cfg = yaml.safe_load(
@@ -131,3 +141,34 @@ def test_grafana_dashboards_and_prometheus_alerts_reference_only_real_metrics():
             expr = rule.get("expr", "")
             for metric in _METRIC_NAME_RE.findall(expr):
                 assert metric in exported, f"幽灵指标 {metric} 出现在告警规则 {rule.get('alert')}"
+
+
+def test_loki_production_config_has_retention_limits_and_tenant_auth():
+    """Loki 必须使用仓库内显式配置，不能回落到无 retention 的镜像默认配置。"""
+    compose = yaml.safe_load(
+        (ROOT / "deploy" / "observability" / "compose.observability.yaml").read_text(encoding="utf-8")
+    )
+    loki = compose["services"]["loki"]
+    assert "../observability/loki.yaml:/etc/loki/loki.yaml:ro" in loki["volumes"]
+    assert any(item in {"--config.file=/etc/loki/loki.yaml", "-config.file=/etc/loki/loki.yaml"} for item in loki["command"])
+
+    cfg = yaml.safe_load((ROOT / "deploy" / "observability" / "loki.yaml").read_text(encoding="utf-8"))
+    assert cfg["auth_enabled"] is True
+    assert cfg["compactor"]["retention_enabled"] is True
+    limits = cfg["limits_config"]
+    assert limits["retention_period"]
+    assert limits["max_entries_limit_per_query"] > 0
+    assert limits["max_query_series"] > 0
+    assert limits["ingestion_rate_mb"] > 0
+
+    alloy = (ROOT / "deploy" / "observability" / "alloy.river").read_text(encoding="utf-8")
+    assert '"X-Scope-OrgID"' in alloy
+    assert "LOKI_TENANT_ID" in alloy
+    datasource = yaml.safe_load(
+        (ROOT / "deploy" / "observability" / "grafana" / "provisioning" / "datasources" / "datasources.yaml").read_text(
+            encoding="utf-8"
+        )
+    )
+    loki_ds = next(item for item in datasource["datasources"] if item["uid"] == "strider-loki")
+    assert loki_ds["jsonData"]["httpHeaderName1"] == "X-Scope-OrgID"
+    assert "httpHeaderValue1" in loki_ds["secureJsonData"]
