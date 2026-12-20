@@ -44,6 +44,8 @@ jobs:
           python scripts/verify-migration-references --root frontend/dist
 
   frontend-e2e:
+    # Strider wheel/repository is an external prerequisite for these gates.
+    if: ${{ secrets.STRIDER_WHEEL_URL != '' || secrets.STRIDER_REPO_TOKEN != '' || vars.STRIDER_REPO_URL != '' }}
     name: Frontend Playwright E2E Smoke
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -78,6 +80,8 @@ jobs:
         run: npm --prefix frontend run test:e2e
 
   backend-unit-and-offline-gates:
+    # Strider wheel/repository is an external prerequisite for these gates.
+    if: ${{ secrets.STRIDER_WHEEL_URL != '' || secrets.STRIDER_REPO_TOKEN != '' || vars.STRIDER_REPO_URL != '' }}
     name: Backend Unit Tests & Offline Gates
     runs-on: ubuntu-latest
     timeout-minutes: 20
@@ -122,6 +126,8 @@ jobs:
         run: python scripts/verify-e2e-live --mode local-smoke --json
 
   live-mysql8-and-redis7-e2e:
+    # Strider wheel/repository is an external prerequisite for these gates.
+    if: ${{ secrets.STRIDER_WHEEL_URL != '' || secrets.STRIDER_REPO_TOKEN != '' || vars.STRIDER_REPO_URL != '' }}
     name: Live MySQL 8.4.6 & Redis 7.4.5 E2E Gate
     runs-on: ubuntu-latest
     timeout-minutes: 20
