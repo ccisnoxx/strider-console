@@ -158,6 +158,7 @@ def test_native_declaration_cannot_downgrade_console_contract(monkeypatch, key, 
 @pytest.mark.parametrize(("key", "value", "reason"), [
     ("version", "1.0.0a2", "版本不匹配"),
     ("version", "1.0.0a3", "版本不匹配"),
+    ("version", "1.0.0a4", "版本不匹配"),
     ("file_count", 1, "实装文件数"),
     ("content_sha256", "sha256:" + "0" * 64, "实装内容摘要"),
 ])
@@ -485,6 +486,11 @@ def test_web_api_import_isolation_does_not_load_dispatcher():
 
 def test_prepare_delivery_explains_unpublished_strider_without_local_input(tmp_path):
     clean_env = {k: v for k, v in os.environ.items() if k not in ("STRIDER_WHEEL", "STRIDER_REPO")}
+    manifest = load_release_manifest(REPO_ROOT / "release-manifest.json")
+    manifest["strider"].update(published=False, wheel_url="")
+    unpublished = tmp_path / "release-manifest.json"
+    unpublished.write_text(json.dumps(manifest), encoding="utf-8")
+    clean_env["CONSOLE_RELEASE_MANIFEST"] = str(unpublished)
     proc = subprocess.run(
         [
             str(REPO_ROOT / "scripts" / "prepare-delivery"),

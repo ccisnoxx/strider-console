@@ -6,7 +6,7 @@ from pathlib import Path
 
 
 def build_s(*, run_id, parameters, stop_event):
-    assert version("strider") == "1.0.0a4"
+    assert version("strider") == "1.0.0a5"
     if parameters.get("threads") == 2:
         raise RuntimeError("本例应非零退出")
     if parameters.get("threads") == 3:

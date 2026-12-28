@@ -37,7 +37,7 @@
 在仓库根目录执行（离线/预发布时传入 `--wheel` 或 `--strider-repo`，参见 `docs/delivery.md`）：
 
 ```sh
-./scripts/prepare-delivery --wheel /path/to/strider-1.0.0a4-py3-none-any.whl
+./scripts/prepare-delivery --wheel /path/to/strider-1.0.0a5-py3-none-any.whl
 ```
 
 构建镜像时，`deploy/compose/console.Dockerfile` 会在镜像内再次运行 `scripts/verify-delivery --wheel` 与 `--installed --require-exact-version`，拒绝任何摘要或能力不符的制品。
@@ -112,6 +112,8 @@ curl -fsS http://127.0.0.1:8080/healthz
    - `concurrent_write`：仅允许幂等 `write_policy`（`upsert` 或 `ignore_duplicate`，禁止 `strict`）。自动探测要求 `MysqlPipeline.insert_policy` 与清单声明一致，且目标表除单列 `AUTO_INCREMENT PRIMARY KEY` 外至少存在一个业务唯一索引；结算期同时逐条核对实际提交的 `write_policy`，不符即以 `write_policy_mismatch` 拒绝结算。
    - 无论输出表采用何种策略，`TaskSpider` 的任务源表与 `BatchSpider` 的任务源表/批次协调器始终保持独占锁，不降级。
 
+当前清单锁定 a5（`370748d`），沿用 a4 的五项协议和数据库结构。下文涉及 a4 的同版要求也适用于 a5。切换时应将各进程、镜像和部署清单一起对齐 a5，保留历史快照中的原版本。
+
 ### 从 a3 切换到 a4
 
 **先核对版本和数据域。** a3（`210bb47`）和 a4（`bf2fc25`）均使用 Python 3.12、`strider.console/v1` 和平台库 `0021`。控制、证据、存储、Redis 身份、结算适配器依次从 `2/2/2/1/2` 变为 `3/2/3/1/2`。已完成 a3 迁移的标准库无需为这次协议切换新增 MySQL DDL 或 Redis 键。旧库仍须分别核对平台迁移、事务三表和任务、批次表。平台 `0020` 先按[平台迁移步骤](delivery.md#平台库从-0020-切换到-0021)处理。已写入新字段的库禁止直接降级。
@@ -149,7 +151,7 @@ curl -fsS http://127.0.0.1:8080/healthz
 
 #### Docker 节点准入与交接
 
-- 声明原生投种能力的节点启用 `verify_docker`。Node Agent 按发布物核对不可变镜像 ID，再对该镜像执行离线探测，要求 Python 3.12、实装版本及原生协议与 a4 联合清单一致。使用预生成 checks 也须重新探测。运行镜像要能执行 `python`，并能从 Worker 网络访问控制 Redis 和业务服务。控制 Redis 与业务 Redis 可以分开，所有成员必须读到同一组业务队列与事件数据。
+- 声明原生投种能力的节点启用 `verify_docker`。Node Agent 按发布物核对不可变镜像 ID，再对该镜像执行离线探测，要求 Python 3.12、实装版本及原生协议与当前联合清单一致。使用预生成 checks 也须重新探测。运行镜像要能执行 `python`，并能从 Worker 网络访问控制 Redis 和业务服务。控制 Redis 与业务 Redis 可以分开，所有成员必须读到同一组业务队列与事件数据。
 - 节点报告的 `docker_seed_protocol` 和稳定检查摘要 `node_checks` 随部署与投种快照冻结。派发器在现有控制 Redis 资源模板指针中附带部署身份和检查摘要。启动前按实际控制 ID 的请求摘要、模板、主机和代次复核。指针沿用七天有效期。过期、缺失或身份不符会阻止创建，须核实原启动意图与容器状态。切换前先排空旧命令，历史投种快照缺少证明时保留查询，重新预检并新建运行。
 - 受理时从池内一次分配全组槽位，命名空间为 `<base_namespace>:node:<node_id>`。发出各成员 START 前复核整组的停收状态、容量与心跳，按消费者模板检查所需标签。首发前有节点不可用时等待恢复或取消。已有成员进入发送阶段时若同伴不再可发，拒绝未发成员并走组取消。已发成员须独立核实退出，保留尚未核销的业务占用。
 - 单运行原地恢复复用原节点控制存储，可重分配该节点上的槽位。独立重跑可重新选择节点。协作只能按整组重跑。组结算须由所有成员本代回执给出相同封存，并用同一封存重读原生唯一 ACK。部分明细丢失时保持未决。详见[节点联合验收用例](../backend/tests/g2_acceptance.py)。

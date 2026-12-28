@@ -8,15 +8,15 @@
   },
   "strider": {
     "repository": "https://github.com/ccisnoxx/strider.git",
-    "commit": "bf2fc25d45581a97ba74cdc81d63246d1014a50e",
-    "tag": "LOCAL-ONLY-bf2fc25d4558",
-    "version": "1.0.0a4",
-    "wheel_filename": "strider-1.0.0a4-py3-none-any.whl",
-    "wheel_sha256": "sha256:0304a5bd2d2da56e6b9f5a5d2685c9ce6665d853ce914b1ec36aa33a198f547d",
-    "content_sha256": "sha256:deafbca271a2066a84b1c2019cc548422b55944e9720af5c5d76e6f87fd45744",
+    "commit": "370748d7bdcbf93b4362dea9b888bc134a7c9899",
+    "tag": "v1.0.0a5",
+    "version": "1.0.0a5",
+    "wheel_filename": "strider-1.0.0a5-py3-none-any.whl",
+    "wheel_sha256": "sha256:069678dbce238a796097a8b4f75fefb65bbae796680076e0a51b601d547cfd51",
+    "content_sha256": "sha256:373de31512ec6ac8ba2964cce8c1d28e4b43bd8fec1a49a77154016fbbfe111e",
     "file_count": 186,
-    "wheel_url": "",
-    "published": false
+    "wheel_url": "https://github.com/ccisnoxx/strider/releases/download/v1.0.0a5/strider-1.0.0a5-py3-none-any.whl",
+    "published": true
   },
   "protocols": {
     "manifest_api_version": "strider.console/v1",

@@ -2,7 +2,7 @@ apiVersion: strider.console/v1
 project: demo_node_artifact
 framework:
   name: strider
-  version: "1.0.0a4"
+  version: "1.0.0a5"
 entries:
   - name: sign_and_export
     kind: PythonScript

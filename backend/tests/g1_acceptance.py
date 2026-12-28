@@ -42,7 +42,7 @@ REGISTRY = {"orders": "g1_worker:build_orders"}
 SINK = "default:main"
 MANIFEST = """apiVersion: strider.console/v1
 project: g1
-framework: {name: strider, version: 1.0.0a4}
+framework: {name: strider, version: 1.0.0a5}
 spiders:
   - name: orders
     kind: Spider
@@ -147,7 +147,7 @@ def prepare(api, bindings, env):
     meta = dict(repository="local_g1", git_sha=base, git_ref=base, source_digest=source,
                 image_digest=os.environ["G1_DIGEST"], image_id=os.environ["G1_ID"],
                 lock_digest=readiness.installed_lock(), python_version=platform.python_version(),
-                framework_version="1.0.0a4", manifest=MANIFEST, registry=REGISTRY, passed=True)
+                framework_version="1.0.0a5", manifest=MANIFEST, registry=REGISTRY, passed=True)
     spec = dict(project_id="g1", environment="test", release_id="build", pool="private", backend="local",
                 control_ref="control", config_revision="cfg1", binding_revision="bind1", bindings=bindings)
     ROOT.mkdir()

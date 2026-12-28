@@ -33,7 +33,7 @@
 
 ```sh
 ./scripts/prepare-delivery \
-  --wheel /path/to/strider-1.0.0a4-py3-none-any.whl \
+  --wheel /path/to/strider-1.0.0a5-py3-none-any.whl \
   --write-evidence .delivery/verification.json
 ```
 
@@ -47,17 +47,17 @@
   --write-evidence .delivery/verification.json
 ```
 
-脚本会验证指定仓库中存在 `strider.commit`（`bf2fc25d45581a97ba74cdc81d63246d1014a50e`），通过 `git archive` 导出纯净源码树并用 `uv --no-cache build --wheel` 构建，再以显式源码重建溯源模式（`--strider-repo ... --allow-source-rebuild`）与该提交的 `git archive` 逐文件比对、核验 `content_sha256` 并在核验证据中记录新制品的完整 `wheel_sha256`。
+脚本会验证指定仓库中存在 `strider.commit`（`370748d7bdcbf93b4362dea9b888bc134a7c9899`），通过 `git archive` 导出纯净源码树并用 `uv --no-cache build --wheel` 构建，再以显式源码重建溯源模式（`--strider-repo ... --allow-source-rebuild`）与该提交的 `git archive` 逐文件比对、核验 `content_sha256` 并在核验证据中记录新制品的完整 `wheel_sha256`。
 
 ## 3. 单独执行交付核验（`scripts/verify-delivery`）
 
 ```sh
 # 1. 核验预制 wheel（默认同时强校验整包 wheel_sha256 与确定性 content_sha256）
-python3 scripts/verify-delivery --wheel .delivery/strider-1.0.0a4-py3-none-any.whl
+python3 scripts/verify-delivery --wheel .delivery/strider-1.0.0a5-py3-none-any.whl
 
 # 1b. 若为本地从固定 Git 提交重建的 wheel，必须同时指定 --strider-repo 与 --allow-source-rebuild
 python3 scripts/verify-delivery \
-  --wheel .delivery/strider-1.0.0a4-py3-none-any.whl \
+  --wheel .delivery/strider-1.0.0a5-py3-none-any.whl \
   --strider-repo /path/to/strider \
   --allow-source-rebuild
 
@@ -69,23 +69,23 @@ python3 scripts/verify-delivery --check-remote
 
 # 4. 生成绑定当前 Console 提交与制品摘要的复验证据
 .venv/bin/python scripts/verify-delivery \
-  --wheel .delivery/strider-1.0.0a4-py3-none-any.whl \
+  --wheel .delivery/strider-1.0.0a5-py3-none-any.whl \
   --installed --require-exact-version \
   --write-evidence .delivery/verification.json
 ```
 
 ### C01 实装准入
 
-当前未发布候选为 Strider 1.0.0a4，提交 `bf2fc25d45581a97ba74cdc81d63246d1014a50e`。清单中的 `LOCAL-ONLY-bf2fc25d4558` 是本地标识，未创建远端标签，wheel_url 留空。使用方式 B 传入实际 wheel。本版应核对 186 个 strider/ 文件，整包及内容摘要以联合清单为准。若本地有对应 Git 对象，可以在同一命令中核对两项摘要、固定提交和实装包。
+当前清单锁定 [Strider 1.0.0a5](https://github.com/ccisnoxx/strider/releases/tag/v1.0.0a5) 的 GitHub 预发布 wheel，签名标签 `v1.0.0a5` 指向 `370748d7bdcbf93b4362dea9b888bc134a7c9899`。可用方式 A 下载或方式 B 传入同一份原件。本版应核对 186 个 strider/ 文件，整包及内容摘要以联合清单为准。若本地有对应 Git 对象，可以在同一命令中核对两项摘要、固定提交和实装包。
 
 ```sh
 .venv/bin/python scripts/verify-delivery \
-  --wheel .delivery/strider-1.0.0a4-py3-none-any.whl \
+  --wheel .delivery/strider-1.0.0a5-py3-none-any.whl \
   --strider-repo /path/to/strider --verify-file-sha256 --installed
 ```
 
 - CLI 的 `--installed`、Dispatcher 的 Control 初始化、Node Agent 加载部署共用只读检查。清单按显式 `--manifest`、环境变量 `CONSOLE_RELEASE_MANIFEST`、项目文件的顺序选取。没有清单或无法读取即拒绝。实装必须精确匹配包版本、导入目录、框架文件数与内容摘要。兼容保留 `--require-exact-version`。部署发布物也必须指定相同版本。
-- Console 支持的 API 为 `strider.console/v1`。控制、证据、存储、Redis 身份、Strider 事务结算适配器要求字符串 `"3"/"2"/"3"/"1"/"2"`。清单和 `strider.protocols.console_protocols()` 须各自匹配，完整列出九项能力且不重复。另核对原生接口、参数及控制记录的内存往返。即使九项能力齐全，a3 的控制与存储协议仍为 v2。a2、a3 及缺证版本均禁止启动新执行。PythonScript 仍按 v1，历史事务结果须按原冻结版本读取。
+- Console 支持的 API 为 `strider.console/v1`。控制、证据、存储、Redis 身份、Strider 事务结算适配器要求字符串 `"3"/"2"/"3"/"1"/"2"`。清单和 `strider.protocols.console_protocols()` 须各自匹配，完整列出九项能力且不重复。另核对原生接口、参数及控制记录的内存往返。即使九项能力齐全，a3 的控制与存储协议仍为 v2。a4 的协议与 a5 一致，版本和内容摘要不同。当前清单拒绝 a2、a3、a4 及缺证版本启动新执行。PythonScript 仍按 v1，历史事务结果须按原冻结版本读取。
 - 原始 wheel 整包和 Git 对象在交付时校验。后台启动不依赖保留压缩包或 Git 目录，不发命令、不写业务表。探针不证明结算、独立退出、恢复或真实写入已完成。C01 不自动放行 G1，仍须验证新事务适配器、旧快照、协作证据、预检及完整业务链。
 
 ## 4. 验收矩阵与历史实测记录
@@ -129,13 +129,13 @@ print('Web isolation OK')
 # 4. 联合发布清单、预制 wheel 与实机/本地端到端验收（支持叠加 --mysql-url / --redis-url / --check-remote / --require-published）
 .venv/bin/python scripts/verify-e2e-live \
   --mode local-smoke \
-  --wheel .delivery/strider-1.0.0a4-py3-none-any.whl \
+  --wheel .delivery/strider-1.0.0a5-py3-none-any.whl \
   --write-evidence .delivery/e2e-acceptance.json
 ```
 
 ### 当前已知交付边界
 
-- **上游 Strider 候选发布状态**　清单标记 `strider.published=false`，下载地址为空。请单独取得清单锁定的 a4 wheel。发布后再用 `--check-remote` 核实远端可达性，运行时兼容性仍按第 3 节验证。
+- **上游制品**　`strider.published=true` 表示 GitHub 标签与 wheel 已公开可用。用 `--check-remote` 检查远端可达性，按第 3 节核验制品和实装。生产切换另行验收。
 
 #### 在专用引擎重放实机专项
 
@@ -147,7 +147,7 @@ for image in python:3.12.11-slim-bookworm redis:7.4.5-bookworm mysql:8.4.6; do
   docker --context "$ctx" pull "$image" || exit 1
 done
 python3.12 scripts/replay-console --context "$ctx" \
-  --wheel .delivery/strider-1.0.0a4-py3-none-any.whl \
+  --wheel .delivery/strider-1.0.0a5-py3-none-any.whl \
   --output .delivery/replay-$(date +%Y%m%d-%H%M%S)
 ```
 

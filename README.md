@@ -15,13 +15,15 @@
 
 ## 快速准备与校验
 
-当前清单锁定本地未发布的 Strider 1.0.0a4（bf2fc25），需取得同版 wheel 或含该提交的本地仓库。G1、G2、G3 已通过本地联合验收。正式源码交付仍需绑定 Console 提交复验，远端发布和生产切换另行确认。
+当前清单锁定 [Strider 1.0.0a5 预发布版](https://github.com/ccisnoxx/strider/releases/tag/v1.0.0a5)（`370748d`）。a5 已在本地通过 G1 普通运行、G2 关键链路和 G3 最终影响复验。远端 CI、生产镜像和线上切换另验。
 
 在全新克隆目录按 `release-manifest.json` 构建隔离虚拟环境、校验 Strider 协议能力、构建前端并运行回归测试：
 
 ```sh
-# 使用已归档 wheel 或本地 Strider Git 仓库（公开发布后可直接无参运行）
-./scripts/prepare-delivery --wheel /path/to/strider-1.0.0a4-py3-none-any.whl
+# 默认从 GitHub 下载清单指定的 wheel
+./scripts/prepare-delivery
+# 或使用已下载的原件
+# ./scripts/prepare-delivery --wheel /path/to/strider-1.0.0a5-py3-none-any.whl
 # 或：./scripts/prepare-delivery --strider-repo /path/to/strider
 ```
 
@@ -29,7 +31,7 @@
 
 ```sh
 .venv/bin/python scripts/verify-delivery \
-  --wheel .delivery/strider-1.0.0a4-py3-none-any.whl \
+  --wheel .delivery/strider-1.0.0a5-py3-none-any.whl \
   --installed --require-exact-version
 ```
 
