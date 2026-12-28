@@ -39,6 +39,11 @@ const newEventsDelta = computed(() => {
   return Math.max(0, total - pagedEvents.value.length)
 })
 
+function priorCommitText(attempt: Detail['attempts'][number]) {
+  const count = attempt.prior_key_count ?? attempt.prior_keys?.length
+  return count == null ? '接续前提交数量未知' : `接续前已提交 ${count} 件`
+}
+
 function resetHistory() {
   requestSeq++
   mode.value = 'live'
@@ -199,7 +204,7 @@ function describe(event: Detail['events'][number]) {
           <template v-if="attempt.exit_code !== null"> · 退出码 {{ attempt.exit_code }}</template>
           <br />控制 ID <code>{{ attempt.control_run_id }}</code>
           <template v-if="attempt.resume_from !== null">
-            <br />接续前已提交 {{ attempt.prior_keys.length }} 件
+            <br />{{ priorCommitText(attempt) }}
             <template v-if="run.recovery_mode === 'checkpoint'"> · 从游标 {{ attempt.resume_from }} 续投</template>
           </template>
         </dd>

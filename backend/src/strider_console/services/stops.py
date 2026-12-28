@@ -49,6 +49,18 @@ def _event(conn, worker, key, payload):
     )
 
 
+def locally_unstarted(worker, start_phase):
+    """只认本地已撤销或明确拒绝的 START，远端停止仍需实时核验。"""
+    return (
+        start_phase in ("CANCELLED", "REJECTED")
+        and worker.exit_status == "NOT_STARTED"
+        and worker.evidence_status == "CONFIRMED"
+        and worker.control_status is None
+        and worker.owner_epoch in (None, 0)
+        and worker.exit_code is None
+    )
+
+
 def cancel_unstarted(conn, worker, start, *, rejected=False, reason=None):
     """调用方已锁定执行和 START。配额明确拒绝可能晚于 STOP 的提交。"""
     reason = reason or ("quota" if rejected else "cancelled_before_send")

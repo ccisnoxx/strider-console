@@ -6,7 +6,9 @@ from uuid import uuid4
 
 from sqlalchemy import Connection, select, text
 
-from strider_console.manifest import parse_manifest
+from strider_console.manifest import (
+    parse_manifest, supports_seed_plan, uses_nodes, valid_cooperation_binding, valid_recovery_plan,
+)
 from strider_console.models import (
     crawl_run,
     deployment,
@@ -48,13 +50,57 @@ def supports_operation(snapshot: dict, kind: str) -> bool:
             )
         return (
             "recovery" in ops
-            and snapshot["deployment"].get("backend") != "docker"
+            and supports_seed_plan(snapshot["deployment"])
+            and (not uses_nodes(snapshot["deployment"]) or (
+                valid_recovery_plan(snapshot.get("recovery_plan"))
+                and snapshot["recovery_plan"]["mode"] == snapshot.get("recovery_mode")
+            ))
             and "members" not in snapshot
             and snapshot.get("spider_kind") in ("Spider", "AirSpider")
         )
     if kind == "rerun":
+        if ("cooperation" in snapshot or "recovery_plan" in snapshot) and not supports_seed_plan(snapshot["deployment"]):
+            return False
         return "recovery" in ops or "rerun" in ops
     return False
+
+
+def cooperation_plan(runtime_id, members, binding, entry):
+    """首次启动和独立重跑都从已预检的声明构造完整身份。"""
+    if not valid_cooperation_binding(binding, entry) or len(members) != binding["consumers"] + 1:
+        raise ValueError("协作部署声明与成员不匹配")
+    return {
+        "runtime_run_id": runtime_id,
+        "seeder_id": members[0]["control_run_id"],
+        "consumer_ids": [m["control_run_id"] for m in members[1:]],
+        "binding_id": binding["binding_id"],
+        "snapshot_id": binding["snapshot_id"],
+        "seed_count": binding["seed_count"],
+    }
+
+
+def freeze_group(snapshot, binding, entry, placements):
+    """本地共享控制命名空间，节点部署沿用各成员路由。独立重跑生成全新的成员身份。"""
+    from strider_console.services.run_directives import new_control_run_id
+
+    if not valid_cooperation_binding(binding, entry) or snapshot.get("recovery_mode", "none") != "none":
+        raise ValueError("无效的冻结协作声明")
+    if placements is None:
+        placements = [None] * (binding["consumers"] + 1)
+    members = [
+        {
+            "execution_id": snapshot["execution_id"] if i == 0 else f"exec_{uuid4().hex}",
+            "control_run_id": new_control_run_id(spider=True, directive_kind="dry_run" if snapshot.get("dry_run") else None),
+            "role": "seeder" if i == 0 else "consumer",
+            "slot": max(0, i - 1),
+            "node": placement,
+        }
+        for i, placement in enumerate(placements)
+    ]
+    snapshot["cooperation"] = cooperation_plan(snapshot["runtime_run_id"], members, binding, entry)
+    snapshot["members"] = members
+    snapshot["control_run_id"] = members[0]["control_run_id"]
+    snapshot["deployment"]["local_operations"] = ["diagnostics", "rerun"]
 
 
 def record_initial_run(
@@ -174,9 +220,13 @@ def record_initial_run(
             operations.append("rerun")
         snapshot["deployment"]["local_operations"] = operations
     elif backend == "docker":
-        # 已锁定框架 strider==1.0.0a2 的 WorkerSupervisor 仅允许本地进程后端携带 run_context；
-        # 远程 Docker 节点支持分层诊断与跨节点独立重跑，不开放原地 recover。
-        snapshot["deployment"]["local_operations"] = ["diagnostics", "rerun"]
+        dep = snapshot["deployment"]
+        dep["local_operations"] = ["diagnostics", "rerun"]
+        if (entry.cooperative or row.recovery_mode != "none") and supports_seed_plan(row.readiness):
+            dep["docker_seed_protocol"] = row.readiness["docker_seed_protocol"]
+            dep["node_checks"] = row.readiness["node_checks"]
+            if not dry_run and not entry.cooperative:
+                dep["local_operations"].append("recovery")
     if node:
         from strider_console.services.publications import node_namespace
 
@@ -186,34 +236,11 @@ def record_initial_run(
             base_namespace=row.namespace,
             namespace=node_namespace(row.namespace, primary["id"]),
         )
-        if len(node) > 1:
-            from strider_console.services.run_directives import new_control_run_id
-
-            coop = row.readiness["cooperation"]
-            members = [
-                {
-                    "execution_id": execution_id if i == 0 else f"exec_{uuid4().hex}",
-                    "control_run_id": new_control_run_id(
-                        directive_kind="dry_run" if dry_run else None
-                    ),
-                    "role": "seeder" if i == 0 else "consumer",
-                    "slot": max(0, i - 1),
-                    "node": placement,
-                }
-                for i, placement in enumerate(node)
-            ]
-            snapshot["members"] = members
-            snapshot["control_run_id"] = members[0]["control_run_id"]
-            plan = {
-                "runtime_run_id": runtime_run_id,
-                "seeder_id": members[0]["control_run_id"],
-                "consumer_ids": [m["control_run_id"] for m in members[1:]],
-                "binding_id": coop["binding_id"],
-                "snapshot_id": coop["snapshot_id"],
-            }
-            if coop.get("seed_count") is not None:
-                plan["seed_count"] = coop["seed_count"]
-            snapshot["cooperation"] = plan
+    coop = row.readiness.get("cooperation")
+    if isinstance(coop, dict) and coop.get("entry") == row.entry:
+        freeze_group(snapshot, coop, entry, node)
+    if "selected_trigger_id" in row.response:
+        snapshot["selected_trigger_id"] = row.response["selected_trigger_id"]
     if "schedule" in row.response:
         snapshot["schedule"] = row.response["schedule"]
     if entry.kind == "TaskSpider":
@@ -318,7 +345,10 @@ def record_initial_run(
         snapshot["release"]["git_ref"] = row.validation["git_ref"]
     if row.recovery_mode != "none" and not entry.is_script:
         entry_recovery = (row.readiness.get("recovery") or {})[row.entry]
-        snapshot["recovery_plan"] = {"mode": row.recovery_mode, **entry_recovery["plan"]}
+        plan = {"mode": row.recovery_mode, **entry_recovery["plan"]}
+        if not valid_recovery_plan(plan) or plan["mode"] != row.recovery_mode:
+            raise ValueError("无效的恢复部署声明")
+        snapshot["recovery_plan"] = plan
     persist_start(conn, snapshot, intent_id)
     for member in snapshot.get("members", [])[1:]:
         persist_start(conn, member_snapshot(snapshot, member), f"start_{uuid4().hex}")
@@ -330,6 +360,8 @@ def member_snapshot(snapshot, member):
 
     dep = snapshot["deployment"]
     node = member["node"]
+    if dep.get("backend", "local") == "local" and node is None and not dep.get("node"):
+        return dict(snapshot, control_run_id=member["control_run_id"], execution_id=member["execution_id"])
     return dict(
         snapshot,
         control_run_id=member["control_run_id"],
@@ -355,6 +387,8 @@ def effective(snapshot, execution_id, control_id, recovery):
         from strider_console.services.resources import node_slot
 
         new_node = recovery["node"]
+        if "recovery_plan" in snapshot and new_node["id"] != dep["node"]["id"]:
+            raise ValueError("原地恢复必须沿用前序控制节点")
         base_ns = dep.get("base_namespace") or dep["namespace"]
         dep = dict(
             dep,
@@ -393,6 +427,12 @@ def persist_start(conn, snapshot, intent_id, *, attempt=1):
                 parent_run_id=snapshot.get("parent_run_id"),
                 snapshot=snapshot,
             )
+        )
+    elif attempt > 1:
+        # 原地恢复沿用 Run，新执行仅由新一代的实际异常入队。
+        conn.execute(
+            crawl_run.update().where(crawl_run.c.id == crawl_run_id)
+            .values(recovery_failure_at=None, recovery_due_at=None, recovery_evaluation=None)
         )
     conn.execute(
         execution.insert().values(

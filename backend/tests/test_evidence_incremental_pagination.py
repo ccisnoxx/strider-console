@@ -24,6 +24,7 @@ from strider_console.models import (
 )
 from strider_console.services import access, commits
 from strider_console.services.evidence import Archive
+from tests.fixtures_settlement import freeze_transaction
 
 
 def _seed_run(conn, *, run_id: str, created_at: datetime, control_status: str = "succeeded"):
@@ -106,6 +107,7 @@ def _seed_run(conn, *, run_id: str, created_at: datetime, control_status: str = 
         "execution_id": eid,
         "control_run_id": cid,
     }
+    freeze_transaction(snap, version="1")
     conn.execute(
         trigger_record.insert().values(
             id=tid,
@@ -167,6 +169,7 @@ def _commit_row(runtime_id: str, idx: int, *, write_policy: str = "strict", inse
         "sink_id": "main_sink",
         "target_table": "items",
         "evidence_source": "sink_commit",
+        "first_receipt_id": idx, "statement_count": 1, "statement_sizes": [1],
         "ok": True,
         "status": "committed",
         "write_policy": write_policy,
@@ -320,7 +323,7 @@ def test_events_and_commits_cursor_pagination_and_bounded_detail(console_engine)
                     "crawl_run_id": "cr_pg_001",
                     "sink_id": "main_sink",
                     "commit_id": f"{i:032x}",
-                    "evidence": commits._extract_evidence(_commit_row(runtime_id, i)),
+                    "evidence": commits.commit_evidence(_commit_row(runtime_id, i), "1"),
                 }
                 for i in range(1, 76)
             ],
@@ -399,7 +402,7 @@ def test_lazy_archive_and_guarded_evidence_pruning(console_engine):
                     crawl_run_id=rid,
                     sink_id="main_sink",
                     commit_id=f"{1:032x}",
-                    evidence=commits._extract_evidence(_commit_row(cid, 1)),
+                    evidence=commits.commit_evidence(_commit_row(cid, 1), "1"),
                 )
             )
             conn.execute(

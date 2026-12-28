@@ -8,6 +8,7 @@ import json
 import time
 from collections import Counter
 from datetime import UTC, datetime, timedelta
+from importlib.metadata import version
 from unittest.mock import patch
 from uuid import uuid4
 
@@ -38,6 +39,7 @@ from strider_console.models import (
 from strider_console.services import access, details, publications, releases, schedules
 from strider_console.services.evidence import needs_review
 from strider_console.services.snapshots import request_digest
+from tests.fixtures_settlement import freeze_transaction
 
 
 def _manifest(project_id: str, entry: str) -> str:
@@ -46,7 +48,7 @@ def _manifest(project_id: str, entry: str) -> str:
         f"project: {project_id}\n"
         "framework:\n"
         "  name: strider\n"
-        "  version: 1.0.0a2\n"
+        f"  version: {version('strider')}\n"
         "spiders:\n"
         f"  - name: {entry}\n"
         "    kind: Spider\n"
@@ -97,7 +99,7 @@ def _setup_env(engine, pub_root, ctrl_redis, biz_redis, *, project_id="books", e
             "source_digest": digest,
             "lock_digest": digest,
             "python_version": "3.12.11",
-            "framework_version": "1.0.0a2",
+            "framework_version": version("strider"),
             "manifest": manifest_text,
             "registry": registry,
             "passed": True,
@@ -132,7 +134,7 @@ def _setup_env(engine, pub_root, ctrl_redis, biz_redis, *, project_id="books", e
             "entries": {entry: "Spider"},
             "image_id": digest,
             "python": "3.12.11",
-            "strider": "1.0.0a2",
+            "strider": version("strider"),
             "registry_digest": request_digest(registry),
             "bindings": bindings,
             "redis_generations": {"app_redis": 1},
@@ -303,10 +305,13 @@ def _complete_biz_queue(biz_redis, entry: str, runtime_run_id: str, req_ids: lis
                     request_id=req_id,
                 ),
             )
+        leases = []
         for _ in req_ids:
             (leased,) = q.claim("worker-mr", lease_seconds=30.0, count=1)
+            leases.append(leased)
             if ack:
-                q.ack(leased.request_id, leased.lease_token)
+                assert q.ack(leased.request_id, leased.lease_token)
+        return leases
 
 
 def _storage_check(runtime_run_id: str, req_ids: list[str], *, missing: bool = False):
@@ -323,6 +328,7 @@ def _storage_check(runtime_run_id: str, req_ids: list[str], *, missing: bool = F
             "sink_id": "books_sink",
             "target_table": "books",
             "evidence_source": "sink_commit",
+            "first_receipt_id": idx, "statement_count": 1, "statement_sizes": [1],
             "ok": True,
             "status": "committed",
             "write_policy": "strict",
@@ -355,6 +361,17 @@ def _storage_check(runtime_run_id: str, req_ids: list[str], *, missing: bool = F
     }
 
 
+def _dispatch_fresh(engine, ctrl):
+    # 首次 START 也查业务库。与后续重核相同，仅替代用例没有配置的 MySQL 读数。
+    from tests.fixtures_settlement import redis_only_facts
+
+    with patch(
+        "strider_console.dispatcher.recovery._fetch_business_facts",
+        side_effect=lambda route, snap: redis_only_facts(route, snap, _storage_check(snap["runtime_run_id"], [])),
+    ):
+        cycle(engine, ctrl, startup=True)
+
+
 def test_retention_elapsed_reverify_settles_and_closes_via_api(
     console_engine, redis_factory, tmp_path, monkeypatch
 ):
@@ -376,7 +393,7 @@ def test_retention_elapsed_reverify_settles_and_closes_via_api(
     )
     assert resp.status_code == 202
     run_id = resp.get_json()["crawl_run_id"]
-    cycle(console_engine, env["ctrl"], startup=True)
+    _dispatch_fresh(console_engine, env["ctrl"])
 
     run_detail = client.get(f"/api/v1/runs/{run_id}", headers=op_headers).get_json()
     eid = run_detail["execution_id"]
@@ -504,12 +521,12 @@ def test_release_verified_exit_closes_irrecoverable_gap_without_faking_passed(
         json={},
         headers={**op_headers, "Idempotency-Key": "rel-run-1"},
     ).get_json()["crawl_run_id"]
-    cycle(console_engine, env["ctrl"], startup=True)
+    _dispatch_fresh(console_engine, env["ctrl"])
     d = client.get(f"/api/v1/runs/{run_id}", headers=op_headers).get_json()
     eid = d["execution_id"]
 
     # 1. 业务队列留有一条处理中租约（未 ack）-> 即使退出已核实，人工核销也必须被 in_flight_work_remaining 阻断
-    _complete_biz_queue(biz_redis, env["entry"], d["runtime_run_id"], ["r1"], ack=False)
+    lease, = _complete_biz_queue(biz_redis, env["entry"], d["runtime_run_id"], ["r1"], ack=False)
     _write_control_terminal(ctrl_redis, env["namespace"], d["control_run_id"])
     with patch(
         "strider_console.adapters.strider.evidence.storage_observation",
@@ -556,29 +573,40 @@ def test_release_verified_exit_closes_irrecoverable_gap_without_faking_passed(
     res_inf = client.get(f"/api/v1/runs/{run_id}/operations/{op_inflight}", headers=op_headers).get_json()
     assert res_inf["state"] == "REJECTED" and res_inf["reason"] == "in_flight_work_remaining"
 
-    # 2. 清理在途租约（模拟离线清理后仍缺失提交证据）-> 按原代次核销占用，严禁伪造 PASSED！
+    def release_after_review(key):
+        op = client.post(
+            f"/api/v1/runs/{run_id}/manual-review",
+            json={
+                "execution_id": eid,
+                "mode": "release_verified_exit",
+                "reason": "旧备份丢墓碑，已离线核对业务表并释放",
+                "evidence_ref": "INC-2026-0042",
+                "expected_owner_epoch": 1,
+                "expected_generations": expected_gens,
+            },
+            headers={**op_headers, "Idempotency-Key": key},
+        ).get_json()["id"]
+        with patch(
+            "strider_console.adapters.strider.evidence.storage_observation",
+            return_value=_storage_check(d["runtime_run_id"], ["r1"], missing=True),
+        ):
+            assert process_manual_review(console_engine, env["ctrl"]) is True
+        return client.get(f"/api/v1/runs/{run_id}/operations/{op}", headers=op_headers).get_json()
+
+    # 2. 单删 processing 仍有租约和正文，a3 原生库存必须拒绝这种不一致状态。
     with biz_redis.client() as r:
         q = RedisLeaseQueue(f"{env['entry']}:{d['runtime_run_id']}", redis_client=r)
-        r.delete(q.key_processing)
-    op_ok = client.post(
-        f"/api/v1/runs/{run_id}/manual-review",
-        json={
-            "execution_id": eid,
-            "mode": "release_verified_exit",
-            "reason": "旧备份丢墓碑，已离线核对业务表并释放",
-            "evidence_ref": "INC-2026-0042",
-            "expected_owner_epoch": 1,
-            "expected_generations": expected_gens,
-        },
-        headers={**op_headers, "Idempotency-Key": "rel-ok-1"},
-    ).get_json()["id"]
-    with patch(
-        "strider_console.adapters.strider.evidence.storage_observation",
-        return_value=_storage_check(d["runtime_run_id"], ["r1"], missing=True),
-    ):
-        assert process_manual_review(console_engine, env["ctrl"]) is True
+        score = r.zscore(q.key_processing, lease.request_id)
+        assert score is not None and r.delete(q.key_processing) == 1
+        damaged = release_after_review("rel-damaged")
+        assert damaged["state"] == "REJECTED" and damaged["reason"] == "inventory_unverified"
+        assert len(client.get(f"/api/v1/runs/{run_id}", headers=op_headers).get_json()["held"]) == 3
 
-    res_ok = client.get(f"/api/v1/runs/{run_id}/operations/{op_ok}", headers=op_headers).get_json()
+        # 恢复本例原始索引，用原租约完成 ACK，再模拟完成墓碑过期。业务提交证据仍缺失。
+        r.zadd(q.key_processing, {lease.request_id: score})
+        assert q.ack(lease.request_id, lease.lease_token)
+        assert r.pexpire(q.key_completed, 0)
+    res_ok = release_after_review("rel-ok-1")
     assert res_ok["state"] == "ACCEPTED" and res_ok["reason"] == "manual_verified_release"
     assert res_ok["result"]["released"] == expected_gens
 
@@ -652,7 +680,7 @@ def test_unverified_exit_stale_owner_and_revoked_session_are_all_rejected(
         json={},
         headers={**op_headers, "Idempotency-Key": "grd-run-1"},
     ).get_json()["crawl_run_id"]
-    cycle(console_engine, env["ctrl"], startup=True)
+    _dispatch_fresh(console_engine, env["ctrl"])
     d = client.get(f"/api/v1/runs/{run_id}", headers=op_headers).get_json()
     eid = d["execution_id"]
 
@@ -739,6 +767,8 @@ def test_manual_release_rejects_unknown_inventory_and_respects_airspider_contrac
         "spider_kind": "AirSpider",
         "deployment": {"sink_targets": {"main_sink": "items"}},
     }
+    freeze_transaction(spider_snap)
+    freeze_transaction(air_snap)
     idle_inv = {
         "queue": {"processing": 0, "pending_acks": 0},
         "outbox": {"leased": 0},
@@ -784,7 +814,7 @@ def test_manual_release_rejects_unknown_inventory_and_respects_airspider_contrac
         json={},
         headers={**op_headers, "Idempotency-Key": "unk-run-1"},
     ).get_json()["crawl_run_id"]
-    cycle(console_engine, env["ctrl"], startup=True)
+    _dispatch_fresh(console_engine, env["ctrl"])
     d = client.get(f"/api/v1/runs/{run_id}", headers=op_headers).get_json()
     eid = d["execution_id"]
 

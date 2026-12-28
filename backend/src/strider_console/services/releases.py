@@ -2,7 +2,7 @@
 
 import sqlalchemy as sa
 
-from strider_console.manifest import ManifestError, parse_manifest, uses_nodes
+from strider_console.manifest import ManifestError, available_recovery_modes, parse_manifest
 from strider_console.profiles import get_profile
 from strider_console.models import (
     audit_log,
@@ -18,6 +18,7 @@ from strider_console.services.publications import ID, Rejected
 from strider_console.services.settlement import (
     UnsupportedSettlement,
     default_adapter_for,
+    get_adapter,
     resolve_settlement,
 )
 
@@ -191,6 +192,16 @@ def _resolved_adapter_id(entry) -> str | None:
     return default.adapter_id if default else None
 
 
+def _resolved_adapter_version(entry, manifest) -> str | None:
+    if entry.settlement_version is not None:
+        return entry.settlement_version
+    # 旧清单未声明的版本不能用当前默认值覆盖。
+    if entry.kind != "PythonScript" and manifest.framework_version == "1.0.0a2":
+        return "1"
+    adapter = get_adapter(_resolved_adapter_id(entry))
+    return adapter.version if adapter else None
+
+
 def _evaluate_job_compatibility(current, target, new_manifest, old_manifest) -> dict:
     """单作业激活兼容性与配置差异单一真相源：供预检和实际切换共用。"""
     issues: list[dict] = []
@@ -219,11 +230,7 @@ def _evaluate_job_compatibility(current, target, new_manifest, old_manifest) -> 
                     "message": "现有作业参数不符合目标版本的参数声明",
                 }
             )
-        if current.recovery_mode not in ("none", *entry.recovery_modes) or (
-            current.recovery_mode != "none"
-            and not entry.is_script
-            and uses_nodes(target.readiness)
-        ):
+        if current.recovery_mode not in ("none", *available_recovery_modes(entry, target.readiness)):
             issues.append(
                 {
                     "code": "unsupported_recovery_mode",
@@ -288,6 +295,8 @@ def _evaluate_job_compatibility(current, target, new_manifest, old_manifest) -> 
                 ("kind", old_entry.kind, entry.kind),
                 ("runtime_stack", old_entry.runtime_stack, entry.runtime_stack),
                 ("settlement_adapter", _resolved_adapter_id(old_entry), _resolved_adapter_id(entry)),
+                ("settlement_version", _resolved_adapter_version(old_entry, old_manifest),
+                 _resolved_adapter_version(entry, new_manifest)),
                 ("session_ref", old_entry.capabilities.session_ref, entry.capabilities.session_ref),
                 (
                     "session_restore_strategy",
@@ -422,7 +431,7 @@ def _activate(conn, target, version, expected_revision):
     evaluated = evaluate_activation_impact(conn, target, version, lock=True)
     jobs = evaluated["jobs"]
     proof = target.readiness.get("identity")
-    if not proof or not publications.live(target.id, proof):
+    if not proof or not publications.current_release(version.framework_version) or not publications.live(target.id, proof):
         raise Rejected("deployment_not_ready", 409)
     if not old:
         conn.execute(
@@ -572,7 +581,7 @@ def describe(conn, actor, deployment_id):
         "image_digest": version.image_digest,
         "default_deployment_id": current.deployment_id if current else None,
         "default_revision": current.revision if current else 0,
-        **availability(target.id, target.readiness),
+        **availability(target.id, target.readiness, version.framework_version),
         "checks": {
             k: target.readiness[k]
             for k in (
@@ -672,7 +681,7 @@ def impact(conn, actor, deployment_id):
             and target.created_at < old_dep.created_at
         )
 
-    avail = availability(target.id, target.readiness)
+    avail = availability(target.id, target.readiness, version.framework_version)
     incompatible_count = sum(1 for item in job_items if not item["compatible"])
     compatible_count = len(job_items) - incompatible_count
     jobs_with_diffs_count = sum(1 for item in job_items if item["has_diff"])
@@ -754,10 +763,12 @@ def impact(conn, actor, deployment_id):
     }
 
 
-def availability(deployment_id, readiness):
+def availability(deployment_id, readiness, framework_version):
     proof = readiness.get("identity")
     status = {}
-    if proof:
+    if not publications.current_release(framework_version):
+        reason = "framework_version_mismatch"
+    elif proof:
         try:
             status = publications.heartbeat(deployment_id, proof)
         except Rejected as exc:

@@ -19,6 +19,7 @@ for candidate in (ROOT / "backend" / "src", ROOT / "src"):
 
 from strider_console.release_manifest import (  # noqa: E402
     DeliveryError,
+    default_manifest_path,
     load_release_manifest,
     probe_installed_strider,
     verify_wheel,
@@ -95,7 +96,7 @@ def _check_remote(manifest: dict) -> dict:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="核验 Strider Console 联合发布清单与框架制品")
-    parser.add_argument("--manifest", default=str(ROOT / "release-manifest.json"))
+    parser.add_argument("--manifest", default=str(default_manifest_path()))
     parser.add_argument("--wheel", default=None, help="待核验的 Strider wheel 路径")
     parser.add_argument(
         "--strider-repo", default=None, help="可选本地 Strider Git 仓库，核对 wheel 与固定提交逐文件一致"
@@ -114,7 +115,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--require-exact-version",
         action="store_true",
-        help="与 --installed 配合使用，强制要求已安装版本等于清单固定版本",
+        help="兼容旧命令，--installed 始终要求清单固定版本",
     )
     parser.add_argument("--check-remote", action="store_true", help="只读检查上游标签与 wheel URL 可达性")
     parser.add_argument("--write-evidence", default=None, help="将绑定当前提交的核验结果写入 JSON 文件")
@@ -146,10 +147,10 @@ def main(argv: list[str] | None = None) -> int:
                 verify_file_sha256=not args.allow_source_rebuild,
             )
         if args.installed:
-            report["installed_probe"] = probe_installed_strider(
-                manifest, require_exact_version=args.require_exact_version
-            )
+            report["installed_probe"] = probe_installed_strider(manifest)
         if args.check_remote:
+            if not manifest["strider"]["published"]:
+                raise DeliveryError("Strider 候选尚未发布，无法核验远端标签与 wheel")
             remote = _check_remote(manifest)
             report["remote_check"] = remote
             if not remote["publicly_ready"]:

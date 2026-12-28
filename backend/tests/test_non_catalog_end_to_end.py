@@ -25,6 +25,7 @@ from strider_console.models import (
 from strider_console.services import access, publications, releases, schedules, triggers
 from strider_console.services.evidence import apply_observation
 from strider_console.services.snapshots import request_digest
+from tests.fixtures_release import CURRENT_STRIDER_VERSION
 
 
 def _build_manifest(project_id: str, entry_name: str, redis_alias: str, mysql_alias: str) -> str:
@@ -33,7 +34,7 @@ def _build_manifest(project_id: str, entry_name: str, redis_alias: str, mysql_al
         f"project: {project_id}\n"
         "framework:\n"
         "  name: strider\n"
-        "  version: 1.0.0a2\n"
+        f"  version: {CURRENT_STRIDER_VERSION}\n"
         "spiders:\n"
         f"  - name: {entry_name}\n"
         "    kind: Spider\n"
@@ -102,7 +103,7 @@ def _setup_project(
         "source_digest": digest,
         "lock_digest": digest,
         "python_version": "3.12.13",
-        "framework_version": "1.0.0a2",
+        "framework_version": CURRENT_STRIDER_VERSION,
         "manifest": manifest_text,
         "registry": registry,
         "passed": True,
@@ -136,7 +137,7 @@ def _setup_project(
                     "entries": {entry_name: "Spider"},
                     "image_id": digest,
                     "python": "3.12.13",
-                    "strider": "1.0.0a2",
+                    "strider": CURRENT_STRIDER_VERSION,
                     "registry_digest": request_digest(registry),
                     "bindings": plan_bindings,
                     "redis_generations": {redis_alias: 1},
@@ -208,6 +209,7 @@ def _fake_storage_check(snapshot, sink_id: str, table_name: str, request_ids: li
             "sink_id": sink_id,
             "target_table": table_name,
             "evidence_source": "sink_commit",
+            "first_receipt_id": idx, "statement_count": 1, "statement_sizes": [1],
             "ok": True,
             "status": "committed",
             "write_policy": "strict",
@@ -364,7 +366,7 @@ def test_two_non_catalog_projects_complete_two_full_rounds_and_release_resources
         console_engine, books_redis, b_run1["crawl_run_id"], "books_sink", "books", ["b1", "b2"]
     )
     assert b_snap1["settlement"]["adapter_id"] == "strider.spider.transactional"
-    assert b_snap1["settlement"]["version"] == "1"
+    assert b_snap1["settlement"]["version"] == "2"
 
     with console_engine.connect() as conn:
         held = conn.execute(

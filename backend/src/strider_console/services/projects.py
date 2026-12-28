@@ -100,7 +100,7 @@ def view(conn, actor, project_id, environment, *, catalog):
             "git_sha": row.git_sha,
             "image_digest": row.image_digest,
             "framework_version": row.framework_version,
-            **releases.availability(row.id, row.readiness),
+            **releases.availability(row.id, row.readiness, row.framework_version),
         }
         for row in rows
     ]

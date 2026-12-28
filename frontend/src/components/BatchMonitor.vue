@@ -5,7 +5,8 @@ import { utc, type Detail } from '../api/runs'
 
 const props = defineProps<{ run: Detail }>()
 const batch = computed(() => props.run.batch_monitor)
-const counts = computed(() => batch.value?.settlement)
+const counts = computed(() => batch.value?.confirmed ? batch.value.settlement : null)
+const retained = computed(() => batch.value?.retained ?? (!batch.value?.confirmed ? batch.value?.settlement : null))
 const biz = computed(() => props.run.business_summary)
 const missing: Record<string, string> = {
   no_opening: '缺少本次开批决定，无法区分未到期与已开批。',
@@ -18,13 +19,19 @@ const missing: Record<string, string> = {
   binding_mismatch: '协调器或任务源与原部署不符。',
   runner_missing: '缺少同代执行回执，或回执报告结算缺口。',
   receipt_mismatch: '批次记录与执行回执不一致。',
+  dispatch_pending: '仍有派发或任务节点待处理。',
+  dispatch_missing: '无法确认任务派发库存。',
+  output_conflict: '未到期的运行出现了业务写入证据。',
+  output_unverified: '尚未核实所有目标端均无业务写入。',
+  execution_unverified: '无法确认本轮未执行任务。',
+  unsupported_upstream_diagnostics: '当前框架未提供批次诊断。',
 }
 const outcome = computed(() => {
   const b = batch.value
   const c = counts.value
   if (props.run.exit_status === 'NOT_STARTED') return '未启动'
   if (b?.missing) return '待核对'
-  if (b?.origin === 'not_due') return '未到期'
+  if (b?.origin === 'not_due') return b.confirmed ? '未到期' : '等待核验'
   if (!c) return b?.batch_id ? '等待关批核验' : '等待开批决定'
   if (!c.total) return '空批已关'
   if (!c.failed) return '正常关批'
@@ -50,8 +57,8 @@ const outcome = computed(() => {
           {{ outcome }}
         </b>
       </div>
-      <p v-if="batch?.missing" class="stale">{{ missing[batch.missing] }} 结算未知。</p>
-      <p v-else-if="batch?.origin === 'not_due'" class="muted">协调器未开启新批次，本次不计为空批。</p>
+      <p v-if="batch?.missing" class="stale">{{ missing[batch.missing] ?? '批次证据不足。' }} 结算未知。</p>
+      <p v-else-if="batch?.origin === 'not_due' && batch.confirmed" class="muted">协调器未开启新批次，本次不计为空批。</p>
       <template v-else-if="counts">
         <p class="mono">
           已结算 {{ counts.done }} / {{ counts.total }} 条任务　成功 {{ counts.succeeded }} · 失败 {{ counts.failed }}
@@ -60,6 +67,10 @@ const outcome = computed(() => {
           {{ batch?.closed_by === 'peer' ? '其他执行者关批' : '本次执行关批' }} · 同批同代回执已核对
         </span>
       </template>
+      <p v-if="retained" class="muted">
+        待核对记录 {{ retained.done ?? '未知' }} / {{ retained.total ?? '未知' }} 条任务
+        · 成功 {{ retained.succeeded ?? '未知' }} · 失败 {{ retained.failed ?? '未知' }}
+      </p>
       <div v-if="biz" class="biz-timeliness" aria-label="批次时效分析">
         <span>
           有效速率：<b class="mono">{{ biz.effective_rate_per_min !== null ? `${biz.effective_rate_per_min} 条/分` : '—' }}</b>

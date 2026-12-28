@@ -31,6 +31,7 @@ const risks: Record<string, string> = {
   'batch.binding_mismatch': '协调器或任务源与原部署不符',
   'batch.runner_missing': '缺少同代执行回执或结算有缺口',
   'batch.receipt_mismatch': '本次批次记录与执行回执不符',
+  'task.empty_run_conflict': '本轮结算为零，队列或提交记录与之不符',
   'task.no_run_receipts': '本轮没有留存结算凭据，不能按零条结算',
   'task.receipt_mismatch': '本轮任务凭据与同代回执不一致',
   'task.runner_missing': '缺少同代 Runner 的完整任务结算回执',
@@ -50,6 +51,7 @@ const risks: Record<string, string> = {
   'delivery.incomplete': '交付未完成，核对已提交范围和剩余库存',
   storage_unobserved: '尚未读取业务存储证据',
   storage_unavailable: '业务存储暂不可读',
+  resource_changed: '原业务资源已释放或换代，请逐表核对占用与提交证据',
   storage_binding_mismatch: '业务存储与冻结部署不符',
   evidence_scan_incomplete: '提交证据仍在分批增量扫描中，暂未封口',
   receipt_budget_exceeded: '目标端收据量超过单轮预算上限，需人工核对或调大预算',
@@ -57,7 +59,9 @@ const risks: Record<string, string> = {
   unsupported_rule: '验收规则不受当前版本支持',
   queue_binding_mismatch: '业务队列数据集身份或世代与冻结部署不符',
   queue_identity_missing: '业务 Redis 缺少持久数据集身份标识',
-  queue_evidence_lost: '业务 Redis 重启后缺失已确认请求证据，需人工核对',
+  cooperation_aborted: '协作组已中止，需复核各成员退出和业务占用',
+  member_not_started: '部分成员未启动，不能按全组成功结算',
+  queue_evidence_lost: '队列确认记录缺失或与结算数量不符，需人工核对',
   'queue.delayed': '队列仍有延迟请求',
   'queue.ready': '队列仍有就绪请求',
   'queue.dead': '队列有死信',
@@ -148,17 +152,18 @@ const inventoryState = computed<'IDLE' | 'BUSY' | 'UNKNOWN'>(() => {
   const processing = inv.queue.processing
   const pendingAcks = inv.queue.pending_acks
   const leased = inv.outbox.leased
-  if (
-    typeof processing !== 'number' ||
-    processing < 0 ||
-    typeof pendingAcks !== 'number' ||
-    pendingAcks < 0 ||
-    typeof leased !== 'number' ||
-    leased < 0
-  ) {
+  const valid = (n: unknown): n is number => typeof n === 'number' && Number.isInteger(n) && n >= 0
+  if (!valid(processing) || !valid(pendingAcks) || !valid(leased)) {
     return 'UNKNOWN'
   }
   if (processing > 0 || pendingAcks > 0 || leased > 0) return 'BUSY'
+  if (props.run.spider_kind === 'TaskSpider' || props.run.spider_kind === 'BatchSpider') {
+    const dispatch = inv.task_dispatch
+    if (!dispatch || dispatch === 'NOT_APPLICABLE') return 'UNKNOWN'
+    const counts = [dispatch.active, dispatch.unsettled, dispatch.pending_nodes]
+    if (!counts.every(valid)) return 'UNKNOWN'
+    if (counts.some(n => n > 0)) return 'BUSY'
+  }
   return 'IDLE'
 })
 
@@ -166,10 +171,10 @@ const releaseBlockedByInventory = computed(() => inventoryState.value !== 'IDLE'
 
 const releaseBlockMessage = computed(() => {
   if (inventoryState.value === 'UNKNOWN') {
-    return '业务队列或 Outbox 库存当前为 UNKNOWN（不可读、身份不符或字段缺失）。按结算契约禁止提交人工核销，请先恢复业务存储并执行「重新核验补证」。'
+    return '队列、Outbox 或任务派发库存当前为 UNKNOWN（不可读、身份不符或字段缺失）。按结算契约禁止提交人工核销，请先恢复业务存储并执行「重新核验补证」。'
   }
   if (inventoryState.value === 'BUSY') {
-    return '业务队列仍有处理中/待确认租约或 Outbox 仍有已领取项（BUSY），禁止提交人工核销。'
+    return '队列、Outbox 或任务派发仍有在途工作（BUSY），禁止提交人工核销。'
   }
   return ''
 })
@@ -185,6 +190,7 @@ let pendingKey: string | null = null
 let pendingDigest = ''
 let pendingOpId: string | null = null
 let disposed = false
+let operationTimer: number
 let ticketSeq = 0
 
 const displayClaims = computed(() => {
@@ -265,7 +271,7 @@ async function submitTicket() {
       : await submitManualReview(props.run.crawl_run_id, body, pendingKey)
     pendingOpId = op.id
     while (!disposed && op.state === 'PENDING') {
-      await new Promise(resolve => window.setTimeout(resolve, 800))
+      await new Promise<void>(resolve => { operationTimer = window.setTimeout(resolve, 800) })
       if (disposed) return
       op = await readRunOperation(props.run.crawl_run_id, op.id)
     }
@@ -299,6 +305,7 @@ watch(
 )
 onUnmounted(() => {
   disposed = true
+  clearTimeout(operationTimer)
 })
 </script>
 

@@ -4,9 +4,7 @@
 绝不强抢任何未释放的 resource_claim，遇到 UNVERIFIED / CONFLICT / manual_review 或超时即保守中止。
 """
 
-from datetime import datetime
 import time
-from uuid import uuid4
 
 import sqlalchemy as sa
 
@@ -16,9 +14,8 @@ from strider_console.models import (
     job,
     pending_trigger,
     resource_claim,
-    trigger_record,
 )
-from strider_console.services import alerts
+from strider_console.services.pending import expiry, record_terminal_block, selected_trigger
 from strider_console.services.resources import job_slot
 from strider_console.services.snapshots import request_digest
 from strider_console.services.stops import lock_members
@@ -42,73 +39,6 @@ TRANSIENT_BLOCK_REASONS = frozenset(
 )
 
 
-def _record_terminal_block(
-    conn,
-    current,
-    target,
-    row,
-    *,
-    state: str,
-    reason: str,
-    now,
-    blocked_by: str | None = None,
-) -> dict:
-    response = {
-        "project_id": current.project_id,
-        "environment": row.environment,
-        "job_id": current.id,
-        "trigger_id": f"tr_{uuid4().hex}",
-        "crawl_run_id": None,
-        "decision": "BLOCKED",
-        "reason": reason,
-        "pending_trigger_id": row.id,
-        **({"blocked_by": blocked_by} if blocked_by else {}),
-    }
-    trigger_key = f"pending:{row.id}:{state.lower()}"
-    digest = request_digest({"pending_id": row.id, "state": state, "reason": reason})
-    conn.execute(
-        trigger_record.insert().values(
-            id=response["trigger_id"],
-            job_id=current.id,
-            trigger_key=trigger_key,
-            source=row.source,
-            caller=row.caller,
-            request_digest=digest,
-            scheduled_at=None,
-            decision="BLOCKED",
-            reason=reason,
-            blocked_by=blocked_by,
-            response=response,
-        )
-    )
-    conn.execute(
-        pending_trigger.update()
-        .where(pt.id == row.id)
-        .values(
-            state=state,
-            active_slot=None,
-            abort_reason=reason,
-            updated_at=now,
-        )
-    )
-    if row.mode == "REPLACE" and reason in (
-        "old_run_manual_review",
-        "old_run_conflict",
-        "old_run_unverified",
-        "replace_timeout",
-    ):
-        alerts.enqueue_replace_abort_alert(
-            conn,
-            current_job=current,
-            environment=row.environment,
-            target_run_id=blocked_by or row.target_run_id,
-            pending_trigger_id=row.id,
-            abort_reason=reason,
-            now=now if isinstance(now, datetime) else None,
-        )
-    return response
-
-
 def _advance_one(conn, pending_id: str, job_id: str) -> dict | None:
     # 1. 先锁 job 再锁 pending_trigger，与触发和恢复路径保持完全一致的锁序。
     current = conn.execute(
@@ -129,18 +59,17 @@ def _advance_one(conn, pending_id: str, job_id: str) -> dict | None:
     now = conn.scalar(sa.select(sa.func.utc_timestamp(6)))
 
     if target.environment != row.environment:
-        return _record_terminal_block(
-            conn, current, target, row, state="ABORTED", reason="schedule_scope_changed", now=now
+        return record_terminal_block(
+            conn, current, row, state="ABORTED", reason="schedule_scope_changed", now=now
         )
 
     # 2. REPLACE 模式强守卫：旧运行必须全员达到 VERIFIED/NOT_STARTED 且无冲突/人工核对。
     if row.mode == "REPLACE" and row.target_run_id:
         workers = lock_members(conn, row.target_run_id)
         if any(_worker_has_open_manual_review(conn, w) for w in workers):
-            return _record_terminal_block(
+            return record_terminal_block(
                 conn,
                 current,
-                target,
                 row,
                 state="ABORTED",
                 reason="old_run_manual_review",
@@ -148,10 +77,9 @@ def _advance_one(conn, pending_id: str, job_id: str) -> dict | None:
                 blocked_by=row.target_run_id,
             )
         if any(w.evidence_status == "CONFLICT" for w in workers):
-            return _record_terminal_block(
+            return record_terminal_block(
                 conn,
                 current,
-                target,
                 row,
                 state="ABORTED",
                 reason="old_run_conflict",
@@ -159,35 +87,28 @@ def _advance_one(conn, pending_id: str, job_id: str) -> dict | None:
                 blocked_by=row.target_run_id,
             )
         if any(w.exit_status == "UNVERIFIED" for w in workers):
-            return _record_terminal_block(
+            return record_terminal_block(
                 conn,
                 current,
-                target,
                 row,
                 state="ABORTED",
                 reason="old_run_unverified",
                 now=now,
                 blocked_by=row.target_run_id,
             )
-        if now >= row.deadline_at:
-            return _record_terminal_block(
-                conn,
-                current,
-                target,
-                row,
-                state="EXPIRED",
-                reason="replace_timeout",
-                now=now,
-                blocked_by=row.target_run_id,
-            )
-        if not workers or any(w.exit_status not in ("VERIFIED", "NOT_STARTED") for w in workers):
-            conn.execute(pending_trigger.update().where(pt.id == row.id).values(updated_at=now))
-            return None
-    else:
-        if now >= row.deadline_at:
-            return _record_terminal_block(
-                conn, current, target, row, state="EXPIRED", reason="wait_timeout", now=now
-            )
+    selected = selected_trigger(conn, row)
+    now = conn.scalar(sa.select(sa.func.utc_timestamp(6)))
+    stop = expiry(row, selected, now)
+    if stop:
+        return record_terminal_block(
+            conn, current, row, state=stop[0], reason=stop[1], now=now,
+            blocked_by=row.target_run_id,
+        )
+    if row.mode == "REPLACE" and (not row.target_run_id or not workers or any(
+        w.exit_status not in ("VERIFIED", "NOT_STARTED") for w in workers
+    )):
+        conn.execute(pending_trigger.update().where(pt.id == row.id).values(updated_at=now))
+        return None
 
     # 3. 核对作业计算槽是否已由旧运行自然释放（绝不强抢）。
     holder = conn.scalar(
@@ -215,16 +136,29 @@ def _advance_one(conn, pending_id: str, job_id: str) -> dict | None:
             allow_queue=False,
             respect_pending=False,
             source_override=row.source,
+            scheduled_at=selected.scheduled_at,
+            schedule_info=selected.response.get("schedule"),
+            selected_trigger_id=selected.id,
+            # 旧版未合并槽只存参数增量，仍须叠加作业参数。新意图已经冻结全部参数。
+            frozen_parameters=selected.response.get("selected_trigger_id") == selected.id,
         )
     except ManifestError:
         sp.rollback()
-        return _record_terminal_block(
-            conn, current, target, row, state="ABORTED", reason="invalid_job_parameters", now=now
+        return record_terminal_block(
+            conn, current, row, state="ABORTED", reason="invalid_job_parameters", now=now
         )
     except Exception:
         sp.rollback()
         raise
 
+    # 等待资源锁可能跨过截止。撤销保存点内的 Run、START、触发记录和占用。
+    now = conn.scalar(sa.select(sa.func.utc_timestamp(6)))
+    stop = expiry(row, selected, now)
+    if stop:
+        sp.rollback()
+        return record_terminal_block(
+            conn, current, row, state=stop[0], reason=stop[1], now=now, blocked_by=row.target_run_id
+        )
     if res["decision"] == "ACCEPTED":
         sp.commit()
         conn.execute(

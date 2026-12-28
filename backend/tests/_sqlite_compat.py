@@ -138,6 +138,8 @@ def _rewrite_sql(sql: str) -> str:
         sql,
         flags=re.IGNORECASE,
     )
+    # 执行沿革先按 JSON_TYPE 确认是数组，再读取其长度。
+    sql = re.sub(r"\bjson_length\(", "json_array_length(", sql, flags=re.IGNORECASE)
     sql = sql.replace("CURRENT_TIMESTAMP(6)", _SQLITE_NOW_6)
     return sql
 

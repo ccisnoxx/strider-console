@@ -128,6 +128,7 @@ def _targets(config, snapshot, keys):
     read_timeout = remaining_io_timeout(3.0)
     engine = sa.create_engine(
         sa.URL.create("mysql+pymysql", **config),
+        isolation_level="REPEATABLE READ",
         hide_parameters=True,
         connect_args={
             "init_command": "SET SESSION TRANSACTION READ ONLY",
@@ -153,7 +154,10 @@ def _targets(config, snapshot, keys):
                     commits = [c for c in data["commits"] if c["request_id"] == key]
                     if not receipts and not commits:
                         status = "absent"
-                    elif commits and all(valid_commit(c, run, sink, table) for c in commits):
+                    elif commits and all(
+                        valid_commit(c, run, sink, table, version=snapshot["settlement"]["version"])
+                        for c in commits
+                    ):
                         reserved = Counter()
                         for commit in commits:
                             reserved[commit["fencing_token"]] += commit["receipt_reserved_count"]

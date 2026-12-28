@@ -178,10 +178,10 @@ def test_p0_1_node_agent_uses_real_store_attribute():
     agent.context = SimpleNamespace(node_namespace="ns_p01")
     agent._manifest_profile_by_factory = {"pkg:fn": "heavy-mem"}
     agent._redis = MagicMock()
-    agent.store = MagicMock()
+    agent.store = MagicMock(spec_set=["get"])
 
     dry_rid = new_control_run_id(directive_kind="dry_run")
-    agent.store.get_run.return_value = SimpleNamespace(
+    agent.store.get.return_value = SimpleNamespace(
         request_digest="dig_p01",
         cooperation=None,
     )
@@ -208,6 +208,9 @@ def test_p0_1_node_agent_uses_real_store_attribute():
     agent._redis.get.return_value = raw_dir
     resolved = agent._resolve_run_directives(dry_rid, "pkg:fn")
     assert resolved == {"dry_run": True, "timeout_seconds": 90}
+    agent.store.get.return_value = SimpleNamespace(request_digest="other")
+    with pytest.raises(ValueError, match="directive_digest_mismatch"):
+        agent._resolve_run_directives(dry_rid, "pkg:fn")
 
 
 def test_p0_2_directives_fail_closed_on_missing_key_or_unverifiable_digest(tmp_path):
@@ -235,7 +238,7 @@ def test_p0_2_directives_fail_closed_on_missing_key_or_unverifiable_digest(tmp_p
     agent = object.__new__(NodeAgent)
     agent.context = SimpleNamespace(node_namespace="ns_p02")
     agent._redis = MagicMock()
-    agent.store = MagicMock()
+    agent.store = MagicMock(spec_set=["get"])
     agent._redis.get.return_value = None
 
     assert agent._resolve_run_directives(normal_rid) is None
@@ -246,7 +249,7 @@ def test_p0_2_directives_fail_closed_on_missing_key_or_unverifiable_digest(tmp_p
 
     # Redis 有键但 store 无法提供 request_digest -> 拒绝启动
     agent._redis.get.return_value = raw
-    agent.store.get_run.return_value = SimpleNamespace(request_digest=None)
+    agent.store.get.return_value = SimpleNamespace(request_digest=None)
     with pytest.raises(RuntimeError, match="directive_digest_unverifiable"):
         agent._resolve_run_directives(dry_rid)
 
@@ -296,7 +299,9 @@ def test_p1_1_script_checkpoint_not_started_releases_session_slot(console_engine
         dep_id, jid, op_sess = _seed_docker_checkpoint_env(conn)
         # 在发布清单与部署就绪证明中启用非并发 shared_ref 会话
         rel_id = conn.scalar(sa.select(deployment.c.release_id).where(deployment.c.id == dep_id))
-        old_manifest = conn.scalar(sa.select(release.c.manifest).where(release.c.id == rel_id))
+        old_manifest, registered = conn.execute(
+            sa.select(release.c.manifest, release.c.framework_version).where(release.c.id == rel_id)
+        ).one()
         m_doc = yaml.safe_load(old_manifest)
         m_doc["entries"][0]["capabilities"]["session"] = {
             "mode": "shared_ref",
@@ -304,7 +309,7 @@ def test_p1_1_script_checkpoint_not_started_releases_session_slot(console_engine
             "restore_strategy": "storage_state",
         }
         updated_manifest = yaml.safe_dump(m_doc, sort_keys=False)
-        parsed = parse_manifest(updated_manifest, framework_version="1.0.0a2")
+        parsed = parse_manifest(updated_manifest, framework_version=registered)
         conn.execute(
             release.update().where(release.c.id == rel_id).values(manifest=updated_manifest)
         )
@@ -803,7 +808,15 @@ def test_p2_1_dry_run_respects_active_pending_trigger(console_engine):
                 caller="scheduler",
                 decision="QUEUED",
                 request_digest="d_orig",
-                response={"decision": "QUEUED"},
+                scheduled_at=now_utc,
+                response={
+                    "decision": "QUEUED", "pending_trigger_id": "pt_p21",
+                    "schedule": {
+                        "kind": "date", "id": "sch_wait", "revision": 1,
+                        "environment": "prod", "timezone": "UTC", "catch_up_minutes": 10,
+                        "scheduled_at": now_utc.isoformat() + "Z", "run_at": now_utc.isoformat() + "Z",
+                    },
+                },
             )
         )
         conn.execute(

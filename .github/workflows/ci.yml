@@ -106,17 +106,23 @@ jobs:
       - name: Run full backend pytest regression suite
         env:
           PYTHONPATH: backend/src:backend
-        run: pytest backend/tests -q
+        run: pytest backend/tests -q --junitxml="$RUNNER_TEMP/backend-tests.xml"
 
-      - name: Verify frontend E2E fixture schema revision
-        env:
-          PYTHONPATH: backend/src:backend
-        run: pytest backend/tests/test_frontend_e2e_fixture.py -q
+      - name: Verify both schema checks passed in the backend suite
+        run: |
+          python - "$RUNNER_TEMP/backend-tests.xml" <<'PY'
+          import sys
+          import xml.etree.ElementTree as ET
 
-      - name: Verify release manifest schema revision
-        env:
-          PYTHONPATH: backend/src:backend
-        run: pytest backend/tests/test_delivery_pipeline.py::test_release_manifest_schema_revision_matches_alembic_head -q
+          cases = ET.parse(sys.argv[1]).findall(".//testcase")
+          for module, test in (
+              ("test_frontend_e2e_fixture", "test_frontend_e2e_fixture_seeds_current_platform_schema_revision"),
+              ("test_delivery_pipeline", "test_release_manifest_schema_revision_matches_alembic_head"),
+          ):
+              matches = [c for c in cases if c.get("classname", "").split(".")[-1] == module and c.get("name") == test]
+              if len(matches) != 1 or any(matches[0].find(tag) is not None for tag in ("skipped", "failure", "error")):
+                  sys.exit(f"Required schema check did not pass exactly once: {module}::{test}")
+          PY
 
       - name: Run local-smoke E2E acceptance gate
         run: python scripts/verify-e2e-live --mode local-smoke --json

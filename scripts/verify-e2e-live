@@ -3,7 +3,7 @@
 
 覆盖统一任务执行三类代表性任务与发布治理门禁：
 1. 交付版本与协议兼容校验（verify-delivery --installed --require-exact-version，可选 --wheel/--strider-repo/--check-remote/--require-published）
-2. MySQL 8 Alembic 迁移校验（离线 DDL 校验；传入 --mysql-url 时执行实机 0001->0020->0018->0020 往返）
+2. MySQL 8 Alembic 迁移校验（离线 DDL 校验；传入 --mysql-url 时执行实机 0001->0021->0018->0021 往返）
 3. 代表任务 A（Strider Runtime V2 自动遥测适配器）：构造期零副作用、stats/HookEvent/字段质量桥接
 4. 代表任务 B（零改造普通 Python 脚本 pure-python-script）：真实 worker_entry 退出码 0/非零映射与构建解耦
 5. 代表任务 C（检查点断点恢复 + 浏览器会话模板 + 产物独立核验/脱敏预览/摘要下载）
@@ -280,8 +280,6 @@ def _check_task_b_zero_mod_python_script(work_dir: Path) -> dict:
             "sha256:" + "a" * 64,
             "--image-id",
             "sha256:" + "a" * 64,
-            "--framework-version",
-            "1.0.0a2",
             "--artifact-out",
             str(pub / "artifacts.json"),
             "--baked-out",
@@ -410,8 +408,6 @@ def _check_task_c_checkpoint_and_browser_artifact(work_dir: Path) -> dict:
             "sha256:" + "b" * 64,
             "--image-id",
             "sha256:" + "b" * 64,
-            "--framework-version",
-            "1.0.0a2",
             "--browser-engine",
             "chromium",
             "--browser-version",
@@ -495,11 +491,14 @@ def _check_wp45_wp46_release_and_service_tokens(work_dir: Path) -> dict:
     from strider_console.services.settlement import expected_script_contract
     from tests._sqlite_compat import make_sqlite_engine
 
-    manifest_v1 = """apiVersion: strider.console/v1
+    from strider_console.release_manifest import load_release_manifest
+
+    framework_version = load_release_manifest()["strider"]["version"]
+    manifest_v1 = f"""apiVersion: strider.console/v1
 project: proj_wp47_e2e
 framework:
   name: strider
-  version: "1.0.0a2"
+  version: "{framework_version}"
 entries:
   - name: sync_script
     kind: PythonScript
@@ -530,10 +529,10 @@ entries:
 """
     manifest_v2 = manifest_v1.replace("default: 20", "default: 50")
     c_v1 = expected_script_contract(
-        parse_manifest(manifest_v1, framework_version="1.0.0a2").entries["sync_script"]
+        parse_manifest(manifest_v1, framework_version=framework_version).entries["sync_script"]
     )
     c_v2 = expected_script_contract(
-        parse_manifest(manifest_v2, framework_version="1.0.0a2").entries["sync_script"]
+        parse_manifest(manifest_v2, framework_version=framework_version).entries["sync_script"]
     )
 
     engine = make_sqlite_engine(work_dir / "wp45_wp46.db")
@@ -548,7 +547,7 @@ entries:
                 lock_digest="sha256:" + "a" * 64,
                 manifest=manifest_v1,
                 registry={"sync_script": "pkg:build_sync"},
-                framework_version="1.0.0a2",
+                framework_version=framework_version,
                 validation={"verified": True, "git_ref": "refs/tags/v1"},
             )
         )
@@ -625,7 +624,7 @@ entries:
         "lock_digest": "sha256:" + "b" * 64,
         "manifest": manifest_v2,
         "registry": {"sync_script": "pkg:build_sync"},
-        "framework_version": "1.0.0a2",
+        "framework_version": framework_version,
         "validation": {"verified": True, "git_ref": "refs/tags/v2"},
     }
     fake_dep_v2 = {

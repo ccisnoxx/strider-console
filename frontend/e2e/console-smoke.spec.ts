@@ -172,3 +172,129 @@ test('mobile 390px layout guard: dry-run compare table & checkpoint timeline sta
   const govOverflow = await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth)
   expect(govOverflow).toBeLessThanOrEqual(2)
 })
+
+const recoveryPath = '/api/v1/runs/run_recovery'
+
+async function setRecovery(page: Page, state: string) {
+  const response = await page.request.post('/__e2e__/recovery/' + state)
+  expect(response.status()).toBe(204)
+}
+
+async function openRecovery(page: Page, state: string) {
+  await setRecovery(page, state)
+  await loginAsOperator(page)
+  await page.getByRole('button', { name: '运行中心' }).click()
+  await page.getByTitle('run_recovery', { exact: true }).click()
+}
+
+test('C12 已结算失败后自动跟进恢复，退避降频，终态停止并打开正确后继', async ({ page }) => {
+  await page.clock.install()
+  const reads: string[] = []
+  page.on('response', async response => {
+    if (new URL(response.url()).pathname === recoveryPath) {
+      reads.push((await response.json()).auto_recovery_status.state)
+    }
+  })
+  await openRecovery(page, 'PENDING')
+  const overview = page.getByLabel('运行详情', { exact: true })
+  await expect(overview).toContainText('等待首次恢复评估')
+  await expect(overview).toContainText('已结算')
+  await expect(overview.locator('[data-state="FAILED"]')).toHaveText('未通过')
+  await setRecovery(page, 'SCHEDULED')
+  await page.clock.fastForward(3100)
+  await expect(overview).toContainText('退避等待')
+  await setRecovery(page, 'EXECUTING')
+  await page.clock.fastForward(10000)
+  expect(reads).toEqual(['PENDING', 'SCHEDULED'])
+  await page.clock.fastForward(21000)
+  await expect(overview).toContainText('核验执行中')
+  await setRecovery(page, 'ACCEPTED')
+  await page.clock.fastForward(3100)
+  const link = overview.getByRole('button', { name: /后继运行/ })
+  await expect(link).toHaveCount(1)
+  await expect(overview.locator('[data-state="FAILED"]')).toHaveText('未通过')
+  await page.clock.fastForward(90000)
+  await link.click()
+  await expect(page).toHaveURL(/\/runs\/run_successor$/)
+  await expect(overview.locator('[data-state="PASSED"]')).toHaveText('已通过')
+  expect(reads).toEqual(['PENDING', 'SCHEDULED', 'EXECUTING', 'ACCEPTED'])
+})
+
+test('C12 无需恢复、人工介入、取消、耗尽和阻断只在手动刷新后改变', async ({ page }) => {
+  await page.clock.install()
+  let reads = 0
+  page.on('request', request => { if (new URL(request.url()).pathname === recoveryPath) reads++ })
+  await openRecovery(page, 'NOT_REQUIRED')
+  const overview = page.getByLabel('运行详情', { exact: true })
+  await expect(overview).toContainText('无需自动恢复')
+  for (const [state, label] of [
+    ['CANCELLED', '已取消'], ['EXHAUSTED', '预算耗尽'], ['BLOCKED', '安全阻断'], ['MANUAL', '需人工核对'],
+  ]) {
+    await setRecovery(page, state)
+    await page.clock.fastForward(60000)
+    await overview.getByRole('button', { name: '刷新运行详情' }).click()
+    await expect(overview).toContainText(label)
+  }
+  await page.clock.fastForward(60000)
+  await overview.getByRole('button', { name: /查看异常处置/ }).click()
+  await expect(page.getByRole('button', { name: '刷新证据' })).toBeVisible()
+  expect(reads).toBe(5)
+})
+
+test('C12 旧接口允许手动刷新，恢复链截断不会隐藏当前后继', async ({ page }) => {
+  await page.clock.install()
+  let reads = 0
+  // 用真实详情响应构造旧版本字段缺失与仅有旧历史的两种响应。
+  await page.route('**' + recoveryPath, async route => {
+    const response = await route.fetch()
+    const json = await response.json()
+    if (++reads === 1) {
+      delete json.auto_recovery_status
+      json.auto_recovery_attempts = []
+    } else {
+      json.auto_recovery_attempts = Array.from({ length: 20 }, (_, i) => ({
+        ...json.auto_recovery_status.attempt,
+        id: 'prior' + i, source_execution_id: 'exec_prior' + i, state: 'CANCELLED',
+        target_crawl_run_id: null, target_execution_id: null,
+      }))
+    }
+    await route.fulfill({ response, json })
+  })
+  await openRecovery(page, 'ACCEPTED')
+  const overview = page.getByLabel('运行详情', { exact: true })
+  await expect(overview).toContainText('接口未提供本次恢复状态')
+  await expect(overview).not.toContainText('无需自动恢复')
+  await page.clock.fastForward(90000)
+  expect(reads).toBe(1)
+  await overview.getByRole('button', { name: '刷新运行详情' }).click()
+  await expect(overview.getByText('恢复链记录', { exact: true })).toHaveCount(20)
+  await expect(overview.getByRole('button', { name: /后继运行/ })).toHaveCount(1)
+  await page.clock.fastForward(90000)
+  expect(reads).toBe(2)
+})
+
+test('C12 切换运行和卸载后忽略迟到的待评估响应', async ({ page }) => {
+  await page.clock.install()
+  let release!: () => void
+  const wait = new Promise<void>(done => { release = done })
+  let reads = 0
+  await page.route('**' + recoveryPath, async route => {
+    reads++
+    const response = await route.fetch()
+    await wait
+    await route.fulfill({ response })
+  })
+  await openRecovery(page, 'PENDING')
+  await expect.poll(() => reads).toBe(1)
+  await page.getByRole('button', { name: '返回运行列表' }).click()
+  await page.getByTitle('run_successor', { exact: true }).click()
+  const overview = page.getByLabel('运行详情', { exact: true })
+  await expect(overview.locator('[data-state="PASSED"]')).toHaveText('已通过')
+  const lateResponse = page.waitForResponse(response => new URL(response.url()).pathname === recoveryPath)
+  release()
+  await lateResponse
+  await page.clock.fastForward(90000)
+  await expect(overview.locator('[data-state="PASSED"]')).toHaveText('已通过')
+  await expect(page).toHaveURL(/\/runs\/run_successor$/)
+  expect(reads).toBe(1)
+})

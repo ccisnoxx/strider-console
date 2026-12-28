@@ -40,9 +40,9 @@ from strider_console.services import (
     settlement,
     triggers,
 )
+from tests.fixtures_release import CURRENT_STRIDER_VERSION as FW
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-FW = "1.0.0a2"
 SHA_A = "sha256:" + "a" * 64
 
 
@@ -220,7 +220,7 @@ def test_alembic_0016_migration_graph_and_downgrade_upgrade_roundtrip(console_en
     cfg = Config(str(REPO_ROOT / "backend" / "alembic.ini"))
     cfg.set_main_option("script_location", str(REPO_ROOT / "backend" / "migrations"))
     scripts = ScriptDirectory.from_config(cfg)
-    assert scripts.get_heads() == ["0020"]
+    assert scripts.get_heads() == ["0021"]
     rev = scripts.get_revision("0016")
     assert rev is not None
     assert rev.down_revision == "0015"

@@ -27,6 +27,7 @@ const outcomeMeta: Record<string, { label: string; state: string }> = {
   not_started: { label: '整组未启动', state: 'NOT_APPLICABLE' },
   unverified: { label: '存在退出未核实成员', state: 'INCOMPLETE' },
   settled_succeeded: { label: '整组已成功结算', state: 'succeeded' },
+  settled_failed: { label: '整组已结算 · 业务验收失败', state: 'failed' },
   awaiting_settlement: { label: '全员已退出 · 等待整组结算', state: 'queued' },
   unknown: { label: '状态待核对', state: 'unobserved' },
 }

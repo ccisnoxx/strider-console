@@ -30,8 +30,9 @@ from strider_console.models import (
     run_field_quality,
     run_quality_samples,
 )
-from strider_console.services import logs
+from strider_console.services import diagnostic_summary, logs
 from strider_console.services.commits import read_revisions
+from strider_console.services.evidence import review_state
 from strider_console.services.history import utc_text
 from strider_console.services.stops import TERMINAL
 
@@ -448,39 +449,42 @@ def _compute_progress_and_eta(
     inv = assessment.get("inventory") if isinstance(assessment.get("inventory"), dict) else None
     queue = inv.get("queue") if isinstance(inv, dict) and isinstance(inv.get("queue"), dict) else None
 
-    if spider_kind == "TaskSpider" and task_mon:
+    sample_source = None
+    if spider_kind == "TaskSpider":
+        task_mon = task_mon or {}
         stock = task_mon.get("stock") if isinstance(task_mon.get("stock"), dict) else None
         settled = task_mon.get("settlement") if isinstance(task_mon.get("settlement"), dict) else None
         if stock:
+            sample_source = "stock"
             work_total = stock.get("total") if type(stock.get("total")) is int else None
             work_todo = stock.get("todo") if type(stock.get("todo")) is int else None
             work_doing = stock.get("doing") if type(stock.get("doing")) is int else None
-            s_ok = stock.get("succeeded") if type(stock.get("succeeded")) is int else 0
-            s_fail = stock.get("failed") if type(stock.get("failed")) is int else 0
-            work_done = s_ok + s_fail
+            s_ok = stock.get("succeeded") if type(stock.get("succeeded")) is int else None
+            s_fail = stock.get("failed") if type(stock.get("failed")) is int else None
+            if s_ok is not None and s_fail is not None:
+                work_done = s_ok + s_fail
             work_failed = s_fail
-        elif settled:
+        elif settled and task_mon.get("confirmed"):
+            sample_source = "settlement"
             work_done = settled.get("done") if type(settled.get("done")) is int else None
             work_failed = settled.get("failed") if type(settled.get("failed")) is int else None
     elif spider_kind == "BatchSpider":
         bset = (
             batch_mon.get("settlement")
-            if isinstance(batch_mon, dict) and isinstance(batch_mon.get("settlement"), dict)
+            if batch_mon and batch_mon.get("confirmed") and isinstance(batch_mon.get("settlement"), dict)
             else None
         )
         if bset:
+            sample_source = "settlement"
             work_total = bset.get("total") if type(bset.get("total")) is int else None
             work_done = bset.get("done") if type(bset.get("done")) is int else None
             work_failed = bset.get("failed") if type(bset.get("failed")) is int else None
             if work_total is not None and work_done is not None:
                 work_todo = max(0, work_total - work_done)
             work_doing = 0
-        else:
-            work_done = requests_succeeded
-            work_failed = requests_failed
-            if queue:
-                work_todo = queue.get("ready") if type(queue.get("ready")) is int else None
-                work_doing = queue.get("processing") if type(queue.get("processing")) is int else None
+        elif queue:
+            work_todo = queue.get("ready") if type(queue.get("ready")) is int else None
+            work_doing = queue.get("processing") if type(queue.get("processing")) is int else None
     elif spider_kind == "PythonScript":
         work_done = script_processed
         work_failed = script_errors
@@ -493,9 +497,16 @@ def _compute_progress_and_eta(
 
     now_ts = now_dt.replace(tzinfo=UTC).timestamp()
     samples = [dict(p) for p in (prior_samples or []) if isinstance(p, dict) and type(p.get("ts")) in (int, float)]
-    progress_val = work_done if work_done is not None else requests_succeeded
-
+    progress_val = work_done
     last_progress_at = prior_last_progress_at
+    if spider_kind in ("TaskSpider", "BatchSpider"):
+        # 升级前的样本可能是请求数。全表库存和本次结算也不能组成同一条速度曲线。
+        samples = [p for p in samples if sample_source and p.get("source") == sample_source]
+        if not samples:
+            last_progress_at = None
+    elif work_done is None:
+        progress_val = requests_succeeded
+
     if script_last_progress_at is not None and (
         last_progress_at is None or script_last_progress_at > last_progress_at
     ):
@@ -517,7 +528,10 @@ def _compute_progress_and_eta(
             prev_val is not None and progress_val != prev_val
         )
         if should_append:
-            samples.append({"ts": round(now_ts, 3), "done": int(progress_val)})
+            point = {"ts": round(now_ts, 3), "done": int(progress_val)}
+            if sample_source:
+                point["source"] = sample_source
+            samples.append(point)
             if len(samples) > MAX_PROGRESS_SAMPLES:
                 samples = samples[-MAX_PROGRESS_SAMPLES:]
 
@@ -705,11 +719,16 @@ def rollup_runs(
         for row in rows:
             if len(candidates) >= limit:
                 break
+            ex = execution.c
             exec_rows = conn.execute(
-                sa.select(execution)
+                sa.select(
+                    ex.id, ex.role, ex.slot, ex.superseded, ex.control_status, ex.exit_status, ex.exit_verified_at,
+                    ex.observed_at, ex.control_run_id, ex.owner_epoch,
+                    ex.recovery["node"].label("recovery_node"),
+                )
                 .where(execution.c.crawl_run_id == row.id, ~execution.c.superseded)
-                .order_by(execution.c.role.desc(), execution.c.slot, execution.c.id)
-            ).all()
+            )
+            exec_rows = diagnostic_summary.ordered_executions(exec_rows)
             ctrl_status, ex_status, finished_at, terminal = _aggregate_run_state(exec_rows)
             status_changed = (row.rbm_id is not None) and (
                 row.rbm_acceptance_status != row.acceptance_status
@@ -727,22 +746,12 @@ def rollup_runs(
                 )
                 is not None
             )
-            manual_closed = False
-            if terminal and not has_claim and row.acceptance_status == "UNKNOWN":
-                manual_closed = (
-                    conn.scalar(
-                        sa.select(sa.literal(1))
-                        .where(
-                            run_event.c.crawl_run_id == row.id,
-                            run_event.c.source == "manual_close",
-                        )
-                        .limit(1)
-                    )
-                    is not None
-                )
-
             snap = row.snapshot if isinstance(row.snapshot, dict) else {}
             primary_exec = exec_rows[0] if exec_rows else None
+            manual_closed = False
+            if terminal and not has_claim and row.acceptance_status == "UNKNOWN" and primary_exec:
+                _, manual_closed = review_state(conn, row.id, primary_exec.id)
+
             ev = run_event.c
             assess_conds = [ev.crawl_run_id == row.id, ev.source == "assessment"]
             if primary_exec is not None:
@@ -753,7 +762,7 @@ def rollup_runs(
                 assess_conds.append(ev.execution_id == snap.get("execution_id"))
             assess_row = (
                 conn.scalar(
-                    sa.select(ev.payload)
+                    sa.select(diagnostic_summary.event_payload)
                     .where(*assess_conds)
                     .order_by(ev.observed_at.desc(), ev.event_key.desc(), ev.id.desc())
                     .limit(1)
@@ -817,11 +826,7 @@ def rollup_runs(
             member_node = (
                 roster[e.id].get("node")
                 if e.id in roster
-                else (
-                    e.recovery.get("node")
-                    if isinstance(e.recovery, dict) and isinstance(e.recovery.get("node"), dict)
-                    else dep.get("node")
-                )
+                else (e.recovery_node if isinstance(e.recovery_node, dict) else dep.get("node"))
             )
             node_id = member_node.get("id") if isinstance(member_node, dict) else None
             summary = None

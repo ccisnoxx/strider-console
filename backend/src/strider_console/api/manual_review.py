@@ -7,7 +7,7 @@ from flask import Blueprint, g, request
 
 from strider_console.api.access import body_object, engine
 from strider_console.models import crawl_run, execution, run_operation
-from strider_console.services import access
+from strider_console.services import access, diagnostic_summary
 from strider_console.services.history import projection
 from strider_console.services.manual_review import ticket_view, validate_submission
 from strider_console.services.snapshots import request_digest
@@ -89,7 +89,7 @@ def submit(run_id):
                 if "UNIQUE" not in str(exc.orig) and exc.orig.args[0] != 1062:
                     raise
             existing = conn.execute(
-                sa.select(run_operation)
+                diagnostic_summary.operations
                 .where(op.request_key == request_key)
                 .with_for_update(read=True)
             ).one()

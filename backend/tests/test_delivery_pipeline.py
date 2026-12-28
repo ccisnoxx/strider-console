@@ -7,6 +7,7 @@ import sys
 import time
 import zipfile
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
@@ -17,6 +18,7 @@ from alembic.script import ScriptDirectory
 from strider_console.adapters.strider.dispatch import Control
 from strider_console.db import PLATFORM_SCHEMA_REVISION
 from strider_console.dispatcher.__main__ import _touch_health
+from strider_console.node_agent import NodeConfigError, load_deployment_context
 from strider_console.release_manifest import (
     DeliveryError,
     IncompatibleStriderError,
@@ -63,19 +65,7 @@ def _synthetic_manifest(wheel: Path, commit: str, version: str) -> dict:
             "wheel_url": f"https://example.com/{wheel.name}",
             "published": False,
         },
-        "protocols": {
-            "manifest_api_version": "strider.console/v1",
-            "control_protocol_version": "1",
-            "evidence_schema_version": "1",
-            "storage_schema_version": "1",
-            "redis_identity_schema_version": "1",
-            "settlement_adapter_version": "1",
-            "required_capabilities": [
-                "control.create_run_once",
-                "control.cooperation",
-                "pipelines.commit_evidence",
-            ],
-        },
+        "protocols": load_release_manifest(REPO_ROOT / "release-manifest.json")["protocols"],
         "services": {
             "redis_image": "redis:7.4.5-bookworm",
             "mysql_image": "mysql:8.4.6",
@@ -86,14 +76,123 @@ def _synthetic_manifest(wheel: Path, commit: str, version: str) -> dict:
 def test_release_manifest_is_valid_and_matches_installed_strider_capabilities():
     manifest = load_release_manifest(REPO_ROOT / "release-manifest.json")
     assert manifest["console"]["schema_revision"] == PLATFORM_SCHEMA_REVISION
-    assert manifest["strider"]["commit"] == "7bd66bc3775b9b49b5985d5795030dcdb4ac876f"
-    assert manifest["strider"]["version"] == "1.0.0a2"
-
+    assert len(set(manifest["protocols"]["required_capabilities"])) == 9
     probe = probe_installed_strider(manifest, require_exact_version=True)
     assert probe["compatible"] is True
-    assert probe["installed_version"] == "1.0.0a2"
+    assert probe["installed_version"] == manifest["strider"]["version"]
+    assert probe["protocols"] == manifest["protocols"]
+    assert probe["file_count"] == manifest["strider"]["file_count"]
+    assert probe["content_sha256"] == manifest["strider"]["content_sha256"]
+    assert Control({}).capabilities == probe["capabilities"]
     for cap in manifest["protocols"]["required_capabilities"]:
         assert probe["capabilities"][cap] is True
+
+
+_PROTOCOL_FIELDS = (
+    "control_protocol_version",
+    "evidence_schema_version",
+    "storage_schema_version",
+    "redis_identity_schema_version",
+    "settlement_adapter_version",
+)
+_PROTOCOL_ERRORS = [
+    (key, fault) for key in _PROTOCOL_FIELDS for fault in ("missing", "number", "wrong")
+] + [("required_capabilities", "shrink"), ("required_capabilities", "duplicate")]
+
+
+def _break_protocol(protocols, key, fault):
+    if fault == "missing":
+        del protocols[key]
+    elif fault == "number":
+        protocols[key] = int(protocols[key])
+    elif fault == "wrong":
+        protocols[key] = "1" if protocols[key] == "2" else "2"
+    elif fault == "shrink":
+        protocols[key].pop()
+    else:
+        protocols[key].append(protocols[key][0])
+
+
+def _reject_at_three_entries(tmp_path, monkeypatch, spec, reason):
+    override = tmp_path / "release-manifest.json"
+    override.write_text(json.dumps(spec), encoding="utf-8")
+    monkeypatch.setenv("CONSOLE_RELEASE_MANIFEST", str(override))
+    evidence = tmp_path / "result.json"
+    proc = subprocess.run(
+        [sys.executable, str(REPO_ROOT / "scripts/verify-delivery"), "--installed",
+         "--write-evidence", str(evidence)],
+        cwd=tmp_path, capture_output=True, text=True, check=False,
+    )
+    assert proc.returncode == 1 and not evidence.exists(), proc.stdout
+    assert reason in json.loads(proc.stderr)["error"]
+    with pytest.raises(RuntimeError, match=reason):
+        Control({})
+    # 校验必须在读取部署、连接 Redis 或启动 Supervisor 之前失败。
+    with pytest.raises(NodeConfigError, match=reason):
+        load_deployment_context(tmp_path / "not-created", "dep", "node")
+
+
+@pytest.mark.parametrize(("key", "fault"), _PROTOCOL_ERRORS)
+def test_protocol_mismatch_rejected_at_three_entries(tmp_path, monkeypatch, key, fault):
+    spec = load_release_manifest(REPO_ROOT / "release-manifest.json")
+    _break_protocol(spec["protocols"], key, fault)
+    _reject_at_three_entries(tmp_path, monkeypatch, spec, key)
+
+
+@pytest.mark.parametrize(("key", "fault"), _PROTOCOL_ERRORS)
+def test_native_declaration_cannot_downgrade_console_contract(monkeypatch, key, fault):
+    from strider import protocols
+
+    bad = protocols.console_protocols()
+    _break_protocol(bad, key, fault)
+
+    def incompatible():
+        return bad
+
+    incompatible.__module__ = protocols.__name__
+    monkeypatch.setattr(protocols, "console_protocols", incompatible)
+    with pytest.raises(IncompatibleStriderError, match=key):
+        probe_installed_strider()
+
+
+@pytest.mark.parametrize(("key", "value", "reason"), [
+    ("version", "1.0.0a2", "版本不匹配"),
+    ("version", "1.0.0a3", "版本不匹配"),
+    ("version", "1.0.0a4", "版本不匹配"),
+    ("file_count", 1, "实装文件数"),
+    ("content_sha256", "sha256:" + "0" * 64, "实装内容摘要"),
+])
+def test_wrong_installation_rejected_at_three_entries(tmp_path, monkeypatch, key, value, reason):
+    spec = load_release_manifest(REPO_ROOT / "release-manifest.json")
+    spec["strider"][key] = value
+    _reject_at_three_entries(tmp_path, monkeypatch, spec, reason)
+
+
+def test_capability_list_rejects_equal_length_substitution(tmp_path, monkeypatch):
+    spec = load_release_manifest(REPO_ROOT / "release-manifest.json")
+    spec["protocols"]["required_capabilities"][-1] = "pipelines.unknown"
+    _reject_at_three_entries(tmp_path, monkeypatch, spec, "required_capabilities")
+
+
+def test_incomplete_a2_and_each_missing_capability_are_rejected():
+    names = load_release_manifest()["protocols"]["required_capabilities"]
+    with patch("strider_console.release_manifest.pkg_version", return_value="1.0.0a2"):
+        with pytest.raises(IncompatibleStriderError, match="版本不匹配"):
+            probe_installed_strider(require_exact_version=False)
+    for missing in [names, *([name] for name in names)]:
+        matrix = {name: True for name in names if name not in missing}
+        with patch("strider_console.release_manifest._capability_checks", return_value=matrix):
+            with pytest.raises(IncompatibleStriderError) as err:
+                probe_installed_strider()
+        assert err.value.missing == tuple(missing)
+
+
+def test_installed_probe_rejects_shadowed_import(monkeypatch, tmp_path):
+    import strider.control
+
+    monkeypatch.setattr(strider.control, "__file__", str(tmp_path / "strider/control/__init__.py"))
+    with pytest.raises(IncompatibleStriderError, match="导入来源"):
+        probe_installed_strider()
 
 
 def test_release_manifest_schema_revision_matches_alembic_head():
@@ -103,6 +202,32 @@ def test_release_manifest_schema_revision_matches_alembic_head():
     heads = ScriptDirectory.from_config(cfg).get_heads()
     assert heads == [PLATFORM_SCHEMA_REVISION]
     assert manifest["console"]["schema_revision"] == heads[0]
+
+
+@pytest.mark.parametrize("lost", [None, "runtime_run_id", "snapshot_id", "binding_id", "seed_count"])
+def test_probe_requires_frozen_cooperation_identity(lost):
+    from strider_console.release_manifest import _record_capabilities
+
+    def parse(data):
+        return SimpleNamespace(**{**data, **({lost: None} if lost else {})})
+
+    class Record(SimpleNamespace):
+        def to_internal_dict(self):
+            return {"cooperation": vars(self.cooperation)}
+
+        @classmethod
+        def from_dict(cls, data):
+            return cls(cooperation=parse(data["cooperation"]))
+
+    class Group:
+        def prepare(self): ...
+        def settle(self, records): ...
+
+    Group.prepare.__module__ = Group.settle.__module__ = "strider.control"
+    ctrl = SimpleNamespace(
+        RunRecord=Record, CooperationPlan=SimpleNamespace(from_dict=parse), RedisCooperation=Group,
+    )
+    assert _record_capabilities(ctrl)["control.cooperation"] is (lost is None)
 
 
 def test_incompatible_strider_fails_fast_in_probe_and_control_init():
@@ -308,20 +433,19 @@ def test_verify_wheel_matches_git_archive_commit_deterministically(tmp_path):
     assert "整包摘要不匹配" in prep_bad.stderr
 
 
-def test_verify_delivery_cli_and_evidence_generation(tmp_path):
+@pytest.mark.parametrize("project_path", [False, True])
+def test_verify_delivery_cli_and_evidence_generation(tmp_path, project_path):
+    env = os.environ.copy()
+    env.pop("PYTHONPATH", None)
+    if project_path:
+        env["PYTHONPATH"] = str(REPO_ROOT / "backend/src")
+    manifest = load_release_manifest(REPO_ROOT / "release-manifest.json")
     evidence_path = tmp_path / "evidence.json"
+    cli = [sys.executable, str(REPO_ROOT / "scripts/verify-delivery"),
+           "--write-evidence", str(evidence_path)]
     proc = subprocess.run(
-        [
-            sys.executable,
-            str(REPO_ROOT / "scripts" / "verify-delivery"),
-            "--installed",
-            "--require-exact-version",
-            "--write-evidence",
-            str(evidence_path),
-        ],
-        capture_output=True,
-        text=True,
-        check=False,
+        [*cli, "--installed", "--require-exact-version"],
+        env=env, cwd=tmp_path, capture_output=True, text=True, check=False,
     )
     assert proc.returncode == 0, proc.stderr
     report = json.loads(evidence_path.read_text(encoding="utf-8"))
@@ -330,9 +454,10 @@ def test_verify_delivery_cli_and_evidence_generation(tmp_path):
         assert report["console"]["git_sha"]
     else:
         assert report["console"]["git_sha"] is None
-    assert report["strider"]["commit"] == "7bd66bc3775b9b49b5985d5795030dcdb4ac876f"
+    assert report["strider"]["commit"] == manifest["strider"]["commit"]
     assert report["installed_probe"]["compatible"] is True
-    assert report["installed_probe"]["installed_version"] == "1.0.0a2"
+    assert report["installed_probe"]["installed_version"] == manifest["strider"]["version"]
+    assert report["installed_probe"]["content_sha256"] == manifest["strider"]["content_sha256"]
 
 
 def test_web_api_import_isolation_does_not_load_dispatcher():
@@ -361,6 +486,11 @@ def test_web_api_import_isolation_does_not_load_dispatcher():
 
 def test_prepare_delivery_explains_unpublished_strider_without_local_input(tmp_path):
     clean_env = {k: v for k, v in os.environ.items() if k not in ("STRIDER_WHEEL", "STRIDER_REPO")}
+    manifest = load_release_manifest(REPO_ROOT / "release-manifest.json")
+    manifest["strider"].update(published=False, wheel_url="")
+    unpublished = tmp_path / "release-manifest.json"
+    unpublished.write_text(json.dumps(manifest), encoding="utf-8")
+    clean_env["CONSOLE_RELEASE_MANIFEST"] = str(unpublished)
     proc = subprocess.run(
         [
             str(REPO_ROOT / "scripts" / "prepare-delivery"),
@@ -504,6 +634,13 @@ with patch.object(m, "Control", return_value=MagicMock()), \\
 def test_production_deployment_templates_match_manifest_and_use_wsgi():
     manifest = load_release_manifest(REPO_ROOT / "release-manifest.json")
     dockerfile = (REPO_ROOT / "deploy" / "compose" / "console.Dockerfile").read_text(encoding="utf-8")
+    wheel = ".delivery/" + manifest["strider"]["wheel_filename"]
+    for path in (
+        "deploy/compose/console.Dockerfile", "deploy/compose/node-agent.Dockerfile",
+        "deploy/production/compose.yaml", "deploy/production/node-agent.compose.yaml",
+        "deploy/production/.env.example",
+    ):
+        assert wheel in (REPO_ROOT / path).read_text(encoding="utf-8"), path
     assert "gunicorn" in dockerfile
     assert "flask --app" not in dockerfile
     assert "scripts/verify-delivery" in dockerfile

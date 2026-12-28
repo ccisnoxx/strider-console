@@ -91,8 +91,9 @@ def _verdicts(conn, worker, acceptance):
             verdicts["delivery_abnormal"] = acceptance in ("FAILED", "UNKNOWN")
     elif worker.exit_status == "VERIFIED" and worker.control_status in ("failed", "stopped"):
         # 控制失败不等于写入失败；只在同代回执另有明确异常时同时报告交付。
-        delivery = conn.scalar(
-            sa.select(run_event.c.payload["delivery_status"].as_string())
+        # 先排序定位主键，避免 MySQL 把旧库存大数组带进排序缓冲区。
+        latest_id = (
+            sa.select(run_event.c.id)
             .where(
                 run_event.c.execution_id == worker.id,
                 run_event.c.owner_epoch == worker.owner_epoch,
@@ -100,6 +101,12 @@ def _verdicts(conn, worker, acceptance):
             )
             .order_by(run_event.c.event_key.desc())
             .limit(1)
+            .correlate(None)
+            .scalar_subquery()
+        )
+        delivery = conn.scalar(
+            sa.select(run_event.c.payload["delivery_status"].as_string())
+            .where(run_event.c.id == latest_id)
         )
         if delivery in ("failed", "partial_failure", "uncertain", "incomplete"):
             verdicts["delivery_abnormal"] = True
@@ -991,7 +998,7 @@ _ALERT_NEXT_STEPS = {
     "delivery_abnormal": "核对目标端提交证据、收据覆盖缺口与业务队列库存，必要时走人工核对工单。",
     "auto_recovery_exhausted": "自动恢复预算已耗尽；请打开运行详情排查根因，修复后再手动恢复或重跑。",
     "auto_recovery_blocked": "自动恢复因安全闸门或资源条件被阻止；请先人工核实后再决定恢复动作。",
-    "replace_aborted": "旧运行进入未核验、证据冲突、人工核对或停旧超时，已保守中止停旧启新且未强抢资源；请先打开旧运行详情人工核实。",
+    "replace_aborted": "停旧启新已中止。请核对中止原因、原触发记录和旧运行的实际退出状态。已发出的停止请求仍然有效。",
     "session_manual_intervention_required": "共享会话触发风控/人工验证闸门；请通过受控流程完成验证并更新外部会话存储后，再触发恢复或重跑。",
     "node_helper_errors": "脚本调用本地 Node.js Helper 出现异常或超时；请打开运行详情检查 component=node 日志与输入输出协议。",
     "silent_zero_write": "脚本正常退出且已处理上游记录，但有效写入量为 0；请排查目标站结构变更、过滤条件或下游写入路径。",

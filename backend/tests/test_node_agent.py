@@ -38,7 +38,7 @@ def _docker_manifest(project_id: str, entry: str) -> str:
         f"project: {project_id}\n"
         "framework:\n"
         "  name: strider\n"
-        "  version: 1.0.0a2\n"
+        f"  version: {version('strider')}\n"
         "spiders:\n"
         f"  - name: {entry}\n"
         "    kind: Spider\n"
@@ -86,7 +86,7 @@ def _prepare_remote_publication(pub_root: Path, biz_redis, *, project_id: str, e
             "source_digest": digest,
             "lock_digest": digest,
             "python_version": "3.12.11",
-            "framework_version": "1.0.0a2",
+            "framework_version": version("strider"),
             "manifest": manifest_text,
             "registry": registry,
             "passed": True,
@@ -111,7 +111,7 @@ def _prepare_remote_publication(pub_root: Path, biz_redis, *, project_id: str, e
         "entries": {entry: "Spider"},
         "image_id": digest,
         "python": "3.12.11",
-        "strider": "1.0.0a2",
+        "strider": version("strider"),
         "registry_digest": request_digest(registry),
         "bindings": bindings,
         "redis_generations": {"app_redis": 1},
@@ -128,6 +128,24 @@ def _prepare_remote_publication(pub_root: Path, biz_redis, *, project_id: str, e
         "repository": artifacts[build_id]["repository"],
         "checks": checks,
     }
+
+
+def test_node_deployment_requires_installed_framework_version(redis_factory, tmp_path):
+    from strider_console.node_agent import load_deployment_context
+
+    _prepare_remote_publication(
+        tmp_path, redis_factory("c01_node"), project_id="c01", entry="books", target_id="dep1"
+    )
+    context = load_deployment_context(tmp_path, "dep1", "node1")
+    assert context.build["framework_version"] == version("strider")
+    path = tmp_path / "artifacts.json"
+    artifacts = json.loads(path.read_text(encoding="utf-8"))
+    item = artifacts["rel_c01_1"]
+    item["manifest"] = item["manifest"].replace(item["framework_version"], "1.0.0a2")
+    item["framework_version"] = "1.0.0a2"
+    path.write_text(json.dumps(artifacts), encoding="utf-8")
+    with pytest.raises(NodeConfigError, match="部署指定的 Strider 版本"):
+        load_deployment_context(tmp_path, "dep1", "node1")
 
 
 def test_node_agent_live_inspect_forwards_session_provider_checks():
@@ -801,3 +819,59 @@ def test_node_agent_cli_exits_cleanly_on_sigterm_and_templates_are_valid(redis_f
         NodeConfig.from_dict({**example_cfg, "log_proxy": {"host": "0.0.0.0", "port": 9100, "token": ""}})
     with pytest.raises(NodeConfigError):
         NodeConfig.from_dict({**example_cfg, "heartbeat_interval_sec": 30.0})
+
+
+@pytest.mark.parametrize("failure", ["version", "storage", "missing", "python"])
+def test_seed_worker_requires_actual_image_protocol(failure):
+    from strider_console.node_agent import _verify_seed_worker
+    from strider_console.release_manifest import probe_installed_strider
+
+    probe = probe_installed_strider()
+    image = "sha256:" + "1" * 64
+    actual = [[3, 12], probe["installed_version"], dict(probe["protocols"])]
+    if failure == "version":
+        actual[1] = "1.0.0a3"
+    elif failure == "storage":
+        actual[2]["storage_schema_version"] = "2"
+    elif failure == "python":
+        actual[0] = [3, 11]
+
+    def runner(cmd, data, timeout):
+        assert data is None and "--pull=never" in cmd and image in cmd and "--rm" in cmd
+        assert cmd[cmd.index("--network") + 1] == "none"
+        return SimpleNamespace(returncode=int(failure == "missing"), stdout=json.dumps(actual))
+
+    with pytest.raises(NodeConfigError, match="投种协议"):
+        _verify_seed_worker("docker", image, probe["installed_version"], command_runner=runner)
+
+
+@pytest.mark.parametrize("fault", ["unknown_image", "epoch", "digest", "identity", "node_checks", "missing"])
+def test_seed_spawn_must_match_queued_deployment_before_docker(tmp_path, fault):
+    from strider_console.adapters.strider.output import DockerLoggingBackend
+    from strider_console.release_manifest import PROTOCOL_VERSIONS
+
+    agent = object.__new__(NodeAgent)
+    agent.config = SimpleNamespace(node_id="node-a")
+    target = "orders:build"
+    agent.context = SimpleNamespace(node_namespace="base:node:node-a", identity="deploy", registry={"orders": target})
+    agent._checks = {"docker_seed_protocol": dict(PROTOCOL_VERSIONS), "image_id": "sha256:" + "a" * 64}
+    agent.store = SimpleNamespace(get=lambda key: SimpleNamespace(
+        has_seed_plan=True, owner_epoch=2, host_id="node-a", request_digest="digest", spider_name="orders",
+    ))
+    pointer = {"digest": "digest", "identity": "deploy", "profile": "http-small",
+               "node_checks": publications.node_checks(agent._checks)}
+    if fault in pointer:
+        pointer[fault] = "other"
+    agent._redis = SimpleNamespace(get=lambda key: None if fault == "missing" else json.dumps(pointer))
+    calls = []
+    image = agent._checks["image_id"]
+    backend = DockerLoggingBackend(
+        image, tmp_path, verify_container_image=fault != "unknown_image", expected_image_id=image,
+        seed_profile_resolver=agent._seed_profile, command_runner=lambda cmd: calls.append(cmd),
+    )
+    with pytest.raises((NodeConfigError, RuntimeError), match="Docker 投种"):
+        backend.spawn(
+            run_id="test", target=target, owner_epoch=1 if fault == "epoch" else 2,
+            bootstrap_envelope={"docker_seed": {"cooperation": {}}},
+        )
+    assert calls == []

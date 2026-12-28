@@ -7,6 +7,7 @@ import sqlalchemy as sa
 
 from strider_console.models import deployment, job, schedule, trigger_record
 from strider_console.scheduler.cron import Calendar, utc_text
+from strider_console.services.pending import schedule_window
 from strider_console.services.snapshots import request_digest
 from strider_console.services.triggers import Conflict, decide, is_mysql_deadlock
 
@@ -76,13 +77,11 @@ def _advance(conn, job_id):
         sa.select(deployment).where(deployment.c.id == current.deployment_id)
     ).one()
     kind = getattr(plan, "kind", None) or "cron"
-    window = timedelta(minutes=plan.catch_up_minutes)
+    window = schedule_window(kind, plan.catch_up_minutes)
     moment = plan.next_at
 
     if kind == "date":
-        # catch_up_minutes=0 表示错过即跳过，保留 60 秒调度轮询抖动宽限避免正常到期被误判过期。
-        effective_window = timedelta(seconds=60) if plan.catch_up_minutes == 0 else window
-        skip = "misfire_expired" if now - moment > effective_window else None
+        skip = "misfire_expired" if now - moment > window else None
         result = _trigger(conn, current, target, plan, moment, skip)
         # 指定时间单次计划到期推进一次后同事务自动关闭，满足 ck_schedule_cursor 且绝不重复触发。
         conn.execute(

@@ -49,6 +49,7 @@ from strider_console.services import (
     triggers,
 )
 from strider_console.services.snapshots import request_digest
+from tests.fixtures_release import CURRENT_STRIDER_VERSION
 from tests.test_evidence_incremental_pagination import _commit_row, _seed_run
 from tests.test_resource_lock_policies import _register_project
 
@@ -258,7 +259,7 @@ def test_commit_pagination_colon_sink_cross_sink_conflict_and_child_prune_guards
                     "crawl_run_id": "cr_cm_001",
                     "sink_id": "catalog:products",
                     "commit_id": f"{idx:032x}",
-                    "evidence": commits._extract_evidence(_commit_row(runtime_id, idx)),
+                    "evidence": commits.commit_evidence(_commit_row(runtime_id, idx), "1"),
                 }
             )
         for idx in range(1, 9):
@@ -267,7 +268,7 @@ def test_commit_pagination_colon_sink_cross_sink_conflict_and_child_prune_guards
                     "crawl_run_id": "cr_cm_001",
                     "sink_id": "catalog:prices",
                     "commit_id": f"{idx + 100:032x}",
-                    "evidence": commits._extract_evidence(_commit_row(runtime_id, idx + 100)),
+                    "evidence": commits.commit_evidence(_commit_row(runtime_id, idx + 100), "1"),
                 }
             )
         conn.execute(delivery_commit.insert(), rows)
@@ -359,7 +360,7 @@ def test_commit_pagination_colon_sink_cross_sink_conflict_and_child_prune_guards
                     crawl_run_id=rid,
                     sink_id="main_sink",
                     commit_id=f"{1:032x}",
-                    evidence=commits._extract_evidence(_commit_row(rt, 1)),
+                    evidence=commits.commit_evidence(_commit_row(rt, 1), "1"),
                 )
             )
             conn.execute(
@@ -608,7 +609,7 @@ def test_fault_recovery_with_partition_lock_redis_restart_and_manual_closure(
         "project: rec_part\n"
         "framework:\n"
         "  name: strider\n"
-        "  version: 1.0.0a2\n"
+        f"  version: {CURRENT_STRIDER_VERSION}\n"
         "spiders:\n"
         "  - name: sync_part\n"
         "    kind: Spider\n"
@@ -653,7 +654,7 @@ def test_fault_recovery_with_partition_lock_redis_restart_and_manual_closure(
             "source_digest": digest,
             "lock_digest": digest,
             "python_version": "3.12.11",
-            "framework_version": "1.0.0a2",
+            "framework_version": CURRENT_STRIDER_VERSION,
             "manifest": manifest_text,
             "registry": {"sync_part": "rec_part.workers:build_sync"},
             "passed": True,
@@ -680,7 +681,7 @@ def test_fault_recovery_with_partition_lock_redis_restart_and_manual_closure(
         "entries": {"sync_part": "Spider"},
         "image_id": digest,
         "python": "3.12.11",
-        "strider": "1.0.0a2",
+        "strider": CURRENT_STRIDER_VERSION,
         "registry_digest": request_digest(artifacts["rel_rec_1"]["registry"]),
         "bindings": bindings,
         "redis_generations": {"app_redis": 1},
@@ -819,6 +820,7 @@ def test_fault_recovery_with_partition_lock_redis_restart_and_manual_closure(
     with biz_redis.client() as r:
         q = RedisLeaseQueue(ns, redis_client=r)
         r.zadd(q.key_completed, {"req_1": time.time()})
+        r.mset({q.key_eviction_baseline: 1, q.key_tombstone_evictions: 0})
     biz_redis.stop(save=True)
     biz_redis.start()
     with biz_redis.client() as r:
@@ -834,6 +836,7 @@ def test_fault_recovery_with_partition_lock_redis_restart_and_manual_closure(
         "sink_id": "rec_sink",
         "target_table": "orders_rec",
         "evidence_source": "sink_commit",
+        "first_receipt_id": 1, "statement_count": 1, "statement_sizes": [1],
         "ok": True,
         "status": "committed",
         "write_policy": "strict",
@@ -856,7 +859,7 @@ def test_fault_recovery_with_partition_lock_redis_restart_and_manual_closure(
         spider_name="sync_part",
         status=RunStatus.STOPPED,
         owner_epoch=1,
-        seed_cursor=1,
+        seed_cursor=1, seed_verified=1, seed_generation="g", seed_dataset="data",
         seed_complete=False,
     )
 
@@ -896,10 +899,10 @@ def test_fault_recovery_with_partition_lock_redis_restart_and_manual_closure(
             inv, gaps = _inventory(biz_redis.endpoint, snapshot, admission=False)
             return {"inventory": inv, "check": None, "gaps": gaps}
 
-    def _fake_settlement(route, snapshot, *, tasks_only=False, admission=False):
-        from strider_console.adapters.strider.evidence import _inventory
+    def _fake_settlement(route, snapshot, *, tasks_only=False, admission=False, seed_prefix=None, seed_intent=None):
+        from tests.fixtures_settlement import redis_only_inventory
 
-        inv, gaps = _inventory(biz_redis.endpoint, snapshot, admission=admission)
+        inv, gaps = redis_only_inventory(biz_redis.endpoint, snapshot, admission=admission)
         return {
             "inventory": inv,
             "gaps": gaps,
@@ -910,6 +913,22 @@ def test_fault_recovery_with_partition_lock_redis_restart_and_manual_closure(
                 "gaps": [],
             },
         }
+
+    ctrl = _FakeControl(biz_redis.endpoint)
+    # 控制记录已有投种进度，缺少数据集时即使队列数量吻合，也不能创建后继。
+    with console_engine.begin() as conn:
+        conn.execute(run_operation.insert().values(
+            id="op_no_dataset", crawl_run_id=run_id, execution_id=w1.id, account_id=op_sess.caller,
+            session_ref=op_sess.token_hash, kind="recover", request_key="rk_no_dataset", state="PENDING",
+        ))
+        starts = conn.scalar(sa.select(sa.func.count()).select_from(dispatch_outbox))
+    with patch.object(fake_record, "seed_dataset", None):
+        process_recovery(console_engine, ctrl)
+    with console_engine.connect() as conn:
+        denied = conn.execute(sa.select(run_operation).where(run_operation.c.id == "op_no_dataset")).one()
+        assert (denied.state, denied.reason) == ("REJECTED", "seed_unknown")
+        assert conn.scalar(sa.select(sa.func.count()).select_from(execution).where(execution.c.crawl_run_id == run_id)) == 1
+        assert conn.scalar(sa.select(sa.func.count()).select_from(dispatch_outbox)) == starts
 
     with console_engine.begin() as conn:
         conn.execute(
@@ -924,7 +943,6 @@ def test_fault_recovery_with_partition_lock_redis_restart_and_manual_closure(
                 state="PENDING",
             )
         )
-    ctrl = _FakeControl(biz_redis.endpoint)
     with patch("strider_console.dispatcher.recovery.settlement", side_effect=_fake_settlement):
         process_recovery(console_engine, ctrl)
 
@@ -1059,7 +1077,7 @@ def test_fault_recovery_with_partition_lock_redis_restart_and_manual_closure(
         spider_name="sync_part",
         status=RunStatus.STOPPED,
         owner_epoch=1,
-        seed_cursor=1,
+        seed_cursor=1, seed_verified=1, seed_generation="g", seed_dataset="data",
         seed_complete=False,
     )
     ctrl.bind = lambda snapshot, sending=False: SimpleNamespace(

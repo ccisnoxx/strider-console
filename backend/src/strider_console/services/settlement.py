@@ -1,15 +1,43 @@
 """通用结算适配器注册表与准入契约。执行前必须验证结算能力，并将适配器摘要冻结进运行快照。"""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 from strider_console.manifest import (
     SAFE_ID_RE,
     VERSION_RE,
     valid_batch_config,
+    valid_current_batch,
     valid_identifier,
     valid_targets,
 )
+from strider_console.release_manifest import PROTOCOL_VERSIONS
 from strider_console.services.snapshots import request_digest
+
+TRANSACTION_VERSION = PROTOCOL_VERSIONS["settlement_adapter_version"]
+
+
+def uses_native_task_inventory(snapshot: dict) -> bool:
+    return (
+        snapshot.get("spider_kind") in ("TaskSpider", "BatchSpider")
+        and (snapshot.get("settlement") or {}).get("version") == TRANSACTION_VERSION
+    )
+
+
+def same_redis_process(snapshot: dict, identity: dict) -> bool:
+    frozen = snapshot["deployment"].get("redis_identity") or {}
+    return (
+        identity.get("restarted") is False and bool(identity.get("process_run_id"))
+        and all(identity.get(k) is not None and identity[k] == frozen.get(k)
+                for k in ("dataset_id", "generation", "process_run_id"))
+    )
+
+
+def uses_native_spider_inventory(snapshot: dict) -> bool:
+    return (
+        snapshot.get("spider_kind") == "Spider" and "cooperation" not in snapshot
+        and snapshot.get("recovery_mode", "none") == "none"
+        and (snapshot.get("settlement") or {}).get("version") == TRANSACTION_VERSION
+    )
 
 
 class UnsupportedSettlement(Exception):
@@ -34,7 +62,7 @@ class SettlementAdapter:
     supported_rules: frozenset[str] = frozenset({"min_inserted"})
 
 
-BUILTIN_ADAPTERS: tuple[SettlementAdapter, ...] = (
+_V1_ADAPTERS = (
     SettlementAdapter(
         adapter_id="strider.spider.transactional",
         version="1",
@@ -81,6 +109,11 @@ BUILTIN_ADAPTERS: tuple[SettlementAdapter, ...] = (
         supported_rules=frozenset({"min_records"}),
     ),
 )
+
+# 新事务默认选择联合清单版本。原 v1 只按历史快照的显式版本读取。
+BUILTIN_ADAPTERS = tuple(
+    replace(adapter, version=TRANSACTION_VERSION) for adapter in _V1_ADAPTERS if adapter.requires_mysql
+) + _V1_ADAPTERS
 
 _REGISTRY: dict[tuple[str, str], SettlementAdapter] = {
     (adapter.adapter_id, adapter.version): adapter for adapter in BUILTIN_ADAPTERS
@@ -247,7 +280,10 @@ def resolve_settlement(
         adapter = get_adapter(entry.settlement_adapter, entry.settlement_version)
     else:
         adapter = default_adapter_for(entry.kind)
-    if adapter is None or entry.kind not in adapter.spider_kinds:
+    if (
+        adapter is None or entry.kind not in adapter.spider_kinds
+        or (adapter.requires_mysql and adapter.version != TRANSACTION_VERSION)
+    ):
         raise UnsupportedSettlement("unsupported_settlement")
 
     if not isinstance(readiness, dict) or readiness.get("ready") is not True or readiness.get("strict") is not True:
@@ -317,7 +353,7 @@ def resolve_settlement(
     batch = None
     if adapter.requires_batch_config:
         batch = (readiness.get("batches") or {}).get(entry.name) or readiness.get("batch")
-        if not valid_batch_config(batch, require_runs_table=True):
+        if not valid_current_batch(batch):
             raise UnsupportedSettlement("unsupported_settlement")
 
     if acceptance_rules is not None and not valid_acceptance_rules(
@@ -348,26 +384,21 @@ def verify_snapshot_settlement(snapshot: dict) -> SettlementAdapter | None:
     kind = snapshot.get("spider_kind", "Spider")
     desc = snapshot.get("settlement")
 
-    if desc is not None:
-        if (
-            not isinstance(desc, dict)
-            or desc.keys() != {"adapter_id", "version", "config_digest"}
-            or not isinstance(desc["adapter_id"], str)
-            or not isinstance(desc["version"], str)
-            or not isinstance(desc["config_digest"], str)
-        ):
-            return None
-        adapter = get_adapter(desc["adapter_id"], desc["version"])
-        if adapter is None or kind not in adapter.spider_kinds:
-            return None
-    else:
-        adapter = default_adapter_for(kind)
-        if adapter is None or not adapter.requires_mysql:
-            return None
+    if (
+        not isinstance(desc, dict)
+        or desc.keys() != {"adapter_id", "version", "config_digest"}
+        or not isinstance(desc["adapter_id"], str)
+        or not isinstance(desc["version"], str)
+        or not isinstance(desc["config_digest"], str)
+    ):
+        return None
+    adapter = get_adapter(desc["adapter_id"], desc["version"])
+    if adapter is None or kind not in adapter.spider_kinds:
+        return None
 
     if not adapter.requires_mysql:
         script_contract = dep.get("script_contract")
-        if not isinstance(script_contract, dict) or desc is None:
+        if not isinstance(script_contract, dict):
             return None
         if adapter.requires_artifact_check:
             from strider_console.services.artifact_verifier import validate_frozen_artifact_contract
@@ -395,16 +426,15 @@ def verify_snapshot_settlement(snapshot: dict) -> SettlementAdapter | None:
     sink_targets = dep.get("sink_targets")
     if not valid_targets(sink_targets):
         return None
-    if desc is not None:
-        expected = settlement_config_digest(
-            spider_kind=kind,
-            sink_targets=sink_targets,
-            task_table=dep.get("task_table") if adapter.requires_task_table else None,
-            batch=dep.get("batch") if adapter.requires_batch_config else None,
-            acceptance_rules=snapshot.get("acceptance_rules"),
-        )
-        if desc["config_digest"] != expected:
-            return None
+    expected = settlement_config_digest(
+        spider_kind=kind,
+        sink_targets=sink_targets,
+        task_table=dep.get("task_table") if adapter.requires_task_table else None,
+        batch=dep.get("batch") if adapter.requires_batch_config else None,
+        acceptance_rules=snapshot.get("acceptance_rules"),
+    )
+    if desc["config_digest"] != expected:
+        return None
 
     if adapter.requires_task_table and not valid_identifier(dep.get("task_table")):
         return None
@@ -413,3 +443,20 @@ def verify_snapshot_settlement(snapshot: dict) -> SettlementAdapter | None:
     ):
         return None
     return adapter
+
+
+def require_start_settlement(snapshot: dict) -> None:
+    """只有与本代写端匹配的完整快照可以发 START。历史读取仍按原版解析。"""
+    adapter = verify_snapshot_settlement(snapshot)
+    if (
+        adapter is None or (adapter.requires_mysql and adapter.version != TRANSACTION_VERSION)
+        or (adapter.requires_batch_config and not valid_current_batch(snapshot["deployment"].get("batch")))
+    ):
+        raise UnsupportedSettlement("unsupported_settlement")
+
+
+def check_recovery_settlement(snapshot, entry, target) -> None:
+    require_start_settlement(snapshot)
+    current = resolve_settlement(entry, target.bindings, target.readiness, snapshot["acceptance_rules"])
+    if current != snapshot["settlement"]:
+        raise UnsupportedSettlement("unsupported_settlement")

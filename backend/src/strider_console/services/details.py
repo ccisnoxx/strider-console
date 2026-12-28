@@ -13,9 +13,10 @@ from strider_console.models import (
     resource_claim,
     run_event,
 )
-from strider_console.services import access, logs
+from strider_console.services import access, diagnostic_summary, logs
 from strider_console.services.commits import commits_page as read_commits_page
 from strider_console.services.commits import read_revisions
+from strider_console.services.evidence import review_state
 from strider_console.services.history import projection, summary, utc_text
 from strider_console.services.monitoring_rollup import read_run_business_summary
 from strider_console.services.snapshots import local_operations
@@ -33,7 +34,7 @@ def _kind(key, task_tables):
     parts = json.loads(key)
     if parts[0] == "node":
         return "node"
-    if parts[0] == "job":
+    if parts[0] in ("job", "cooperation"):
         return "compute"
     if parts[0] == "session":
         return "session"
@@ -64,7 +65,7 @@ def _visible_events_clause(execution_id: str, snapshot: dict):
     return visible
 
 
-def _cooperation_summary(snapshot: dict, exec_rows, *, settled: bool) -> dict:
+def _cooperation_summary(snapshot: dict, exec_rows, *, assessment: dict) -> dict:
     members = snapshot["members"]
     active_rows = [e for e in exec_rows if not e.superseded]
     active_count = sum(
@@ -96,7 +97,12 @@ def _cooperation_summary(snapshot: dict, exec_rows, *, settled: bool) -> dict:
     elif stopped_count > 0 or not_started_count > 0:
         outcome = "aborted"
     elif active_rows and succeeded_count == len(active_rows):
-        outcome = "settled_succeeded" if settled else "awaiting_settlement"
+        if not assessment.get("settled"):
+            outcome = "awaiting_settlement"
+        else:
+            outcome = {"PASSED": "settled_succeeded", "FAILED": "settled_failed"}.get(
+                assessment.get("acceptance_status"), "unknown"
+            )
     else:
         outcome = "unknown"
 
@@ -202,6 +208,66 @@ def _decode_event_cursor(cursor: str) -> tuple[datetime, str, str]:
         raise InvalidEventCursor("invalid_cursor") from exc
 
 
+def _attempt_summary(row):
+    return {
+        "id": row.id,
+        "crawl_run_id": row.crawl_run_id,
+        "root_crawl_run_id": row.root_crawl_run_id,
+        "policy_revision": row.policy_revision,
+        "attempt_no": row.attempt_no,
+        "strategy": row.strategy,
+        "trigger_reason": row.trigger_reason,
+        "state": row.state,
+        "scheduled_at": utc_text(row.scheduled_at),
+        "source_execution_id": row.source_execution_id,
+        "target_execution_id": row.target_execution_id,
+        "target_crawl_run_id": row.target_crawl_run_id,
+        "detail": row.detail,
+        "created_at": utc_text(row.created_at),
+        "updated_at": utc_text(row.updated_at),
+    }
+
+
+def _recovery_status(conn, run, source_id):
+    """只投影当前执行的决定。链历史会截断，协作详情的展示成员也可能不是投种者。"""
+    snapshot = run.snapshot
+    if snapshot.get("dry_run") or run.source == "dry_run":
+        return {"state": "NOT_REQUIRED", "reason": "dry_run"}
+    if not (snapshot.get("auto_recovery_policy") or {}).get("enabled"):
+        return {"state": "NOT_REQUIRED", "reason": "disabled"}
+
+    ar = auto_recovery_attempt.c
+    attempt = conn.execute(sa.select(auto_recovery_attempt).where(
+        ar.crawl_run_id == run.id, ar.source_execution_id == source_id,
+        ar.project_id == run.project_id, ar.environment == run.environment,
+    )).one_or_none()
+    # 换代撤销留在历史中，当前卡片继续跟踪本代的宽限和重新评估。
+    reevaluating = run.recovery_due_at is not None or run.recovery_evaluation != "attempt_recorded"
+    if attempt and not (reevaluating and attempt.state == "CANCELLED" and attempt.detail == "source_changed"):
+        status = {"state": attempt.state, "attempt": _attempt_summary(attempt)}
+        if attempt.state == "SCHEDULED":
+            # 相对数据库时钟计算，浏览器与平台存在时差时也能按退避节奏复查。
+            status["check_in_seconds"] = max(0, (attempt.scheduled_at - run.read_at).total_seconds())
+        return status
+
+    reason = run.recovery_evaluation
+    if run.recovery_due_at is not None:
+        return {
+            "state": "WAITING" if reason else "PENDING",
+            "reason": reason,
+            "check_in_seconds": max(0, (run.recovery_due_at - run.read_at).total_seconds()),
+        }
+    if reason in ("window_expired", "invalid_roster"):
+        return {"state": "BLOCKED", "reason": reason}
+    if reason in ("disabled", "no_failure", "policy_mismatch", "user_stopped", "manual_recovery"):
+        return {"state": "NOT_REQUIRED", "reason": reason}
+    if not reason and (run.acceptance_status in ("PASSED", "NOT_APPLICABLE", "NOT_CONFIGURED")
+                       or run.exit_status == "NOT_STARTED"):
+        return {"state": "NOT_REQUIRED", "reason": "no_failure"}
+    # 旧失败没有可还原的决策时点，不能从一次空查询推断未命中策略。
+    return {"state": "UNKNOWN", "reason": reason}
+
+
 def detail(conn, operator, run_id, *, log_root=None, node_proxies=None, loki_url=None):
     run = conn.execute(projection().where(crawl_run.c.id == run_id)).one_or_none()
     if run is None:
@@ -221,7 +287,7 @@ def detail(conn, operator, run_id, *, log_root=None, node_proxies=None, loki_url
         assess_cond = sa.and_(assess_cond, ev.owner_epoch == run.owner_epoch)
     assessment = (
         conn.scalar(
-            sa.select(ev.payload)
+            sa.select(diagnostic_summary.event_payload)
             .where(assess_cond)
             .order_by(ev.observed_at.desc(), ev.event_key.desc(), ev.id.desc())
             .limit(1)
@@ -240,20 +306,10 @@ def detail(conn, operator, run_id, *, log_root=None, node_proxies=None, loki_url
     )
     seeds = latest_control.get("seeds") if isinstance(latest_control, dict) else None
 
-    manual_opened = bool(
-        conn.scalar(
-            sa.select(ev.id)
-            .where(visible, ev.source == "manual", ev.owner_epoch == run.owner_epoch)
-            .limit(1)
-        )
-    )
-    manual_closed = bool(
-        conn.scalar(
-            sa.select(ev.id)
-            .where(visible, ev.source == "manual_close", ev.owner_epoch == run.owner_epoch)
-            .limit(1)
-        )
-    )
+    # 成员按各自代次进入人工核对。组级工单由投种者一次结案，覆盖组内先前的人工标记。
+    source_id = snapshot["execution_id"] if "members" in snapshot else run.execution_id
+    ex = execution.c
+    manual_opened, manual_closed = review_state(conn, run.id, source_id)
 
     # 2. 详情仅内联有界事件切片；超大事件流通过 /runs/<id>/events 按游标分页读取。
     events_total = int(
@@ -261,7 +317,7 @@ def detail(conn, operator, run_id, *, log_root=None, node_proxies=None, loki_url
     )
     if events_total <= EVENT_INLINE_LIMIT:
         event_rows = conn.execute(
-            sa.select(run_event)
+            diagnostic_summary.events
             .where(visible)
             .order_by(ev.observed_at, ev.event_key, ev.id)
         ).all()
@@ -270,7 +326,7 @@ def detail(conn, operator, run_id, *, log_root=None, node_proxies=None, loki_url
         events_next_cursor = _encode_event_cursor(event_rows[-1]) if event_rows else None
     else:
         recent_desc = conn.execute(
-            sa.select(run_event)
+            diagnostic_summary.events
             .where(visible)
             .order_by(ev.observed_at.desc(), ev.event_key.desc(), ev.id.desc())
             .limit(EVENT_INLINE_LIMIT)
@@ -296,19 +352,31 @@ def detail(conn, operator, run_id, *, log_root=None, node_proxies=None, loki_url
         )
     ]
     roster = {m["execution_id"]: m for m in snapshot.get("members", [])}
+    # 恢复集合仍由派发器精确复验。详情只取执行沿革所需的游标、数量和节点。
+    prior = ex.recovery["prior_keys"]
+    prior_count = sa.case(
+        (ex.recovery["prior_key_count"].as_integer().is_not(None), ex.recovery["prior_key_count"].as_integer()),
+        (sa.func.lower(sa.func.json_type(prior)) == "array", sa.func.json_length(prior)),
+    )
     exec_rows = conn.execute(
-        sa.select(execution)
+        sa.select(
+            ex.id, ex.control_run_id, ex.attempt, ex.role, ex.slot, ex.superseded,
+            ex.desired_state, ex.control_status, ex.activation_stage, ex.exit_status,
+            ex.exit_code, ex.evidence_status, ex.owner_epoch, ex.observed_at,
+            ex.observation_failed_at, ex.recovery["node"].label("recovery_node"),
+            ex.recovery["resume_from"].label("resume_from"),
+            ex.recovery["checkpoint_id"].label("checkpoint_id"),
+            prior_count.label("prior_key_count"),
+        )
         .where(execution.c.crawl_run_id == run_id)
-        .order_by(execution.c.attempt, execution.c.role.desc(), execution.c.slot)
-    ).all()
+    )
+    exec_rows = sorted(diagnostic_summary.ordered_executions(exec_rows), key=lambda row: row.attempt)
     if roster:
         node = roster[run.execution_id]["node"]
     else:
         current_exec = next((e for e in exec_rows if e.id == run.execution_id), None)
         node = (
-            (current_exec.recovery or {}).get("node")
-            if current_exec is not None and isinstance(current_exec.recovery, dict)
-            else None
+            current_exec.recovery_node if current_exec is not None else None
         ) or snapshot["deployment"].get("node")
     attempts = []
     cp_overview = None
@@ -330,9 +398,7 @@ def detail(conn, operator, run_id, *, log_root=None, node_proxies=None, loki_url
             member_node
             if roster
             else (
-                (e.recovery or {}).get("node")
-                if isinstance(e.recovery, dict) and e.recovery.get("node")
-                else (snapshot["deployment"].get("node") if e.attempt == 1 else None)
+                e.recovery_node or (snapshot["deployment"].get("node") if e.attempt == 1 else None)
             )
         )
         item = {
@@ -364,18 +430,14 @@ def detail(conn, operator, run_id, *, log_root=None, node_proxies=None, loki_url
             "owner_epoch": e.owner_epoch,
             "observed_at": utc_text(e.observed_at),
             "observation_failed_at": utc_text(e.observation_failed_at),
-            "resume_from": e.recovery.get("resume_from") if isinstance(e.recovery, dict) else None,
-            "prior_keys": e.recovery.get("prior_keys", []) if isinstance(e.recovery, dict) else [],
-            **(
-                {"checkpoint_id": e.recovery.get("checkpoint_id")}
-                if isinstance(e.recovery, dict) and e.recovery.get("checkpoint_id")
-                else {}
-            ),
+            "resume_from": e.resume_from,
+            "prior_key_count": e.prior_key_count,
+            **({"checkpoint_id": e.checkpoint_id} if e.checkpoint_id else {}),
             **({"checkpoint": cp_by_exec[e.id]} if e.id in cp_by_exec else {}),
         }
         attempts.append(item)
     cooperation = (
-        _cooperation_summary(snapshot, exec_rows, settled=assessment.get("settled", False))
+        _cooperation_summary(snapshot, exec_rows, assessment=assessment)
         if roster
         else None
     )
@@ -396,26 +458,7 @@ def detail(conn, operator, run_id, *, log_root=None, node_proxies=None, loki_url
         .order_by(ar.attempt_no, ar.created_at, ar.id)
         .limit(20)
     ).all()
-    auto_recovery_attempts = [
-        {
-            "id": row.id,
-            "crawl_run_id": row.crawl_run_id,
-            "root_crawl_run_id": row.root_crawl_run_id,
-            "policy_revision": row.policy_revision,
-            "attempt_no": row.attempt_no,
-            "strategy": row.strategy,
-            "trigger_reason": row.trigger_reason,
-            "state": row.state,
-            "scheduled_at": utc_text(row.scheduled_at),
-            "source_execution_id": row.source_execution_id,
-            "target_execution_id": row.target_execution_id,
-            "target_crawl_run_id": row.target_crawl_run_id,
-            "detail": row.detail,
-            "created_at": utc_text(row.created_at),
-            "updated_at": utc_text(row.updated_at),
-        }
-        for row in ar_rows
-    ]
+    recovery = _recovery_status(conn, run, source_id)
     grant.record(conn, "read")
     return {
         **summary(run, grant.role),
@@ -486,7 +529,8 @@ def detail(conn, operator, run_id, *, log_root=None, node_proxies=None, loki_url
             if "auto_recovery_policy" in snapshot
             else {}
         ),
-        "auto_recovery_attempts": auto_recovery_attempts,
+        "auto_recovery_status": recovery,
+        "auto_recovery_attempts": [_attempt_summary(row) for row in ar_rows],
         "delivery_status": assessment.get("delivery_status", "unknown"),
         "run_result": assessment.get("run_result"),
         "risks": assessment.get("risks", []),
@@ -505,7 +549,7 @@ def detail(conn, operator, run_id, *, log_root=None, node_proxies=None, loki_url
         "conflicts": assessment.get("conflicts", []),
         "settled": assessment.get("settled", False),
         "held": held,
-        "manual_review": manual_opened and not manual_closed,
+        "manual_review": manual_opened,
         "manual_closed": manual_closed,
         "events": history,
         "events_total": events_total,
@@ -591,7 +635,7 @@ def events_page(
         else (ev.observed_at.desc(), ev.event_key.desc(), ev.id.desc())
     )
     rows = conn.execute(
-        sa.select(run_event)
+        diagnostic_summary.events
         .where(*query_conds)
         .order_by(*order_cols)
         .limit(limit + 1)

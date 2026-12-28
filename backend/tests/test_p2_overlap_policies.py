@@ -29,13 +29,14 @@ from strider_console.scheduler.pending import promote
 from strider_console.services import access
 from strider_console.services.resources import job_slot
 from strider_console.services.triggers import decide
+from tests.fixtures_release import CURRENT_STRIDER_VERSION
 from tests._sqlite_compat import make_sqlite_engine
 
-MANIFEST_YAML = """apiVersion: strider.console/v1
+MANIFEST_YAML = f"""apiVersion: strider.console/v1
 project: p2_overlap
 framework:
   name: strider
-  version: 1.0.0a2
+  version: {CURRENT_STRIDER_VERSION}
 spiders:
   - name: books
     kind: Spider
@@ -100,7 +101,7 @@ def _setup_env(tmp_path: Path):
                     "books": "p2_overlap.workers:build_books",
                     "books_alt": "p2_overlap.workers:build_books_alt",
                 },
-                framework_version="1.0.0a2",
+                framework_version=CURRENT_STRIDER_VERSION,
                 validation={"verified": True},
             )
         )
@@ -204,6 +205,7 @@ def _schedule_trigger_in_db(engine: sa.Engine, job_id: str, seq: int) -> dict:
         target = conn.execute(
             sa.select(deployment).where(deployment.c.id == current.deployment_id)
         ).one()
+        moment = conn.scalar(sa.select(sa.func.utc_timestamp(6)))
         return decide(
             conn,
             current,
@@ -212,6 +214,7 @@ def _schedule_trigger_in_db(engine: sa.Engine, job_id: str, seq: int) -> dict:
             digest=f"digest_{seq}",
             caller="scheduler",
             supplied={},
+            scheduled_at=moment,
             schedule_info={
                 "id": "sch_1",
                 "revision": 1,
@@ -220,7 +223,7 @@ def _schedule_trigger_in_db(engine: sa.Engine, job_id: str, seq: int) -> dict:
                 "cron": "*/5 * * * *",
                 "timezone": "UTC",
                 "catch_up_minutes": 15,
-                "scheduled_at": f"2026-01-01T00:{seq:02d}:00Z",
+                "scheduled_at": moment.isoformat() + "Z",
             },
         )
 

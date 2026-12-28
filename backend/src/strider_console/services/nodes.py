@@ -327,26 +327,36 @@ def allocate_on_node(
 
 
 def may_send(conn, snapshot):
+    """首发和进入 SENDING 前均锁定整组节点。各成员按相同顺序锁，单节点只读一次报告。"""
     dep = snapshot["deployment"]
-    node = dep["node"]
     target = conn.execute(sa.select(deployment).where(deployment.c.id == dep["id"])).one()
-    row = conn.execute(
-        sa.select(execution_node).where(_scope(target), c.node_id == node["id"]).with_for_update()
-    ).one_or_none()
-    if not row or not row.accepting or row.capacity != node["capacity"]:
+    if "node_checks" in dep and (
+        dep["node_checks"] != target.readiness.get("node_checks")
+        or dep.get("identity") != target.readiness.get("identity")
+    ):
         return False
-    report = _report(target, row.node_id)
-    if not report or report["capacity"] != row.capacity:
+    members = snapshot.get("members") or [{"node": dep["node"], "role": "worker"}]
+    placements = {m["node"]["id"] for m in members}
+    rows = conn.execute(
+        sa.select(execution_node).where(_scope(target), c.node_id.in_(placements))
+        .order_by(c.node_id).with_for_update()
+    ).all()
+    if len(rows) != len(placements) or any(not row.accepting for row in rows):
         return False
-    prof = snapshot.get("resource_profile")
-    if isinstance(prof, dict) and prof.get("required_labels"):
-        # 协作组 seeder 不要求专属消费者标签，仅校验普通运行及 consumer 成员。
-        members = snapshot.get("members") or []
-        is_seeder = bool(members and snapshot.get("execution_id") == members[0].get("execution_id"))
-        if not is_seeder:
-            live_labels = set(_safe_labels(report.get("labels")))
-            if not set(prof["required_labels"]) <= live_labels:
-                return False
+    reports = {}
+    for row in rows:
+        report = _report(target, row.node_id)
+        if not report or report["capacity"] != row.capacity:
+            return False
+        reports[row.node_id] = report
+    required = set((snapshot.get("resource_profile") or {}).get("required_labels", ()))
+    for member in members:
+        node = member["node"]
+        report = reports[node["id"]]
+        if report["capacity"] != node["capacity"]:
+            return False
+        if member["role"] != "seeder" and required and not required.issubset(_safe_labels(report.get("labels"))):
+            return False
     return True
 
 

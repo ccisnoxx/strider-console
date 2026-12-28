@@ -24,8 +24,11 @@ from strider_console.dispatcher.recovery import (
     Blocked,
     _build_rerun_snapshot,
     _business_keys,
+    _check_seed_binding,
+    _with_prefix,
     _fetch_business_facts,
     _materialize_rerun_snapshot,
+    _operation_facts,
     _read_previous_control,
     _validate_business_facts,
     _validate_previous_control,
@@ -40,15 +43,14 @@ from strider_console.models import (
     job,
     pending_trigger,
     resource_claim,
-    run_event,
     run_operation,
     trigger_record,
 )
 from strider_console.profiles import get_profile
 from strider_console.services import access, alerts, nodes, resources
 from strider_console.services.run_directives import new_control_run_id
-from strider_console.services.evidence import has_open_manual_review
-from strider_console.services.settlement import UnsupportedSettlement, resolve_settlement
+from strider_console.services.evidence import Archive, has_open_manual_review
+from strider_console.services.settlement import UnsupportedSettlement, check_recovery_settlement
 from strider_console.services.snapshots import (
     effective,
     member_snapshot,
@@ -56,7 +58,7 @@ from strider_console.services.snapshots import (
     request_digest,
     supports_operation,
 )
-from strider_console.services.stops import TERMINAL, lock_attempt, lock_intent, lock_members
+from strider_console.services.stops import TERMINAL, lock_intent, lock_members
 from strider_console.services.triggers import attach_claims, verified_entry
 
 log = logging.getLogger(__name__)
@@ -89,32 +91,24 @@ def _db_now(conn, now: datetime | None = None) -> datetime:
     return _utc_now(None)
 
 
-def _unverified_grace_elapsed(conn, workers, now_utc: datetime, grace_seconds: int) -> bool:
-    if grace_seconds <= 0:
-        return True
-    unv_workers = [w for w in workers if w.exit_status == "UNVERIFIED"]
-    if not unv_workers:
-        return True
-    first_obs = conn.scalar(
-        sa.select(sa.func.min(run_event.c.observed_at)).where(
-            run_event.c.execution_id.in_([w.id for w in unv_workers]),
-            run_event.c.source == "assessment",
-        )
-    )
-    if isinstance(first_obs, str):
-        first_obs = _utc_now(datetime.fromisoformat(first_obs.replace("Z", "+00:00")))
-    elif isinstance(first_obs, datetime):
-        first_obs = _utc_now(first_obs)
-    if first_obs is None:
-        obs_times = [
-            _utc_now(w.observed_at)
-            for w in unv_workers
-            if w.observed_at is not None
-        ]
-        if not obs_times:
-            return True
-        first_obs = min(obs_times)
-    return (now_utc - first_obs).total_seconds() >= grace_seconds
+def _unverified_deadline(conn, workers, now_utc, grace_seconds):
+    # 只使用仍未核实的成员。任一成员独立等满宽限即可阻断，已补证成员不再参与计时。
+    starts = []
+    for worker in workers:
+        if worker.exit_status != "UNVERIFIED":
+            continue
+        since = worker.unverified_since
+        if since is None:
+            # 升级前的成员可能只有旧的运行中 assessment，锁内首次可信观察从现在计。
+            since = now_utc
+            conn.execute(
+                execution.update().where(execution.c.id == worker.id).values(unverified_since=since)
+            )
+            Archive(conn, worker, worker.owner_epoch).add(
+                "recovery_clock", {"source": "first_observation"}
+            )
+        starts.append(since)
+    return min(starts) + timedelta(seconds=grace_seconds)
 
 
 def _action_name(strategy: str) -> str:
@@ -194,18 +188,13 @@ def _has_open_manual_review_any(conn, run_id: str, workers) -> bool:
     return pending_mr is not None
 
 
-def _has_manual_recovery_op(conn, run_id: str) -> bool:
-    return (
-        conn.scalar(
-            sa.select(run_operation.c.id)
-            .where(
-                run_operation.c.crawl_run_id == run_id,
-                run_operation.c.kind.in_(("recover", "rerun")),
-                run_operation.c.state.in_(("PENDING", "ACCEPTED")),
-            )
-            .limit(1)
-        )
-        is not None
+def _manual_recovery_state(conn, run_id: str) -> str | None:
+    op = run_operation.c
+    return conn.scalar(
+        sa.select(op.state).where(
+            op.crawl_run_id == run_id, op.kind.in_(("recover", "rerun")),
+            op.state.in_(("PENDING", "ACCEPTED")),
+        ).order_by((op.state == "ACCEPTED").desc()).limit(1)
     )
 
 
@@ -272,8 +261,9 @@ def _choose_strategy(
     held_keys = conn.scalars(
         sa.select(resource_claim.c.resource_key).where(resource_claim.c.crawl_run_id == run.id)
     ).all()
-    has_held_biz = any(json.loads(k)[0] not in ("job", "node") for k in held_keys)
-    expected_biz = [k for k in snap.get("resource_keys", []) if json.loads(k)[0] not in ("job", "node")]
+    slots = ("job", "node", "cooperation")
+    has_held_biz = any(json.loads(k)[0] not in slots for k in held_keys)
+    expected_biz = [k for k in snap.get("resource_keys", []) if json.loads(k)[0] not in slots]
 
     if wanted == "recover_only":
         if "members" in snap:
@@ -305,7 +295,12 @@ def _compute_backoff_seconds(policy: dict, attempt_no: int) -> int:
     return max(0, min(cap, delay))
 
 
-def _insert_attempt(
+def _next_version(row, now):
+    # 同一微秒内的撤销、重排与再领取也不能让旧执行者误认新领取。
+    return max(now, row.updated_at + timedelta(microseconds=1))
+
+
+def _save_attempt(
     conn,
     *,
     run,
@@ -320,34 +315,45 @@ def _insert_attempt(
     source_execution_id: str,
     detail: str | None,
     now_utc: datetime,
+    reusable,
 ) -> str | None:
+    values = dict(
+        crawl_run_id=run.id, root_crawl_run_id=root_id, job_id=job_id, project_id=run.project_id,
+        environment=run.environment, policy_revision=max(1, int(policy.get("policy_revision") or 1)),
+        attempt_no=max(1, attempt_no), strategy=strategy, trigger_reason=trigger_reason,
+        state=state, scheduled_at=scheduled_at, source_execution_id=source_execution_id,
+        detail=detail[:256] if detail else None, created_at=now_utc, updated_at=now_utc,
+    )
+    if reusable:
+        # 每个执行只保留一条决定。只允许重排已撤销、从未生成后继的候选。
+        ar = auto_recovery_attempt.c
+        values["updated_at"] = _next_version(reusable, now_utc)
+        changed = conn.execute(auto_recovery_attempt.update().where(
+            ar.id == reusable.id, ar.state == "CANCELLED", ar.detail == "source_changed",
+        ).values(**values))
+        return reusable.id if changed.rowcount else None
     ar_id = f"ar_{uuid4().hex}"
-    policy_rev = int(policy.get("policy_revision") or 1)
     try:
         with conn.begin_nested():
-            conn.execute(
-                auto_recovery_attempt.insert().values(
-                    id=ar_id,
-                    crawl_run_id=run.id,
-                    root_crawl_run_id=root_id,
-                    job_id=job_id,
-                    project_id=run.project_id,
-                    environment=run.environment,
-                    policy_revision=max(1, policy_rev),
-                    attempt_no=max(1, attempt_no),
-                    strategy=strategy,
-                    trigger_reason=trigger_reason,
-                    state=state,
-                    scheduled_at=scheduled_at,
-                    source_execution_id=source_execution_id,
-                    detail=detail[:256] if detail else None,
-                    created_at=now_utc,
-                    updated_at=now_utc,
-                )
-            )
+            conn.execute(auto_recovery_attempt.insert().values(id=ar_id, **values))
     except IntegrityError:
-        return None
+        ar = auto_recovery_attempt.c
+        if conn.scalar(sa.select(ar.id).where(
+            ar.crawl_run_id == run.id, ar.source_execution_id == source_execution_id
+        )):
+            return None
+        raise
     return ar_id
+
+
+def _due_candidates(now, limit):
+    cr = crawl_run.c
+    return (
+        sa.select(cr.id, cr.snapshot["job_id"].as_string())
+        .where(cr.recovery_due_at <= now)
+        .order_by(cr.recovery_due_at, cr.id)
+        .limit(limit)
+    )
 
 
 def schedule_auto_recoveries(
@@ -357,405 +363,186 @@ def schedule_auto_recoveries(
     now: datetime | None = None,
     unverified_grace_seconds: int = UNVERIFIED_GRACE_SECONDS,
 ) -> int:
-    """扫描近期终态异常运行并按作业自动恢复策略排程或触发阻断/预算耗尽告警。
-
-    按 (created_at, id) 游标分批翻页扫描，避免永久跳过记录占满单页造成队头饥饿。
-    """
-    ex = execution.c
-    ar = auto_recovery_attempt.c
-    cr = crawl_run.c
-    peer = execution.alias("peer").c
-    op = run_operation.c
-
-    existing = (
-        sa.select(ar.id)
-        .where(ar.crawl_run_id == ex.crawl_run_id, ar.source_execution_id == ex.id)
-        .exists()
-    )
-    manual_op_exists = (
-        sa.select(op.id)
-        .where(
-            op.crawl_run_id == ex.crawl_run_id,
-            op.kind.in_(("recover", "rerun")),
-            op.state.in_(("PENDING", "ACCEPTED")),
-        )
-        .exists()
-    )
-    coop_peer_issue = (
-        sa.select(peer.id)
-        .where(
-            peer.crawl_run_id == ex.crawl_run_id,
-            ~peer.superseded,
-            sa.or_(
-                peer.exit_status == "UNVERIFIED",
-                peer.evidence_status == "CONFLICT",
-                peer.control_status == "failed",
-            ),
-        )
-        .exists()
-    )
-
+    """按到期索引扫描，每条只在完成评估的事务中出队或延期。"""
     with engine_db_lock(engine), engine.connect() as conn:
-        now_utc = _db_now(conn, now)
-    since = now_utc - timedelta(hours=RECENT_SCAN_HOURS)
-
-    scheduled = 0
-    scanned = 0
-    cursor_ts: datetime | None = None
-    cursor_id: str | None = None
-    max_pages = max(1, (MAX_CANDIDATES_PER_TICK + CANDIDATE_PAGE_SIZE - 1) // CANDIDATE_PAGE_SIZE)
-
-    for _ in range(max_pages):
-        if scheduled >= limit or scanned >= MAX_CANDIDATES_PER_TICK:
-            break
-        conds = [
-            ~ex.superseded,
-            ex.role.in_(("worker", "seeder")),
-            ex.created_at >= since,
-            cr.snapshot[("auto_recovery_policy", "strategy")].as_string().is_not(None),
-            sa.or_(ex.role == "seeder", ex.desired_state != "STOP"),
-            sa.or_(
-                ex.exit_status == "UNVERIFIED",
-                ex.evidence_status == "CONFLICT",
-                ex.control_status == "failed",
-                sa.and_(ex.control_status == "succeeded", cr.acceptance_status == "FAILED"),
-                sa.and_(
-                    ex.role == "seeder",
-                    sa.or_(
-                        ex.control_status == "stopped",
-                        ex.exit_status == "NOT_STARTED",
-                        coop_peer_issue,
-                    ),
-                ),
-            ),
-            ~existing,
-            ~manual_op_exists,
-        ]
-        if cursor_ts is not None and cursor_id is not None:
-            conds.append(
-                sa.or_(
-                    ex.created_at > cursor_ts,
-                    sa.and_(ex.created_at == cursor_ts, ex.id > cursor_id),
-                )
-            )
-        page_limit = min(CANDIDATE_PAGE_SIZE, MAX_CANDIDATES_PER_TICK - scanned)
+        cutoff = _db_now(conn, now)
+    scheduled = scanned = 0
+    while scheduled < limit and scanned < MAX_CANDIDATES_PER_TICK:
+        size = min(CANDIDATE_PAGE_SIZE, MAX_CANDIDATES_PER_TICK - scanned)
         with engine_db_lock(engine), engine.connect() as conn:
-            candidates = conn.execute(
-                sa.select(ex.id, ex.crawl_run_id, ex.created_at)
-                .select_from(execution.join(crawl_run, cr.id == ex.crawl_run_id))
-                .where(*conds)
-                .order_by(ex.created_at, ex.id)
-                .limit(page_limit)
-            ).all()
-        if not candidates or len(candidates) == 0:
+            candidates = conn.execute(_due_candidates(cutoff, size)).all()
+        if not candidates:
             break
-        scanned += len(candidates)
-        last_ts = candidates[-1][2]
-        cursor_ts = (
-            _utc_now(datetime.fromisoformat(last_ts.replace("Z", "+00:00")))
-            if isinstance(last_ts, str)
-            else _utc_now(last_ts)
-        )
-        cursor_id = candidates[-1][0]
-
-        for exec_id, run_id, _ in candidates:
+        for run_id, job_id in candidates:
             if scheduled >= limit:
                 break
+            scanned += 1
             with engine_db_lock(engine), engine.execution_options(
                 isolation_level="READ COMMITTED"
             ).begin() as conn:
-                tx_now = _db_now(conn, now)
+                # 统一锁序。拿到成员锁后再读 Run，避免按锁外的验收、旧代或旧宽限作决定。
+                conn.execute(sa.select(job.c.id).where(job.c.id == job_id).with_for_update()).one()
+                workers = lock_members(conn, run_id)
                 run = conn.execute(
-                    sa.select(crawl_run).where(crawl_run.c.id == run_id)
-                ).one_or_none()
-                if run is None or not isinstance(run.snapshot, dict):
+                    sa.select(crawl_run).where(crawl_run.c.id == run_id).with_for_update()
+                ).one()
+                if run.recovery_due_at is None or run.recovery_due_at > cutoff:
                     continue
-                snap = run.snapshot
-                if snap.get("dry_run") is True:
-                    continue
-                policy = snap.get("auto_recovery_policy")
-                if not isinstance(policy, dict) or not policy.get("enabled"):
-                    continue
-                job_id = snap.get("job_id")
-                if not job_id:
-                    continue
-
-                # 统一锁序第一步：先锁 job，避免并发扫描与执行突破预算上限或死锁。
-                locked_job = conn.scalar(
-                    sa.select(job.c.id).where(job.c.id == job_id).with_for_update()
+                tx_now = _db_now(conn, now)
+                outcome, next_check = _evaluate_candidate(
+                    conn, run, workers, tx_now, unverified_grace_seconds
                 )
-                if locked_job is None:
-                    continue
-
-                # 已存在针对本源执行的自动恢复记录则跳过。
-                already = conn.scalar(
-                    sa.select(ar.id).where(
-                        ar.crawl_run_id == run_id,
-                        ar.source_execution_id == exec_id,
-                    )
+                conn.execute(
+                    crawl_run.update().where(crawl_run.c.id == run_id)
+                    .values(recovery_due_at=next_check, recovery_evaluation=outcome)
                 )
-                if already is not None:
-                    continue
-
-                if "members" in snap:
-                    workers = lock_members(conn, run_id)
-                    primary = next((w for w in workers if w.id == exec_id), None)
-                else:
-                    primary = conn.execute(
-                        sa.select(execution).where(ex.id == exec_id).with_for_update()
-                    ).one_or_none()
-                    workers = [primary] if primary is not None else []
-                if primary is None or primary.superseded:
-                    continue
-
-                # 若操作人已发起手动恢复/重跑，交由人工流程接管。
-                if _has_manual_recovery_op(conn, run_id):
-                    continue
-
-                # 硬闸门 1：用户/REPLACE 主动停止绝不自动重启。
-                if _has_user_stop_signal(conn, run_id, workers):
-                    continue
-
-                is_group = "members" in snap
-                # 协作组未全部进入终态或异常态前先等待。
-                if is_group and not any(
-                    w.exit_status == "UNVERIFIED" or w.evidence_status == "CONFLICT" for w in workers
-                ):
-                    if any(
-                        w.exit_status != "NOT_STARTED" and w.control_status not in TERMINAL
-                        for w in workers
-                    ):
-                        continue
-
-                root_id = snap.get("root_crawl_run_id") or run.id
-                chain_used = int(
-                    conn.scalar(
-                        sa.select(sa.func.count())
-                        .select_from(auto_recovery_attempt)
-                        .where(
-                            ar.root_crawl_run_id == root_id,
-                            ar.state.in_(BUDGET_COUNTED_STATES),
-                        )
-                    )
-                    or 0
-                )
-                next_attempt = chain_used + 1
-                max_retries = int(policy.get("max_retries", 2))
-                default_strategy = "recover" if policy.get("strategy") == "recover_only" else "rerun"
-
-                # 硬闸门 2：退出未核验（宽限后）/ 证据冲突 / 人工核对未结案。
-                unsafe_reason = None
-                if any(w.evidence_status == "CONFLICT" for w in workers):
-                    unsafe_reason = "evidence_conflict"
-                elif _has_open_manual_review_any(conn, run_id, workers):
-                    unsafe_reason = "manual_review_open"
-                elif any(w.exit_status == "UNVERIFIED" for w in workers):
-                    if not _unverified_grace_elapsed(conn, workers, tx_now, unverified_grace_seconds):
-                        continue
-                    unsafe_reason = "exit_unverified"
-
-                if unsafe_reason is not None:
-                    ar_id = _insert_attempt(
-                        conn,
-                        run=run,
-                        root_id=root_id,
-                        job_id=job_id,
-                        policy=policy,
-                        attempt_no=next_attempt,
-                        strategy=default_strategy,
-                        trigger_reason="unsafe_state",
-                        state="BLOCKED",
-                        scheduled_at=tx_now,
-                        source_execution_id=primary.id,
-                        detail=unsafe_reason,
-                        now_utc=tx_now,
-                    )
-                    if ar_id:
-                        _audit_auto(
-                            conn,
-                            strategy=default_strategy,
-                            run=run,
-                            decision="DENY",
-                            reason=unsafe_reason,
-                            result="blocked",
-                        )
-                        alerts.enqueue_auto_recovery_alert(
-                            conn,
-                            run=run,
-                            worker=primary,
-                            reason="auto_recovery_blocked",
-                            attempt_no=next_attempt,
-                            max_retries=max_retries,
-                            detail=unsafe_reason,
-                            strategy=default_strategy,
-                            now=tx_now,
-                        )
-                        scheduled += 1
-                    continue
-
-                # 尚未完成评估/释放结算前暂不调度，等待 evidence/cooperation 落盘验收状态。
-                if run.acceptance_status == "PENDING":
-                    continue
-
-                # 确认全部成员都处于可判定退出态（VERIFIED 或 NOT_STARTED）。
-                if any(w.exit_status not in ("VERIFIED", "NOT_STARTED") for w in workers):
-                    continue
-
-                trigger_reason = _classify_failure(run, workers)
-                if trigger_reason is None:
-                    continue
-                retry_on = policy.get("retry_on") or []
-                if trigger_reason not in retry_on:
-                    continue
-
-                chosen, block_detail = _choose_strategy(conn, run, snap, policy)
-                if chosen is None:
-                    fallback_strat = default_strategy
-                    ar_id = _insert_attempt(
-                        conn,
-                        run=run,
-                        root_id=root_id,
-                        job_id=job_id,
-                        policy=policy,
-                        attempt_no=next_attempt,
-                        strategy=fallback_strat,
-                        trigger_reason=trigger_reason,
-                        state="BLOCKED",
-                        scheduled_at=tx_now,
-                        source_execution_id=primary.id,
-                        detail=block_detail,
-                        now_utc=tx_now,
-                    )
-                    if ar_id:
-                        _audit_auto(
-                            conn,
-                            strategy=fallback_strat,
-                            run=run,
-                            decision="DENY",
-                            reason=block_detail or "unsupported_recovery",
-                            result="blocked",
-                        )
-                        alerts.enqueue_auto_recovery_alert(
-                            conn,
-                            run=run,
-                            worker=primary,
-                            reason="auto_recovery_blocked",
-                            attempt_no=next_attempt,
-                            max_retries=max_retries,
-                            detail=block_detail or "unsupported_recovery",
-                            strategy=fallback_strat,
-                            now=tx_now,
-                        )
-                        scheduled += 1
-                    continue
-
-                # 预算检查：单运行链 max_retries 与作业滑动窗口 window_max_restarts。
-                window_seconds = int(policy.get("window_seconds", 3600))
-                window_max = int(policy.get("window_max_restarts", 5))
-                window_start = tx_now - timedelta(seconds=window_seconds)
-                window_used = int(
-                    conn.scalar(
-                        sa.select(sa.func.count())
-                        .select_from(auto_recovery_attempt)
-                        .where(
-                            ar.job_id == job_id,
-                            ar.environment == run.environment,
-                            ar.created_at >= window_start,
-                            ar.state.in_(BUDGET_COUNTED_STATES),
-                        )
-                    )
-                    or 0
-                )
-                exhaust_reason = None
-                exhaust_detail = None
-                if chain_used >= max_retries:
-                    exhaust_reason = "max_retries_exceeded"
-                    exhaust_detail = f"max_retries_exceeded:{chain_used}/{max_retries}"
-                elif window_used >= window_max:
-                    exhaust_reason = "window_budget_exceeded"
-                    exhaust_detail = f"window_budget_exceeded:{window_used}/{window_max}"
-
-                if exhaust_reason is not None:
-                    ar_id = _insert_attempt(
-                        conn,
-                        run=run,
-                        root_id=root_id,
-                        job_id=job_id,
-                        policy=policy,
-                        attempt_no=next_attempt,
-                        strategy=chosen,
-                        trigger_reason=trigger_reason,
-                        state="EXHAUSTED",
-                        scheduled_at=tx_now,
-                        source_execution_id=primary.id,
-                        detail=exhaust_detail,
-                        now_utc=tx_now,
-                    )
-                    if ar_id:
-                        _audit_auto(
-                            conn,
-                            strategy=chosen,
-                            run=run,
-                            decision="DENY",
-                            reason=exhaust_reason,
-                            result="exhausted",
-                        )
-                        alerts.enqueue_auto_recovery_alert(
-                            conn,
-                            run=run,
-                            worker=primary,
-                            reason="auto_recovery_exhausted",
-                            attempt_no=next_attempt,
-                            max_retries=max_retries,
-                            detail=exhaust_detail,
-                            strategy=chosen,
-                            now=tx_now,
-                        )
-                        scheduled += 1
-                    continue
-
-                delay_sec = _compute_backoff_seconds(policy, next_attempt)
-                due_at = tx_now + timedelta(seconds=delay_sec)
-                ar_id = _insert_attempt(
-                    conn,
-                    run=run,
-                    root_id=root_id,
-                    job_id=job_id,
-                    policy=policy,
-                    attempt_no=next_attempt,
-                    strategy=chosen,
-                    trigger_reason=trigger_reason,
-                    state="SCHEDULED",
-                    scheduled_at=due_at,
-                    source_execution_id=primary.id,
-                    detail=f"backoff:{delay_sec}s",
-                    now_utc=tx_now,
-                )
-                if ar_id:
-                    scheduled += 1
-        if len(candidates) < page_limit:
+                scheduled += int(outcome == "attempt_recorded")
+        if len(candidates) < size:
             break
     return scheduled
 
 
-def _validate_auto_platform(conn, run, ar_row):
-    """在已持有 job 与 auto_recovery_attempt 锁的前提下按规范锁序核验平台前置条件（无外部 I/O）。"""
-    if "members" in run.snapshot:
-        workers = lock_members(conn, run.id)
-        worker = next((m for m in workers if m.id == ar_row.source_execution_id), None)
-        if worker is None:
-            raise Blocked("stale_execution")
-        start = lock_intent(conn, worker.id, "START")
+def _evaluate_candidate(conn, run, workers, tx_now, grace_seconds):
+    """返回本次结果和下一次检查时间。没有后续检查的决定不再占用扫描页。"""
+    snap = run.snapshot
+    run_id = run.id
+    policy = snap.get("auto_recovery_policy")
+    if snap.get("dry_run") or not policy or not policy.get("enabled"):
+        return "disabled", None
+    ar = auto_recovery_attempt.c
+    primary = next((w for w in workers if w.role in ("worker", "seeder")), None)
+    if primary is None or ("members" in snap and {w.id for w in workers} != {
+        m["execution_id"] for m in snap["members"]
+    }):
+        return "invalid_roster", None
+    existing = conn.execute(sa.select(auto_recovery_attempt).where(
+        ar.crawl_run_id == run_id, ar.source_execution_id == primary.id
+    ).with_for_update()).one_or_none()
+    if existing:
+        if existing.state in ("SCHEDULED", "EXECUTING"):
+            _mark_attempt_blocked_or_cancelled(
+                conn, existing, run, primary, "source_changed", now_utc=tx_now,
+            )
+        elif existing.state != "CANCELLED" or existing.detail != "source_changed":
+            return "already_evaluated", None
+    if _has_user_stop_signal(conn, run_id, workers):
+        return "user_stopped", None
+    if run.recovery_failure_at is None:
+        return "unknown_failure_time", None
+    if tx_now - run.recovery_failure_at > timedelta(hours=RECENT_SCAN_HOURS):
+        return "window_expired", None
+
+    manual = _manual_recovery_state(conn, run_id)
+    if manual == "PENDING":
+        return "waiting_for_manual", tx_now + timedelta(seconds=1)
+    if manual == "ACCEPTED":
+        return "manual_recovery", None
+    unsafe_reason = None
+    if any(w.evidence_status == "CONFLICT" for w in workers):
+        unsafe_reason = "evidence_conflict"
+    elif _has_open_manual_review_any(conn, run_id, workers):
+        unsafe_reason = "manual_review_open"
+    elif any(w.exit_status == "UNVERIFIED" for w in workers):
+        deadline = _unverified_deadline(conn, workers, tx_now, grace_seconds)
+        if tx_now < deadline:
+            return "waiting_for_exit", min(deadline, tx_now + timedelta(seconds=1))
+        unsafe_reason = "exit_unverified"
+    elif run.acceptance_status == "PENDING" or any(
+        w.exit_status != "NOT_STARTED" and (
+            w.control_status not in TERMINAL or w.exit_status != "VERIFIED"
+        ) for w in workers
+    ):
+        return "waiting_for_evidence", tx_now + timedelta(seconds=1)
+    return _record_decision(conn, run, primary, workers, policy, unsafe_reason, tx_now, existing), None
+
+
+def _record_decision(conn, run, primary, workers, policy, unsafe_reason, tx_now, existing):
+    ar = auto_recovery_attempt.c
+    snap = run.snapshot
+    job_id = snap["job_id"]
+    trigger_reason = "unsafe_state" if unsafe_reason else _classify_failure(run, workers)
+    if trigger_reason is None:
+        return "no_failure"
+    if not unsafe_reason and trigger_reason not in (policy.get("retry_on") or []):
+        return "policy_mismatch"
+
+    root_id = snap.get("root_crawl_run_id") or run.id
+    # 其他运行的换代可能已提交但尚未被扫描。已经生成后继的尝试始终计费。
+    budget = sa.select(sa.func.count()).select_from(
+        auto_recovery_attempt.join(crawl_run, crawl_run.c.id == ar.crawl_run_id)
+    ).where(
+        ar.state.in_(BUDGET_COUNTED_STATES),
+        sa.or_(ar.state == "ACCEPTED", crawl_run.c.recovery_due_at.is_(None)),
+    )
+    chain_used = conn.scalar(budget.where(ar.root_crawl_run_id == root_id))
+    next_attempt = chain_used + 1
+    max_retries = int(policy.get("max_retries", 2))
+    strategy = "recover" if policy.get("strategy") == "recover_only" else "rerun"
+    if unsafe_reason is None:
+        chosen, unsafe_reason = _choose_strategy(conn, run, snap, policy)
+        if chosen:
+            strategy = chosen
+    due_at = tx_now
+    if unsafe_reason:
+        state, reason, detail = "BLOCKED", unsafe_reason, unsafe_reason
+    elif chain_used >= max_retries:
+        state, reason = "EXHAUSTED", "max_retries_exceeded"
+        detail = f"{reason}:{chain_used}/{max_retries}"
     else:
-        worker, start = lock_attempt(conn, ar_row.source_execution_id)
-        workers = [worker]
-    if worker.superseded or worker.crawl_run_id != run.id:
+        window_start = tx_now - timedelta(seconds=int(policy.get("window_seconds", 3600)))
+        window_max = int(policy.get("window_max_restarts", 5))
+        window_used = conn.scalar(budget.where(
+            ar.job_id == job_id, ar.environment == run.environment, ar.created_at >= window_start,
+        ))
+        if window_used >= window_max:
+            state, reason = "EXHAUSTED", "window_budget_exceeded"
+            detail = f"{reason}:{window_used}/{window_max}"
+        else:
+            delay = _compute_backoff_seconds(policy, next_attempt)
+            state, detail = "SCHEDULED", f"backoff:{delay}s"
+            due_at += timedelta(seconds=delay)
+
+    ar_id = _save_attempt(
+        conn, run=run, root_id=root_id, job_id=job_id, policy=policy, attempt_no=next_attempt,
+        strategy=strategy, trigger_reason=trigger_reason, state=state, scheduled_at=due_at,
+        source_execution_id=primary.id, detail=detail, now_utc=tx_now, reusable=existing,
+    )
+    if not ar_id:
+        return "already_evaluated"
+    if state != "SCHEDULED":
+        _audit_auto(
+            conn, strategy=strategy, run=run, decision="DENY", reason=reason, result=state.lower(),
+        )
+        alerts.enqueue_auto_recovery_alert(
+            conn, run=run, worker=primary, reason=f"auto_recovery_{state.lower()}",
+            attempt_no=next_attempt, max_retries=max_retries, detail=detail,
+            strategy=strategy, now=tx_now,
+        )
+    return "attempt_recorded"
+
+
+def _lock_source(conn, row):
+    # 观测与结算在成员锁内更新 Run。先等成员，再读取最新评估信号。
+    workers = lock_members(conn, row.crawl_run_id)
+    run = conn.execute(
+        sa.select(crawl_run).where(crawl_run.c.id == row.crawl_run_id).with_for_update()
+    ).one_or_none()
+    worker = next((m for m in workers if m.id == row.source_execution_id), None)
+    return run, worker, workers
+
+
+def _validate_auto_platform(conn, run, ar_row, worker, workers):
+    """在已持有 job、排程和成员锁时核验平台前提（无外部 I/O）。"""
+    if worker is None:
         raise Blocked("stale_execution")
-    if _has_manual_recovery_op(conn, run.id):
+    start = lock_intent(conn, worker.id, "START")
+    if _manual_recovery_state(conn, run.id):
         raise Blocked("superseded_by_operator")
 
     if _has_user_stop_signal(conn, run.id, workers):
         raise Blocked("user_stopped")
+    if run.recovery_due_at is not None or _classify_failure(run, workers) != ar_row.trigger_reason:
+        raise Blocked("source_changed")
     if _has_open_manual_review_any(conn, run.id, workers):
         raise Blocked("manual_review_open")
 
@@ -795,8 +582,9 @@ def _validate_auto_platform(conn, run, ar_row):
 
     target = conn.execute(sa.select(deployment).where(deployment.c.id == dep["id"])).one()
     entry = verified_entry(conn, target, snapshot["entry"])
+    _check_seed_binding(snapshot, target, entry)
     try:
-        resolve_settlement(entry, target.bindings, target.readiness, snapshot["acceptance_rules"])
+        check_recovery_settlement(snapshot, entry, target)
     except UnsupportedSettlement as exc:
         raise Blocked(exc.reason) from exc
 
@@ -880,11 +668,11 @@ def _mark_attempt_blocked_or_cancelled(
 ) -> None:
     policy = run.snapshot.get("auto_recovery_policy") or {}
     max_retries = int(policy.get("max_retries", 2))
-    if reason in ("stale_execution", "superseded_by_operator", "user_stopped"):
+    if reason in ("stale_execution", "superseded_by_operator", "user_stopped", "source_changed"):
         conn.execute(
             auto_recovery_attempt.update()
             .where(auto_recovery_attempt.c.id == ar_row.id)
-            .values(state="CANCELLED", detail=reason[:256], updated_at=now_utc)
+            .values(state="CANCELLED", detail=reason[:256], updated_at=_next_version(ar_row, now_utc))
         )
         _audit_auto(
             conn,
@@ -922,6 +710,28 @@ def _mark_attempt_blocked_or_cancelled(
         )
 
 
+def _lock_executing(conn, plan):
+    """读取和报错都只能结束本次领取，不能覆盖已接管或取消的排程。"""
+    ar = auto_recovery_attempt.c
+    locked_job = conn.scalar(
+        sa.select(job.c.id).where(job.c.id == plan["job_id"]).with_for_update()
+    )
+    if locked_job is None:
+        return None
+    row = conn.execute(
+        sa.select(auto_recovery_attempt)
+        .where(
+            ar.id == plan["ar_id"],
+            ar.state == "EXECUTING",
+            ar.updated_at == plan["claimed_updated_at"],
+        )
+        .with_for_update(skip_locked=True)
+    ).one_or_none()
+    if row is None:
+        return None
+    return row, *_lock_source(conn, row)
+
+
 def _execute_one(engine, control, ar_id: str, job_id: str, now: datetime | None) -> bool:
     ar = auto_recovery_attempt.c
 
@@ -950,9 +760,7 @@ def _execute_one(engine, control, ar_id: str, job_id: str, now: datetime | None)
         ).one_or_none()
         if row is None:
             return False
-        run = conn.execute(
-            sa.select(crawl_run).where(crawl_run.c.id == row.crawl_run_id)
-        ).one_or_none()
+        run, worker_for_alert, workers = _lock_source(conn, row)
         if run is None:
             conn.execute(
                 auto_recovery_attempt.update()
@@ -962,33 +770,20 @@ def _execute_one(engine, control, ar_id: str, job_id: str, now: datetime | None)
             return False
 
         precheck_error = None
-        worker_for_alert = None
         try:
-            ctx = _validate_auto_platform(conn, run, row)
-            worker_for_alert = ctx["worker"]
+            ctx = _validate_auto_platform(conn, run, row, worker_for_alert, workers)
         except Blocked as exc:
             precheck_error = str(exc)
         except resources.NotReady:
             precheck_error = "deployment_not_ready"
 
         if precheck_error is not None:
-            if worker_for_alert is None:
-                worker_for_alert = conn.execute(
-                    sa.select(execution).where(execution.c.id == row.source_execution_id)
-                ).one_or_none()
             _mark_attempt_blocked_or_cancelled(
                 conn, row, run, worker_for_alert, precheck_error, now_utc=now_utc
             )
             return True
 
-        prev_updated = (
-            _utc_now(datetime.fromisoformat(row.updated_at.replace("Z", "+00:00")))
-            if isinstance(row.updated_at, str)
-            else _utc_now(row.updated_at)
-        )
-        claimed_at = (
-            now_utc + timedelta(microseconds=1) if now_utc == prev_updated else now_utc
-        )
+        claimed_at = _next_version(row, now_utc)
         conn.execute(
             auto_recovery_attempt.update()
             .where(ar.id == row.id)
@@ -1015,6 +810,7 @@ def _execute_one(engine, control, ar_id: str, job_id: str, now: datetime | None)
             )
         else:
             runtime_id = new_control_run_id(
+                spider=run.snapshot["spider_kind"] != "PythonScript",
                 directive_kind="dry_run" if run.snapshot.get("dry_run") is True else None
             )
             rerun_snapshot, _ = _build_rerun_snapshot(run, ctx["target"], ctx["entry"], runtime_id)
@@ -1061,7 +857,7 @@ def _execute_one(engine, control, ar_id: str, job_id: str, now: datetime | None)
                     plan["previous_control_run_id"],
                     plan["previous_start_digest"],
                 )
-                facts = _fetch_business_facts(route, plan["prev_snapshot"])
+                facts = _operation_facts(_with_prefix(_fetch_business_facts, prev_record), route, plan["prev_snapshot"])
                 external_data = {
                     "prev_record": prev_record,
                     "prev_current": prev_current,
@@ -1069,41 +865,34 @@ def _execute_one(engine, control, ar_id: str, job_id: str, now: datetime | None)
                 }
         else:
             control.bind(plan["rerun_snapshot"], sending=True).store.redis_client.close()
-            facts = _fetch_business_facts(route, plan["rerun_snapshot"])
+            facts = _operation_facts(_fetch_business_facts, route, plan["rerun_snapshot"])
             external_data = {"facts": facts}
     except Blocked as exc:
         external_error = str(exc)
     except (Unavailable, IoDeadlineExceeded, RedisError):
         external_error = "deployment_not_ready"
+    except Exception:
+        with engine_db_lock(engine), engine.begin() as conn:
+            claimed = _lock_executing(conn, plan)
+            if claimed is not None:
+                row, run, worker, workers = claimed
+                reason = "source_changed" if run.recovery_due_at is not None else "recovery_read_failed"
+                _mark_attempt_blocked_or_cancelled(
+                    conn, row, run, worker, reason, now_utc=_db_now(conn, now),
+                )
+        raise
 
     # 阶段 3：短事务按规范锁序重新核验并原子提交恢复/重跑（带 claimed_updated_at 接管栅栏）。
     with engine_db_lock(engine), engine.execution_options(
         isolation_level="READ COMMITTED"
     ).begin() as conn:
         now_utc = _db_now(conn, now)
-        locked_job = conn.scalar(
-            sa.select(job.c.id).where(job.c.id == job_id).with_for_update()
-        )
-        if locked_job is None:
+        claimed = _lock_executing(conn, plan)
+        if claimed is None:
             return False
-        row = conn.execute(
-            sa.select(auto_recovery_attempt)
-            .where(
-                ar.id == plan["ar_id"],
-                ar.state == "EXECUTING",
-                ar.updated_at == plan["claimed_updated_at"],
-            )
-            .with_for_update(skip_locked=True)
-        ).one_or_none()
-        if row is None:
-            return False
-        run = conn.execute(
-            sa.select(crawl_run).where(crawl_run.c.id == row.crawl_run_id)
-        ).one()
-        worker_for_alert = conn.execute(
-            sa.select(execution).where(execution.c.id == row.source_execution_id)
-        ).one_or_none()
-
+        row, run, worker_for_alert, workers = claimed
+        if run.recovery_due_at is not None:
+            external_error = "source_changed"
         if external_error is not None:
             _mark_attempt_blocked_or_cancelled(
                 conn, row, run, worker_for_alert, external_error, now_utc=now_utc
@@ -1112,7 +901,7 @@ def _execute_one(engine, control, ar_id: str, job_id: str, now: datetime | None)
 
         try:
             with conn.begin_nested():
-                ctx = _validate_auto_platform(conn, run, row)
+                ctx = _validate_auto_platform(conn, run, row, worker_for_alert, workers)
                 if ctx["start"].claim_epoch != plan["initial_claim_epoch"]:
                     raise Blocked("stale_execution")
                 worker = ctx["worker"]
@@ -1249,7 +1038,7 @@ def _execute_one(engine, control, ar_id: str, job_id: str, now: datetime | None)
                             .values(acceptance_status="PENDING")
                         )
                         new = effective(
-                            prev_snapshot, "exec_" + uuid4().hex, "run_" + uuid4().hex, recovery
+                            prev_snapshot, "exec_" + uuid4().hex, new_control_run_id(spider=True), recovery
                         )
                         attempt = worker.attempt + 1
                         trigger_id = run.trigger_id

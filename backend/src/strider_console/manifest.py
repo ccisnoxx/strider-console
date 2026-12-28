@@ -8,6 +8,8 @@ from dataclasses import dataclass
 
 import yaml
 
+from strider_console.release_manifest import PROTOCOL_VERSIONS
+
 SUPPORTED_KINDS = ("Spider", "AirSpider", "TaskSpider", "BatchSpider")
 SCRIPT_KIND = "PythonScript"
 ALL_ENTRY_KINDS = (*SUPPORTED_KINDS, SCRIPT_KIND)
@@ -91,6 +93,20 @@ def uses_nodes(deployment: dict | None) -> bool:
     return isinstance(deployment, dict) and deployment.get("backend") == "docker"
 
 
+def supports_seed_plan(deployment: dict) -> bool:
+    """节点必须冻结已核验的 Worker 协议。历史部署和快照不推断新能力。"""
+    return not uses_nodes(deployment) or (
+        deployment.get("docker_seed_protocol") == PROTOCOL_VERSIONS
+        and isinstance(deployment.get("node_checks"), str) and bool(deployment["node_checks"])
+    )
+
+
+def available_recovery_modes(entry, readiness):
+    if entry.is_script or supports_seed_plan(readiness):
+        return entry.recovery_modes
+    return ()
+
+
 def valid_identifier(value) -> bool:
     return isinstance(value, str) and bool(IDENTIFIER_RE.fullmatch(value))
 
@@ -108,11 +124,26 @@ def valid_targets(targets) -> bool:
     )
 
 
+# a3 的原生派发诊断固定从此表核对开批身份，不能与另一个决定表混读。
+BATCH_RUNS_TABLE = "strider_batch_runs"
+
+
+def valid_current_batch(batch) -> bool:
+    return (
+        valid_batch_config(batch, require_runs_table=True)
+        and batch["runs_table"] == BATCH_RUNS_TABLE
+        and "not_due_parameters_digest" in batch
+    )
+
+
 def valid_batch_config(batch, *, require_runs_table: bool = False) -> bool:
     if not isinstance(batch, dict):
         return False
     required = {"source", "table", "name"}
-    if not required <= batch.keys() or batch.keys() - required - {"runs_table"}:
+    if not required <= batch.keys() or batch.keys() - required - {"runs_table", "not_due_parameters_digest"}:
+        return False
+    digest = batch.get("not_due_parameters_digest")
+    if digest is not None and (not isinstance(digest, str) or not re.fullmatch("[0-9a-f]{64}", digest)):
         return False
     if not valid_identifier(batch["source"]) or not valid_identifier(batch["table"]):
         return False
@@ -125,22 +156,34 @@ def valid_batch_config(batch, *, require_runs_table: bool = False) -> bool:
     return True
 
 
+def valid_binding_meta(meta) -> bool:
+    """a3 计划冻结的是有序根请求总数，未知数量不能用空序列替代。"""
+    return (
+        isinstance(meta, dict)
+        and meta.keys() == {"binding_id", "snapshot_id", "seed_count"}
+        and all(isinstance(meta[k], str) and SAFE_ID_RE.fullmatch(meta[k])
+                for k in ("binding_id", "snapshot_id"))
+        and type(meta["seed_count"]) is int
+        and 0 <= meta["seed_count"] <= 2**31 - 1
+    )
+
+
 def valid_recovery_plan(plan) -> bool:
-    if not isinstance(plan, dict):
-        return False
-    required = {"mode", "binding_id", "snapshot_id"}
-    if not required <= plan.keys() or plan.keys() - required - {"seed_count"}:
-        return False
-    if plan["mode"] not in RECOVERY_MODES:
-        return False
-    if not isinstance(plan["binding_id"], str) or not SAFE_ID_RE.fullmatch(plan["binding_id"]):
-        return False
-    if not isinstance(plan["snapshot_id"], str) or not SAFE_ID_RE.fullmatch(plan["snapshot_id"]):
-        return False
-    seed_count = plan.get("seed_count")
-    if seed_count is not None and (type(seed_count) is not int or seed_count < 0):
-        return False
-    return True
+    return (
+        isinstance(plan, dict)
+        and plan.get("mode") in RECOVERY_MODES
+        and valid_binding_meta({k: v for k, v in plan.items() if k != "mode"})
+    )
+
+
+def valid_cooperation_binding(binding, entry) -> bool:
+    return (
+        isinstance(binding, dict)
+        and binding.get("entry") == entry.name
+        and type(binding.get("consumers")) is int
+        and binding["consumers"] == entry.cooperative_consumers > 0
+        and valid_binding_meta({k: v for k, v in binding.items() if k not in ("entry", "consumers")})
+    )
 
 
 class ManifestError(ValueError):

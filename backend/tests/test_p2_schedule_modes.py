@@ -19,13 +19,14 @@ from strider_console.models import (
 )
 from strider_console.scheduler import tick
 from strider_console.services import access
+from tests.fixtures_release import CURRENT_STRIDER_VERSION
 from tests._sqlite_compat import make_sqlite_engine
 
-MANIFEST_YAML = """apiVersion: strider.console/v1
+MANIFEST_YAML = f"""apiVersion: strider.console/v1
 project: p2_sched
 framework:
   name: strider
-  version: 1.0.0a2
+  version: {CURRENT_STRIDER_VERSION}
 spiders:
   - name: books
     kind: Spider
@@ -65,7 +66,7 @@ def _setup_sched_env(tmp_path: Path):
                 lock_digest="sha256:" + "c" * 64,
                 manifest=MANIFEST_YAML,
                 registry={"books": "p2_sched.workers:build_books"},
-                framework_version="1.0.0a2",
+                framework_version=CURRENT_STRIDER_VERSION,
                 validation={"verified": True},
             )
         )
@@ -257,6 +258,16 @@ def test_date_schedule_preview_past_rejection_misfire_and_auto_disable(tmp_path:
         assert pb["kind"] == "date"
         assert len(pb["times"]) == 1
         assert "latest_start_at" in pb
+        zero = client.post(
+            f"/api/v1/jobs/{job_id}/schedule/preview",
+            json={"kind": "date", "run_at": future_iso, "timezone": "Asia/Shanghai",
+                  "catch_up_minutes": 0},
+            headers=_hdr(op_tok),
+        ).get_json()
+        assert datetime.fromisoformat(zero["latest_start_at"]["utc"]) == (
+            datetime.fromisoformat(future_iso) + timedelta(seconds=60)
+        )
+        assert zero["latest_start_at"]["local"].endswith("+08:00")
 
         # 3. 保存 catch_up_minutes=0（错过即跳过）单次定时
         saved = client.put(

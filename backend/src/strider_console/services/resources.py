@@ -1,4 +1,4 @@
-"""把部署预检结果解析为业务资源；控制路由和连接别名不参与互斥。"""
+"""按部署预检结果解析业务资源和计算槽。连接别名不参与互斥。"""
 
 import json
 import re
@@ -101,6 +101,11 @@ def node_slot(project, environment, pool, node_id, slot):
     return _key("node", project, environment, pool, node_id, slot)
 
 
+def cooperation_slot(deployment_id: str) -> str:
+    # 同一部署共享控制配额。两个未到齐的组不能分别占满部分名额。
+    return _key("cooperation", _name(deployment_id))
+
+
 def job_slot(job_id: str) -> str:
     # 每作业限一个执行；此键与队列、Outbox、目标表的占用分别结算。
     return _key("job", job_id)
@@ -173,6 +178,13 @@ def resource_keys(
     isolation = readiness.get("sink_isolation") or {}
 
     keys = {job_slot(job_id)}
+    coop = readiness.get("cooperation")
+    if (
+        readiness.get("backend", "local") == "local" and lock_mode != "exclusive_table"
+        and isinstance(coop, dict) and coop.get("entry") == entry_name
+    ):
+        # 整表独占已使同一入口串行。仅分区或并发写入需要额外的本地协作槽。
+        keys.add(cooperation_slot(deployment_id))
     if (
         capabilities is not None
         and getattr(capabilities, "session_mode", None) == "shared_ref"

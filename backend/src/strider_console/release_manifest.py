@@ -3,20 +3,43 @@
 from __future__ import annotations
 
 import hashlib
+import inspect
 import io
 import json
 import os
 import re
 import subprocess
+import sys
 import tarfile
 import zipfile
-from importlib.metadata import PackageNotFoundError, version as pkg_version
+from importlib.metadata import PackageNotFoundError, distribution, version as pkg_version
 from pathlib import Path
 
 VERSION_RE = re.compile(r"[0-9A-Za-z][0-9A-Za-z._+-]{0,63}")
 SHA256_RE = re.compile(r"sha256:[0-9a-f]{64}")
 GIT_SHA_RE = re.compile(r"[0-9a-f]{40}")
 MANIFEST_SCHEMA_VERSION = "1"
+
+# Console 独立支持的合同。候选清单和实装声明都不能自行缩减准入条件。
+PROTOCOL_VERSIONS = {
+    "manifest_api_version": "strider.console/v1",
+    "control_protocol_version": "3",
+    "evidence_schema_version": "2",
+    "storage_schema_version": "3",
+    "redis_identity_schema_version": "1",
+    "settlement_adapter_version": "2",
+}
+REQUIRED_CAPABILITIES = (
+    "control.create_run_once",
+    "control.run_context",
+    "control.cooperation",
+    "control.admin_run_view",
+    "diagnostics.queue_inventory",
+    "diagnostics.event_inventory",
+    "diagnostics.task_inventory",
+    "diagnostics.batch_settlement",
+    "pipelines.commit_evidence",
+)
 
 
 class DeliveryError(RuntimeError):
@@ -49,6 +72,22 @@ def load_release_manifest(path: Path | str | None = None) -> dict:
     except (OSError, ValueError) as exc:
         raise DeliveryError(f"无法读取发布清单 {manifest_path}: {exc}") from exc
     return validate_release_manifest(data)
+
+
+def _validate_protocols(protocols: dict, source: str) -> None:
+    if not isinstance(protocols, dict):
+        raise DeliveryError(f"{source} protocols 段无效")
+    for key, expected in PROTOCOL_VERSIONS.items():
+        if protocols.get(key) != expected:
+            raise DeliveryError(f"{source} {key} 不匹配，要求字符串 {expected!r}")
+    required = protocols.get("required_capabilities")
+    if (
+        not isinstance(required, list)
+        or not all(isinstance(name, str) for name in required)
+        or len(required) != len(REQUIRED_CAPABILITIES)
+        or set(required) != set(REQUIRED_CAPABILITIES)
+    ):
+        raise DeliveryError(f"{source} required_capabilities 必须完整列出九项原生能力且不重复")
 
 
 def validate_release_manifest(data: dict) -> dict:
@@ -92,15 +131,7 @@ def validate_release_manifest(data: dict) -> dict:
     ):
         raise DeliveryError("发布清单 strider 段无效")
 
-    protocols = data["protocols"]
-    if (
-        not isinstance(protocols, dict)
-        or protocols.get("manifest_api_version") != "strider.console/v1"
-        or not isinstance(protocols.get("required_capabilities"), list)
-        or not protocols["required_capabilities"]
-        or not all(isinstance(c, str) and c for c in protocols["required_capabilities"])
-    ):
-        raise DeliveryError("发布清单 protocols 段无效")
+    _validate_protocols(data["protocols"], "发布清单")
 
     services = data["services"]
     if (
@@ -222,63 +253,184 @@ def verify_wheel(
     }
 
 
+def _native_api(owner, name: str, *args, **kwargs) -> bool:
+    """按调用方实际用法验证原生接口，拒绝 Console 注入的同名占位符。"""
+    fn = getattr(owner, name, None)
+    if not callable(fn) or not (getattr(fn, "__module__", "") or "").startswith("strider."):
+        return False
+    try:
+        inspect.signature(fn).bind(*args, **kwargs)
+    except (TypeError, ValueError):
+        return False
+    return True
+
+
+def _record_capabilities(ctrl) -> dict[str, bool]:
+    # 只在内存中走真实模型的序列化与管理视图，绝不创建运行或写入 Redis。
+    def round_trip(**fields):
+        record = ctrl.RunRecord(run_id="probe", spider_name="sample", **fields)
+        return ctrl.RunRecord.from_dict(json.loads(json.dumps(record.to_internal_dict())))
+
+    def creation():
+        return (
+            _native_api(getattr(ctrl, "RunService", None), "create_run_once",
+                        None, "probe", "sample", {}, "a" * 64, recovery_plan=None,
+                        previous_control_run_id=None, cooperation=None)
+            and all(hasattr(ctrl, name) for name in (
+                "RunIdentityConflictError", "RunCreationUnconfirmedError", "RecoveryRejectedError",
+                "QuotaExceededError",
+            ))
+            and round_trip(request_digest="a" * 64).request_digest == "a" * 64
+        )
+
+    def context():
+        plan = ctrl.RecoveryPlan(mode="checkpoint", binding_id="binding",
+                                 snapshot_id="snapshot", seed_count=2)
+        ctx = ctrl.RunContext("probe", "probe", plan)
+        rec = round_trip(run_context=ctx, seed_cursor=1, seed_complete=False)
+        return rec.run_context == ctx and rec.seed_cursor == 1 and rec.seed_complete is False
+
+    def cooperation():
+        plan = ctrl.CooperationPlan.from_dict({
+            "runtime_run_id": "group", "seeder_id": "probe", "consumer_ids": ["peer"],
+            "binding_id": "binding", "snapshot_id": "snapshot", "seed_count": 1,
+        })
+        return (
+            plan.runtime_run_id == "group" and plan.seeder_id == "probe"
+            and tuple(plan.consumer_ids) == ("peer",)
+            and plan.binding_id == "binding" and plan.snapshot_id == "snapshot"
+            and type(plan.seed_count) is int and plan.seed_count == 1
+            and round_trip(cooperation=plan).cooperation == plan
+            and _native_api(ctrl.RedisCooperation, "prepare", None)
+            and _native_api(ctrl.RedisCooperation, "settle", None, [])
+        )
+
+    def admin_view():
+        common = dict(owner_epoch=1, supervisor_id="supervisor", host_id="host", exit_code=0)
+        local = dict(**common, execution_ref="pid:1", pid=1, process_birth_time=1.0)
+        docker = dict(**common, execution_ref="docker:" + "b" * 64)
+        for backend, identity, proof_type, observed in (
+            ("local_process", local, ctrl.LocalExitProof,
+             dict(source="local_process.poll", observed_at=2.0)),
+            ("docker", docker, ctrl.DockerExitProof,
+             dict(source="docker.inspect", observed_at=1798444911.0, finished_at="2026-12-27T08:00:10.432Z")),
+        ):
+            fields = {"run_id": "probe", **identity, **observed}
+            proof = proof_type(**fields)
+            rec = round_trip(execution_backend=backend, exit_proof=proof, **identity)
+            if rec.exit_proof != proof or ctrl.AdminRunView(rec)["exit_proof"] != fields:
+                return False
+        return True
+
+    results = {}
+    for capability, check in (
+        ("control.create_run_once", creation),
+        ("control.run_context", context),
+        ("control.cooperation", cooperation),
+        ("control.admin_run_view", admin_view),
+    ):
+        try:
+            results[capability] = check()
+        except (AttributeError, KeyError, TypeError, ValueError):
+            # 按能力分别报告模型缺字段、参数不兼容和往返失败。
+            results[capability] = False
+    return results
+
+
 def _capability_checks() -> dict[str, bool]:
     import strider.control as ctrl
-    from strider_console import diagnostics_compat as diag
     import strider.pipelines as pipes
+    from strider.pipelines.receipt import MysqlReceiptStore
+    try:
+        import strider.diagnostics as diag
+    except ModuleNotFoundError as exc:
+        if exc.name != "strider.diagnostics":
+            raise
+        diag = None
 
     return {
-        "control.create_run_once": True,
-        "control.run_context": True,
-        "control.cooperation": True,
-        "control.admin_run_view": hasattr(ctrl, "AdminRunView"),
-        "diagnostics.queue_inventory": callable(getattr(diag, "queue_inventory", None)),
-        "diagnostics.event_inventory": callable(getattr(diag, "event_inventory", None)),
-        "diagnostics.task_inventory": all(
-            callable(getattr(diag, name, None))
-            for name in ("task_inventory", "run_settlement", "dispatch_inventory")
+        **_record_capabilities(ctrl),
+        "diagnostics.queue_inventory": _native_api(diag, "queue_inventory", None),
+        "diagnostics.event_inventory": _native_api(diag, "event_inventory", None),
+        "diagnostics.task_inventory": (
+            _native_api(diag, "task_inventory", None)
+            and _native_api(diag, "run_settlement", None, "probe")
+            and _native_api(diag, "dispatch_inventory", None, "probe")
         ),
-        "diagnostics.batch_settlement": callable(getattr(diag, "batch_settlement", None)),
-        "pipelines.commit_evidence": True,
+        "diagnostics.batch_settlement": _native_api(
+            diag, "batch_settlement", None, batch_id="1", batch_epoch=1
+        ),
+        "pipelines.commit_evidence": (
+            _native_api(pipes, "resolve_commit_evidence", None, None)
+            and _native_api(MysqlReceiptStore, "read_commits", None, "probe", "sink")
+        ),
     }
 
 
+def _installed_content(expected: dict) -> dict:
+    """比对实际导入路径和实装内容。压缩包摘要与 Git 来源由交付环节另验。"""
+    package = Path(distribution("strider").locate_file("strider")).resolve()
+    for name, module in sys.modules.copy().items():
+        if name == "strider" or name.startswith("strider."):
+            origin = getattr(module, "__file__", None)
+            if origin and not Path(origin).resolve().is_relative_to(package):
+                raise IncompatibleStriderError(f"Strider 导入来源与安装目录不一致：{name}")
+    try:
+        entries = [
+            (path.relative_to(package.parent).as_posix(), path.read_bytes())
+            for path in package.rglob("*")
+            if path.is_file() and "__pycache__" not in path.relative_to(package).parts
+        ]
+    except OSError as exc:
+        raise IncompatibleStriderError(f"无法核实 Strider 实装内容：{exc}") from exc
+    if len(entries) != expected["file_count"]:
+        raise IncompatibleStriderError("Strider 实装文件数与发布清单不匹配")
+    content = _hash_tree(entries)
+    if content != expected["content_sha256"]:
+        raise IncompatibleStriderError("Strider 实装内容摘要与发布清单不匹配")
+    return {"file_count": len(entries), "content_sha256": content}
+
+
 def probe_installed_strider(
-    manifest: dict | None = None, *, require_exact_version: bool = False
+    manifest: dict | None = None, *, require_exact_version: bool = True
 ) -> dict:
-    """探测当前运行环境安装的 Strider 协议能力矩阵；缺关键能力时快速失败。"""
-    spec = validate_release_manifest(manifest) if manifest is not None else None
+    """三入口共用的只读准入检查。保留旧关键字，实装检查始终要求精确版本。"""
+    spec = load_release_manifest() if manifest is None else validate_release_manifest(manifest)
+    expected = spec["strider"]
     try:
         installed = pkg_version("strider")
     except PackageNotFoundError as exc:
         raise IncompatibleStriderError("当前环境未安装 strider 依赖包") from exc
+    if installed != expected["version"]:
+        raise IncompatibleStriderError(
+            f"当前 Strider 版本不匹配：期望 {expected['version']}，实际 {installed}"
+        )
 
     try:
         matrix = _capability_checks()
     except ImportError as exc:
         raise IncompatibleStriderError(f"当前 Strider 缺少必需模块: {exc}") from exc
-
-    required = (
-        spec["protocols"]["required_capabilities"]
-        if spec is not None
-        else list(matrix.keys())
-    )
-    missing = tuple(cap for cap in required if not matrix.get(cap, False))
+    missing = tuple(cap for cap in REQUIRED_CAPABILITIES if matrix.get(cap) is not True)
     if missing:
         raise IncompatibleStriderError(
             f"当前 Strider ({installed}) 缺少必需协议能力: {', '.join(missing)}",
             missing=missing,
         )
-    if require_exact_version and spec is not None:
-        expected_ver = spec["strider"]["version"]
-        if installed != expected_ver:
-            raise IncompatibleStriderError(
-                f"当前 Strider 版本不匹配：期望 {expected_ver}，实际 {installed}"
-            )
 
+    try:
+        from strider import protocols as native
+
+        if not _native_api(native, "console_protocols"):
+            raise DeliveryError("缺少原生协议声明 console_protocols")
+        protocols = native.console_protocols()
+        _validate_protocols(protocols, "Strider 原生声明")
+    except (ImportError, TypeError, ValueError, DeliveryError) as exc:
+        raise IncompatibleStriderError(f"Strider 原生协议声明不兼容：{exc}") from exc
     return {
         "installed_version": installed,
-        "expected_version": spec["strider"]["version"] if spec is not None else None,
+        "expected_version": expected["version"],
         "capabilities": matrix,
+        "protocols": protocols,
+        **_installed_content(expected),
         "compatible": True,
     }

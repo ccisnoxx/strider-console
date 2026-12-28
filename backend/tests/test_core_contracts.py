@@ -10,8 +10,9 @@ from strider_console.services import resources
 from strider_console.services.delivery import assess_observation
 from strider_console.services.evidence import Archive, _assess_and_release
 from strider_console.services.settlement import resolve_settlement, verify_snapshot_settlement
-from strider_console.services.snapshots import persist_start
+from strider_console.services.snapshots import persist_start, request_digest
 from strider_console.services.triggers import attach_claims
+from tests.fixtures_settlement import freeze_transaction
 
 
 def _worker():
@@ -36,6 +37,7 @@ def test_air_spider_settlement_requires_no_redis_and_verifies_snapshot():
         "acceptance_rules": {},
         "deployment": {"id": "dep_air", "sink_targets": {"air_sink": "air_rows"}},
     }
+    freeze_transaction(snapshot)
     adapter = verify_snapshot_settlement(snapshot)
     assert adapter is not None
     assert adapter.adapter_id == "strider.air_spider.transactional"
@@ -81,6 +83,7 @@ def test_task_spider_and_batch_spider_assessment_preserve_safety_guards():
         "spider_kind": "TaskSpider",
         "deployment": {"id": "dep_t", "task_table": "orders_tasks", "sink_targets": {"s": "orders"}},
     }
+    freeze_transaction(task_snapshot)
     receipt = {
         "run_id": "ctrl_1",
         "owner_epoch": 1,
@@ -104,12 +107,17 @@ def test_task_spider_and_batch_spider_assessment_preserve_safety_guards():
         "failures": [],
         "gaps": [],
         "tasks": {
-            "stock": {"counts": {"total": 2, "done": 2, "succeeded": 2, "failed": 0}},
+            "stock": {"counts": {"total": 2, "done": 2, "succeeded": 2, "failed": 0, "todo": 0, "doing": 0}},
             "settlement": {"counts": {"done": 2, "succeeded": 2, "failed": 0}},
             "dispatch": {"counts": {"active": 0, "unsettled": 0, "pending_nodes": 1}},
         },
     }
-    view, unsettled = assess_observation(_worker(), task_snapshot, receipt, check, summaries=[])
+    _, missing = assess_observation(_worker(), task_snapshot, receipt, check, summaries=[])
+    assert set(missing) == {"queue_evidence_lost", "task.dispatch_pending"}
+    view, unsettled = assess_observation(
+        _worker(), task_snapshot, receipt, check, summaries=[],
+        inventory={"queue": {"completed": 2, "tombstone_evictions": 0}},
+    )
     assert view["acceptance_status"] == "UNKNOWN"
     assert unsettled == ["task.dispatch_pending"]
 
@@ -118,6 +126,7 @@ def test_task_spider_and_batch_spider_assessment_preserve_safety_guards():
         "trigger_id": "tr_b",
         "crawl_run_id": "cr_b",
         "runtime_run_id": "rt_b",
+        "parameters": {},
         "spider_kind": "BatchSpider",
         "deployment": {
             "id": "dep_b",
@@ -125,11 +134,13 @@ def test_task_spider_and_batch_spider_assessment_preserve_safety_guards():
                 "source": "billing_tasks",
                 "table": "billing_batches",
                 "name": "daily",
-                "runs_table": "billing_batch_runs",
+                "runs_table": "strider_batch_runs",
+                "not_due_parameters_digest": request_digest({}),
             },
             "sink_targets": {"s": "billing_rows"},
         },
     }
+    freeze_transaction(batch_snapshot)
     not_due_receipt = {
         **receipt,
         "run_result": {
@@ -147,16 +158,31 @@ def test_task_spider_and_batch_spider_assessment_preserve_safety_guards():
     not_due_check = {
         "failures": [],
         "gaps": [],
+        "inputs": {"s": {"commits": [], "receipts": Counter()}},
         "tasks": {
             "origin": "not_due",
             "dispatch": {"counts": {"active": 0, "unsettled": 0, "pending_nodes": 0}},
         },
     }
+    identity = {"dataset_id": "batch", "generation": 1, "process_run_id": "process"}
+    batch_snapshot["deployment"]["redis_identity"] = identity
+    inventory = {
+        "queue": {"completed": 0},
+        "outbox": {"succeeded": 0},
+        "before_first_claim": True,
+        "identity": {**identity, "restarted": False},
+    }
     b_view, b_unsettled = assess_observation(
-        _worker(), batch_snapshot, not_due_receipt, not_due_check, summaries=[]
+        _worker(), batch_snapshot, not_due_receipt, not_due_check, summaries=[], inventory=inventory,
     )
     assert b_view["acceptance_status"] == "NOT_APPLICABLE"
     assert b_unsettled == []
+    for part, key in (("queue", "completed"), ("queue", "tombstone_evictions"), ("outbox", "succeeded")):
+        changed = {**inventory, part: {**inventory[part], key: 1}}
+        view, pending = assess_observation(
+            _worker(), batch_snapshot, not_due_receipt, not_due_check, summaries=[], inventory=changed,
+        )
+        assert view["acceptance_status"] == "UNKNOWN" and "batch.execution_unverified" in pending
 
 
 def test_task_spider_and_batch_spider_zero_count_runresult_compatibility():
@@ -187,6 +213,7 @@ def test_task_spider_and_batch_spider_zero_count_runresult_compatibility():
         "spider_kind": "TaskSpider",
         "deployment": {"id": "dep_tz", "task_table": "orders_tasks", "sink_targets": {"s": "orders"}},
     }
+    freeze_transaction(task_snapshot, version="1")
     zero_stock = {"counts": {"total": 0, "done": 0, "succeeded": 0, "failed": 0}}
     clean_dispatch = {"counts": {"active": 0, "unsettled": 0, "pending_nodes": 0}}
 
@@ -267,6 +294,7 @@ def test_task_spider_and_batch_spider_zero_count_runresult_compatibility():
             "sink_targets": {"s": "billing_rows"},
         },
     }
+    freeze_transaction(batch_snapshot, version="1")
     empty_batch_check = {
         "failures": [],
         "gaps": [],
@@ -333,6 +361,7 @@ def test_cross_observation_process_run_id_change_triggers_restart_continuity_che
         "execution_id": "exec_leg",
         "control_run_id": "rt_leg",
     }
+    freeze_transaction(snapshot, version="1")
     with console_engine.begin() as conn:
         conn.execute(project.insert().values(id="legacy_app", repository="https://example.com/leg.git"))
         conn.execute(

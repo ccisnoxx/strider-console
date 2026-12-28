@@ -65,6 +65,7 @@ from strider_console.services.run_directives import (
 )
 from strider_console.services.settlement import expected_script_contract
 from strider_console.services.snapshots import supports_operation
+from tests.fixtures_release import CURRENT_STRIDER_VERSION
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
@@ -104,7 +105,7 @@ def _seed_script_job(
         {
             "apiVersion": "strider.console/v1",
             "project": project_id,
-            "framework": {"name": "strider", "version": "1.0.0a2"},
+            "framework": {"name": "strider", "version": CURRENT_STRIDER_VERSION},
             "entries": [
                 {
                     "name": "sample_sync",
@@ -149,7 +150,7 @@ def _seed_script_job(
         },
         sort_keys=False,
     )
-    parsed = parse_manifest(manifest_yaml, framework_version="1.0.0a2")
+    parsed = parse_manifest(manifest_yaml, framework_version=CURRENT_STRIDER_VERSION)
     entry = parsed.entries["sample_sync"]
     rel_id = f"rel_{project_id}"
     dep_id = f"dep_{project_id}"
@@ -162,7 +163,7 @@ def _seed_script_job(
             lock_digest="sha256:" + "c" * 64,
             manifest=manifest_yaml,
             registry={"sample_sync": "_strider_script_entries:sample_sync"},
-            framework_version="1.0.0a2",
+            framework_version=CURRENT_STRIDER_VERSION,
             validation={"kind": "local", "verified": True},
         )
     )
@@ -183,7 +184,7 @@ def _seed_script_job(
                 "strict": True,
                 "resources": {},
                 "backend": "local",
-                "strider": "1.0.0a2",
+                "strider": CURRENT_STRIDER_VERSION,
                 "entries": {"sample_sync": "PythonScript"},
                 "entry_contracts": {"sample_sync": expected_script_contract(entry)},
             },
@@ -267,7 +268,7 @@ def test_alembic_0017_migration_roundtrip_and_offline_sql(console_engine):
     cfg = Config(str(REPO_ROOT / "backend" / "alembic.ini"))
     cfg.set_main_option("script_location", str(REPO_ROOT / "backend" / "migrations"))
     scripts = ScriptDirectory.from_config(cfg)
-    assert scripts.get_heads() == ["0020"]
+    assert scripts.get_heads() == ["0021"]
     rev = scripts.get_revision("0017")
     assert rev is not None and rev.down_revision == "0016"
 

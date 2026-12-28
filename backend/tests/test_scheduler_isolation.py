@@ -8,6 +8,7 @@
 import json
 import threading
 import time
+from collections import Counter
 from datetime import UTC, datetime, timedelta
 from unittest.mock import patch
 from uuid import uuid4
@@ -33,6 +34,7 @@ from strider_console.models import (
 )
 from strider_console.services import access, publications, releases, schedules, stops, triggers
 from strider_console.services.snapshots import request_digest
+from tests.fixtures_release import CURRENT_STRIDER_VERSION
 
 
 def _manifest(project_id: str, entry: str) -> str:
@@ -41,7 +43,7 @@ def _manifest(project_id: str, entry: str) -> str:
         f"project: {project_id}\n"
         "framework:\n"
         "  name: strider\n"
-        "  version: 1.0.0a2\n"
+        f"  version: {CURRENT_STRIDER_VERSION}\n"
         "spiders:\n"
         f"  - name: {entry}\n"
         "    kind: Spider\n"
@@ -93,7 +95,7 @@ def _setup_route_project(engine, pub_root, biz_redis, *, project_id: str, entry:
         "source_digest": digest,
         "lock_digest": digest,
         "python_version": "3.12.11",
-        "framework_version": "1.0.0a2",
+        "framework_version": CURRENT_STRIDER_VERSION,
         "manifest": manifest_text,
         "registry": registry,
         "passed": True,
@@ -127,7 +129,7 @@ def _setup_route_project(engine, pub_root, biz_redis, *, project_id: str, entry:
                     "entries": {entry: "Spider"},
                     "image_id": digest,
                     "python": "3.12.11",
-                    "strider": "1.0.0a2",
+                    "strider": CURRENT_STRIDER_VERSION,
                     "registry_digest": request_digest(registry),
                     "bindings": bindings,
                     "redis_generations": {"app_redis": 1},
@@ -226,7 +228,7 @@ def _seed_confirmed_backlog(engine, proj_info: dict, count: int, *, id_prefix: s
                 "release": {
                     "id": proj_info["build_id"],
                     "image_digest": proj_info["digest"],
-                    "framework_version": "1.0.0a2",
+                    "framework_version": CURRENT_STRIDER_VERSION,
                     "registry_digest": request_digest(proj_info["registry"]),
                 },
                 "deployment": {
@@ -488,6 +490,17 @@ def test_unhealthy_route_backlog_does_not_delay_healthy_route_start_and_stop(
 
     # 3. 执行一轮受预算与路由隔离保护的 cycle：验证健康路由 START/STOP 延迟远低于故障路由积压总耗时！
     fake_ctrl = _FakeControl(bad_proj["target_id"], bad_delay=0.25)
+    fake_ctrl.routes[good_proj["target_id"]] = {"redis": biz_redis.endpoint}
+
+    def fresh_storage(route, snapshot):
+        from tests.fixtures_settlement import redis_only_inventory
+
+        assert snapshot["crawl_run_id"] == good_start_run_id
+        inventory, gaps = redis_only_inventory(route["redis"], snapshot)
+        inputs = {"goodproj_sink": {"receipts": Counter(), "commits": []}}
+        return {"inventory": inventory, "gaps": gaps, "check": {"inputs": inputs, "gaps": []}}
+
+    monkeypatch.setattr("strider_console.dispatcher.recovery._fetch_business_facts", fresh_storage)
     policy = DispatchPolicy(
         stop_batch_limit=16,
         stop_time_budget_sec=0.4,

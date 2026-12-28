@@ -8,13 +8,15 @@ from pathlib import Path
 
 import yaml
 
+from strider_console.release_manifest import DeliveryError, load_release_manifest
 from strider_console.manifest import (
-    SAFE_ID_RE,
+    valid_binding_meta,
     VERSION_RE,
     ManifestError,
     parse_manifest,
+    supports_seed_plan,
     uses_nodes,
-    valid_batch_config,
+    valid_current_batch,
     valid_identifier,
     valid_targets,
     validate_runtime_attestation,
@@ -44,6 +46,7 @@ class Rejected(Exception):
 _EXPLICIT_NODE_ERRORS = (
     "parquet_verifier_unavailable",
     "runtime_mismatch",
+    "worker_protocol_mismatch",
     "image_mismatch",
     "registry_mismatch",
     "binding_mismatch",
@@ -81,22 +84,6 @@ def read_file(name):
 def _fields(item, names):
     if not isinstance(item, dict) or item.keys() != set(names.split()):
         raise Rejected("invalid_catalog")
-
-
-def _valid_binding_meta(meta):
-    if not isinstance(meta, dict):
-        return False
-    required = {"binding_id", "snapshot_id"}
-    if not required <= meta.keys() or meta.keys() - required - {"seed_count"}:
-        return False
-    if not isinstance(meta["binding_id"], str) or not SAFE_ID_RE.fullmatch(meta["binding_id"]):
-        return False
-    if not isinstance(meta["snapshot_id"], str) or not SAFE_ID_RE.fullmatch(meta["snapshot_id"]):
-        return False
-    seed_count = meta.get("seed_count")
-    if seed_count is not None and (type(seed_count) is not int or seed_count < 0):
-        return False
-    return True
 
 
 def artifact(build_id, project_id, repository):
@@ -213,7 +200,7 @@ def _target(target_id, plan, version, environment):
         raise Rejected("invalid_target")
     if cooperative:
         entry = manifest.spiders.get(plan["cooperation"])
-        if not entry or not entry.cooperative or backend != "docker":
+        if not entry or not entry.cooperative or entry.recovery_modes:
             raise Rejected("invalid_cooperation")
 
     _fields(
@@ -591,6 +578,14 @@ def node_checks(checks):
     )
 
 
+def current_release(framework_version):
+    """读取历史记录不受此限制。新工作须与本端交付清单匹配，心跳只能证明在线。"""
+    try:
+        return framework_version == load_release_manifest()["strider"]["version"]
+    except DeliveryError:
+        return False
+
+
 def live(target_id, expected):
     try:
         heartbeat(target_id, expected)
@@ -633,12 +628,21 @@ def checked_deployment(target_id, version, environment):
         if report.get("namespace") != node_namespace(plan["namespace"], report.get("node_id", "")):
             raise Rejected("invalid_node_route")
         capabilities["node_checks"] = node_checks(checks)
+        if "docker_seed_protocol" in checks:
+            capabilities["docker_seed_protocol"] = checks["docker_seed_protocol"]
+            if not supports_seed_plan(capabilities):
+                raise Rejected("preflight_failed")
 
     if "cooperation" in plan:
         coop_entry = plan.pop("cooperation")
         entry = manifest.spiders[coop_entry]
         coop_meta = (checks.get("cooperation") or {}).get(coop_entry)
-        if not uses_nodes(capabilities) or not _valid_binding_meta(coop_meta):
+        if not supports_seed_plan(capabilities):
+            raise Rejected("invalid_cooperation")
+        # 节点池在受理事务中为整组分配槽位，单个节点只需能容纳分配给它的成员。
+        if not valid_binding_meta(coop_meta) or (
+            not uses_nodes(capabilities) and report["capacity"] < entry.cooperative_consumers + 1
+        ):
             raise Rejected("preflight_failed")
         capabilities["cooperation"] = {
             "entry": coop_entry,
@@ -681,7 +685,7 @@ def checked_deployment(target_id, version, environment):
         if (
             not isinstance(batches, dict)
             or set(batches) != set(batch_entries)
-            or not all(valid_batch_config(cfg, require_runs_table=True) for cfg in batches.values())
+            or not all(valid_current_batch(cfg) for cfg in batches.values())
         ):
             raise Rejected("preflight_failed")
         capabilities["batches"] = batches
@@ -698,7 +702,7 @@ def checked_deployment(target_id, version, environment):
             if (
                 not isinstance(item, dict)
                 or item.get("modes") != list(entry.recovery_modes)
-                or not _valid_binding_meta(item.get("plan"))
+                or not valid_binding_meta(item.get("plan"))
             ):
                 raise Rejected("preflight_failed")
         capabilities["recovery"] = recovery

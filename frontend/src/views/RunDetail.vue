@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
+import { computed, nextTick, onUnmounted, ref, watch } from 'vue'
 import { ElButton } from 'element-plus'
 import { BarChart3, Layers, ScrollText, ShieldCheck, SquareTerminal } from 'lucide-vue-next'
 import { message, type Detail as ProjectDetail } from '../api'
@@ -32,35 +32,64 @@ const selectedExecutionId = ref<string>()
 const stop = computed(() => run.value?.actions.stop)
 const confirm = ref(false)
 const busy = ref(false)
+const reading = ref(false)
 const error = ref('')
 const notice = ref('')
 const panel = ref<HTMLElement>()
 let sequence = 0
 let timer: number
 let disposed = false
+let refreshAfterRead = false
 
 function invalidate() {
   clearTimeout(timer)
+  reading.value = false
+  refreshAfterRead = false
   sequence++
 }
 
+function refreshDelay(detail: Detail) {
+  if (detail.manual_review) return
+  const recovery = detail.auto_recovery_status
+  if (recovery?.state === 'SCHEDULED' || recovery?.state === 'WAITING') {
+    // 退避期间最多等 30 秒再检查一次，以便发现取消或人工接管。
+    return Math.min(30000, Math.max(3000, (recovery.check_in_seconds ?? 0) * 1000))
+  }
+  if (recovery?.state === 'PENDING' || recovery?.state === 'EXECUTING') return 3000
+  // 人工核销可以保留未结算的业务结果，此时原执行已无需继续对账。
+  if (!detail.settled && !detail.manual_closed && detail.exit_status !== 'NOT_STARTED') return 3000
+}
+
 async function load() {
-  if (disposed) return
-  invalidate()
+  if (disposed || confirm.value) return
+  if (reading.value) {
+    // 操作提交时可能还有提交前发出的读请求，待其结束后重读一次。
+    refreshAfterRead = true
+    return
+  }
+  clearTimeout(timer)
+  reading.value = true
   const current = sequence
   error.value = ''
   try {
     const detail = await runDetail(props.id)
-    if (current !== sequence) return
+    if (current !== sequence || refreshAfterRead) return
     run.value = detail
     if (detail.control_status === 'stopped' && detail.exit_status === 'VERIFIED') notice.value = ''
-    if (!detail.settled && !detail.manual_review && detail.exit_status !== 'NOT_STARTED') {
-      timer = window.setTimeout(load, 3000)
-    }
+    const delay = refreshDelay(detail)
+    if (delay !== undefined) timer = window.setTimeout(load, delay)
   } catch (e) {
-    if (current !== sequence) return
+    if (current !== sequence || refreshAfterRead) return
     run.value = undefined
     error.value = message(e)
+  } finally {
+    if (current === sequence) {
+      reading.value = false
+      if (refreshAfterRead) {
+        refreshAfterRead = false
+        void load()
+      }
+    }
   }
 }
 
@@ -82,8 +111,14 @@ function inspectMemberEvents(executionId: string) {
 }
 
 watch(() => props.id, () => {
+  invalidate()
+  run.value = undefined
   selectedExecutionId.value = undefined
-})
+  tab.value = 'delivery'
+  confirm.value = busy.value = false
+  notice.value = ''
+  void load()
+}, { immediate: true })
 
 function askStop() {
   invalidate()
@@ -98,25 +133,28 @@ function cancel() {
 
 async function submit() {
   if (busy.value || !stop.value?.enabled) return
+  const current = sequence
   busy.value = true
   notice.value = ''
   try {
     const response = await stopRun(props.id)
+    if (current !== sequence) return
     if (response.exit_status === 'NOT_STARTED') notice.value = '已确认未启动。'
     else if (['succeeded', 'failed', 'stopped'].includes(response.control_status ?? '')) {
       notice.value = '运行已结束，停止请求未改变终态。'
     } else notice.value = '停止请求已受理，请核对控制状态与退出证明。'
   } catch (e) {
     // 未确认时也重读原运行，不能把超时当成已停止或另建实例。
-    notice.value = message(e)
+    if (current === sequence) notice.value = message(e)
   } finally {
-    confirm.value = false
-    await load()
-    busy.value = false
+    if (current === sequence) {
+      confirm.value = false
+      busy.value = false
+      void load()
+    }
   }
 }
 
-onMounted(load)
 onUnmounted(() => {
   disposed = true
   invalidate()
@@ -126,7 +164,7 @@ onUnmounted(() => {
 <template>
   <RunStateSummary
     :run="run"
-    :busy="busy"
+    :busy="busy || reading || confirm"
     :error="error"
     :notice="notice"
     @back="$emit('back')"
@@ -141,6 +179,7 @@ onUnmounted(() => {
           (run.local_operations.includes('recovery') ||
             run.local_operations.includes('rerun') ||
             Boolean(run.checkpoint) ||
+            Boolean(run.auto_recovery_status?.attempt) ||
             Boolean(run.auto_recovery_attempts?.length) ||
             Boolean(run.auto_recovery_policy?.enabled))
         "

@@ -6,7 +6,16 @@ from dataclasses import dataclass, field
 import sqlalchemy as sa
 
 from strider_console.services.commits import summarize
-from strider_console.services.settlement import valid_acceptance_rules, verify_snapshot_settlement
+from strider_console.services.run_directives import expected_directive_kind
+from strider_console.services.settlement import (
+    same_redis_process,
+    uses_native_spider_inventory,
+    uses_native_task_inventory,
+    valid_acceptance_rules,
+    verify_snapshot_settlement,
+)
+from strider_console.services.snapshots import request_digest
+from strider_console.services.task_facts import dispatch_gap, valid_outcome
 
 DELIVERY = {
     "complete",
@@ -62,6 +71,7 @@ def _read_storage(
     if not valid_acceptance_rules(rules, snapshot["deployment"].get("sink_targets") or {}):
         risks.gaps.add("unsupported_rule")
         return
+    tasks = None
     try:
         with storage.connect() as conn:
             database, server = conn.exec_driver_sql("SELECT DATABASE(), @@server_uuid").one()
@@ -71,13 +81,13 @@ def _read_storage(
             if snapshot.get("spider_kind") == "TaskSpider":
                 from strider_console.adapters.strider.tasks import read_tasks
 
-                inputs["tasks"] = read_tasks(conn, snapshot, server, database)
+                tasks = read_tasks(conn, snapshot, server, database)
             elif snapshot.get("spider_kind") == "BatchSpider":
                 from strider_console.adapters.strider.batches import read_batch
 
-                inputs["tasks"] = read_batch(conn, snapshot, server, database)
+                tasks = read_batch(conn, snapshot, server, database)
             if tasks_only:
-                return
+                return tasks
             if "sink_targets" in snapshot["deployment"]:
                 from strider_console.adapters.strider.commits import read_inputs
 
@@ -97,40 +107,30 @@ def _read_storage(
         risks.gaps.add("storage_unavailable")
         return
 
-    if snapshot.get("spider_kind") == "BatchSpider":
-        origin = (inputs.get("tasks") or {}).get("origin")
-        if origin == "not_due" and "sink_targets" in snapshot["deployment"]:
-            # 未开批时核实各目标端均无提交或收据，避免掩盖实际写入；区分预算未扫完、读取异常与真实写入冲突。
-            for sink in snapshot["deployment"]["sink_targets"]:
-                data = inputs.get(sink)
-                if not isinstance(data, dict):
-                    risks.gaps.add("storage_unavailable")
-                    continue
-                seal = data.get("seal") if isinstance(data.get("seal"), dict) else None
-                receipts = data.get("receipts")
-                commits_list = data.get("commits")
-                source_count = seal.get("source_count") if seal else None
-                if (
-                    bool(receipts)
-                    or bool(commits_list)
-                    or (source_count is not None and source_count > 0)
-                ):
-                    # 一旦已观测到明确写入事实，必须立即上报 batch.output_conflict，放行提交归档与水位推进，避免超批活锁。
-                    risks.gaps.add("batch.output_conflict")
-                if seal and (
-                    seal.get("budget_exhausted") or seal.get("has_more") or seal.get("receipts_pending")
-                ):
-                    risks.gaps.add("evidence_scan_incomplete")
-                    continue
-                if data.get("error"):
-                    risks.gaps.add(
-                        "storage_unavailable"
-                        if data["error"] == "unavailable"
-                        else f"batch.{data['error']}"
-                    )
-                    continue
-                if receipts is None or commits_list is None:
-                    risks.gaps.add("batch.output_conflict")
+    if snapshot.get("spider_kind") == "BatchSpider" and (tasks or {}).get("origin") == "not_due":
+        risks.gaps.update(_batch_output_gaps(snapshot, inputs))
+    return tasks
+
+
+def _batch_output_gaps(snapshot, inputs):
+    """未到期需要每个目标都查实为空。即使预算耗尽，已有写入也要放行归档推进水位。"""
+    gaps = set()
+    for sink in snapshot["deployment"].get("sink_targets", {}):
+        data = inputs.get(sink)
+        if not isinstance(data, dict):
+            gaps.add("storage_unavailable")
+            continue
+        seal = data.get("seal") or {}
+        receipts, rows = data.get("receipts"), data.get("commits")
+        if receipts or rows or seal.get("source_count"):
+            gaps.add("batch.output_conflict")
+        if seal.get("budget_exhausted") or seal.get("has_more") or seal.get("receipts_pending"):
+            gaps.add("evidence_scan_incomplete")
+        elif data.get("error"):
+            gaps.add("storage_unavailable" if data["error"] == "unavailable" else f"batch.{data['error']}")
+        elif receipts is None or rows is None:
+            gaps.add("batch.output_unverified")
+    return gaps
 
 
 def _runtime(worker, receipt, risks):
@@ -225,6 +225,19 @@ def _runtime(worker, receipt, risks):
     return result
 
 
+def _group_delivery(members: _Risks):
+    """只投影成员交付事实，独立于平台的插入量门槛和资源释放。"""
+    if members.failures & {"failed_events", "dead", "source_failed", "delivery.failed"}:
+        return "failed"
+    if "delivery.partial_failure" in members.failures:
+        return "partial_failure"
+    if members.failures:
+        return "incomplete"
+    if members.gaps & {"uncertain", "delivery.uncertain"}:
+        return "uncertain"
+    return "unknown" if members.gaps else "complete"
+
+
 def aborted_group(members):
     """全组已退出但没有成功结算；保留每一项已知失败和证据缺口。"""
     risks = _Risks(gaps={"cooperation_aborted"})
@@ -257,7 +270,7 @@ def storage_observation(
     """在平台写事务外读取业务存储证据；只将核对结果带入归档事务。"""
     risks = _Risks()
     inputs = {}
-    _read_storage(
+    tasks = _read_storage(
         storage,
         snapshot,
         risks,
@@ -269,31 +282,96 @@ def storage_observation(
         max_receipt_rows=max_receipt_rows,
     )
     return {
-        "tasks": inputs.pop("tasks", None),
+        "tasks": tasks,
         "inputs": inputs,
         "failures": sorted(risks.failures),
         "gaps": sorted(risks.gaps),
     }
 
 
-def delivery_summaries(conn, snapshot, check, *, persist):
+def spider_activity(inventory, check):
+    """归档明确见过的活动。没有观察到活动仍需另行证明零执行。"""
+    if inventory and (not inventory.get("before_first_claim") or any(inventory["outbox"].values())):
+        return "observed"
+    for data in ((check or {}).get("inputs") or {}).values():
+        seal = data.get("seal") or {}
+        if (
+            data.get("commits") or data.get("receipts") or seal.get("source_count")
+            or seal.get("receipt_count") or data.get("run_fence") or data.get("error") in (
+                "unexpected_sink", "invalid_evidence", "receipt_mismatch", "receipt_budget_exceeded",
+            )
+        ):
+            return "observed"
+    return "not_observed"
+
+
+def empty_spider_evidence(worker, snapshot, receipt, inventory, check):
+    """只有受控普通 Spider 可用同代零执行回执佐证首次领取前的空库。"""
     if (
-        snapshot.get("spider_kind") == "BatchSpider"
-        and ((check or {}).get("tasks") or {}).get("origin") == "not_due"
+        not uses_native_spider_inventory(snapshot)
+        or expected_directive_kind(worker.control_run_id) != "sinks"
+        or worker.control_run_id != snapshot.get("runtime_run_id")
+        or worker.control_run_id != snapshot.get("control_run_id")
+        or worker.control_status != "succeeded" or worker.exit_status != "VERIFIED"
+        or worker.evidence_status != "CONFIRMED" or worker.exit_code != 0
+        or not inventory or inventory.get("before_first_claim") is not True
+        or not check or check.get("gaps") != [] or check.get("failures") != []
+    ):
+        return False
+
+    if not same_redis_process(snapshot, inventory["identity"]) or any(inventory["outbox"].values()):
+        return False
+
+    risks = _Risks()
+    result = _runtime(worker, receipt, risks)
+    if not result or risks.gaps or risks.failures or result["succeeded"] or result.get("source_succeeded"):
+        return False
+
+    # 所有目标必须在本次只读快照中逐一查空。末页为空、收据未读完或只看到旧摘要均不足。
+    inputs = check["inputs"]
+    targets = snapshot["deployment"]["sink_targets"]
+    if not targets or inputs.keys() != targets.keys() or _batch_output_gaps(snapshot, inputs):
+        return False
+    for data in inputs.values():
+        seal = data.get("seal") or {}
+        if (
+            type(seal.get("source_count")) is not int or seal["source_count"] != 0
+            or seal.get("has_more") is not False or data.get("after_commit_id") is not None
+            or data.get("commits") != [] or data.get("receipts") != {} or data.get("run_fence") is not False
+        ):
+            return False
+    return True
+
+
+def delivery_summaries(conn, snapshot, check, *, persist, empty_spider=False):
+    facts = (check or {}).get("tasks") or {}
+    kind = snapshot.get("spider_kind")
+    inputs = (check or {}).get("inputs", {})
+    if (
+        kind == "BatchSpider"
+        and facts.get("origin") == "not_due"
         and "batch.output_conflict" not in (check or {}).get("gaps", ())
     ):
         return []
     if "sink_targets" not in snapshot["deployment"]:
         return []
-    return summarize(conn, snapshot, (check or {}).get("inputs", {}), persist=persist)
+    empty_source = empty_spider
+    if kind in ("TaskSpider", "BatchSpider") and not facts.get("missing"):
+        ledger = facts.get("settlement") or {}
+        batch = kind == "BatchSpider"
+        counts = ledger if batch else ledger.get("counts")
+        empty_source = (
+            not ledger.get("missing") and valid_outcome(counts, batch=batch) and counts["done"] == 0
+            and not dispatch_gap(facts.get("dispatch")) and not _batch_output_gaps(snapshot, inputs)
+        )
+    return summarize(conn, snapshot, inputs, persist=persist, empty_source=empty_source)
 
 
 def _dispatch_gaps(facts, risks):
-    counts = facts.get("dispatch", {}).get("counts")
-    if not counts:
-        risks.gaps.add("task.dispatch_missing")
-    elif any(counts.values()):
-        risks.gaps.add("task.dispatch_pending")
+    reason = dispatch_gap(facts.get("dispatch"))
+    if reason:
+        risks.gaps.add("task." + reason)
+    return reason
 
 
 def _source_count_gap(counts: dict, result: dict, *, missing_code: str) -> str | None:
@@ -314,18 +392,23 @@ def _source_count_gap(counts: dict, result: dict, *, missing_code: str) -> str |
     return None
 
 
-def _monitor(facts, result, worker, risks):
+def _monitor(facts, result, worker, risks, *, legacy):
     """库存是整张源表；本轮只数持久凭据，退出后还要对照同代 Runner。"""
     facts = facts or {"missing": "unavailable"}
-    stock = facts.get("stock", {})
-    ledger = facts.get("settlement", {})
+    stock = facts.get("stock") or {}
+    ledger = facts.get("settlement") or {}
     counts = ledger.get("counts")
     reason = facts.get("missing") or ledger.get("missing")
+    stock_missing = facts.get("missing") or stock.get("missing")
+    if not stock_missing and not valid_outcome(stock.get("counts"), stock=True, legacy=legacy):
+        stock_missing = "invalid_outcome"
+    if not reason and not valid_outcome(counts):
+        reason = "invalid_outcome"
     verified = worker.exit_status == "VERIFIED"
     if verified:
-        if not stock.get("counts"):
+        if stock_missing:
             risks.gaps.add("task.stock_missing")
-        _dispatch_gaps(facts, risks)
+        dispatch = _dispatch_gaps(facts, risks)
         if not reason:
             if (
                 worker.evidence_status != "CONFIRMED"
@@ -338,13 +421,15 @@ def _monitor(facts, result, worker, risks):
                 reason = _source_count_gap(counts, result, missing_code="runner_missing")
         if reason:
             risks.gaps.add("task." + reason)
+        reason = reason or dispatch or ("stock_missing" if stock_missing else None)
+    confirmed = verified and not reason
     return {
-        "stock": stock.get("counts"),
-        "stock_missing": facts.get("missing") or stock.get("missing"),
-        "settlement": None if reason else counts,
-        "retained": counts if reason else None,
+        "stock": None if stock_missing else stock.get("counts"),
+        "stock_missing": stock_missing,
+        "settlement": counts if confirmed else None,
+        "retained": None if confirmed else counts,
         "missing": reason,
-        "confirmed": verified and not reason,
+        "confirmed": confirmed,
     }
 
 
@@ -359,31 +444,82 @@ def _batch_gap(facts, result, worker):
     ):
         return "runner_missing"
     source_fields = ("source_succeeded", "source_failed")
-    if facts["origin"] == "not_due":
+    if facts.get("origin") == "not_due":
+        if any(facts.get(k) is not None for k in ("batch_id", "batch_epoch", "closed_by", "settlement")):
+            return "invalid_opening"
         if result["succeeded"] != 0 or any(key in result for key in source_fields):
             return "receipt_mismatch"
         return None
-    counts = facts["settlement"]
-    if not facts.get("closed_by"):
+    if (
+        facts.get("origin") not in ("new", "takeover")
+        or not isinstance(facts.get("batch_id"), str) or not facts["batch_id"]
+        or type(facts.get("batch_epoch")) is not int or facts["batch_epoch"] <= 0
+    ):
+        return "invalid_opening"
+    counts = facts.get("settlement")
+    if facts.get("closed_by") not in ("local", "peer"):
         return "closer_missing"
-    if counts["done"] != counts["total"]:
+    if not valid_outcome(counts, batch=True):
         return "invalid_outcome"
     return _source_count_gap(counts, result, missing_code="receipt_mismatch")
 
 
-def _batch_monitor(snapshot, facts, result, worker, risks):
+def _task_queue_confirmed(snapshot, inventory, result):
+    if not inventory or not result:
+        return False
+    # 可直接产生 Item 而无请求领取。墓碑过期后容量淘汰仍可能是 0，
+    # 因此回执零请求还必须由同进程无领取痕迹证明。
+    if inventory.get("before_first_claim") is True:
+        return same_redis_process(snapshot, inventory["identity"]) and all(
+            result.get(k) == 0 for k in ("succeeded", "dead", "uncertain")
+        )
+    queue = inventory.get("queue") or {}
+    count = result.get("succeeded")
+    completed, evicted = queue.get("completed"), queue.get("tombstone_evictions")
+    return (
+        all(type(n) is int and n >= 0 for n in (count, completed, evicted))
+        and any(result.get(k) for k in ("succeeded", "dead", "uncertain"))
+        and completed + evicted >= count
+    )
+
+
+def _no_execution(inventory, snapshot):
+    queue = (inventory or {}).get("queue") or {}
+    outbox = (inventory or {}).get("outbox") or {}
+    counts = [queue.get("completed"), outbox.get("succeeded")]
+    if uses_native_task_inventory(snapshot):
+        if (inventory or {}).get("before_first_claim") is not True or "tombstone_evictions" in queue:
+            return False
+    else:
+        counts.append(queue.get("tombstone_evictions"))
+    return all(type(n) is int and n == 0 for n in counts)
+
+
+def _batch_monitor(snapshot, check, result, worker, risks, inventory):
     """只展示一份同批同代结算；RunResult 是交叉核对，不是第二份产量。"""
     verified = worker.exit_status == "VERIFIED"
-    facts = facts or ({"missing": "unavailable"} if verified else {})
+    facts = check.get("tasks") or ({"missing": "unavailable"} if verified else {})
     origin = facts.get("origin")
     counts = facts.get("settlement")
     reason = facts.get("missing")
+    batch = snapshot["deployment"].get("batch") or {}
     if verified:
-        _dispatch_gaps(facts, risks)
+        dispatch = _dispatch_gaps(facts, risks)
         reason = _batch_gap(facts, result, worker)
+        if not reason and origin == "not_due":
+            gaps = _batch_output_gaps(snapshot, check.get("inputs") or {})
+            if gaps:
+                reason = "output_conflict" if "batch.output_conflict" in gaps else "output_unverified"
+            elif (
+                not isinstance(snapshot.get("parameters"), dict)
+                or batch.get("not_due_parameters_digest") != request_digest(snapshot["parameters"])
+            ):
+                reason = "hooks_unverified"
+            elif not _no_execution(inventory, snapshot) or risks.failures or risks.gaps:
+                reason = "execution_unverified"
         if reason:
             risks.gaps.add("batch." + reason)
-    batch = snapshot["deployment"].get("batch") or {}
+        reason = reason or dispatch
     return {
         "coordinator": batch.get("table"),
         "batch_name": batch.get("name"),
@@ -392,21 +528,27 @@ def _batch_monitor(snapshot, facts, result, worker, risks):
         "batch_epoch": facts.get("batch_epoch"),
         "closed_by": facts.get("closed_by"),
         "settlement": counts if verified and not reason else None,
+        "retained": counts if not verified or reason else None,
         "missing": reason if verified or reason not in ("no_opening", "no_matching_close") else None,
         "confirmed": verified and not reason,
     }
 
 
 def _check_queue_continuity(inventory, result, check, risks, *, group_succeeded=None):
-    """Redis 进程重启或切换后，核验已确认请求在持久队列中仍有完整痕迹，防止旧备份伪装成已排空。"""
-    if not isinstance(inventory, dict):
-        return
-    ident = inventory.get("identity")
-    if not isinstance(ident, dict) or not ident.get("restarted"):
-        return
+    """协作结算每次核对唯一 ACK。普通队列在重启后额外核验持久化痕迹。"""
+    inventory = inventory if isinstance(inventory, dict) else {}
     queue = inventory.get("queue")
     if not isinstance(queue, dict):
-        return
+        queue = {}
+    if group_succeeded is not None:
+        observed = queue.get("cooperative_acks")
+        if type(observed) is not int or observed != group_succeeded:
+            risks.gaps.add("queue_evidence_lost")
+            return
+    else:
+        identity = inventory.get("identity")
+        if not isinstance(identity, dict) or not identity.get("restarted"):
+            return
     expected = 0
     if isinstance(result, dict) and type(result.get("succeeded")) is int and result["succeeded"] > 0:
         expected = result["succeeded"]
@@ -419,13 +561,13 @@ def _check_queue_continuity(inventory, result, check, risks, *, group_succeeded=
     if expected <= 0:
         return
     if group_succeeded is not None:
-        if "cooperative_acks" in queue and queue["cooperative_acks"] < expected:
+        if group_succeeded < expected:
             risks.gaps.add("queue_evidence_lost")
         return
-    if "completed" in queue:
-        observed = queue["completed"] + queue.get("tombstone_evictions", 0)
-        if observed < expected:
-            risks.gaps.add("queue_evidence_lost")
+    completed = queue.get("completed")
+    evicted = queue.get("tombstone_evictions", 0)
+    if type(completed) is not int or type(evicted) is not int or completed + evicted < expected:
+        risks.gaps.add("queue_evidence_lost")
 
 
 def _verify_script_receipt(worker, receipt, risks):
@@ -483,12 +625,15 @@ def assess_observation(
     *,
     summaries,
     group_succeeded=None,
+    peer_receipts=(),
     inventory=None,
 ):
     """同一套冻结规则用于实时检查和已核实实例的结算。"""
     risks = _Risks(gaps=set(gaps))
     adapter = verify_snapshot_settlement(snapshot)
-    if adapter is not None and not adapter.requires_run_result:
+    if adapter is None:
+        risks.gaps.add("unsupported_settlement")
+    elif not adapter.requires_run_result:
         artifact_verdicts = None
         if worker.exit_status != "NOT_STARTED":
             if worker.exit_status != "VERIFIED":
@@ -582,10 +727,23 @@ def assess_observation(
             risks.failures.add(f"control.{worker.control_status}")
         elif worker.control_status != "succeeded":
             risks.gaps.add("control_not_finished")
-        result = _runtime(worker, terminal_receipt, risks)
-        if result and group_succeeded is not None:
-            # 仅组验收使用框架结算的唯一 ACK 总数，成员原始回执保持不变。
-            result["succeeded"] = group_succeeded
+        if group_succeeded is None:
+            result = _runtime(worker, terminal_receipt, risks)
+        else:
+            # 唯一 ACK 只替代产量。任一消费者的交付缺口和失败仍参与整组裁决。
+            members = _Risks()
+            result = _runtime(worker, terminal_receipt, members)
+            for peer, receipt in peer_receipts:
+                _runtime(peer, receipt, members)
+                if peer.exit_code is None:
+                    risks.gaps.add("missing_exit_code")
+                elif peer.exit_code != 0:
+                    risks.failures.add("nonzero_exit")
+            risks.gaps.update(members.gaps)
+            risks.failures.update(members.failures)
+            if result:
+                result["succeeded"] = group_succeeded
+                result["delivery_status"] = _group_delivery(members)
         if check is None:
             risks.gaps.add("storage_unobserved")
         else:
@@ -605,14 +763,25 @@ def assess_observation(
                 inventory, result, check, risks, group_succeeded=group_succeeded
             )
 
+    if uses_native_task_inventory(snapshot) and worker.exit_status == "VERIFIED":
+        if not _task_queue_confirmed(snapshot, inventory, result):
+            risks.gaps.add("queue_evidence_lost")
+
     task = {}
     if snapshot.get("spider_kind") == "TaskSpider" and worker.exit_status != "NOT_STARTED":
-        task["task_monitor"] = _monitor((check or {}).get("tasks"), result, worker, risks)
+        task["task_monitor"] = _monitor(
+            (check or {}).get("tasks"), result, worker, risks, legacy=bool(adapter and adapter.version == "1"),
+        )
 
     if snapshot.get("spider_kind") == "BatchSpider" and worker.exit_status != "NOT_STARTED":
         task["batch_monitor"] = _batch_monitor(
-            snapshot, (check or {}).get("tasks"), result, worker, risks
+            snapshot, check or {}, result, worker, risks, inventory
         )
+
+    for monitor in task.values():
+        if summaries and (monitor.get("settlement") or {}).get("done") == 0:
+            if not _no_execution(inventory, snapshot) or any(t["commit_count"] for t in summaries):
+                risks.gaps.add("task.empty_run_conflict")
 
     verdict = risks.verdict(worker)
     if verdict == "PASSED" and task.get("batch_monitor", {}).get("origin") == "not_due":

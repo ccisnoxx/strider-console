@@ -1,49 +1,40 @@
-from dataclasses import dataclass, field
-from typing import Any
-@dataclass(frozen=True)
-class Inventory:
-    missing: str|None=None
-    counts: dict[str,int]=field(default_factory=dict)
-@dataclass(frozen=True)
-class Settlement:
-    counts: dict[str,int]=field(default_factory=dict)
-    missing: str|None=None
-def _count(obj,name,limit=101):
- fn=getattr(obj,name,None)
- if not callable(fn): return 0
- try: v=fn(limit=limit)
- except Exception: return 0
- try:return len(v)
- except TypeError:return 0
-def queue_inventory(q):
-    out = {'ready': 0, 'processing': 0, 'delayed': 0, 'completed': 0,
-           'dead': _count(q, 'get_dead_letters'), 'uncertain': _count(q, 'get_uncertainties'),
-           'staged': 0, 'pending_acks': 0, 'failure_receipts': 0}
-    client = getattr(q, '_redis', None)
-    if client is not None:
-        for name in ('ready', 'processing', 'delayed', 'completed'):
-            key = getattr(q, f'key_{name}', None)
-            if key:
-                try:
-                    out[name] = int(client.zcard(key))
-                except Exception:
-                    pass
-        try:
-            out['pending_keys'] = sorted(set(client.zrange(q.key_ready, 0, -1)) | set(client.zrange(q.key_delayed, 0, -1)))
-            out['completed_keys'] = sorted(set(client.zrange(q.key_completed, 0, -1)))
-            ack_key = getattr(q, 'key_cooperative_acks', None)
-            if ack_key:
-                out['cooperative_acks'] = int(client.scard(ack_key))
-            if out.get('completed') and not out.get('cooperative_acks'):
-                out['cooperative_acks'] = out['completed']
-        except Exception:
-            out['pending_keys'], out['completed_keys'] = [], []
-    else:
-        out['pending_keys'], out['completed_keys'] = [], []
-    return out
-def event_inventory(b): return {'pending':_count(b,'get_pending_events'),'leased':0,'dead':_count(b,'get_dead_events')}
-def command_inventory(b): return {'dead':_count(b,'get_dead_commands')}
-def task_inventory(s): return Inventory(missing='unsupported_upstream_diagnostics')
-def dispatch_inventory(s,run_id): return Inventory(missing='unsupported_upstream_diagnostics')
-def run_settlement(s,run_id): return Settlement(missing='unsupported_upstream_diagnostics')
-def batch_settlement(c,*,batch_id,batch_epoch): return Settlement(missing='unsupported_upstream_diagnostics')
+def _count(value, field):
+    if type(value) is not int or value < 0:
+        raise ValueError(f"库存计数缺失或无效 {field}")
+    return value
+
+
+def queue_inventory(queue):
+    """只读物理索引。 ACK 待处理记录和全组历史 ACK 是两份不同的证据。"""
+    client = getattr(queue, "_redis", None)
+    if client is None:
+        raise ValueError("缺少队列库存连接")
+    # 同一队列内的领取、重排不能穿插在各索引读数之间。
+    pipe = client.pipeline(transaction=True)
+    fields = ("ready", "delayed", "processing", "completed", "dead", "uncertain")
+    for name in fields:
+        pipe.zcard(_index(queue, name))
+    pipe.hlen(_index(queue, "staged"))
+    pipe.hlen(_index(queue, "acknowledged_epochs"))
+    pipe.hlen(_index(queue, "delivery_receipts"))
+    names = (*fields, "staged", "pending_acks", "failure_receipts")
+    return {k: _count(v, k) for k, v in zip(names, pipe.execute(), strict=True)}
+
+
+def _index(queue, name):
+    key = getattr(queue, f"key_{name}", None)
+    if not key:
+        raise ValueError(f"缺少队列库存索引 {name}")
+    return key
+
+
+def event_inventory(box):
+    stats = getattr(box, "stats", None)
+    counts = stats() if callable(stats) else None
+    if not isinstance(counts, dict):
+        raise ValueError("缺少事件库存")
+    return {k: _count(counts.get(k), k) for k in ("pending", "leased", "succeeded", "dead")}
+
+
+def command_inventory(queue):
+    return {"dead": _count(getattr(queue.stats(), "dead", None), "dead")}
