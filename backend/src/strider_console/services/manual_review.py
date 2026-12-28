@@ -4,10 +4,12 @@ import re
 
 import sqlalchemy as sa
 
-from strider_console.models import execution, resource_claim, run_event, run_operation
+from strider_console.models import dispatch_outbox, execution, resource_claim, run_event, run_operation
+from strider_console.services import diagnostic_summary
 from strider_console.services.details import _kind
+from strider_console.services.evidence import review_state
 from strider_console.services.history import utc_text
-from strider_console.services.stops import TERMINAL
+from strider_console.services.stops import TERMINAL, locally_unstarted
 
 MODES = ("reverify", "release_verified_exit")
 ALLOWED_FIELDS = {
@@ -100,8 +102,15 @@ def ticket_view(conn, run) -> dict:
     } - {None}
 
     target_eid = snapshot["execution_id"] if "members" in snapshot else run.execution_id
+    ex = execution.c
     members = conn.execute(
-        sa.select(execution)
+        sa.select(
+            ex.id, ex.control_run_id, ex.owner_epoch, ex.control_status, ex.exit_status,
+            ex.evidence_status, ex.exit_code, dispatch_outbox.c.phase,
+        )
+        .select_from(execution.outerjoin(dispatch_outbox, sa.and_(
+            dispatch_outbox.c.execution_id == ex.id, dispatch_outbox.c.action == "START",
+        )))
         .where(execution.c.crawl_run_id == run.id, ~execution.c.superseded)
         .order_by(execution.c.role.desc(), execution.c.slot, execution.c.id)
     ).all()
@@ -138,7 +147,7 @@ def ticket_view(conn, run) -> dict:
         assess_cond = sa.and_(assess_cond, ev.owner_epoch == leader.owner_epoch)
     assessment = (
         conn.scalar(
-            sa.select(ev.payload)
+            sa.select(diagnostic_summary.event_payload)
             .where(assess_cond)
             .order_by(ev.observed_at.desc(), ev.event_key.desc(), ev.id.desc())
             .limit(1)
@@ -146,26 +155,21 @@ def ticket_view(conn, run) -> dict:
         or {}
     )
     manual_rows = conn.execute(
-        sa.select(run_event)
+        diagnostic_summary.events
         .where(
             ev.crawl_run_id == run.id,
-            ev.execution_id == leader.id,
+            ev.execution_id.in_([m.id for m in members]),
             ev.source.in_(("manual", "manual_close")),
         )
         .order_by(ev.observed_at, ev.event_key, ev.id)
     ).all()
 
     manual_events = []
-    manual_opened = False
-    manual_closed = False
+    is_open, manual_closed = review_state(conn, run.id, leader.id)
     for row in manual_rows:
-        if row.owner_epoch == leader.owner_epoch:
-            if row.source == "manual":
-                manual_opened = True
-            elif row.source == "manual_close":
-                manual_closed = True
         manual_events.append(
             {
+                "execution_id": row.execution_id,
                 "source": row.source,
                 "owner_epoch": row.owner_epoch,
                 "occurred_at": utc_text(row.occurred_at),
@@ -176,7 +180,7 @@ def ticket_view(conn, run) -> dict:
 
     op = run_operation.c
     op_rows = conn.execute(
-        sa.select(run_operation)
+        diagnostic_summary.operation_history
         .where(op.crawl_run_id == run.id, op.kind == "manual_review")
         .order_by(op.created_at.desc(), op.id.desc())
         .limit(20)
@@ -194,7 +198,6 @@ def ticket_view(conn, run) -> dict:
         for item in op_rows
     ]
 
-    is_open = manual_opened and not manual_closed
     has_claims = bool(held_claims)
     if has_claims or is_open:
         reverify_mode = {"enabled": True, "disabled_reason": None}
@@ -203,12 +206,14 @@ def ticket_view(conn, run) -> dict:
     else:
         reverify_mode = {"enabled": False, "disabled_reason": "no_held_claims"}
 
+    # 工单用 0 表示已证明未派发的投种者，归档仍保留实际的空代次。
+    epoch = 0 if "members" in snapshot and locally_unstarted(leader, leader.phase) else leader.owner_epoch
     if not has_claims:
         release_disabled = "already_closed" if manual_closed else "no_held_claims"
-    elif leader.owner_epoch is None:
+    elif epoch is None:
         release_disabled = "owner_epoch_unknown"
     elif "members" in snapshot:
-        if any(m.control_status not in TERMINAL and m.exit_status != "NOT_STARTED" for m in members):
+        if any(m.control_status not in TERMINAL and not locally_unstarted(m, m.phase) for m in members):
             release_disabled = "still_active"
         elif any(m.exit_status not in ("VERIFIED", "NOT_STARTED") for m in members):
             release_disabled = "exit_unverified"
@@ -226,7 +231,7 @@ def ticket_view(conn, run) -> dict:
         "crawl_run_id": run.id,
         "execution_id": leader.id,
         "control_run_id": leader.control_run_id,
-        "owner_epoch": leader.owner_epoch,
+        "owner_epoch": epoch,
         "control_status": leader.control_status,
         "exit_status": leader.exit_status,
         "evidence_status": leader.evidence_status,

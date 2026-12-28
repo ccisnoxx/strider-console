@@ -86,6 +86,7 @@ export type PendingTrigger = {
   source: 'manual' | 'schedule' | 'rerun'
   caller?: string
   origin_trigger_id?: string
+  selected_trigger_id?: string | null
   promoted_trigger_id?: string | null
   promoted_run_id?: string | null
   parameter_digest?: string

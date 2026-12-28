@@ -2,9 +2,12 @@
 
 import json
 import shutil
+import sys
 import time
 from collections import Counter
+from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -14,6 +17,9 @@ from strider import Request, control
 from strider.core.serialization import serialize_request_v2
 from strider.queue import RedisLeaseQueue
 
+from tests.fixtures_release import CURRENT_STRIDER_VERSION
+from tests.fixtures_settlement import redis_only_facts
+from strider_console import dispatcher
 from strider_console.adapters.strider.diagnostics import inspect_object
 from strider_console.adapters.strider.dispatch import Conflict, Control
 from strider_console.adapters.strider.evidence import settlement as observe_settlement
@@ -24,8 +30,8 @@ from strider_console.adapters.strider.redis_identity import (
     read_redis_identity,
     rotate_redis_generation,
 )
-from strider_console.dispatcher.cooperation import _finalize
-from strider_console.dispatcher.recovery import Blocked, _business, _decide
+from strider_console.dispatcher.cooperation import _finalize, archived_cooperation_seal
+from strider_console.dispatcher.recovery import Blocked, _business, process_recovery
 from strider_console.models import (
     account,
     crawl_run,
@@ -48,6 +54,8 @@ from strider_console.services.evidence import Archive, apply_observation
 from strider_console.services.settlement import resolve_settlement
 from strider_console.services.snapshots import effective, member_snapshot, persist_start, request_digest
 from strider_console.services.triggers import attach_claims
+from strider_console.services.run_directives import new_control_run_id
+from tests.fixtures_settlement import freeze_transaction, single_route
 
 
 def _fake_storage_check(snapshot, sink_id: str, table_name: str, request_ids: list[str]):
@@ -59,6 +67,7 @@ def _fake_storage_check(snapshot, sink_id: str, table_name: str, request_ids: li
             "sink_id": sink_id,
             "target_table": table_name,
             "evidence_source": "sink_commit",
+            "first_receipt_id": idx, "statement_count": 1, "statement_sizes": [1],
             "ok": True,
             "status": "committed",
             "write_policy": "strict",
@@ -106,7 +115,7 @@ def _seed_single_run_with_redis(engine, redis_inst, *, dataset_id="ds_books", re
         "project: books\n"
         "framework:\n"
         "  name: strider\n"
-        "  version: 1.0.0a2\n"
+        f"  version: {CURRENT_STRIDER_VERSION}\n"
         "spiders:\n"
         "  - name: books_sync\n"
         "    kind: Spider\n"
@@ -183,7 +192,7 @@ def _seed_single_run_with_redis(engine, redis_inst, *, dataset_id="ds_books", re
                 lock_digest="sha256:" + "c" * 64,
                 manifest=manifest_text,
                 registry={"books_sync": "books.workers:build"},
-                framework_version="1.0.0a2",
+                framework_version=CURRENT_STRIDER_VERSION,
                 validation={"verified": True},
             )
         )
@@ -365,7 +374,7 @@ def test_single_instance_recovery_survives_real_redis_restart_and_failover(
     console_engine, redis_factory, tmp_path
 ):
     redis_primary = redis_factory("rec_primary")
-    _, initial_ident, run_row, exec_row = _seed_single_run_with_redis(
+    actor, initial_ident, run_row, exec_row = _seed_single_run_with_redis(
         console_engine, redis_primary, recovery_mode="consume_only", seed_count=4
     )
     snapshot = run_row.snapshot
@@ -428,7 +437,7 @@ def test_single_instance_recovery_survives_real_redis_restart_and_failover(
         status=control.RunStatus.STOPPED,
         owner_epoch=1,
         successor_run_id=None,
-        seed_cursor=4,
+        seed_cursor=4, seed_verified=4, seed_generation="g", seed_dataset="data", seed_intent=None,
         seed_complete=True,
     )
     fake_checked = {
@@ -456,22 +465,22 @@ def test_single_instance_recovery_survives_real_redis_restart_and_failover(
             return fake_checked
 
     fake_check = _fake_storage_check(snapshot, "books_sink", "books", ["req_1", "req_2"])
-    operation = SimpleNamespace(
-        id="op_rec_1",
-        crawl_run_id=run_row.id,
-        execution_id=exec_row.id,
-        kind="recover",
-        account_id="acc_1",
-        request_key="rk_1",
-    )
+    with console_engine.begin() as conn:
+        conn.execute(run_operation.insert().values(
+            id="op_rec_1", crawl_run_id=run_row.id, execution_id=exec_row.id,
+            kind="recover", account_id=actor.caller, session_ref=actor.token_hash,
+            request_key="rk_1", state="PENDING",
+        ))
     with (
         patch("strider_console.services.triggers.live", return_value=True),
-        patch("strider_console.adapters.strider.evidence.sa.create_engine") as mock_engine_fn,
-        patch("strider_console.adapters.strider.evidence.storage_observation", return_value=fake_check),
-        console_engine.begin() as conn,
+        patch("strider_console.dispatcher.recovery._fetch_business_facts",
+              side_effect=lambda route, snap, **kw: redis_only_facts(route, snap, fake_check)),
     ):
-        mock_engine_fn.return_value.dispose.return_value = None
-        result = _decide(conn, _FakeControl(), run_row, operation)
+        process_recovery(console_engine, _FakeControl())
+    with console_engine.connect() as conn:
+        operation = conn.execute(sa.select(run_operation).where(run_operation.c.id == "op_rec_1")).one()
+        assert operation.state == "ACCEPTED", operation.reason
+        result = operation.response
 
     assert result["crawl_run_id"] == run_row.id
     assert result["runtime_run_id"] == run_row.runtime_run_id
@@ -485,27 +494,204 @@ def test_single_instance_recovery_survives_real_redis_restart_and_failover(
         assert attempt2.recovery["repeatable_keys"] == []
 
 
+@contextmanager
+def _local_workers(ctrl, snapshot):
+    route = ctrl.routes[snapshot["deployment"]["id"]]
+    runs = ctrl.bind(snapshot, sending=False)
+    backend = Path(__file__).resolve().parents[1]
+    supervisor = control.WorkerSupervisor(
+        runs.store, runs.command_queue, spider_registry=route["registry"],
+        python_executable=sys.executable, cwd=str(backend),
+        env={"PYTHONPATH": str(backend), "PYTHONDONTWRITEBYTECODE": "1"},
+    )
+    ids = [m["control_run_id"] for m in snapshot.get("members", [snapshot])]
+
+    def until(condition):
+        deadline = time.monotonic() + 25
+        while not condition():
+            assert time.monotonic() < deadline, [runs.get_run(cid).status for cid in ids]
+            supervisor.process_once()
+            time.sleep(0.02)
+
+    try:
+        yield runs, until
+    finally:
+        supervisor.stop()
+        runs.store.redis_client.close()
+
+
+@pytest.mark.parametrize(("mode", "issued"), [
+    ("checkpoint", ["origin:first", "next:last"]),
+    ("consume_only", ["origin:first", "origin:last"]),
+    ("deterministic_reseed", ["origin:first", "next:first", "next:last"]),
+])
+def test_a3_recovery_uses_one_runtime_and_preserves_requests(redis_factory, mode, issued):
+    from strider_console.adapters.strider.preflight import _recovery_plans
+    from tests.fixtures_cooperation import recover_orders
+
+    business = redis_factory("business")
+    registry = {"orders_sync": "tests.fixtures_cooperation:recover_orders"}
+    route = {
+        "control_ref": "ctrl", "namespace": "orders", "release_id": "release",
+        "registry": registry, "ready": True, "redis": redis_factory("controls").endpoint,
+    }
+    ctrl = Control({"dep": route})
+    binding, plan = _recovery_plans(recover_orders, [mode])
+    assert plan.to_dict() == {**binding, "mode": mode}
+    origin, next_id = new_control_run_id(spider=True), new_control_run_id(spider=True)
+    root = {
+        "deployment": {"id": "dep", "control_ref": "ctrl", "namespace": "orders", "bindings": {"db": "mysql"}},
+        "resource_policy": {"sink_lock": "exclusive_table"},
+        "release": {"id": "release", "framework_version": CURRENT_STRIDER_VERSION, "registry_digest": request_digest(registry)},
+        "entry": "orders_sync", "spider_kind": "Spider", "parameters": {"port": business.port},
+        "execution_id": "exec1", "control_run_id": origin, "runtime_run_id": origin,
+        "recovery_mode": mode, "recovery_plan": plan.to_dict(),
+        "resource_keys": [
+            resources.redis_key("orders", 0, "queue", f"orders_sync:{origin}", generation=1),
+            resources.mysql_key("mysql", "orders_db", "orders"),
+        ],
+    }
+
+    root["deployment"]["sink_targets"] = {"orders_sink": "orders"}
+    freeze_transaction(root)
+
+    def run(snapshot):
+        digest = request_digest(snapshot)
+        key = snapshot["control_run_id"]
+
+        def send():
+            return ctrl.observe(ctrl.bind(snapshot, sending=True), snapshot, digest, sending=True)
+
+        assert send()["source"] == "created"
+        assert send()["source"] == "existing"
+        with _local_workers(ctrl, snapshot) as (runs, until):
+            until(lambda: runs.get_run(key).status.is_terminal)
+        terminal = ctrl.observe(ctrl.bind(snapshot, sending=False), snapshot, digest, sending=False)
+        assert terminal["observation"]["exit_identity_verified"]
+        assert send() == {**terminal, "source": "existing"}
+        return terminal
+
+    failed = run(root)
+    assert failed["status"] == "failed"
+    progress = failed["observation"]["seeds"]
+    assert progress == {"cursor": 2 if mode == "consume_only" else 1, "complete": mode == "consume_only"}
+    successor = effective(root, "exec2", next_id, {
+        "previous_control_run_id": origin, "resume_from": progress["cursor"] if mode == "checkpoint" else 0,
+    })
+    done = run(successor)
+    assert done["status"] == "succeeded"
+    assert done["observation"]["seeds"] == {"cursor": 2, "complete": True}
+    with business.client() as client:
+        assert client.lrange(f"{origin}:issued", 0, -1) == [
+            item.replace("origin", origin).replace("next", next_id) for item in issued
+        ]
+        assert sorted(client.lrange(f"{origin}:parsed", 0, -1)) == ["first", "last"]
+
+
+def _seal_group(engine, ctrl, snapshot, req_ids):
+    """经真实控制队列和本地 Supervisor 执行，独立业务 Redis 上只允许 seeder 投种。"""
+    ids = [m["control_run_id"] for m in snapshot["members"]]
+    with _local_workers(ctrl, snapshot) as (runs, until):
+        with ctrl.business_client(snapshot) as client:
+            for i in range(len(ids)):
+                ticket = dispatcher.claim(engine)
+                assert ticket is not None
+                dispatcher.send(engine, ctrl, ticket)
+                with engine.connect() as conn:
+                    start = conn.execute(sa.select(dispatch_outbox).where(
+                        dispatch_outbox.c.id == ticket.intent_id
+                    )).one()
+                assert start.phase == "CONFIRMED" and start.confirmation["source"] == "created"
+                member = next(m for m in snapshot["members"] if m["execution_id"] == start.execution_id)
+                attempt = member_snapshot(snapshot, member)
+                repeated = ctrl.observe(
+                    ctrl.bind(attempt, sending=True), attempt, request_digest(attempt), sending=True,
+                )
+                assert repeated["source"] == "existing"
+                if i == 0:
+                    key = member["control_run_id"]
+                    until(lambda: runs.get_run(key).seed_dataset or runs.get_run(key).status.is_terminal)
+                    assert runs.get_run(key).seed_dataset
+                    ctrl.prepare_group(snapshot)
+                    assert not client.exists(f"{snapshot['runtime_run_id']}:seeders")
+            until(lambda: all(runs.get_run(cid).status.is_terminal for cid in ids))
+            rows = [runs.get_run(cid) for cid in ids]
+            assert all(r.status == control.RunStatus.SUCCEEDED for r in rows), [r.error for r in rows]
+            assert all(r.seed_complete and r.seed_cursor == len(req_ids) and r.exit_proof.matches(r) for r in rows)
+            runtime = snapshot["runtime_run_id"]
+            assert client.lrange(f"{runtime}:seeders", 0, -1) == [ids[0]]
+            assert sorted(client.lrange(f"{runtime}:consumed", 0, -1)) == sorted(req_ids)
+            assert all(client.get(f"{runtime}:tries:{key}") == "2" for key in req_ids)
+            group = ctrl.group(snapshot, client)
+            decision = group.settle(rows)
+            assert decision is not None and decision.succeeded == len(req_ids)
+            assert group.settle(reversed(rows)) == decision and group.settle(rows[:-1]) is None
+            return decision.cooperation_seal
+
+
+def _group_control(snapshot, redis_inst, redis_factory, req_ids):
+    dep = snapshot["deployment"]
+    factory = {0: "empty", 2: "two", 3: "three"}[len(req_ids)]
+    registry = {"orders_sync": "tests.fixtures_cooperation:" + factory}
+    snapshot["release"]["registry_digest"] = request_digest(registry)
+    snapshot["parameters"] = {"port": redis_inst.port, "orders": " ".join(req_ids)}
+    return Control({dep["id"]: {
+        "control_ref": dep["control_ref"], "namespace": dep["namespace"], "backend": "local",
+        "release_id": snapshot["release"]["id"], "registry": registry, "ready": True,
+        "redis": redis_factory("controls").endpoint, "max_active_runs": len(snapshot["members"]),
+        "business": {"redis": redis_inst.endpoint, "mysql": {"host": "u"}},
+    }})
+
+
+def _run_and_archive_group(engine, ctrl, snapshot, req_ids):
+    seal = _seal_group(engine, ctrl, snapshot, req_ids)
+    dispatcher.reconcile(engine, ctrl, startup=True)
+    with engine.connect() as conn:
+        workers = conn.execute(sa.select(execution).where(
+            execution.c.crawl_run_id == snapshot["crawl_run_id"]
+        )).all()
+        assert len(workers) == len(snapshot["members"])
+        assert all(w.exit_status == "VERIFIED" and w.evidence_status == "CONFIRMED" for w in workers)
+        assert archived_cooperation_seal(conn, workers) == seal
+    return seal
+
+
 def test_cooperative_group_settlement_survives_real_redis_restart_and_releases_all_claims(
     console_engine, redis_factory
 ):
+    _exercise_sealed_group(console_engine, redis_factory, ["o_1", "o_2", "o_3"])
+
+
+def test_sealed_zero_ack_distinguishes_missing_or_mismatched_evidence(console_engine, redis_factory):
+    _exercise_sealed_group(console_engine, redis_factory, [], lose_header=True)
+
+
+def test_sealed_zero_is_observed_but_does_not_prove_storage_coverage(console_engine, redis_factory):
+    _exercise_sealed_group(console_engine, redis_factory, [])
+
+
+def _exercise_sealed_group(console_engine, redis_factory, req_ids, *, lose_header=False):
+    from strider_console.adapters.strider.evidence import _inventory
+    from strider_console.dispatcher.manual_review import _observe_external
+
     redis_inst = redis_factory("coop_restart")
     with redis_inst.client() as client:
         initial_ident = ensure_redis_identity(client, "ds_orders_coop", generation=1)
 
     runtime_id = "run_coop_rt_1"
-    seeder_cid = "run_coop_seed_1"
-    c1_cid = "run_coop_cons_1"
-    c2_cid = "run_coop_cons_2"
+    seeder_cid = new_control_run_id(spider=True)
+    c1_cid = new_control_run_id(spider=True)
+    c2_cid = new_control_run_id(spider=True)
     members = [
-        {"execution_id": "exec_s", "control_run_id": seeder_cid, "role": "seeder", "slot": 0, "node": {"id": "n1", "capacity": 4, "slot": 0}},
-        {"execution_id": "exec_c1", "control_run_id": c1_cid, "role": "consumer", "slot": 0, "node": {"id": "n1", "capacity": 4, "slot": 1}},
-        {"execution_id": "exec_c2", "control_run_id": c2_cid, "role": "consumer", "slot": 1, "node": {"id": "n2", "capacity": 4, "slot": 0}},
+        {"execution_id": "exec_s", "control_run_id": seeder_cid, "role": "seeder", "slot": 0, "node": None},
+        {"execution_id": "exec_c1", "control_run_id": c1_cid, "role": "consumer", "slot": 0, "node": None},
+        {"execution_id": "exec_c2", "control_run_id": c2_cid, "role": "consumer", "slot": 1, "node": None},
     ]
     coop_plan_dict = {
         "runtime_run_id": runtime_id,
         "seeder_id": seeder_cid,
         "consumer_ids": [c1_cid, c2_cid],
-        "seed_count": 3,
+        "seed_count": len(req_ids),
         "binding_id": "bind_orders",
         "snapshot_id": "snap_orders",
     }
@@ -513,9 +699,6 @@ def test_cooperative_group_settlement_survives_real_redis_restart_and_releases_a
     resource_keys = sorted(
         [
             resources.job_slot("job_orders_1"),
-            resources.node_slot("orders", "prod", "pool_a", "n1", 0),
-            resources.node_slot("orders", "prod", "pool_a", "n1", 1),
-            resources.node_slot("orders", "prod", "pool_a", "n2", 0),
             resources.mysql_key("mysql_orders", "orders_db", "orders"),
             resources.redis_key("ds_orders_coop", 0, "queue", ns, generation=1),
             resources.redis_key("ds_orders_coop", 0, "outbox", ns, generation=1),
@@ -530,6 +713,7 @@ def test_cooperative_group_settlement_survives_real_redis_restart_and_releases_a
         "parameters": {"threads": 2},
         "mutex_rules": {"overlap": "SKIP"},
         "resource_keys": resource_keys,
+        "resource_policy": {"sink_lock": "exclusive_table"},
         "acceptance_rules": {},
         "recovery_mode": "none",
         "release": {
@@ -537,7 +721,7 @@ def test_cooperative_group_settlement_survives_real_redis_restart_and_releases_a
             "git_sha": "4" * 40,
             "image_digest": "sha256:" + "d" * 64,
             "lock_digest": "sha256:" + "d" * 64,
-            "framework_version": "1.0.0a2",
+            "framework_version": CURRENT_STRIDER_VERSION,
             "manifest_digest": "m" * 64,
             "registry_digest": "r" * 64,
         },
@@ -545,11 +729,9 @@ def test_cooperative_group_settlement_survives_real_redis_restart_and_releases_a
             "id": "dep_orders_1",
             "environment": "prod",
             "pool": "pool_a",
-            "backend": "docker",
+            "backend": "local",
             "control_ref": "ctrl_orders",
-            "base_namespace": "orders:prod:rel_orders_1:pool_a:dep_orders_1",
-            "namespace": "orders:prod:rel_orders_1:pool_a:dep_orders_1:node:n1",
-            "node": members[0]["node"],
+            "namespace": "orders:prod:rel_orders_1:pool_a:dep_orders_1",
             "config_revision": "cfg_1",
             "binding_revision": "bind_1",
             "bindings": {"orders_redis": "ds_orders_coop", "orders_mysql": "mysql_orders"},
@@ -569,27 +751,8 @@ def test_cooperative_group_settlement_survives_real_redis_restart_and_releases_a
         "control_run_id": seeder_cid,
     }
 
-    # 用真实 strider.control.RedisCooperation + RedisLeaseQueue 完成协作组投种与 3 条请求 ACK。
-    req_ids = ["o_1", "o_2", "o_3"]
-    with redis_inst.client() as client:
-        plan = control.CooperationPlan.from_dict(coop_plan_dict)
-        group = control.RedisCooperation(client, "orders_sync", plan, {"threads": 2})
-        group.prepare()
-        group._join(seeder_cid, 1)
-        group._join(c1_cid, 1)
-        group._join(c2_cid, 1)
-        queue = RedisLeaseQueue(ns, redis_client=client)
-        queue.retain_cooperative_acks()
-        for req_id in req_ids:
-            queue.enqueue(req_id, _serialized_req(runtime_id, req_id))
-        group._seeded(1)
-        for _ in req_ids:
-            (leased,) = queue.claim("consumer", lease_seconds=30.0, count=1)
-            queue.ack(leased.request_id, leased.lease_token)
-
-    # 写入平台库：整组 3 个执行成员都已核实成功退出，持有计算节点槽与业务资源。
-    proofs = {}
-    receipts = {}
+    freeze_transaction(snapshot)
+    ctrl = _group_control(snapshot, redis_inst, redis_factory, req_ids)
     with console_engine.begin() as conn:
         conn.execute(project.insert().values(id="orders", repository="https://example.com/orders.git"))
         conn.execute(
@@ -600,8 +763,8 @@ def test_cooperative_group_settlement_survives_real_redis_restart_and_releases_a
                 image_digest="sha256:" + "d" * 64,
                 lock_digest="sha256:" + "d" * 64,
                 manifest="x",
-                registry={"orders_sync": "orders.workers:build"},
-                framework_version="1.0.0a2",
+                registry=ctrl.routes[snapshot["deployment"]["id"]]["registry"],
+                framework_version=CURRENT_STRIDER_VERSION,
                 validation={"verified": True},
             )
         )
@@ -627,7 +790,7 @@ def test_cooperative_group_settlement_survives_real_redis_restart_and_releases_a
                 deployment_id="dep_orders_1",
                 revision=1,
                 entry="orders_sync",
-                parameters={"threads": 2},
+                parameters=snapshot["parameters"],
                 mutex_rules={"overlap": "SKIP"},
                 acceptance_rules={},
                 recovery_mode="none",
@@ -651,98 +814,80 @@ def test_cooperative_group_settlement_survives_real_redis_restart_and_releases_a
             persist_start(conn, member_snapshot(snapshot, m), f"start_{m['execution_id']}")
         attach_claims(conn, "cr_orders_1", "exec_s", gens, 1)
 
-        for idx, m in enumerate(members):
-            cid = m["control_run_id"]
-            proof = {"source": "docker_inspect", "exit_code": 0}
-            member_succeeded = 0 if m["role"] == "seeder" else (2 if idx == 1 else 1)
-            receipt = {
-                "run_id": cid,
-                "owner_epoch": 1,
-                "status": "succeeded",
-                "exit_code": 0,
-                "run_result": {
-                    "execution_status": "succeeded",
-                    "delivery_status": "complete",
-                    "succeeded": member_succeeded,
-                    "dead": 0,
-                    "uncertain": 0,
-                    "pending_events": 0,
-                    "failed_events": 0,
-                    "shutdown_incomplete": False,
-                    "missing_evidence": [],
-                },
+    seal = _run_and_archive_group(console_engine, ctrl, snapshot, req_ids)
+
+    assert redis_inst.restart(save=True) != initial_ident.process_run_id
+    # 外部封存必须来自每个成员本代的平台归档，即便业务库仍完整也不能反向补证。
+    condition = sa.and_(run_event.c.source == "receipt", run_event.c.execution_id == "exec_c1")
+    with console_engine.begin() as conn:
+        original = conn.execute(sa.select(run_event.c.payload).where(condition)).scalar_one()
+        conn.execute(run_event.update().where(condition).values(payload={**original, "run_result": {}}))
+    _finalize(console_engine, ctrl, snapshot)
+    with console_engine.begin() as conn:
+        assert set(conn.scalars(sa.select(resource_claim.c.resource_key))) == set(resource_keys)
+        assert conn.scalar(sa.select(crawl_run.c.acceptance_status)) != "PASSED"
+        conn.execute(run_event.update().where(condition).values(payload=original))
+    with redis_inst.client(decode_responses=False) as client:
+        # Redis 重启后哈希表可在只读访问时继续 rehash，DUMP 字段顺序并非逻辑内容。
+        # 核对完整键空间、每个字段及值，并用专用实例的写计数抓取同值覆写。
+        def contents():
+            return {
+                key: client.hgetall(key) if client.type(key) == b"hash" else client.dump(key)
+                for key in client.scan_iter()
             }
-            proofs[m["execution_id"]] = proof
-            receipts[m["execution_id"]] = receipt
-            conn.execute(
-                execution.update()
-                .where(execution.c.id == m["execution_id"])
-                .values(
-                    control_status="succeeded",
-                    owner_epoch=1,
-                    exit_status="VERIFIED",
-                    exit_code=0,
-                    evidence_status="CONFIRMED",
-                )
-            )
-            w = conn.execute(sa.select(execution).where(execution.c.id == m["execution_id"])).one()
-            arch = Archive(conn, w, 1)
-            arch.add("exit", proof)
-            arch.add("receipt", receipt)
 
-    # 在协作组结算前重启业务 Redis（保留持久化数据），进程 run_id 变化。
-    restarted_proc = redis_inst.restart(save=True)
-    assert restarted_proc != initial_ident.process_run_id
-
-    # 构造真实的 Control.group() + business_client()，仅模拟控制端 get_run 返回已退出记录。
-    ctrl = Control({"dep_orders_1": {"business": {"redis": redis_inst.endpoint, "mysql": {"host": "u"}}}})
-
-    plan_obj = control.CooperationPlan.from_dict(coop_plan_dict)
-
-    def _fake_bind(attempt, *, sending):
-        cid = attempt["control_run_id"]
-        eid = attempt["execution_id"]
-        rec = SimpleNamespace(
-            run_id=cid,
-            spider_name="orders_sync",
-            parameters={"threads": 2},
-            cooperation=plan_obj,
-            request_digest=request_digest(attempt),
-            execution_ref=f"container_{eid}",
-            status=control.RunStatus.SUCCEEDED,
-            owner_epoch=1,
-            exit_code=0,
-            launch_pending=False,
-            termination_unverified=False,
-            exit_proof=SimpleNamespace(matches=lambda _r: True),
-            terminal_receipt=receipts[eid],
-        )
-        return SimpleNamespace(
-            get_run=lambda _cid, _rec=rec: _rec,
-            store=SimpleNamespace(redis_client=SimpleNamespace(close=lambda: None)),
-        )
-
-    def _fake_checked(rec, attempt, _digest, _src):
-        eid = attempt["execution_id"]
-        return {
-            "observation": {
-                "exit_proof": {**proofs[eid], "observed_at": time.time()},
-                "receipt": receipts[eid],
-            }
-        }
+        before = contents()
+        writes = client.info("persistence")["rdb_changes_since_last_save"]
+        for expected in (None, "0" * 40):
+            inventory, gaps = _inventory(redis_inst.endpoint, snapshot, expected_cooperation_seal=expected)
+            assert inventory is None and gaps
+        inventory, gaps = _inventory(redis_inst.endpoint, snapshot, expected_cooperation_seal=seal)
+        assert inventory["queue"]["cooperative_acks"] == len(req_ids) and not gaps
+        assert inventory["identity"]["restarted"] is True
+        assert contents() == before
+        assert client.info("persistence")["rdb_changes_since_last_save"] == writes
 
     fake_check = _fake_storage_check(snapshot, "orders_sink", "orders", req_ids)
     with (
-        patch.object(ctrl, "bind", side_effect=_fake_bind),
-        patch.object(ctrl, "_checked", side_effect=_fake_checked),
         patch("strider_console.adapters.strider.evidence.sa.create_engine") as mock_engine_fn,
         patch("strider_console.adapters.strider.evidence.storage_observation", return_value=fake_check),
     ):
         mock_engine_fn.return_value.dispose.return_value = None
+        info = [(m, request_digest(member_snapshot(snapshot, m))) for m in members]
+        read = _observe_external(ctrl, snapshot, None, info, seal=seal)["group"]
+        assert read["decision"] == len(req_ids)
+        assert read["facts"]["inventory"]["queue"]["cooperative_acks"] == len(req_ids)
+        if lose_header:
+            # 空集合由封存头证明。头丢失后，同样的 SCARD=0 必须保持未决。
+            with redis_inst.client() as client:
+                queue = RedisLeaseQueue(ns, redis_client=client)
+                assert not client.scard(queue.key_cooperative_acks)
+                assert client.delete(queue.key_cooperative_ack_header) == 1
+            read = _observe_external(ctrl, snapshot, None, info, seal=seal)["group"]
+            assert read["decision"] is None and read["facts"]["inventory"] is None
+            with pytest.raises(ValueError, match="Cooperation rejected"):
+                _finalize(console_engine, ctrl, snapshot)
+            with console_engine.connect() as conn:
+                assert set(conn.scalars(sa.select(resource_claim.c.resource_key))) == set(resource_keys)
+                assert conn.scalar(sa.select(crawl_run.c.acceptance_status)) != "PASSED"
+            with redis_inst.client() as client:
+                assert not client.exists(queue.key_cooperative_ack_header)
+            return
+
+        _finalize(console_engine, ctrl, snapshot)
         _finalize(console_engine, ctrl, snapshot)
 
     with console_engine.connect() as conn:
-        # 协作组全部计算节点槽与业务资源均被释放。
+        if not req_ids:
+            # 存储样例没有收据或提交证据。ACK 真零不能满足冻结的 sink 覆盖要求。
+            assessment = conn.scalar(sa.select(run_event.c.payload).where(run_event.c.source == "assessment"))
+            assert assessment["inventory"]["queue"]["cooperative_acks"] == 0
+            assert "sink.orders_sink.coverage" in assessment["risks"]
+            assert "queue_evidence_lost" not in assessment["risks"] and not assessment["settled"]
+            assert conn.scalar(sa.select(crawl_run.c.acceptance_status)) == "UNKNOWN"
+            assert set(conn.scalars(sa.select(resource_claim.c.resource_key))) == set(resource_keys)
+            return
+        # 协作组作业槽与全部业务资源均被释放。
         assert (
             conn.execute(
                 sa.select(resource_claim.c.resource_key).where(
@@ -755,12 +900,12 @@ def test_cooperative_group_settlement_survives_real_redis_restart_and_releases_a
             conn.scalar(sa.select(crawl_run.c.acceptance_status).where(crawl_run.c.id == "cr_orders_1"))
             == "PASSED"
         )
-        coop_ev = conn.scalar(
+        coop_ev = conn.execute(
             sa.select(run_event.c.payload).where(
                 run_event.c.crawl_run_id == "cr_orders_1", run_event.c.source == "cooperation"
             )
-        )
-        assert coop_ev == {"outcome": "settled", "succeeded": 3}
+        ).scalar_one()
+        assert coop_ev == {"outcome": "settled", "succeeded": len(req_ids)}
 
 
 def test_diagnostics_survives_real_redis_restart_and_blocks_generation_change(redis_factory):
@@ -910,11 +1055,10 @@ def test_old_backup_restore_conservatively_blocks_settlement_recovery_and_cooper
 
     # 2. 单实例恢复在旧备份缺失已提交/已投种记录时必须被 queue_unverified 阻断。
     with (
-        patch("strider_console.adapters.strider.evidence.sa.create_engine") as mock_engine_fn,
-        patch("strider_console.adapters.strider.evidence.storage_observation", return_value=fake_check),
+        patch("strider_console.dispatcher.recovery._fetch_business_facts",
+              side_effect=lambda route, snap, **kw: redis_only_facts(route, snap, fake_check)),
         console_engine.connect() as conn,
     ):
-        mock_engine_fn.return_value.dispose.return_value = None
         with pytest.raises(Blocked) as exc_info:
             _business(conn, route, snapshot, fresh=False, cursor=3)
         assert str(exc_info.value) == "queue_unverified"
@@ -980,11 +1124,11 @@ def test_cooperative_group_old_backup_restore_blocks_settlement_and_keeps_claims
     redis_inst.backup_rdb(old_backup)
 
     runtime_id = "run_coop_bak_1"
-    seeder_cid = "run_coop_bak_s"
-    c1_cid = "run_coop_bak_c1"
+    seeder_cid = new_control_run_id(spider=True)
+    c1_cid = new_control_run_id(spider=True)
     members = [
-        {"execution_id": "exec_bs", "control_run_id": seeder_cid, "role": "seeder", "slot": 0, "node": {"id": "n1", "capacity": 4, "slot": 0}},
-        {"execution_id": "exec_bc1", "control_run_id": c1_cid, "role": "consumer", "slot": 0, "node": {"id": "n2", "capacity": 4, "slot": 0}},
+        {"execution_id": "exec_bs", "control_run_id": seeder_cid, "role": "seeder", "slot": 0, "node": None},
+        {"execution_id": "exec_bc1", "control_run_id": c1_cid, "role": "consumer", "slot": 0, "node": None},
     ]
     coop_plan_dict = {
         "runtime_run_id": runtime_id,
@@ -998,8 +1142,6 @@ def test_cooperative_group_old_backup_restore_blocks_settlement_and_keeps_claims
     resource_keys = sorted(
         [
             resources.job_slot("job_orders_bak"),
-            resources.node_slot("orders", "prod", "pool_a", "n1", 0),
-            resources.node_slot("orders", "prod", "pool_a", "n2", 0),
             resources.mysql_key("mysql_orders", "orders_db", "orders"),
             resources.redis_key("ds_orders_oldbak", 0, "queue", ns, generation=1),
             resources.redis_key("ds_orders_oldbak", 0, "outbox", ns, generation=1),
@@ -1014,6 +1156,7 @@ def test_cooperative_group_old_backup_restore_blocks_settlement_and_keeps_claims
         "parameters": {"threads": 2},
         "mutex_rules": {"overlap": "SKIP"},
         "resource_keys": resource_keys,
+        "resource_policy": {"sink_lock": "exclusive_table"},
         "acceptance_rules": {},
         "recovery_mode": "none",
         "release": {
@@ -1021,7 +1164,7 @@ def test_cooperative_group_old_backup_restore_blocks_settlement_and_keeps_claims
             "git_sha": "4" * 40,
             "image_digest": "sha256:" + "d" * 64,
             "lock_digest": "sha256:" + "d" * 64,
-            "framework_version": "1.0.0a2",
+            "framework_version": CURRENT_STRIDER_VERSION,
             "manifest_digest": "m" * 64,
             "registry_digest": "r" * 64,
         },
@@ -1029,11 +1172,9 @@ def test_cooperative_group_old_backup_restore_blocks_settlement_and_keeps_claims
             "id": "dep_orders_bak",
             "environment": "prod",
             "pool": "pool_a",
-            "backend": "docker",
+            "backend": "local",
             "control_ref": "ctrl_orders",
-            "base_namespace": "orders:prod:rel_orders_bak:pool_a:dep_orders_bak",
-            "namespace": "orders:prod:rel_orders_bak:pool_a:dep_orders_bak:node:n1",
-            "node": members[0]["node"],
+            "namespace": "orders:prod:rel_orders_bak:pool_a:dep_orders_bak",
             "config_revision": "cfg_1",
             "binding_revision": "bind_1",
             "bindings": {"orders_redis": "ds_orders_oldbak", "orders_mysql": "mysql_orders"},
@@ -1053,25 +1194,9 @@ def test_cooperative_group_old_backup_restore_blocks_settlement_and_keeps_claims
         "control_run_id": seeder_cid,
     }
 
-    with redis_inst.client() as client:
-        plan = control.CooperationPlan.from_dict(coop_plan_dict)
-        group = control.RedisCooperation(client, "orders_sync", plan, {"threads": 2})
-        group.prepare()
-        group._join(seeder_cid, 1)
-        group._join(c1_cid, 1)
-        queue = RedisLeaseQueue(ns, redis_client=client)
-        queue.retain_cooperative_acks()
-        for req_id in ("o1", "o2"):
-            queue.enqueue(req_id, _serialized_req(runtime_id, req_id))
-        group._seeded(1)
-        for _ in range(2):
-            (leased,) = queue.claim("consumer", lease_seconds=30.0, count=1)
-            queue.ack(leased.request_id, leased.lease_token)
-
-    # 恢复旧备份：同 dataset_id/generation，但协作账本丢失。
-    redis_inst.restore_rdb_and_restart(old_backup)
-
-    proofs, receipts = {}, {}
+    req_ids = ["o1", "o2"]
+    freeze_transaction(snapshot)
+    ctrl = _group_control(snapshot, redis_inst, redis_factory, req_ids)
     with console_engine.begin() as conn:
         conn.execute(project.insert().values(id="orders", repository="https://example.com/orders.git"))
         conn.execute(
@@ -1082,8 +1207,8 @@ def test_cooperative_group_old_backup_restore_blocks_settlement_and_keeps_claims
                 image_digest="sha256:" + "d" * 64,
                 lock_digest="sha256:" + "d" * 64,
                 manifest="x",
-                registry={"orders_sync": "orders.workers:build"},
-                framework_version="1.0.0a2",
+                registry=ctrl.routes[snapshot["deployment"]["id"]]["registry"],
+                framework_version=CURRENT_STRIDER_VERSION,
                 validation={"verified": True},
             )
         )
@@ -1109,7 +1234,7 @@ def test_cooperative_group_old_backup_restore_blocks_settlement_and_keeps_claims
                 deployment_id="dep_orders_bak",
                 revision=1,
                 entry="orders_sync",
-                parameters={"threads": 2},
+                parameters=snapshot["parameters"],
                 mutex_rules={"overlap": "SKIP"},
                 acceptance_rules={},
                 recovery_mode="none",
@@ -1131,86 +1256,14 @@ def test_cooperative_group_old_backup_restore_blocks_settlement_and_keeps_claims
         persist_start(conn, snapshot, "start_bs")
         persist_start(conn, member_snapshot(snapshot, members[1]), "start_bc1")
         attach_claims(conn, "cr_orders_bak", "exec_bs", gens, 1)
-        for idx, m in enumerate(members):
-            cid = m["control_run_id"]
-            proof = {"source": "docker_inspect", "exit_code": 0}
-            receipt = {
-                "run_id": cid,
-                "owner_epoch": 1,
-                "status": "succeeded",
-                "exit_code": 0,
-                "run_result": {
-                    "execution_status": "succeeded",
-                    "delivery_status": "complete",
-                    "succeeded": 0 if idx == 0 else 2,
-                    "dead": 0,
-                    "uncertain": 0,
-                    "pending_events": 0,
-                    "failed_events": 0,
-                    "shutdown_incomplete": False,
-                    "missing_evidence": [],
-                },
-            }
-            proofs[m["execution_id"]] = proof
-            receipts[m["execution_id"]] = receipt
-            conn.execute(
-                execution.update()
-                .where(execution.c.id == m["execution_id"])
-                .values(
-                    control_status="succeeded",
-                    owner_epoch=1,
-                    exit_status="VERIFIED",
-                    exit_code=0,
-                    evidence_status="CONFIRMED",
-                )
-            )
-            w = conn.execute(sa.select(execution).where(execution.c.id == m["execution_id"])).one()
-            arch = Archive(conn, w, 1)
-            arch.add("exit", proof)
-            arch.add("receipt", receipt)
+    _run_and_archive_group(console_engine, ctrl, snapshot, req_ids)
 
-    ctrl = Control({"dep_orders_bak": {"business": {"redis": redis_inst.endpoint, "mysql": {"host": "u"}}}})
-    plan_obj = control.CooperationPlan.from_dict(coop_plan_dict)
-
-    def _fake_bind(attempt, *, sending):
-        eid = attempt["execution_id"]
-        rec = SimpleNamespace(
-            run_id=attempt["control_run_id"],
-            spider_name="orders_sync",
-            parameters={"threads": 2},
-            cooperation=plan_obj,
-            request_digest=request_digest(attempt),
-            execution_ref=f"container_{eid}",
-            status=control.RunStatus.SUCCEEDED,
-            owner_epoch=1,
-            exit_code=0,
-            launch_pending=False,
-            termination_unverified=False,
-            exit_proof=SimpleNamespace(matches=lambda _r: True),
-            terminal_receipt=receipts[eid],
-        )
-        return SimpleNamespace(
-            get_run=lambda _cid, _rec=rec: _rec,
-            store=SimpleNamespace(redis_client=SimpleNamespace(close=lambda: None)),
-        )
-
-    def _fake_checked(_rec, attempt, _digest, _src):
-        eid = attempt["execution_id"]
-        return {
-            "observation": {
-                "exit_proof": {**proofs[eid], "observed_at": time.time()},
-                "receipt": receipts[eid],
-            }
-        }
-
-    with (
-        patch.object(ctrl, "bind", side_effect=_fake_bind),
-        patch.object(ctrl, "_checked", side_effect=_fake_checked),
-        pytest.raises(ValueError, match="Cooperation rejected"),
-    ):
+    # 恢复同一数据集身份下缺少协作组的旧备份，平台回执和控制记录仍在。
+    assert redis_inst.restore_rdb_and_restart(old_backup) != initial_ident.process_run_id
+    with pytest.raises(ValueError, match="Cooperation rejected"):
         _finalize(console_engine, ctrl, snapshot)
 
-    # 协作组全部计算节点槽与业务资源必须继续保持占用。
+    # 协作组作业槽与全部业务资源必须继续保持占用。
     with console_engine.connect() as conn:
         held = conn.execute(
             sa.select(resource_claim.c.resource_key).where(
@@ -1220,21 +1273,22 @@ def test_cooperative_group_old_backup_restore_blocks_settlement_and_keeps_claims
         assert sorted(held) == resource_keys
 
 
-def test_preflight_observe_uses_persistent_redis_identity_across_restart(redis_factory):
+def test_preflight_observe_uses_persistent_redis_identity_across_restart(redis_factory, monkeypatch):
     """预检 _observe 使用持久 Redis 数据集身份，未初始化时拒绝，重启后绑定身份保持稳定。"""
     from strider import RedisEventOutboxStore, Spider
     from strider.pipelines.mysql_pipeline import MysqlPipeline
 
     from strider_console.adapters.strider.preflight import _observe
 
+    monkeypatch.setattr("strider_console.adapters.strider.commit_schema.check_commit_schema", lambda cursor: None)
     redis_inst = redis_factory("preflight_redis")
 
     class _FakeCursor:
         def execute(self, sql, *_args):
             self._sql = sql
 
-        def fetchone(self):
-            return ("books_db", "mysql_uuid_1")
+        def fetchall(self):
+            return [("books_db", "mysql_uuid_1")] if "SELECT DATABASE()" in self._sql else []
 
     class _FakeDB:
         def get_connection(self):
@@ -1259,11 +1313,12 @@ def test_preflight_observe_uses_persistent_redis_identity_across_restart(redis_f
     def _make_worker(client):
         ns = "books_sync:run_pre_1"
         queue = RedisLeaseQueue(ns, redis_client=client)
-        outbox = RedisEventOutboxStore(ns, redis_client=client)
+        outbox = RedisEventOutboxStore(ns, redis_client=client).for_run("run_pre_1")
         db = _FakeDB()
         pipe = _FakePipe(db)
         parser = object.__new__(Spider)
-        receipt_store = SimpleNamespace(commit_table="strider_sink_commits")
+        receipt_store = SimpleNamespace(_db=db, commit_table="strider_sink_commits",
+                                        _receipt_table="strider_sink_receipts", _fence_table="strider_task_fences")
         ctx = SimpleNamespace(
             queue=queue,
             event_outbox=outbox,
@@ -1274,7 +1329,7 @@ def test_preflight_observe_uses_persistent_redis_identity_across_restart(redis_f
             ),
             run_id="run_pre_1",
             queue_namespace=ns,
-            sink_health=lambda: [{"delivery_guarantee": "transactional"}],
+            _sink_router=single_route(pipe, receipt_store),
         )
         return SimpleNamespace(
             context=ctx,
@@ -1302,6 +1357,15 @@ def test_preflight_observe_uses_persistent_redis_identity_across_restart(redis_f
         ident1 = ensure_redis_identity(client, "ds_pre_books", generation=1)
         with patch("strider.pipelines.resolve_commit_evidence", return_value=True):
             obs1 = _observe(_make_worker(client), spec)
+            worker = _make_worker(client)
+            for view in (
+                RedisEventOutboxStore("books_sync:run_pre_1", redis_client=client).for_run("other"),
+                RedisEventOutboxStore("books_sync:other", redis_client=client).for_run("run_pre_1"),
+                RedisEventOutboxStore("books_sync:run_pre_1", redis_client=client),
+            ):
+                worker.context.event_outbox = view
+                with pytest.raises(TypeError, match="事件与实际运行或队列不匹配"):
+                    _observe(worker, spec)
 
     assert obs1["bindings"]["books_redis"] == {
         "kind": "redis",
@@ -1323,8 +1387,9 @@ def test_preflight_observe_uses_persistent_redis_identity_across_restart(redis_f
     assert obs2["redis_process_ids"] == {"books_redis": proc2}
 
 
+@pytest.mark.parametrize("cooperative", [None, "concurrent_write", "partition_mutex"])
 def test_idempotent_deployment_reregistration_succeeds_after_redis_restart(
-    console_engine, redis_factory, tmp_path, monkeypatch
+    console_engine, redis_factory, tmp_path, monkeypatch, cooperative
 ):
     """业务 Redis 重启导致 redis_process_ids 变化后，重复登记同一部署必须幂等返回 200 而非 409。"""
     monkeypatch.setenv("CONSOLE_PUBLICATIONS", str(tmp_path))
@@ -1332,12 +1397,19 @@ def test_idempotent_deployment_reregistration_succeeds_after_redis_restart(
     with redis_inst.client() as client:
         ident1 = ensure_redis_identity(client, "ds_rereg", generation=1)
 
+    execution_options = ""
+    if cooperative:
+        execution_options = f"      cooperative_consumers: 1\n    resources:\n      sink_lock: {cooperative}\n"
+        if cooperative == "partition_mutex":
+            execution_options += "      partition_param: shard_id\n      partition_column: shard_id\n"
+        else:
+            execution_options += "      write_policy: upsert\n"
     manifest_text = (
         "apiVersion: strider.console/v1\n"
         "project: books\n"
         "framework:\n"
         "  name: strider\n"
-        "  version: 1.0.0a2\n"
+        f"  version: {CURRENT_STRIDER_VERSION}\n"
         "spiders:\n"
         "  - name: books_sync\n"
         "    kind: Spider\n"
@@ -1345,6 +1417,7 @@ def test_idempotent_deployment_reregistration_succeeds_after_redis_restart(
         "    execution:\n"
         "      mode: oneshot\n"
         "      replicas: 1\n"
+        f"{execution_options}"
         "    queue:\n"
         "      scope: run\n"
         "    recovery:\n"
@@ -1361,6 +1434,7 @@ def test_idempotent_deployment_reregistration_succeeds_after_redis_restart(
         "          minimum: 1\n"
         "          maximum: 8\n"
         "          default: 2\n"
+        "        shard_id: {type: integer, minimum: 1, maximum: 8, default: 1}\n"
     )
     registry = {"books_sync": "books.workers:build"}
     digest = "sha256:" + "a" * 64
@@ -1380,7 +1454,7 @@ def test_idempotent_deployment_reregistration_succeeds_after_redis_restart(
                     "source_digest": digest,
                     "lock_digest": digest,
                     "python_version": "3.12.13",
-                    "framework_version": "1.0.0a2",
+                    "framework_version": CURRENT_STRIDER_VERSION,
                     "manifest": manifest_text,
                     "registry": registry,
                     "passed": True,
@@ -1401,6 +1475,7 @@ def test_idempotent_deployment_reregistration_succeeds_after_redis_restart(
                     "config_revision": "cfg_1",
                     "binding_revision": "bind_1",
                     "bindings": plan_bindings,
+                    **({"cooperation": "books_sync"} if cooperative else {}),
                 }
             }
         ),
@@ -1420,7 +1495,7 @@ def test_idempotent_deployment_reregistration_succeeds_after_redis_restart(
             "entries": {"books_sync": "Spider"},
             "image_id": digest,
             "python": "3.12.13",
-            "strider": "1.0.0a2",
+            "strider": CURRENT_STRIDER_VERSION,
             "registry_digest": request_digest(registry),
             "bindings": plan_bindings,
             "redis_generations": {"books_redis": 1},
@@ -1433,6 +1508,23 @@ def test_idempotent_deployment_reregistration_succeeds_after_redis_restart(
         },
         "error": None,
     }
+    if cooperative:
+        meta = {"binding_id": "bind_books", "snapshot_id": "snap_books", "seed_count": 0}
+        status_doc["checks"]["sink_isolation"] = {
+            "books_sink": (
+                {"mode": cooperative, "partition_column": "shard_id", "unique_constraint": True}
+                if cooperative == "partition_mutex"
+                else {"mode": cooperative, "write_policy": "upsert", "idempotent": True}
+            )
+        }
+        for count, capacity in ((None, 2), (False, 2), (2**31, 2), (0, 1)):
+            status_doc["capacity"] = capacity
+            status_doc["checks"]["cooperation"] = {"books_sync": {**meta, "seed_count": count}}
+            (live_dir / "status.json").write_text(json.dumps(status_doc), encoding="utf-8")
+            with pytest.raises(publications.Rejected, match="preflight_failed"):
+                publications.checked_deployment("dep_rereg_1", ver, "prod")
+        status_doc["capacity"] = 2
+        status_doc["checks"]["cooperation"] = {"books_sync": meta}
     (live_dir / "status.json").write_text(json.dumps(status_doc), encoding="utf-8")
 
     with console_engine.begin() as conn:
@@ -1469,3 +1561,79 @@ def test_idempotent_deployment_reregistration_succeeds_after_redis_restart(
             conn, actor, "deployment.create", {"environment": "prod", "release_id": "rel_rereg_1", "target_id": "dep_rereg_1"}
         )
         assert st == 200, reply
+
+    if cooperative:
+        _check_initial_and_rerun(console_engine, actor)
+
+
+def _check_initial_and_rerun(engine, actor):
+    from strider_console.adapters.strider.dispatch import InvalidStart, Unavailable, start_inputs
+    from strider_console.dispatcher.recovery import _check_seed_binding, _materialize_rerun_snapshot
+    from strider_console.services.stops import cancel_unstarted, lock_attempt
+
+    with engine.begin() as conn:
+        for shard, job_id in enumerate(("books_job", "next_job"), 1):
+            conn.execute(job.insert().values(
+                id=job_id, project_id="books", deployment_id="dep_rereg_1", revision=1,
+                entry="books_sync", parameters={"shard_id": shard}, mutex_rules={"overlap": "SKIP"},
+                acceptance_rules={}, recovery_mode="none",
+            ))
+    accepted = triggers.submit(engine, actor, "books_job", "first", {})
+    assert accepted["decision"] == "ACCEPTED"
+    with engine.connect() as conn:
+        run = conn.execute(sa.select(crawl_run)).one()
+        target = conn.execute(sa.select(deployment)).one()
+        entry = triggers.verified_entry(conn, target, "books_sync")
+        snap = run.snapshot
+        assert len(conn.execute(sa.select(dispatch_outbox)).all()) == 2
+        assert [m["role"] for m in snap["members"]] == ["seeder", "consumer"]
+        assert all(m["node"] is None for m in snap["members"])
+        assert snap["deployment"]["local_operations"] == ["diagnostics", "rerun"]
+        _check_seed_binding(snap, target, entry)
+        child, _ = _materialize_rerun_snapshot(conn, run, target, entry, "next_group")
+        old = {m["control_run_id"] for m in snap["members"]}
+        assert old.isdisjoint(m["control_run_id"] for m in child["members"])
+        for group in (snap, child):
+            for member in group["members"]:
+                attempt = member_snapshot(group, member)
+                options, _ = start_inputs(attempt, request_digest(attempt), None)
+                plan = options["cooperation"]
+                assert plan.runtime_run_id == group["runtime_run_id"] and plan.seed_count == 0
+                assert plan.members == tuple(m["control_run_id"] for m in group["members"])
+        with pytest.raises(Unavailable):
+            Control({target.id: {"max_active_runs": 1}}).prepare_group(snap)
+        with pytest.raises(InvalidStart, match="unsupported_cooperation_backend"):
+            Control({}).prepare_group({**snap, "deployment": {"backend": "docker"}})
+        for broken in (
+            {**snap, "members": list(reversed(snap["members"]))},
+            {**snap, "cooperation": {k: v for k, v in snap["cooperation"].items() if k != "seed_count"}},
+            {**snap, "cooperation": {**snap["cooperation"], "seed_count": False}},
+        ):
+            with pytest.raises(InvalidStart):
+                start_inputs(broken, request_digest(broken), None)
+            with pytest.raises(Blocked, match="unsupported_recovery"):
+                _check_seed_binding(broken, target, entry)
+        for field, value in (("binding_id", "other"), ("snapshot_id", "later"), ("seed_count", 1)):
+            with pytest.raises(Blocked):
+                _check_seed_binding({**snap, "cooperation": {**snap["cooperation"], field: value}}, target, entry)
+
+    # 同一部署即使允许两个作业并发写表，也不可各派一名成员占满两个名额。
+    second = triggers.submit(engine, actor, "next_job", "second", {})
+    assert second["decision"] == "BLOCKED" and second["reason"] == "resource_busy"
+    with engine.begin() as conn:
+        assert len(conn.execute(sa.select(dispatch_outbox)).all()) == 2
+        for m in snap["members"]:
+            cancel_unstarted(conn, *lock_attempt(conn, m["execution_id"]))
+    _finalize(engine, None, snap)
+    later = triggers.submit(engine, actor, "next_job", "after-release", {})
+    assert later["decision"] == "ACCEPTED"
+    # 已经释放过的第一组再次对账，不得影响第二组持有的同名槽。
+    _finalize(engine, None, snap)
+    with engine.connect() as conn:
+        next_group = conn.scalar(sa.select(crawl_run.c.snapshot).where(crawl_run.c.id == later["crawl_run_id"]))
+        assert len(next_group["members"]) == 2
+        assert next_group["runtime_run_id"] != snap["runtime_run_id"]
+        shared = set(snap["resource_keys"]) & set(next_group["resource_keys"])
+        assert shared == {resources.cooperation_slot(target.id)}
+        assert conn.execute(sa.select(resource_claim.c.crawl_run_id, resource_claim.c.generation)
+                            .where(resource_claim.c.resource_key.in_(shared))).one() == (later["crawl_run_id"], 2)

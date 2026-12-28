@@ -24,7 +24,7 @@ from strider_console.dispatcher.isolation import (
 from strider_console.models import crawl_run, execution, resource_claim
 from strider_console.services.commits import archived_watermarks
 from strider_console.services.delivery import aborted_group
-from strider_console.services.evidence import Archive, _assess_and_release, _claims
+from strider_console.services.evidence import Archive, _claims, assess_group, record_acceptance
 from strider_console.services.resources import owns_claims
 from strider_console.services.snapshots import member_snapshot, request_digest
 from strider_console.services.stops import lock_members, request_stop, still_active
@@ -32,8 +32,49 @@ from strider_console.services.stops import lock_members, request_stop, still_act
 log = logging.getLogger(__name__)
 
 
-def _read_group(control, snapshot, *, watermarks=None):
+def archived_cooperation_seal(conn, workers):
+    """在平台锁内取得各成员本代已经归档的封存。不能以待查业务库自证连续。"""
+    seals = set()
+    for worker in workers:
+        events = Archive(conn, worker, worker.owner_epoch).events
+        if not all(isinstance(r, dict) for r in events["receipt"]):
+            return None
+        full = [r for r in events["receipt"] if r.get("run_result") is not None]
+        if len(full) != 1 or events["conflict"]:
+            return None
+        receipt = full[0]
+        if (
+            receipt.get("run_id") != worker.control_run_id
+            or type(receipt.get("owner_epoch")) is not int or receipt["owner_epoch"] != worker.owner_epoch
+            or receipt.get("status") != "succeeded"
+            or type(receipt.get("exit_code")) is not int or receipt["exit_code"] != 0
+            or not isinstance(receipt["run_result"], dict)
+        ):
+            return None
+        seal = receipt["run_result"].get("cooperation_seal")
+        if not isinstance(seal, str) or not seal:
+            return None
+        seals.add(seal)
+    return seals.pop() if len(seals) == 1 else None
+
+
+def group_successes(control, snapshot, records, seal):
+    if not seal or len(records) != len(snapshot["members"]):
+        return None
+    with control.business_client(snapshot) as client:
+        decision = control.group(snapshot, client).settle(records, expected_cooperation_seal=seal)
+    if (
+        decision is None or decision.cooperation_seal != seal
+        or type(decision.succeeded) is not int or decision.succeeded < 0
+    ):
+        return None
+    return decision.succeeded
+
+
+def _read_group(control, snapshot, *, watermarks=None, seal=None):
     """按冻结的各自路由读同一批控制记录，绝不重发 START。"""
+    if not seal:
+        return None
     records, observations = [], {}
     for member in snapshot["members"]:
         attempt = member_snapshot(snapshot, member)
@@ -46,15 +87,15 @@ def _read_group(control, snapshot, *, watermarks=None):
         finally:
             service.store.redis_client.close()
 
-    with control.business_client(snapshot) as client:
-        decision = control.group(snapshot, client).settle(records)
-    if decision is None:
-        return None
-    route = control.routes[snapshot["deployment"]["id"]]
-    facts = settlement(route, snapshot, watermarks=watermarks)
-    if facts.get("gaps") or (facts.get("check") or {}).get("gaps"):
+    succeeded = group_successes(control, snapshot, records, seal)
+    if succeeded is None:
         raise ValueError("Cooperation rejected")
-    return decision.succeeded, observations, facts
+    route = control.routes[snapshot["deployment"]["id"]]
+    facts = settlement(route, snapshot, watermarks=watermarks, expected_cooperation_seal=seal)
+    # 仅分页未完成时允许归档进度。绑定、库存等缺口仍阻止组结算。
+    if facts.get("gaps") or set((facts.get("check") or {}).get("gaps", ())) - {"evidence_scan_incomplete"}:
+        raise ValueError("Cooperation rejected")
+    return succeeded, observations, facts
 
 
 def _cancel(conn, workers, leader, snapshot):
@@ -62,6 +103,11 @@ def _cancel(conn, workers, leader, snapshot):
     for worker in workers:
         if still_active(worker) and worker.desired_state == "RUN":
             request_stop(conn, worker)
+    finalize_aborted_group(conn, workers, leader, snapshot)
+
+
+def finalize_aborted_group(conn, workers, leader, snapshot):
+    """持有本组原代次占用时，自动收尾与提前到达的人工核销共用同一裁决。"""
     if any(w.exit_status not in ("VERIFIED", "NOT_STARTED") for w in workers):
         return
     if any(w.evidence_status == "CONFLICT" for w in workers):
@@ -80,11 +126,7 @@ def _cancel(conn, workers, leader, snapshot):
         verdict = assessment["acceptance_status"]
     # 确认全组从未启动才可免业务核对；其余取消保留业务现场。
     _claims(archive, snapshot, True, unused, "cooperation_aborted")
-    conn.execute(
-        crawl_run.update()
-        .where(crawl_run.c.id == leader.crawl_run_id)
-        .values(acceptance_status=verdict)
-    )
+    record_acceptance(conn, leader.crawl_run_id, snapshot, verdict)
 
 
 def _finalize(engine, control, snapshot) -> str:
@@ -110,6 +152,7 @@ def _finalize(engine, control, snapshot) -> str:
                 for w in workers
             ):
                 return OUTCOME_NOOP
+            seal = archived_cooperation_seal(conn, workers)
             watermarks = (
                 archived_watermarks(conn, run_id)
                 if snapshot.get("deployment", {}).get("sink_targets")
@@ -117,46 +160,33 @@ def _finalize(engine, control, snapshot) -> str:
             )
 
     # 外部读写不持有平台锁；Redis 已结算但 SQL 未提交时，下次从同一份证据继续。
-    decision = _read_group(control, snapshot, watermarks=watermarks)
+    decision = _read_group(control, snapshot, watermarks=watermarks, seal=seal)
     if decision is None:
         return OUTCOME_REMOTE_SUCCESS
     succeeded, observations, facts = decision
+    if type(succeeded) is not int or succeeded < 0:
+        raise Conflict
     with engine_db_lock(engine):
         with engine.begin() as conn:
             if lock_members(conn, run_id) != workers or not owns_claims(conn, leader, snapshot):
                 return OUTCOME_REMOTE_SUCCESS
-            archives = {}
+            if archived_cooperation_seal(conn, workers) != seal:
+                return OUTCOME_REMOTE_SUCCESS
+            archive = Archive(conn, leader, leader.owner_epoch)
             for worker in workers:
-                event = Archive(conn, worker, worker.owner_epoch)
-                observed = observations[worker.id]
+                event = archive if worker.id == leader.id else Archive(conn, worker, worker.owner_epoch)
+                observed = observations.get(worker.id)
+                if not observed or not isinstance(observed.get("exit_proof"), dict):
+                    raise Conflict
                 proof = {k: v for k, v in observed["exit_proof"].items() if k != "observed_at"}
                 if (
                     event.events["exit"] != [proof]
                     or event.events["conflict"]
-                    or observed["receipt"] not in event.events["receipt"]
+                    or observed.get("receipt") not in event.events["receipt"]
                     or (event.events["manual"] and not event.events["manual_close"])
                 ):
                     raise Conflict
-                archives[worker.id] = event
-            archive = archives[leader.id]
-            archive.add("cooperation", {"outcome": "settled", "succeeded": succeeded})
-            _assess_and_release(
-                archive,
-                leader,
-                snapshot,
-                observations[leader.id]["receipt"],
-                facts,
-                [],
-                False,
-                group_succeeded=succeeded,
-            )
-            # 上游 1.0.0a2 未实现 cooperation 的全局结算判定。此处已有三重门槛
-            # （成员终态、退出证明、Redis/存储事实）后，按组结果收敛整组占用。
-            if succeeded:
-                _claims(archive, snapshot, True, True, "settled")
-                conn.execute(
-                    crawl_run.update().where(crawl_run.c.id == run_id).values(acceptance_status="PASSED")
-                )
+            assess_group(archive, workers, snapshot, observations, facts, succeeded)
     return OUTCOME_REMOTE_SUCCESS
 
 

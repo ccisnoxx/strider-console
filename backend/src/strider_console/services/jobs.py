@@ -2,7 +2,7 @@
 
 import sqlalchemy as sa
 
-from strider_console.manifest import ManifestError, parse_manifest, uses_nodes
+from strider_console.manifest import ManifestError, available_recovery_modes, parse_manifest
 from strider_console.profiles import DEFAULT_PROFILE_NAME, get_profile
 from strider_console.reason_codes import reason_info
 from strider_console.models import (
@@ -21,6 +21,7 @@ from strider_console.models import (
 )
 from strider_console.scheduler.cron import utc_text
 from strider_console.services import access, history
+from strider_console.services.pending import latest_start, selected_id
 from strider_console.services.resources import NotReady, job_slot
 from strider_console.services.settlement import (
     UnsupportedSettlement,
@@ -167,11 +168,7 @@ def _creation(conn, project_id, environment):
                     if entry.script is not None
                     else {}
                 ),
-                "recovery_modes": (
-                    list(entry.recovery_modes)
-                    if entry.is_script
-                    else ([] if uses_nodes(target.readiness) else list(entry.recovery_modes))
-                ),
+                "recovery_modes": list(available_recovery_modes(entry, target.readiness)),
                 "default_resource_profile": entry.resource_profile or DEFAULT_PROFILE_NAME,
                 "sink_ids": sorted(targets),
                 "parameters": {key: rule.to_schema() for key, rule in entry.properties.items()},
@@ -520,11 +517,16 @@ def _jobs(conn, project_id, environment, role):
     pending_by_job: dict[str, dict] = {}
     if job_ids:
         pt = pending_trigger.c
+        tr = trigger_record.c
         for prow in conn.execute(
-            sa.select(pending_trigger).where(
-                pt.active_slot.in_(job_ids), pt.environment == environment
-            )
+            sa.select(pending_trigger, tr.scheduled_at, tr.response)
+            .outerjoin(trigger_record, tr.id == sa.func.coalesce(pt.selected_trigger_id, pt.origin_trigger_id))
+            .where(pt.active_slot.in_(job_ids), pt.environment == environment)
         ):
+            deadline = prow.deadline_at
+            plan = (prow.response or {}).get("schedule")
+            if selected_id(prow) and prow.source == "schedule" and prow.scheduled_at and plan:
+                deadline = min(deadline, latest_start(prow.scheduled_at, plan))
             pending_by_job[prow.job_id] = {
                 "id": prow.id,
                 "mode": prow.mode,
@@ -532,6 +534,7 @@ def _jobs(conn, project_id, environment, role):
                 "source": prow.source,
                 "caller": prow.caller,
                 "origin_trigger_id": prow.origin_trigger_id,
+                "selected_trigger_id": selected_id(prow),
                 "promoted_trigger_id": prow.promoted_trigger_id,
                 "promoted_run_id": prow.promoted_run_id,
                 "parameter_digest": request_digest(
@@ -542,7 +545,7 @@ def _jobs(conn, project_id, environment, role):
                 else [],
                 "target_run_id": prow.target_run_id,
                 "coalesced_count": prow.coalesced_count,
-                "deadline_at": utc_text(prow.deadline_at),
+                "deadline_at": utc_text(deadline),
                 "created_at": utc_text(prow.created_at),
             }
 
@@ -557,7 +560,7 @@ def _jobs(conn, project_id, environment, role):
         artifacts = None
         session_binding = None
         capabilities = None
-        available_recovery_modes: list[str] = []
+        modes: list[str] = []
         dep_readiness = row.deployment_readiness if isinstance(row.deployment_readiness, dict) else {}
         runtime_attestation = (
             dep_readiness["runtime_attestation"]
@@ -578,11 +581,7 @@ def _jobs(conn, project_id, environment, role):
             runtime_stack = entry_obj.runtime_stack
             settlement_adapter = entry_obj.settlement_adapter
             capabilities = entry_obj.capabilities.as_dict()
-            available_recovery_modes = (
-                list(entry_obj.recovery_modes)
-                if entry_obj.is_script
-                else ([] if uses_nodes(dep_readiness) else list(entry_obj.recovery_modes))
-            )
+            modes = list(available_recovery_modes(entry_obj, dep_readiness))
             if entry_obj.artifacts:
                 artifacts = [a.as_dict() for a in entry_obj.artifacts]
             if (
@@ -617,7 +616,7 @@ def _jobs(conn, project_id, environment, role):
             **({"runtime_stack": runtime_stack} if runtime_stack is not None else {}),
             **({"settlement_adapter": settlement_adapter} if settlement_adapter is not None else {}),
             **({"capabilities": capabilities} if capabilities is not None else {}),
-            "recovery_modes": available_recovery_modes,
+            "recovery_modes": modes,
             **({"artifacts": artifacts} if artifacts is not None else {}),
             **({"session_binding": session_binding} if session_binding is not None else {}),
             **(

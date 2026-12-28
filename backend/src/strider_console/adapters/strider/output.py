@@ -26,7 +26,7 @@ from strider_console.services.artifact_verifier import (
     CONTAINER_ARTIFACT_MOUNT,
     prepare_artifact_run_directory,
 )
-from strider_console.services.run_directives import assert_required_directives
+from strider_console.adapters.strider.sink_guard import guarded_environment, launch_directives
 from strider_console.services.checkpoints import (
     CHECKPOINT_FILENAME,
     CONTAINER_CHECKPOINT_IN_MOUNT,
@@ -1173,12 +1173,10 @@ class LoggingBackend(LocalProcessExecutionBackend):
         target_spec = spawn_kwargs.get("target")
         merged_env = dict(spawn_kwargs.get("env") or {})
         env_changed = False
-        directives = (
-            self._directive_resolver(run_id, target_spec)
-            if callable(self._directive_resolver)
-            else None
-        )
-        assert_required_directives(run_id, directives)
+        directives = launch_directives(self._directive_resolver, run_id, spawn_kwargs)
+        if guard := guarded_environment(spawn_kwargs, directives):
+            merged_env.update(guard)
+            env_changed = True
         if isinstance(directives, dict):
             if directives.get("dry_run") is True:
                 merged_env["STRIDER_DRY_RUN"] = "1"
@@ -1319,6 +1317,7 @@ class DockerLoggingBackend(DockerExecutionBackend):
         expected_image_id: str | None = None,
         verify_container_image: bool = False,
         profile_resolver=None,
+        seed_profile_resolver=None,
         profile_overrides: dict | None = None,
         artifact_root=None,
         artifact_targets=None,
@@ -1348,6 +1347,7 @@ class DockerLoggingBackend(DockerExecutionBackend):
         self.expected_image_id = expected_image_id
         self.verify_container_image = bool(verify_container_image)
         self._profile_resolver = profile_resolver
+        self._seed_profile_resolver = seed_profile_resolver
         self._profile_overrides = validate_profile_overrides(profile_overrides)
         self.artifact_root = artifact_root
         self._artifact_targets = frozenset(artifact_targets or ())
@@ -1607,9 +1607,18 @@ class DockerLoggingBackend(DockerExecutionBackend):
         target_spec = kwargs.get("target")
         resolved_profile = None
         extra_args = list(self._base_extra_run_args)
-        if callable(self._profile_resolver):
+        seeded = "docker_seed" in kwargs["bootstrap_envelope"]
+        if seeded and (
+            not self.verify_container_image or self.image != self.expected_image_id
+            or not callable(self._seed_profile_resolver)
+        ):
+            raise RuntimeError("Docker 投种缺少已核实的节点镜像")
+        if seeded or callable(self._profile_resolver):
             try:
-                resolved_profile = self._profile_resolver(run_id, target_spec)
+                resolved_profile = (
+                    self._seed_profile_resolver(run_id, owner_epoch, target_spec)
+                    if seeded else self._profile_resolver(run_id, target_spec)
+                )
                 if resolved_profile is not None:
                     prof = get_profile(resolved_profile)
                     res_args = docker_resource_args(
@@ -1617,13 +1626,12 @@ class DockerLoggingBackend(DockerExecutionBackend):
                     )
                     extra_args = list(merge_docker_args(self._base_extra_run_args, res_args))
             except Exception as exc:
+                if seeded:
+                    raise
                 LOG.warning("解析或渲染运行 %s 资源模板失败，沿用节点默认参数: %s", run_id, type(exc).__name__)
-        directives = (
-            self._directive_resolver(run_id, target_spec)
-            if callable(self._directive_resolver)
-            else None
-        )
-        assert_required_directives(run_id, directives)
+        directives = launch_directives(self._directive_resolver, run_id, kwargs)
+        for name, value in guarded_environment(kwargs, directives).items():
+            extra_args.extend(["-e", f"{name}={value}"])
         if isinstance(directives, dict) and directives.get("dry_run") is True:
             extra_args.extend(["-e", "STRIDER_DRY_RUN=1"])
             if type(directives.get("timeout_seconds")) is int:

@@ -39,6 +39,7 @@ from strider_console.models import (
 )
 from strider_console.node_agent import NodeAgent, NodeConfig, NodeConfigError, verify_worker_image
 from strider_console.services import commits, delivery, logs, resources
+from tests.fixtures_settlement import freeze_transaction
 
 
 def _make_fake_biz_mysql_engine() -> sa.Engine:
@@ -190,6 +191,7 @@ def _seed_console_run_for_sinks(conn, run_id: str, runtime_id: str, sink_targets
             "sink_targets": sink_targets,
         },
     }
+    freeze_transaction(snap, version="1")
     conn.execute(
         trigger_record.insert().values(
             id=f"tr_{run_id}",
@@ -343,6 +345,20 @@ def test_b3_incremental_settlement_watermarks_budget_and_filtered_diagnostics(co
 # ---------------------------------------------------------------------------
 
 
+def _spawn_for_audit(backend, run_id):
+    # 仅替换底层 Docker 调用，保留日志后端正常的非投种启动合同。
+    token = "test-activation"
+    backend.spawn(
+        run_id=run_id, owner_epoch=1, target="audit.workers:build", env={},
+        activation_token=token, activation_timeout_seconds=10,
+        bootstrap_envelope={
+            "parameters": {}, "activation_token": token, "owner_epoch": 1, "heartbeat_interval": 5,
+            "store_config": {"namespace": "audit", "host": "127.0.0.1", "port": 6379, "db": 0},
+            "request_digest": "b" * 64, "host_id": "host", "supervisor_id": "supervisor",
+        },
+    )
+
+
 def test_b3_node_agent_worker_image_binding_and_container_audit(redis_factory, tmp_path):
     from test_node_agent import _prepare_remote_publication
 
@@ -454,7 +470,7 @@ def test_b3_node_agent_worker_image_binding_and_container_audit(redis_factory, t
         "strider_console.adapters.strider.output.DockerExecutionBackend.spawn",
         return_value=SimpleNamespace(execution_ref="docker:cid_audit_1"),
     ):
-        backend.spawn(run_id=run_id, owner_epoch=1)
+        _spawn_for_audit(backend, run_id)
     assert backend.flush(timeout=3.0) is True
     page = logs.Reader(logs.directory(log_root, run_id, 1, node_id="node_b3_audit"), "exec_1", 1).page(None, 20)
     mismatch_ev = next(
@@ -774,10 +790,15 @@ def test_b3_batch_spider_not_due_budget_exhausted_avoids_false_output_conflict(c
         with console_engine.begin() as conn:
             snap = _seed_console_run_for_sinks(conn, run_id, runtime_id, sink_targets)
         snap["spider_kind"] = "BatchSpider"
+        snap["deployment"]["batch"] = {
+            "source": "tasks", "table": "batches", "name": "daily", "runs_table": "batch_runs",
+        }
+        freeze_transaction(snap, version="1")
 
         class _FakeConn:
             def __init__(self, inner):
                 self._inner = inner
+                self.dialect = inner.dialect
 
             def __enter__(self):
                 return self
@@ -1031,7 +1052,7 @@ def test_b3_node_agent_3arg_command_runner_nonblocking_spawn_and_error_report(re
         "strider_console.adapters.strider.output.DockerExecutionBackend.spawn",
         return_value=SimpleNamespace(execution_ref="docker:cid_nonblock_1"),
     ):
-        backend.spawn(run_id=run_id, owner_epoch=1)
+        _spawn_for_audit(backend, run_id)
     spawn_elapsed = time.monotonic() - t0
     assert spawn_elapsed < 0.2, f"spawn() blocked on container image inspect ({spawn_elapsed:.3f}s)"
     assert backend.flush(timeout=3.0) is True

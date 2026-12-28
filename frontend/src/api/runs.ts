@@ -161,7 +161,8 @@ export type Attempt = {
   observation_failed_at?: string | null
   log_capabilities?: LogCapability
   resume_from: number | null
-  prior_keys: string[]
+  prior_key_count?: number | null
+  prior_keys?: string[] // 旧版详情响应
   checkpoint_id?: string
   checkpoint?: AttemptCheckpoint
 }
@@ -185,6 +186,7 @@ export type CooperationSummary = {
     | 'not_started'
     | 'unverified'
     | 'settled_succeeded'
+    | 'settled_failed'
     | 'awaiting_settlement'
     | 'unknown'
 }
@@ -213,6 +215,12 @@ export type AutoRecoveryAttempt = {
   detail: string | null
   created_at: string
   updated_at: string
+}
+export type AutoRecoveryStatus = {
+  state: AutoRecoveryAttempt['state'] | 'PENDING' | 'WAITING' | 'NOT_REQUIRED' | 'UNKNOWN'
+  reason?: string | null
+  check_in_seconds?: number
+  attempt?: AutoRecoveryAttempt
 }
 export type FrozenArtifactItem = {
   id: string
@@ -257,6 +265,7 @@ export type Detail = Run & {
   instance: { role: string; slot: number; attempt: number; node?: { id: string; capacity?: number; slot?: number; slots?: number[] } }
   resource_profile?: FrozenResourceProfile
   auto_recovery_policy?: AutoRecoveryPolicy
+  auto_recovery_status?: AutoRecoveryStatus
   auto_recovery_attempts?: AutoRecoveryAttempt[]
   schedule: {
     kind?: 'cron' | 'interval' | 'date'
@@ -278,12 +287,13 @@ export type Detail = Run & {
     coordinator: string; batch_name: string; origin: 'new' | 'takeover' | 'not_due' | null
     batch_id: string | null; batch_epoch: number | null; closed_by: 'local' | 'peer' | null
     settlement: { total: number; done: number; succeeded: number; failed: number } | null
+    retained?: Partial<{ total: number; done: number; succeeded: number; failed: number }> | null
     missing: string | null; confirmed: boolean
   }
   task_monitor?: {
     stock: { total: number; done: number; succeeded: number; failed: number; doing: number; todo: number } | null
     settlement: { done: number; succeeded: number; failed: number } | null
-    retained: { done: number; succeeded: number; failed: number } | null
+    retained: Partial<{ done: number; succeeded: number; failed: number }> | null
     stock_missing: string | null; confirmed: boolean; missing: string | null
   }
   inventory: { queue: Counts; outbox: Counts; task_dispatch?: Counts | 'NOT_APPLICABLE' | null } | null

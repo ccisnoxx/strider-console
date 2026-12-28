@@ -65,12 +65,14 @@ from strider_console.models import (
 )
 from strider_console.node_agent import NodeAgent, NodeConfig, NodeLogProxyServer
 from strider_console.services import access, alerts, commits, logs
+from tests.fixtures_release import CURRENT_STRIDER_VERSION
 from tests.test_batch3_architecture import (
     _insert_biz_commits,
     _make_fake_biz_mysql_engine,
     _seed_console_run_for_sinks,
 )
 from tests.test_node_agent import _prepare_remote_publication
+from tests.fixtures_settlement import freeze_transaction
 from tests.test_review_be50ae3_regressions import _seed_basic_run
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -136,7 +138,7 @@ def test_r1_slow_front_sink_does_not_starve_subsequent_sink_across_rounds(consol
             inp1 = sink_commits.read_inputs(
                 bconn, snap, "srv_b3", "biz_b3", watermarks=wm1, batch_limit=50, time_budget_sec=2.5
             )
-        assert calls[:2] == [("page", "sink_a"), ("receipts", "sink_a")]
+        assert calls[:3] == [("page", "sink_a"), ("seal_stats", "sink_a"), ("receipts", "sink_a")]
         assert ("page", "sink_b") not in calls
         assert inp1["sink_b"]["seal"]["budget_exhausted"] is True
         assert inp1["sink_b"]["commits"] == []
@@ -2139,10 +2141,29 @@ def test_4_1_p1_send_redis_error_local_bind_conflict_and_strict_normalizer(conso
 
     start_id = "out_41_start_" + uuid4().hex[:8]
     stop_id = "out_41_stop_" + uuid4().hex[:8]
-    recovery_cfg = {"previous_execution_id": prev_exec, "mode": "resume"}
-    curr_ctrl = "run_" + "2" * 32
+    recovery_cfg = {
+        "previous_execution_id": prev_exec, "mode": "checkpoint",
+        "previous_control_run_id": "run_" + "1" * 32, "resume_from": 0,
+    }
+    from strider_console.services.run_directives import new_control_run_id
+
+    curr_ctrl = new_control_run_id(spider=True)
     with console_engine.begin() as conn:
         base_snap = conn.scalar(sa.select(crawl_run.c.snapshot).where(crawl_run.c.id == run_id))
+        # 先通过当前版本的本地 START 校验，才能触发本例要检验的前序控制读取失败。
+        base_snap["release"]["framework_version"] = CURRENT_STRIDER_VERSION
+        base_snap["deployment"]["sink_targets"] = {"main": "tbl_job_41"}
+        base_snap["deployment"]["bindings"] = {"biz": "srv1"}
+        base_snap["resource_policy"] = {"sink_lock": "exclusive_table"}
+        base_snap["recovery_mode"] = "checkpoint"
+        base_snap["recovery_plan"] = {
+            "mode": "checkpoint", "binding_id": "orders", "snapshot_id": "sample", "seed_count": 1,
+        }
+        freeze_transaction(base_snap)
+        conn.execute(crawl_run.update().where(crawl_run.c.id == run_id).values(snapshot=base_snap))
+        conn.execute(dispatch_outbox.update().where(
+            dispatch_outbox.c.execution_id == prev_exec, dispatch_outbox.c.action == "START"
+        ).values(request_digest=request_digest(base_snap)))
         eff_snap = effective(base_snap, curr_exec, curr_ctrl, recovery_cfg)
         start_digest = request_digest(eff_snap)
         conn.execute(
@@ -2600,6 +2621,10 @@ def test_round3_p2_batch_not_due_overflow_reports_output_conflict_and_persists_w
     with console_engine.begin() as conn:
         snap = _seed_console_run_for_sinks(conn, run_id, runtime_id, {"sink_a": "items_a"})
         snap["spider_kind"] = "BatchSpider"
+        snap["deployment"]["batch"] = {
+            "source": "tasks", "table": "batches", "name": "daily", "runs_table": "batch_runs",
+        }
+        freeze_transaction(snap, version="1")
         worker = conn.execute(sa.select(execution).where(execution.c.crawl_run_id == run_id)).one()
 
     illegal_row = {
@@ -2704,6 +2729,8 @@ def test_round3_p2_manual_review_retries_on_concurrent_advance_without_corruptin
             **base_snap,
             "deployment": {**base_snap["deployment"], "sink_targets": {"sink_a": "items_a"}},
         }
+        # 此例重查 a2 历史记录，必须使用当时的显式 v1 描述。
+        freeze_transaction(snap, version="1")
         eff_snap = effective(snap, exec_id, runtime_id, None)
         conn.execute(crawl_run.update().where(crawl_run.c.id == run_id).values(snapshot=snap))
         conn.execute(

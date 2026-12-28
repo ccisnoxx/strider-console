@@ -8,7 +8,7 @@ from flask import Blueprint, g, request
 
 from strider_console.api.access import body_object, engine
 from strider_console.models import crawl_run, execution, run_operation
-from strider_console.services import access
+from strider_console.services import access, diagnostic_summary
 from strider_console.services.snapshots import request_digest, supports_operation
 from strider_console.services.triggers import authorize_run
 
@@ -53,7 +53,7 @@ def read(run_id, operation_id):
             raise access.NotFound
         grant = authorize_run(conn, g.operator, run, "run.read")
         row = conn.execute(
-            sa.select(run_operation).where(op.crawl_run_id == run_id, op.id == operation_id)
+            diagnostic_summary.operations.where(op.crawl_run_id == run_id, op.id == operation_id)
         ).one_or_none()
         if row is None:
             raise access.NotFound
@@ -116,7 +116,7 @@ def submit(run_id, kind):
                 raise
             # 唯一键等待并发事务提交后使用当前读，不重复排入第二个意图。
             row = conn.execute(
-                sa.select(run_operation)
+                diagnostic_summary.operations
                 .where(op.request_key == request_key)
                 .with_for_update(read=True)
             ).one()

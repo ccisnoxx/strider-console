@@ -10,7 +10,7 @@ COPY frontend/ ./
 RUN npm run build
 
 FROM python:3.12.11-slim-bookworm AS runtime
-ARG STRIDER_WHEEL=.delivery/strider-1.0.0a2-py3-none-any.whl
+ARG STRIDER_WHEEL=.delivery/strider-1.0.0a4-py3-none-any.whl
 ARG INSTALL_PARQUET=0
 
 WORKDIR /console

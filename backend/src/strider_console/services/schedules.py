@@ -6,7 +6,7 @@ from uuid import uuid4
 
 import sqlalchemy as sa
 
-from strider_console.manifest import ManifestError, parse_manifest, uses_nodes
+from strider_console.manifest import ManifestError, available_recovery_modes, parse_manifest
 from strider_console.profiles import get_profile, validate_profile_name
 from strider_console.models import (
     account,
@@ -339,9 +339,7 @@ def create_job(conn, actor, body):
         grant.record(conn, "rejected", reason="invalid_resource_profile")
         return {"error": "invalid_resource_profile"}, 400
     mode = body.get("recovery_mode", "none")
-    if mode not in ("none", *entry.recovery_modes) or (
-        mode != "none" and not entry.is_script and uses_nodes(target.readiness)
-    ):
+    if mode not in ("none", *available_recovery_modes(entry, target.readiness)):
         grant.record(conn, "rejected", reason="unsupported_recovery")
         return {"error": "unsupported_recovery"}, 400
     auto_recovery_policy = None
@@ -579,34 +577,25 @@ def update_job_policy(conn, actor, job_id: str, body: dict):
             if (
                 not isinstance(raw_rm, str)
                 or entry_obj is None
-                or raw_rm not in ("none", *entry_obj.recovery_modes)
-                or (raw_rm != "none" and not entry_obj.is_script and uses_nodes(target.readiness))
+                or raw_rm not in ("none", *available_recovery_modes(entry_obj, target.readiness))
             ):
                 raise _InvalidMetadata("unsupported_recovery")
             updates["recovery_mode"] = raw_rm
         eff_recovery_mode = updates.get("recovery_mode", current.recovery_mode)
+        if entry_obj is None or eff_recovery_mode not in available_recovery_modes(entry_obj, target.readiness):
+            eff_recovery_mode = "none"
         if "auto_recovery_policy" in body:
             spider_kind = entry_obj.kind if entry_obj is not None else "Spider"
-            effective_rm_for_ar = (
-                eff_recovery_mode
-                if spider_kind == "PythonScript"
-                else ("none" if uses_nodes(target.readiness) else eff_recovery_mode)
-            )
             updates["auto_recovery_policy"] = validate_auto_recovery_policy(
                 body["auto_recovery_policy"],
-                recovery_mode=effective_rm_for_ar,
+                recovery_mode=eff_recovery_mode,
                 spider_kind=spider_kind,
             )
         elif "recovery_mode" in updates and isinstance(current.auto_recovery_policy, dict):
             spider_kind = entry_obj.kind if entry_obj is not None else "Spider"
-            effective_rm_for_ar = (
-                eff_recovery_mode
-                if spider_kind == "PythonScript"
-                else ("none" if uses_nodes(target.readiness) else eff_recovery_mode)
-            )
             validate_auto_recovery_policy(
                 current.auto_recovery_policy,
-                recovery_mode=effective_rm_for_ar,
+                recovery_mode=eff_recovery_mode,
                 spider_kind=spider_kind,
             )
         if "min_records" in body:

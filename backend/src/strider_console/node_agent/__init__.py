@@ -41,7 +41,7 @@ from strider_console.profiles import (
     profile_redis_key,
     validate_profile_overrides,
 )
-from strider_console.release_manifest import IncompatibleStriderError, probe_installed_strider
+from strider_console.release_manifest import DeliveryError, PROTOCOL_VERSIONS, probe_installed_strider
 from strider_console.services import artifact_verifier, checkpoints, logs, publications
 from strider_console.services.run_directives import (
     assert_required_directives,
@@ -396,8 +396,8 @@ def load_deployment_context(
 ) -> DeploymentContext:
     """从外部只读交接目录加载并核验远程部署上下文，同时验证已安装 Strider 协议能力。"""
     try:
-        probe_installed_strider()
-    except IncompatibleStriderError as exc:
+        installed = probe_installed_strider()
+    except DeliveryError as exc:
         raise NodeConfigError(str(exc)) from exc
 
     root = Path(publications_root)
@@ -419,6 +419,8 @@ def load_deployment_context(
 
     try:
         build = publications._artifact(release_id, raw_build, project_id, raw_build.get("repository"))
+        if build["framework_version"] != installed["installed_version"]:
+            raise NodeConfigError("部署指定的 Strider 版本与节点实装版本不匹配")
         plan = publications._target(deployment_id, raw_plan, build, environment)
         if plan.get("backend") != "docker":
             raise NodeConfigError(f"部署 {deployment_id} 不是 docker 远程节点部署")
@@ -519,6 +521,27 @@ def verify_worker_image(
             f"与发布物已校验 image_id={expected_image_id} 不符"
         )
     return actual_id
+
+
+def _verify_seed_worker(docker_bin, image_id, version, *, command_runner=None):
+    """用实际镜像读取原生声明。只检查包，不传入业务参数、环境或控制连接。"""
+    cmd = [
+        docker_bin, "run", "--rm", "--pull=never", "--network", "none", image_id,
+        "python", "-B", "-c",
+        "import json, sys, importlib.metadata as m; from strider.protocols import console_protocols; "
+        "print(json.dumps([sys.version_info[:2], m.version('strider'), console_protocols()]))",
+    ]
+    try:
+        if command_runner is None:
+            proc = subprocess.run(cmd, capture_output=True, timeout=15, check=False)
+        else:
+            proc = invoke_docker_command_runner(command_runner, cmd, timeout=15)
+        actual = json.loads(proc.stdout) if not proc.returncode else None
+        expected = [[3, 12], version, probe_installed_strider()["protocols"]]
+    except (OSError, subprocess.SubprocessError, ValueError, TypeError, DeliveryError) as exc:
+        raise NodeConfigError("无法核实 Docker Worker 投种协议") from exc
+    if actual != expected:
+        raise NodeConfigError("Docker Worker 投种协议与节点实装不一致")
 
 
 class NodeLogProxyServer:
@@ -1100,12 +1123,30 @@ class NodeAgent:
         self._last_reattach_at = time.monotonic()
         return attached
 
+    def _seed_profile(self, run_id, owner_epoch, target):
+        """START 可跨节点重启。使用原模板指针绑定实际派发的部署及预检摘要。"""
+        record = self.store.get(run_id)
+        raw = self._redis.get(profile_redis_key(self.context.node_namespace, run_id))
+        pointer = json.loads(raw) if raw else None
+        if (
+            not isinstance(pointer, dict) or not record or not record.has_seed_plan
+            or record.owner_epoch != owner_epoch or record.host_id != self.config.node_id
+            or not record.request_digest or pointer.get("digest") != record.request_digest
+            or self.context.registry.get(record.spider_name) != target
+            or self._checks.get("docker_seed_protocol") != PROTOCOL_VERSIONS
+            or pointer.get("identity") != self.context.identity
+            or pointer.get("node_checks") != publications.node_checks(self._checks)
+            or pointer.get("profile") not in BUILTIN_PROFILES
+        ):
+            raise NodeConfigError("Docker 投种命令与当前节点或冻结预检不匹配")
+        return pointer["profile"]
+
     def _resolve_run_profile(self, run_id: str, target: str | None = None) -> str:
         """优先读取并核验控制面写入的白名单模板名与摘要，缺失或不匹配时按角色回退默认模板。"""
         rec = None
         if self.store is not None:
             try:
-                rec = self.store.get_run(run_id)
+                rec = self.store.get(run_id)
             except Exception:
                 rec = None
         expected_digest = getattr(rec, "request_digest", None) if rec is not None else None
@@ -1151,7 +1192,7 @@ class NodeAgent:
             return None
         if self.store is None:
             raise RuntimeError("directive_digest_unverifiable")
-        rec = self.store.get_run(run_id)
+        rec = self.store.get(run_id)
         expected_digest = getattr(rec, "request_digest", None) if rec is not None else None
         if not isinstance(expected_digest, str) or not expected_digest:
             raise RuntimeError("directive_digest_unverifiable")
@@ -1166,12 +1207,15 @@ class NodeAgent:
         checkpoint_targets: set[str] = set()
         init_targets: set[str] = set()
         max_script_grace = 0
+        native_seed = False
         try:
             parsed_manifest = parse_manifest(
                 self.context.build["manifest"],
                 framework_version=self.context.build["framework_version"],
             )
             for sp in parsed_manifest.entries.values():
+                if not sp.is_script and (sp.cooperative or sp.recovery_modes):
+                    native_seed = True
                 target_spec = self.context.registry.get(sp.name) if sp.is_script else sp.factory
                 if sp.resource_profile and target_spec:
                     self._manifest_profile_by_factory[target_spec] = sp.resource_profile
@@ -1235,7 +1279,24 @@ class NodeAgent:
             runtime_image = self._verified_worker_image_id
         else:
             runtime_image = effective_image
-        self._checks = self._resolve_checks()
+        self._checks = dict(self._resolve_checks())
+        # 预生成的 checks 不能替节点签发新能力。普通部署沿用原启动路径。
+        self._checks.pop("docker_seed_protocol", None)
+        if native_seed:
+            try:
+                if not self.config.verify_docker:
+                    raise NodeConfigError("Docker 协作或恢复节点必须核验实际 Worker 镜像")
+                _verify_seed_worker(
+                    self.config.docker_bin, runtime_image, self.context.build["framework_version"],
+                    command_runner=self._command_runner,
+                )
+            except NodeConfigError:
+                self.reporter.publish(
+                    {}, capacity=self.config.capacity, error="worker_protocol_mismatch",
+                    node_id=self.config.node_id, namespace=self.context.node_namespace,
+                )
+                raise
+            self._checks["docker_seed_protocol"] = dict(PROTOCOL_VERSIONS)
         self._redis = Redis(
             **self.config.control_redis,
             decode_responses=False,
@@ -1258,6 +1319,7 @@ class NodeAgent:
             expected_image_id=expected_image_id,
             verify_container_image=self.config.verify_docker,
             profile_resolver=self._resolve_run_profile,
+            seed_profile_resolver=self._seed_profile,
             profile_overrides=self.config.profile_overrides,
             artifact_root=self.config.artifact_root,
             artifact_targets=artifact_targets,

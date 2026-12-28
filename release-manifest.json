@@ -2,29 +2,29 @@
   "schema_version": "1",
   "console": {
     "repository": "https://github.com/ccisnoxx/strider-console.git",
-    "schema_revision": "0020",
+    "schema_revision": "0021",
     "python_version": "3.12",
     "base_image": "python:3.12.11-slim-bookworm"
   },
   "strider": {
     "repository": "https://github.com/ccisnoxx/strider.git",
-    "commit": "7bd66bc3775b9b49b5985d5795030dcdb4ac876f",
-    "tag": "master",
-    "version": "1.0.0a2",
-    "wheel_filename": "strider-1.0.0a2-py3-none-any.whl",
-    "wheel_sha256": "sha256:0945c576ac42ccefffd413118a524e9cce5c1e048de9280a5cacbb6fde782af2",
-    "content_sha256": "sha256:653bf37271c4e4532959dc4da97bd2987c37907a12a98f2ef570644302f664a9",
-    "file_count": 145,
-    "wheel_url": "https://github.com/ccisnoxx/strider/releases/download/master/strider-1.0.0a2-py3-none-any.whl",
-    "published": true
+    "commit": "bf2fc25d45581a97ba74cdc81d63246d1014a50e",
+    "tag": "LOCAL-ONLY-bf2fc25d4558",
+    "version": "1.0.0a4",
+    "wheel_filename": "strider-1.0.0a4-py3-none-any.whl",
+    "wheel_sha256": "sha256:0304a5bd2d2da56e6b9f5a5d2685c9ce6665d853ce914b1ec36aa33a198f547d",
+    "content_sha256": "sha256:deafbca271a2066a84b1c2019cc548422b55944e9720af5c5d76e6f87fd45744",
+    "file_count": 186,
+    "wheel_url": "",
+    "published": false
   },
   "protocols": {
     "manifest_api_version": "strider.console/v1",
-    "control_protocol_version": "1",
-    "evidence_schema_version": "1",
-    "storage_schema_version": "1",
+    "control_protocol_version": "3",
+    "evidence_schema_version": "2",
+    "storage_schema_version": "3",
     "redis_identity_schema_version": "1",
-    "settlement_adapter_version": "1",
+    "settlement_adapter_version": "2",
     "required_capabilities": [
       "control.create_run_once",
       "control.run_context",

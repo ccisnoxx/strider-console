@@ -1,18 +1,18 @@
 """固定部署的 START / STOP 控制入口。Web 和迁移进程不导入此模块。"""
 
 import json
-from importlib.metadata import version
 
 from redis import Redis, RedisError
 from redis.backoff import NoBackoff
 from redis.retry import Retry
-from strider_console import control_compat as control
+from strider import control
 
 from strider_console.adapters.strider.evidence import execution_observation, settlement
+from strider_console.services.settlement import UnsupportedSettlement, require_start_settlement
 from strider_console.io_deadline import IoDeadlineExceeded, remaining_io_timeout
-from strider_console.manifest import uses_nodes
+from strider_console.manifest import supports_seed_plan, uses_nodes, valid_recovery_plan
 from strider_console.profiles import BUILTIN_PROFILES, DEFAULT_PROFILE_NAME, profile_redis_key
-from strider_console.release_manifest import IncompatibleStriderError, probe_installed_strider
+from strider_console.release_manifest import DeliveryError, probe_installed_strider
 from strider_console.services.publications import live, node_namespace
 from strider_console.services.run_directives import (
     DIRECTIVE_TTL_SECONDS,
@@ -22,6 +22,68 @@ from strider_console.services.run_directives import (
     run_directive_redis_key,
 )
 from strider_console.services.snapshots import request_digest
+
+
+class InvalidStart(Exception):
+    """冻结请求在本地不可构造，尚未发出 START。"""
+
+
+def frozen_cooperation(snapshot):
+    data = snapshot["cooperation"]
+    members = snapshot["members"]
+    plan = control.CooperationPlan.from_dict(data)
+    ids = [m["control_run_id"] for m in members]
+    if (
+        len(ids) < 2 or len(set(ids)) != len(ids)
+        or plan.runtime_run_id != snapshot["runtime_run_id"]
+        or plan.seeder_id != ids[0] or tuple(plan.consumer_ids) != tuple(ids[1:])
+        or plan.binding_id != data["binding_id"] or plan.snapshot_id != data["snapshot_id"]
+        or type(data["seed_count"]) is not int or plan.seed_count != data["seed_count"]
+        or any(m["role"] != ("seeder" if i == 0 else "consumer") for i, m in enumerate(members))
+        or len({m["execution_id"] for m in members}) != len(members)
+        or not any(m["execution_id"] == snapshot["execution_id"]
+                   and m["control_run_id"] == snapshot["control_run_id"] for m in members)
+    ):
+        raise ValueError("协作计划与冻结名单不一致")
+    return plan
+
+
+def start_inputs(snapshot, digest, checkpoint_in):
+    """无外部操作。领取后和真正写入前使用同一套构造规则。"""
+    try:
+        require_start_settlement(snapshot)
+    except UnsupportedSettlement as exc:
+        raise InvalidStart(exc.reason) from exc
+    options = {}
+    try:
+        if ("cooperation" in snapshot or "recovery_plan" in snapshot) and not supports_seed_plan(snapshot["deployment"]):
+            raise ValueError("Docker 投种计划缺少同版节点预检")
+        if "cooperation" in snapshot or "members" in snapshot:
+            if "recovery_plan" in snapshot:
+                raise ValueError("协作与原地恢复不能同时使用")
+            options["cooperation"] = frozen_cooperation(snapshot)
+        if snapshot.get("spider_kind") != "PythonScript" and (
+            snapshot.get("recovery_mode", "none") != "none" or "recovery" in snapshot
+        ) and "recovery_plan" not in snapshot:
+            raise ValueError("缺少冻结恢复计划")
+        if "recovery_plan" in snapshot:
+            data = snapshot["recovery_plan"]
+            if not valid_recovery_plan(data) or data["mode"] != snapshot["recovery_mode"]:
+                raise ValueError("无效的冻结恢复计划")
+            plan = control.RecoveryPlan(**data)
+            previous = snapshot.get("recovery") or {}
+            previous_id = previous.get("previous_control_run_id")
+            control.RunContext(snapshot["control_run_id"], snapshot["runtime_run_id"], plan,
+                               previous_id, previous.get("resume_from", 0))
+            options.update(recovery_plan=plan, previous_control_run_id=previous_id)
+    except (AttributeError, KeyError, TypeError, ValueError) as exc:
+        raise InvalidStart("invalid_start_plan") from exc
+    try:
+        directives = build_run_directives(snapshot, digest=digest, checkpoint_in=checkpoint_in)
+        assert_required_directives(snapshot["control_run_id"], directives)
+    except (KeyError, TypeError, ValueError, RuntimeError) as exc:
+        raise InvalidStart("invalid_start_directives") from exc
+    return options, directives
 
 
 class Unavailable(Exception):
@@ -46,11 +108,12 @@ class AtCapacity(Exception):
 
 class Control:
     def __init__(self, routes: dict):
-        self.version = version("strider")
         try:
-            self.capabilities = probe_installed_strider()["capabilities"]
-        except IncompatibleStriderError as exc:
+            probe = probe_installed_strider()
+        except DeliveryError as exc:
             raise RuntimeError(str(exc)) from exc
+        self.version = probe["installed_version"]
+        self.capabilities = probe["capabilities"]
         for route in routes.values():
             if isinstance(route, dict) and "terminal_retention_seconds" in route:
                 seconds = route["terminal_retention_seconds"]
@@ -126,7 +189,7 @@ class Control:
             read_redis_identity,
         )
 
-        plan = control.CooperationPlan.from_dict(snapshot["cooperation"])
+        plan = frozen_cooperation(snapshot)
         group = control.RedisCooperation(client, snapshot["entry"], plan, snapshot["parameters"])
         try:
             ident = read_redis_identity(client)
@@ -148,6 +211,13 @@ class Control:
         )
 
     def prepare_group(self, snapshot):
+        dep = snapshot["deployment"]
+        if not supports_seed_plan(dep):
+            raise InvalidStart("unsupported_cooperation_backend")
+        limit = None if uses_nodes(dep) else self.routes[dep["id"]].get("max_active_runs")
+        if limit is not None and (type(limit) is not int or limit < len(snapshot["members"])):
+            # 不让部分成员占满控制名额后一直等候永远无法加入的成员。
+            raise Unavailable
         try:
             with self.business_client(snapshot) as client:
                 self.group(snapshot, client).prepare()
@@ -168,16 +238,7 @@ class Control:
         run_id = snapshot["control_run_id"]
         try:
             if sending:
-                options = {}
-                if "cooperation" in snapshot:
-                    options["cooperation"] = control.CooperationPlan.from_dict(
-                        snapshot["cooperation"]
-                    )
-                if "recovery_plan" in snapshot:
-                    options["recovery_plan"] = control.RecoveryPlan(**snapshot["recovery_plan"])
-                    options["previous_control_run_id"] = snapshot.get("recovery", {}).get(
-                        "previous_control_run_id"
-                    )
+                options, directives = start_inputs(snapshot, digest, checkpoint_in)
                 dep = snapshot.get("deployment") or {}
                 prof_snap = snapshot.get("resource_profile")
                 members = snapshot.get("members") or []
@@ -192,15 +253,14 @@ class Control:
                 if dep.get("node") and effective_prof_name in BUILTIN_PROFILES:
                     # 仅向节点控制命名空间写入白名单模板名与摘要指针，严禁透传原始 Docker CLI 参数；
                     # 协作组 seeder 仅占 1 槽且可落普通节点，容器资源固定采用默认轻量模板防止超卖。
+                    pointer = {"profile": effective_prof_name, "digest": digest}
+                    if "cooperation" in options or "recovery_plan" in options:
+                        pointer.update(identity=dep["identity"], node_checks=dep["node_checks"])
                     service.store.redis_client.set(
                         profile_redis_key(dep["namespace"], run_id),
-                        json.dumps({"profile": effective_prof_name, "digest": digest}, separators=(",", ":")),
+                        json.dumps(pointer, separators=(",", ":")),
                         ex=7 * 86400,
                     )
-                directives = build_run_directives(
-                    snapshot, digest=digest, checkpoint_in=checkpoint_in
-                )
-                assert_required_directives(run_id, directives)
                 if directives is not None:
                     service.store.redis_client.set(
                         run_directive_redis_key(dep["namespace"], run_id),
@@ -276,14 +336,21 @@ class Control:
             or request_digest(record.parameters) != request_digest(snapshot["parameters"])
         ):
             raise Conflict
+        # a3 的 release_owner 同步写终态、清空租约。过期也不能代替实际释放。
+        if (
+            type(record.owner_epoch) is not int or record.owner_epoch < 0
+            or (record.status.is_terminal and record.owner_lease_expires_at is not None)
+        ):
+            raise Unconfirmed("invalid_record")
         node = snapshot["deployment"].get("node")
-        if node and record.owner_epoch and (
-            record.execution_backend != "docker" or record.host_id != node["id"]
+        if record.owner_epoch and (
+            record.execution_backend != ("docker" if node else "local_process")
+            or (node and record.host_id != node["id"])
         ):
             raise Conflict
         plan = snapshot.get("cooperation")
         if hasattr(record, "cooperation") or plan is not None:
-            expected_coop = control.CooperationPlan.from_dict(plan) if plan else None
+            expected_coop = frozen_cooperation(snapshot) if plan is not None else None
             if getattr(record, "cooperation", None) != expected_coop:
                 raise Conflict
         expected_context = None

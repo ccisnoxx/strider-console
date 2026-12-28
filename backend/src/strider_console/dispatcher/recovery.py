@@ -1,16 +1,20 @@
 """仅执行只读外部核对；外部控制端/业务存储读取不持有平台行锁，运行、占用、操作结果和 START 在短事务中原子提交。"""
 
 from collections import Counter
+from functools import partial
 import json
+import time
 from uuid import uuid4
 
 import sqlalchemy as sa
 from redis import RedisError
 
-from strider_console.adapters.strider.dispatch import Conflict, Unavailable, Unconfirmed
+from strider_console.adapters.strider.admission import AdmissionProof
+from strider_console.adapters.strider.dispatch import Conflict, Unavailable, Unconfirmed, frozen_cooperation
 from strider_console.adapters.strider.evidence import settlement
-from strider_console.dispatcher.isolation import IoDeadlineExceeded, engine_db_lock
-from strider_console.manifest import uses_nodes, valid_recovery_plan, valid_targets
+from strider_console.dispatcher.isolation import DispatchPolicy, IoDeadlineExceeded, engine_db_lock
+from strider_console.io_deadline import operation_deadline, remaining_io_timeout
+from strider_console.manifest import supports_seed_plan, uses_nodes, valid_recovery_plan, valid_targets
 from strider_console.models import (
     crawl_run,
     deployment,
@@ -28,17 +32,21 @@ from strider_console.services.publications import node_namespace
 from strider_console.services.run_directives import new_control_run_id
 from strider_console.services.settlement import (
     UnsupportedSettlement,
-    resolve_settlement,
+    check_recovery_settlement,
+    uses_native_spider_inventory,
     verify_snapshot_settlement,
 )
 from strider_console.services.snapshots import (
+    cooperation_plan,
     effective,
+    freeze_group,
     member_snapshot,
     persist_start,
     request_digest,
     supports_operation,
 )
 from strider_console.services.stops import lock_attempt, lock_intent, lock_members
+from strider_console.services.task_facts import fresh_source
 from strider_console.services.triggers import attach_claims, verified_entry
 
 
@@ -135,15 +143,19 @@ def _validate_previous_control(conn, snapshot, worker, record, current):
         .limit(1)
     )
     cursor = record.seed_cursor
-    seed_count = (snapshot.get("recovery_plan") or {}).get("seed_count")
+    plan = snapshot.get("recovery_plan")
+    if not valid_recovery_plan(plan) or plan["mode"] != snapshot["recovery_mode"]:
+        raise Blocked("seed_unknown")
+    seed_count = plan["seed_count"]
     if (
         type(cursor) is not int
         or cursor < 0
-        or (seed_count is not None and cursor > seed_count)
+        or cursor > seed_count
         or type(record.seed_complete) is not bool
-        or (record.seed_complete and seed_count is not None and cursor != seed_count)
+        or (record.seed_complete and cursor != seed_count)
         or not terminal
-        or terminal.get("seeds") != obs.get("seeds")
+        or obs.get("seeds") != {"cursor": cursor, "complete": record.seed_complete}
+        or terminal.get("seeds") != obs["seeds"]
         or terminal["identity"] != obs["identity"]
     ):
         raise Blocked("seed_unknown")
@@ -156,54 +168,182 @@ def _previous(conn, control, snapshot, worker, start):
     record, current = _read_previous_control(
         control, snapshot, worker.control_run_id, start.request_digest
     )
-    return _validate_previous_control(conn, snapshot, worker, record, current)
+    return _validate_previous_control(conn, snapshot, worker, record, current), record
 
 
-def _fetch_business_facts(route, snapshot):
+def _with_prefix(read, record):
+    # 只使用前序控制记录已确认的投种身份。未确认的最后一项不能靠队列总数补齐。
+    from strider.exact_view import SeedPrefix
+
+    if record is None:
+        return read
+    if not record.seed_generation or record.seed_verified < record.seed_cursor:
+        raise Blocked("seed_unknown")
+    if not record.seed_dataset:
+        if record.seed_verified or record.seed_intent or record.seed_complete:
+            raise Blocked("seed_unknown")
+        return read
+    prefix = SeedPrefix(record.seed_generation, record.seed_dataset, record.seed_verified)
+    return partial(read, seed_prefix=prefix, seed_intent=record.seed_intent)
+
+
+def _fetch_business_facts(route, snapshot, *, seed_prefix=None, seed_intent=None, prepared_plan=None):
     """在平台事务外只读采集业务 Redis 与业务 MySQL 结算事实。"""
-    return settlement(route, snapshot, admission=True)
+    options = {"seed_prefix": seed_prefix, "seed_intent": seed_intent} if seed_prefix else {}
+    if prepared_plan is not None:
+        options["prepared_plan"] = prepared_plan
+    facts = settlement(route, snapshot, admission=True, **options)
+    if "exact_unavailable" in facts.get("gaps", ()):
+        if facts.get("reason") in ("unavailable", "deadline", "cannot_open_snapshot", "inconsistent_or_unavailable",
+                                   "connection_changed", "deadline_after_exec", "queue_unavailable"):
+            raise Unavailable("business_unavailable")
+        raise Blocked("settlement_unverified" if facts.get("reason") == "settlement_unverified"
+                      else "target_unverified")
+    check = facts.get("check") or {}
+    tasks = check.get("tasks") or {}
+    if (
+        "queue_unavailable" in facts.get("gaps", ())
+        or "storage_unavailable" in check.get("gaps", ())
+        or any(t.get("error") == "unavailable" for t in check.get("inputs", {}).values() if isinstance(t, dict))
+        or tasks.get("missing") == "unavailable"
+        or any((tasks.get(key) or {}).get("missing") == "unavailable"
+               for key in ("stock", "settlement", "dispatch"))
+    ):
+        raise Unavailable("business_unavailable")
+    return facts
+
+
+def _operation_facts(read, route, snapshot):
+    """仅工单的无锁、只读阶段允许一次退避复查。START 使用自身的 Outbox 重试。"""
+    policy = DispatchPolicy.from_env()
+    with operation_deadline(policy.maintenance_io_deadline_sec):
+        try:
+            return read(route, snapshot)
+        except Unavailable:
+            delay = min(policy.route_backoff_base_sec, policy.route_backoff_max_sec)
+            if remaining_io_timeout(policy.maintenance_io_deadline_sec) <= delay:
+                raise
+            time.sleep(delay)
+            remaining_io_timeout(policy.maintenance_io_deadline_sec)
+            return read(route, snapshot)
+
+
+def _verified_requests(target, run, sink, table, fresh, *, version):
+    """只接受同一快照中的全量核对，不把已归档摘要或游标末页当作本次全量。"""
+    if not isinstance(target, dict) or target.get("error") or target.get("incremental"):
+        raise Blocked("target_unverified")
+    receipts, rows = target.get("receipts"), target.get("commits")
+    if not isinstance(receipts, Counter) or not isinstance(rows, list):
+        raise Blocked("target_unverified")
+    if "seal" in target:
+        seal = target["seal"]
+        if (
+            not isinstance(seal, dict) or seal.get("has_more") is not False
+            or seal.get("budget_exhausted") or seal.get("receipts_pending")
+            or type(seal.get("source_count")) is not int or seal["source_count"] != len(rows)
+        ):
+            raise Blocked("target_unverified")
+    if fresh and (receipts or rows):
+        raise Blocked("target_occupied")
+    reserved = Counter()
+    seen = set()
+    first_ids = set()
+    for row in rows:
+        if not valid_commit(row, run, sink, table, version=version) or row["commit_id"] in seen:
+            raise Blocked("target_unverified")
+        if version == "2":
+            if row["first_receipt_id"] in first_ids:
+                raise Blocked("target_unverified")
+            first_ids.add(row["first_receipt_id"])
+        seen.add(row["commit_id"])
+        reserved[row["request_id"], row["fencing_token"]] += row["receipt_reserved_count"]
+    if (
+        any(type(n) is not int or n <= 0 for n in receipts.values())
+        or reserved != receipts
+    ):
+        raise Blocked("target_unverified")
+    return {request for request, _ in reserved}
+
+
+def _validate_exact(conn, snapshot, facts, proof, *, fresh, cursor):
+    targets = snapshot["deployment"].get("sink_targets")
+    if (not valid_targets(targets) or proof.targets != targets or proof.run != snapshot["runtime_run_id"]
+            or not proof.seal or not proof.close.alive):
+        raise Blocked("target_unverified")
+    if fresh and proof.counts["commit"]:
+        raise Blocked("target_occupied")
+    if not fresh and not proof.covers_archive(conn, snapshot["crawl_run_id"]):
+        raise Blocked("target_unverified")
+    kind = snapshot["spider_kind"]
+    if kind == "AirSpider" and fresh and not facts["gaps"]:
+        return []
+    inv = facts.get("inventory")
+    if not inv or set(facts["gaps"]) - {"queue.ready", "queue.delayed"}:
+        raise Blocked("settlement_unverified")
+    if kind in ("TaskSpider", "BatchSpider"):
+        tasks = facts["check"]["tasks"]
+        if (not fresh or not fresh_source(kind, tasks)
+                or inv.get("task_dispatch") != tasks["dispatch"]["counts"]):
+            raise Blocked("settlement_unverified")
+    elif inv.get("task_dispatch") != "NOT_APPLICABLE":
+        raise Blocked("settlement_unverified")
+    queue, outbox = inv["queue"], inv["outbox"]
+    total = sum(proof.counts[k] for k in ("ready", "delayed", "completed"))
+    if (any(queue[k] != proof.counts[k] for k in ("ready", "delayed", "completed"))
+            or type(outbox.get("succeeded")) is not int or outbox["succeeded"] < 0):
+        raise Blocked("queue_unverified")
+    if fresh:
+        if total or outbox["succeeded"] or proof.evictions is not None:
+            raise Blocked("queue_unverified")
+        if uses_native_spider_inventory(snapshot) and inv.get("before_first_claim") is not True:
+            raise Blocked("queue_unverified")
+        return
+    # 未领取过的前缀只可由控制记录与原生 seed proof 共同证明。
+    if (proof.evictions != 0 and not (proof.counts["seed"] and proof.counts["seed"] == total)
+            or snapshot["recovery_mode"] in ("checkpoint", "consume_only") and total < cursor):
+        raise Blocked("queue_unverified")
+    return {"prior_key_count": proof.request_count, "exact_seal": proof.seal}
 
 
 def _validate_business_facts(conn, snapshot, facts, *, fresh=False, cursor=0):
     adapter = verify_snapshot_settlement(snapshot)
-    if adapter is not None and not adapter.requires_mysql and not adapter.requires_redis:
+    if isinstance(facts, dict) and facts.get("reason") == "settlement_unverified":
+        raise Blocked("settlement_unverified")
+    check = facts.get("check") if isinstance(facts, dict) else None
+    if (
+        not isinstance(check, dict) or check.get("gaps") != [] or check.get("failures")
+        or not isinstance(facts.get("gaps"), list)
+    ):
+        raise Blocked("target_unverified")
+    if adapter is None or (adapter.requires_mysql and adapter.version != "2"):
+        raise Blocked("unsupported_settlement")
+    if not adapter.requires_mysql and not adapter.requires_redis:
         if not fresh:
             raise Blocked("unsupported_recovery")
-        check = facts.get("check") if isinstance(facts, dict) else None
-        if not check or check.get("gaps") or (facts.get("gaps") if isinstance(facts, dict) else True):
+        if facts["gaps"]:
             raise Blocked("target_unverified")
         return []
-    check = facts["check"]
     sink_targets = snapshot["deployment"].get("sink_targets")
+    proof = facts.get("exact")
+    if isinstance(proof, AdmissionProof):
+        try:
+            result = _validate_exact(conn, snapshot, facts, proof, fresh=fresh, cursor=cursor)
+            proof.remaining()
+            return result
+        except IoDeadlineExceeded as exc:
+            raise Blocked("target_unverified") from exc
+        finally:
+            proof.close()
     if (
-        not check
-        or check["gaps"]
-        or not valid_targets(sink_targets)
+        not valid_targets(sink_targets)
+        or not isinstance(check.get("inputs"), dict)
         or check["inputs"].keys() != sink_targets.keys()
     ):
         raise Blocked("target_unverified")
     run = snapshot["runtime_run_id"]
     keys = None
     for sink, table in sink_targets.items():
-        target = check["inputs"][sink]
-        if (
-            target.get("error")
-            or target["receipts"] is None
-            or target["commits"] is None
-        ):
-            raise Blocked("target_unverified")
-        if fresh and (target["receipts"] or target["commits"]):
-            raise Blocked("target_occupied")
-        reserved = Counter()
-        for commit in target["commits"]:
-            if not valid_commit(commit, run, sink, table):
-                raise Blocked("target_unverified")
-            reserved[commit["request_id"], commit["fencing_token"]] += commit[
-                "receipt_reserved_count"
-            ]
-        if reserved != target["receipts"]:
-            raise Blocked("target_unverified")
-        sink_keys = {req_id for req_id, _ in target["receipts"]}
+        sink_keys = _verified_requests(check["inputs"][sink], run, sink, table, fresh, version=adapter.version)
         if keys is not None and keys != sink_keys:
             raise Blocked("target_unverified")
         keys = sink_keys
@@ -212,37 +352,68 @@ def _validate_business_facts(conn, snapshot, facts, *, fresh=False, cursor=0):
         for summary in delivery_summaries(conn, snapshot, check, persist=False):
             if set(summary["coverage"]["gaps"]) - {"no_evidence"}:
                 raise Blocked("target_unverified")
-    if snapshot["spider_kind"] in ("AirSpider", "TaskSpider", "BatchSpider") and fresh:
+    if snapshot["spider_kind"] == "AirSpider" and fresh:
+        if facts["gaps"]:
+            raise Blocked("settlement_unverified")
         return []
-    inventory = facts["inventory"]
-    if (
-        not inventory
-        or inventory["task_dispatch"] != "NOT_APPLICABLE"
-        or set(facts["gaps"]) - {"queue.ready", "queue.delayed"}
-    ):
+    inventory = facts.get("inventory")
+    if not isinstance(inventory, dict) or set(facts["gaps"]) - {"queue.ready", "queue.delayed"}:
         raise Blocked("settlement_unverified")
-    queue = inventory["queue"]
+    kind = snapshot["spider_kind"]
+    if kind in ("TaskSpider", "BatchSpider"):
+        tasks = check.get("tasks")
+        if (
+            not fresh or not fresh_source(kind, tasks)
+            or inventory.get("task_dispatch") != tasks["dispatch"]["counts"]
+        ):
+            raise Blocked("settlement_unverified")
+    elif inventory.get("task_dispatch") != "NOT_APPLICABLE":
+        raise Blocked("settlement_unverified")
+    queue = inventory.get("queue")
+    outbox = inventory.get("outbox")
+    # 原生普通队列在第一次领取前尚无计数。只有全新准入可使用此事实。
+    new_queue = fresh and uses_native_spider_inventory(snapshot)
+    # 仅有摘要、缺失一组明细或发生过墓碑淘汰时，不能证明精确覆盖。
+    if (
+        not isinstance(queue, dict)
+        or not isinstance(outbox, dict)
+        or type(outbox.get("succeeded")) is not int or outbox["succeeded"] < 0
+        or not isinstance(queue.get("pending_keys"), list)
+        or not isinstance(queue.get("completed_keys"), list)
+        or any(not isinstance(k, str) or not k for field in ("pending_keys", "completed_keys")
+               for k in queue[field])
+        or any(
+            type(queue.get(k)) is not int or queue[k] < 0
+            for k in ("ready", "delayed", "completed")
+        )
+    ):
+        raise Blocked("queue_unverified")
+    if new_queue:
+        if inventory.get("before_first_claim") is not True or "tombstone_evictions" in queue:
+            raise Blocked("queue_unverified")
+    elif type(queue.get("tombstone_evictions")) is not int or queue["tombstone_evictions"] != 0:
+        raise Blocked("queue_unverified")
     pending = set(queue["pending_keys"])
     completed = set(queue["completed_keys"])
-    evictions = queue.get("tombstone_evictions", 0)
     if (
-        fresh
-        and (pending or completed or inventory["outbox"]["succeeded"])
+        (fresh and (pending or completed or outbox["succeeded"]))
+        or len(pending) != len(queue["pending_keys"])
+        or len(completed) != len(queue["completed_keys"])
         or len(pending) != queue["ready"] + queue["delayed"]
-        or completed - keys
-        or pending & completed
+        or len(completed) != queue["completed"]
+        or not completed.issubset(keys)
+        or not pending.isdisjoint(completed)
     ):
         raise Blocked("queue_unverified")
     if fresh:
         return
     # 旧备份或无持久化重启会丢失已完成/待消费记录；恢复前必须确认已提交请求与已投种进度未回退。
-    if not evictions and (keys - (completed | pending)):
+    if any(key not in completed and key not in pending for key in keys):
         raise Blocked("queue_unverified")
     if (
         snapshot["recovery_mode"] in ("consume_only", "checkpoint")
         and cursor > 0
-        and not evictions
-        and len(completed | pending) < cursor
+        and len(completed) + len(pending) < cursor
     ):
         raise Blocked("queue_unverified")
     mode = snapshot["recovery_mode"]
@@ -250,70 +421,9 @@ def _validate_business_facts(conn, snapshot, facts, *, fresh=False, cursor=0):
     return {"prior_keys": sorted(keys), "repeatable_keys": sorted(repeatable)}
 
 
-def _business(conn, route, snapshot, *, fresh=False, cursor=0):
-    facts = _fetch_business_facts(route, snapshot)
+def _business(conn, route, snapshot, *, fresh=False, cursor=0, previous=None):
+    facts = _with_prefix(_fetch_business_facts, previous)(route, snapshot)
     return _validate_business_facts(conn, snapshot, facts, fresh=fresh, cursor=cursor)
-
-
-def _recover(conn, control, run, worker, start, entry):
-    # 发送前取消或明确未创建：占用沿用最近代次，控制层仍须向上次实际退出者交接。
-    previous = worker
-    if worker.exit_status == "NOT_STARTED":
-        previous, start = lock_attempt(conn, worker.recovery["previous_execution_id"])
-        if (
-            previous.crawl_run_id != run.id
-            or previous.exit_status != "VERIFIED"
-            or previous.control_run_id != worker.recovery["previous_control_run_id"]
-            or start.phase != "CONFIRMED"
-            or previous.evidence_status == "CONFLICT"
-        ):
-            raise Blocked("previous_unverified")
-    snapshot = effective(run.snapshot, previous.id, previous.control_run_id, previous.recovery)
-    if request_digest(snapshot) != start.request_digest:
-        raise Blocked("previous_unverified")
-    mode = snapshot["recovery_mode"]
-    plan = snapshot.get("recovery_plan")
-    if mode not in entry.recovery_modes or not valid_recovery_plan(plan) or plan["mode"] != mode:
-        raise Blocked("unsupported_recovery")
-    cursor = _previous(conn, control, snapshot, previous, start)
-    target = conn.execute(sa.select(deployment).where(deployment.c.id == snapshot["deployment"]["id"])).one()
-    new_placement = None
-    new_node_keys: list[str] | None = None
-    if uses_nodes(target.readiness):
-        orig_node = snapshot["deployment"].get("node") or {}
-        orig_node_id = orig_node.get("id")
-        if not orig_node_id:
-            raise Blocked("deployment_not_ready")
-        prof = get_profile((snapshot.get("resource_profile") or {}).get("name"))
-        try:
-            new_placement, new_node_keys = nodes.allocate_on_node(
-                conn, target, orig_node_id, prof.slots, required_labels=prof.required_labels
-            )
-        except nodes.NoCapacity as exc:
-            raise Blocked(exc.reason) from exc
-    try:
-        generations = resources.inherit(conn, worker, snapshot, new_node_keys=new_node_keys)
-    except resources.NotReady as exc:
-        raise Blocked("resource_changed") from exc
-    prior = _business(conn, control.routes[snapshot["deployment"]["id"]], snapshot, cursor=cursor)
-    recovery = {
-        "previous_control_run_id": previous.control_run_id,
-        "previous_execution_id": previous.id,
-        "resume_from": cursor if mode == "checkpoint" else 0,
-        **({"node": new_placement} if new_placement is not None else {}),
-        **prior,
-    }
-    conn.execute(
-        execution.update()
-        .where(execution.c.id == worker.id)
-        .values(superseded=True, alert_due_at=None)
-    )
-    conn.execute(
-        crawl_run.update()
-        .where(crawl_run.c.id == worker.crawl_run_id)
-        .values(acceptance_status="PENDING")
-    )
-    return effective(snapshot, "exec_" + uuid4().hex, "run_" + uuid4().hex, recovery), generations
 
 
 def check_send(conn, control, worker, snapshot):
@@ -327,10 +437,48 @@ def check_send(conn, control, worker, snapshot):
     previous, start = lock_attempt(conn, worker.recovery["previous_execution_id"])
     base = conn.scalar(sa.select(crawl_run.c.snapshot).where(crawl_run.c.id == worker.crawl_run_id))
     source = effective(base, previous.id, previous.control_run_id, previous.recovery)
-    cursor = _previous(conn, control, source, previous, start)
-    evidence = _business(conn, route, source, cursor=cursor)
-    if any(worker.recovery[k] != v for k, v in evidence.items()):
+    cursor, record = _previous(conn, control, source, previous, start)
+    evidence = _business(conn, route, source, cursor=cursor, previous=record)
+    if any(worker.recovery.get(k) != v for k, v in evidence.items()):
         raise Blocked("target_unverified")
+
+
+def _check_seed_binding(snapshot, target, entry):
+    """禁止历史残缺计划重新启动，禁止同一快照静默更换数量或降级成单成员。"""
+    if entry.is_script:
+        return
+    dep = snapshot["deployment"]
+    if "cooperation" in snapshot or "recovery_plan" in snapshot:
+        if (
+            uses_nodes(dep) != uses_nodes(target.readiness)
+            or not supports_seed_plan(dep) or not supports_seed_plan(target.readiness)
+            or (uses_nodes(dep) and dep["node_checks"] != target.readiness["node_checks"])
+        ):
+            raise Blocked("unsupported_recovery")
+    coop = target.readiness.get("cooperation")
+    members = snapshot.get("members")
+    if "members" in snapshot or "cooperation" in snapshot or (
+        isinstance(coop, dict) and coop.get("entry") == entry.name
+    ):
+        try:
+            frozen_cooperation(snapshot)
+            expected = cooperation_plan(snapshot["runtime_run_id"], members, coop, entry)
+        except (KeyError, TypeError, ValueError) as exc:
+            raise Blocked("unsupported_recovery") from exc
+        if (
+            snapshot.get("cooperation") != expected
+            or snapshot.get("recovery_mode", "none") != "none" or "recovery_plan" in snapshot
+        ):
+            raise Blocked("unsupported_recovery")
+    mode = snapshot.get("recovery_mode", "none")
+    if mode != "none" or "recovery_plan" in snapshot:
+        plan = snapshot.get("recovery_plan")
+        current = (target.readiness.get("recovery") or {}).get(entry.name, {})
+        if (
+            mode not in entry.recovery_modes or not valid_recovery_plan(plan)
+            or plan["mode"] != mode or current.get("plan") != {k: v for k, v in plan.items() if k != "mode"}
+        ):
+            raise Blocked("unsupported_recovery")
 
 
 def _materialize_rerun_snapshot(conn, run, target, entry, runtime_id: str):
@@ -356,7 +504,7 @@ def _materialize_rerun_snapshot(conn, run, target, entry, runtime_id: str):
         capabilities=entry.capabilities,
     )
     exec_id = "exec_" + uuid4().hex
-    ctrl_id = runtime_id
+    placements = None
     all_keys = biz_keys
     if uses_nodes(target.readiness):
         prof = get_profile((snapshot.get("resource_profile") or {}).get("name"))
@@ -375,148 +523,19 @@ def _materialize_rerun_snapshot(conn, run, target, entry, runtime_id: str):
             base_namespace=base_ns,
             namespace=node_namespace(base_ns, primary["id"]),
         )
-        if len(placements) > 1:
-            is_dry = run.snapshot.get("dry_run") is True
-            members = [
-                {
-                    "execution_id": exec_id if i == 0 else f"exec_{uuid4().hex}",
-                    "control_run_id": new_control_run_id(
-                        directive_kind="dry_run" if is_dry else None
-                    ),
-                    "role": "seeder" if i == 0 else "consumer",
-                    "slot": max(0, i - 1),
-                    "node": placement,
-                }
-                for i, placement in enumerate(placements)
-            ]
-            snapshot["members"] = members
-            ctrl_id = members[0]["control_run_id"]
-            plan = {
-                "runtime_run_id": runtime_id,
-                "seeder_id": members[0]["control_run_id"],
-                "consumer_ids": [m["control_run_id"] for m in members[1:]],
-                "binding_id": coop["binding_id"],
-                "snapshot_id": coop["snapshot_id"],
-            }
-            if coop.get("seed_count") is not None:
-                plan["seed_count"] = coop["seed_count"]
-            snapshot["cooperation"] = plan
     snapshot.update(
         parent_run_id=run.id,
         trigger_id="tr_" + uuid4().hex,
         crawl_run_id="cr_" + uuid4().hex,
         runtime_run_id=runtime_id,
-        control_run_id=ctrl_id,
+        control_run_id=runtime_id,
         execution_id=exec_id,
         deployment=dep,
         resource_keys=all_keys,
     )
+    if "members" in run.snapshot:
+        freeze_group(snapshot, target.readiness["cooperation"], entry, placements)
     return snapshot, all_keys
-
-
-def _rerun(conn, control, run, operation, target, entry):
-    runtime_id = new_control_run_id(
-        directive_kind="dry_run" if run.snapshot.get("dry_run") is True else None
-    )
-    snapshot, keys = _materialize_rerun_snapshot(conn, run, target, entry, runtime_id)
-    generations = resources.reserve(conn, snapshot["job_id"], keys)
-    _business(conn, control.routes[target.id], snapshot, fresh=True)
-    response = {
-        "decision": "ACCEPTED",
-        "source": "rerun",
-        "parent_run_id": run.id,
-        "project_id": run.project_id,
-        "environment": run.environment,
-        "job_id": snapshot["job_id"],
-        "crawl_run_id": snapshot["crawl_run_id"],
-        "trigger_id": snapshot["trigger_id"],
-    }
-    conn.execute(
-        trigger_record.insert().values(
-            id=response["trigger_id"],
-            job_id=snapshot["job_id"],
-            trigger_key="rerun:" + operation.id,
-            source="rerun",
-            caller=operation.account_id,
-            decision="ACCEPTED",
-            request_digest=operation.request_key,
-            response=response,
-        )
-    )
-    return snapshot, generations
-
-
-def _decide(conn, control, run, operation):
-    conn.scalar(sa.select(job.c.id).where(job.c.id == run.snapshot["job_id"]).with_for_update())
-    worker, start, members = _lock_target_attempt(conn, run, operation.execution_id)
-    if worker.superseded or worker.crawl_run_id != run.id:
-        raise Blocked("stale_execution")
-    snapshot = effective(run.snapshot, worker.id, worker.control_run_id, worker.recovery)
-    dep = snapshot["deployment"]
-    if (
-        not supports_operation(run.snapshot, operation.kind)
-        or not dep.get("identity")
-        or worker.control_run_id != snapshot["control_run_id"]
-        or worker.id != snapshot["execution_id"]
-        or worker.namespace != dep["namespace"]
-        or worker.control_ref != dep["control_ref"]
-        or run.runtime_run_id != snapshot["runtime_run_id"]
-        or run.id != snapshot["crawl_run_id"]
-        or run.trigger_id != snapshot["trigger_id"]
-        or request_digest(snapshot) != start.request_digest
-    ):
-        raise Blocked("unsupported_release")
-    _verify_exit_for_recovery(conn, run, worker, start, members, operation.kind)
-    target = conn.execute(sa.select(deployment).where(deployment.c.id == dep["id"])).one()
-    entry = verified_entry(conn, target, snapshot["entry"])
-    try:
-        resolve_settlement(entry, target.bindings, target.readiness, snapshot["acceptance_rules"])
-    except UnsupportedSettlement as exc:
-        raise Blocked(exc.reason) from exc
-    if (
-        target.release_id != snapshot["release"]["id"]
-        or resources.resource_keys(
-            snapshot["job_id"],
-            entry.name,
-            entry.connections,
-            target.bindings,
-            target.readiness,
-            run.runtime_run_id,
-            kind=entry.kind,
-            resource_policy=entry.resource_policy,
-            parameters=snapshot["parameters"],
-            project_id=snapshot["project_id"],
-            environment=target.environment,
-            deployment_id=target.id,
-            capabilities=entry.capabilities,
-        )
-        != _business_keys(snapshot["resource_keys"])
-    ):
-        raise Blocked("resource_changed")
-    if operation.kind == "recover":
-        if snapshot.get("spider_kind") == "PythonScript":
-            raise Blocked("unsupported_recovery")
-        new, generations = _recover(conn, control, run, worker, start, entry)
-        attempt = worker.attempt + 1
-    else:
-        control.bind(snapshot, sending=True).store.redis_client.close()
-        new, generations = _rerun(conn, control, run, operation, target, entry)
-        attempt = 1
-    persist_start(conn, new, "start_" + uuid4().hex, attempt=attempt)
-    if attempt == 1:
-        for m in new.get("members", [])[1:]:
-            persist_start(conn, member_snapshot(new, m), f"start_{uuid4().hex}")
-    attach_claims(conn, new["crawl_run_id"], new["execution_id"], generations, attempt)
-    return {
-        key: new[key]
-        for key in (
-            "trigger_id",
-            "crawl_run_id",
-            "runtime_run_id",
-            "execution_id",
-            "control_run_id",
-        )
-    }
 
 
 def _validate_recovery_platform(conn, run, operation):
@@ -543,8 +562,9 @@ def _validate_recovery_platform(conn, run, operation):
     _verify_exit_for_recovery(conn, run, worker, start, members, operation.kind)
     target = conn.execute(sa.select(deployment).where(deployment.c.id == dep["id"])).one()
     entry = verified_entry(conn, target, snapshot["entry"])
+    _check_seed_binding(snapshot, target, entry)
     try:
-        resolve_settlement(entry, target.bindings, target.readiness, snapshot["acceptance_rules"])
+        check_recovery_settlement(snapshot, entry, target)
     except UnsupportedSettlement as exc:
         raise Blocked(exc.reason) from exc
     if (
@@ -762,6 +782,7 @@ def process_recovery(engine, control):
             )
         else:
             runtime_id = new_control_run_id(
+                spider=run.snapshot["spider_kind"] != "PythonScript",
                 directive_kind="dry_run" if run.snapshot.get("dry_run") is True else None
             )
             rerun_snapshot, _ = _build_rerun_snapshot(run, ctx["target"], ctx["entry"], runtime_id)
@@ -808,7 +829,7 @@ def process_recovery(engine, control):
                     plan["previous_control_run_id"],
                     plan["previous_start_digest"],
                 )
-                facts = _fetch_business_facts(route, plan["prev_snapshot"])
+                facts = _operation_facts(_with_prefix(_fetch_business_facts, prev_record), route, plan["prev_snapshot"])
                 external_data = {
                     "prev_record": prev_record,
                     "prev_current": prev_current,
@@ -816,12 +837,22 @@ def process_recovery(engine, control):
                 }
         else:
             control.bind(plan["rerun_snapshot"], sending=True).store.redis_client.close()
-            facts = _fetch_business_facts(route, plan["rerun_snapshot"])
+            facts = _operation_facts(_fetch_business_facts, route, plan["rerun_snapshot"])
             external_data = {"facts": facts}
     except Blocked as exc:
         external_error = str(exc)
     except (Unavailable, IoDeadlineExceeded, RedisError):
         external_error = "deployment_not_ready"
+    except Exception:
+        # 外部阶段尚未创建后继。只结束仍是原请求的工单，保留异常栈供维护通道报告。
+        with engine_db_lock(engine), engine.begin() as conn:
+            row = conn.execute(
+                sa.select(run_operation).where(op.id == candidate.id, op.state == "PENDING")
+                .with_for_update()
+            ).first()
+            if row == candidate:
+                _reject_recovery_op(conn, row, grant, run, "recovery_read_failed")
+        raise
 
     # 阶段 3：短事务重新授权、锁定工单与资源、核对代次不变后原子提交恢复/重跑。
     with engine_db_lock(engine), engine.execution_options(isolation_level="READ COMMITTED").begin() as conn:
@@ -994,7 +1025,7 @@ def process_recovery(engine, control):
                             .values(acceptance_status="PENDING")
                         )
                         new = effective(
-                            prev_snapshot, "exec_" + uuid4().hex, "run_" + uuid4().hex, recovery
+                            prev_snapshot, "exec_" + uuid4().hex, new_control_run_id(spider=True), recovery
                         )
                         attempt = worker.attempt + 1
                 else:
@@ -1055,67 +1086,3 @@ def process_recovery(engine, control):
             conn.execute(update.values(state="ACCEPTED", response=result))
             return
         _reject_recovery_op(conn, row, grant, run, reason)
-
-
-def process_pending(conn, control):
-    op = run_operation.c
-    candidate = conn.execute(
-        sa.select(run_operation)
-        .where(op.state == "PENDING", op.kind.in_(("recover", "rerun")))
-        .order_by(op.created_at, op.id)
-        .limit(1)
-    ).first()
-    if not candidate:
-        return
-    run = conn.execute(sa.select(crawl_run).where(crawl_run.c.id == candidate.crawl_run_id)).one()
-    # 注销按会话 → 外键置空操作行加锁。授权也必须先锁会话，再确认仍可领取。
-    denied = None
-    try:
-        actor = access.Session(candidate.account_id, candidate.session_ref)
-        grant = access.authorize(
-            conn, actor, "run." + candidate.kind, run.project_id, run.environment, run.id
-        )
-    except access.Denied as exc:
-        denied = exc
-    row = conn.execute(
-        sa.select(run_operation)
-        .where(op.id == candidate.id, op.state == "PENDING")
-        .with_for_update(skip_locked=True)
-    ).first()
-    if not row:
-        return
-    update = run_operation.update().where(op.id == row.id).values(session_ref=None)
-    if denied:
-        access.audit(conn, decision="DENY", reason=denied.reason, result="rejected", **denied.event)
-        conn.execute(update.values(state="REJECTED", reason=denied.reason))
-        return
-    if row != candidate:
-        grant.record(conn, "rejected", reason="operation_changed")
-        conn.execute(update.values(state="REJECTED", reason="operation_changed"))
-        return
-    try:
-        with conn.begin_nested():
-            result = _decide(conn, control, run, row)
-    except Blocked as exc:
-        reason = str(exc)
-    except resources.Busy:
-        reason = "resource_busy"
-    except (resources.NotReady, Unavailable):
-        reason = "deployment_not_ready"
-    else:
-        grant.record(conn, "accepted", trigger_id=result["trigger_id"])
-        conn.execute(update.values(state="ACCEPTED", response=result))
-        return
-    access.audit(
-        conn,
-        grant.action,
-        row.account_id,
-        project_id=run.project_id,
-        environment=run.environment,
-        role=grant.role,
-        object_id=run.id,
-        reason=reason,
-        decision="DENY",
-        result="rejected",
-    )
-    conn.execute(update.values(state="REJECTED", reason=reason))

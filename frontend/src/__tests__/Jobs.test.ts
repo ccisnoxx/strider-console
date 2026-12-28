@@ -18,6 +18,7 @@ vi.mock('../api/jobs', async importOriginal => {
 })
 
 import Jobs from '../views/Jobs.vue'
+import SchedulePreview from '../components/shared/SchedulePreview.vue'
 
 const ActionDialogStub = {
   template:
@@ -251,6 +252,7 @@ describe('Jobs.vue dry-run promote, drift guard, idempotency, and initialJobId',
         source: 'manual',
         caller: 'ops-console',
         origin_trigger_id: 'tr_original_1',
+        selected_trigger_id: 'tr_manual_2',
         promoted_trigger_id: null,
         promoted_run_id: null,
         parameter_digest: 'abcdef1234567890',
@@ -271,8 +273,26 @@ describe('Jobs.vue dry-run promote, drift guard, idempotency, and initialJobId',
     expect(wrapper.text()).toContain('来源 手动')
     expect(wrapper.text()).toContain('调用方 ops-console')
     expect(wrapper.text()).toContain('参数摘要 abcdef123456')
-    expect(wrapper.text()).toContain('覆盖字段 biz_date、limit')
+    expect(wrapper.text()).toContain('参数字段 biz_date、limit')
     expect(wrapper.text()).toContain('原触发 tr_original_1')
+    expect(wrapper.text()).toContain('当前触发 tr_manual_2')
     expect(wrapper.text()).toContain('已合并 2 次重叠触发')
   })
+})
+
+it('shows the zero-window polling tolerance and the local acceptance deadline', () => {
+  const wrapper = mount(SchedulePreview, {
+    props: {
+      kind: 'date', cron: '', intervalUnit: 'minutes', intervalValue: '1', runAtLocal: '',
+      timezone: 'Asia/Shanghai', writable: true, catchUpMinutes: '0',
+      preview: {
+        as_of: '2026-12-26T09:00:00Z',
+        times: [{ utc: '2026-12-26T10:00:00Z', local: '2026-12-26T18:00:00+08:00' }],
+        latest_start_at: { utc: '2026-12-26T10:01:00Z', local: '2026-12-26T18:01:00+08:00' },
+      },
+    },
+  })
+  expect(wrapper.text()).toContain('60 秒轮询宽限')
+  expect(wrapper.text()).toContain('最晚受理时间 2026-12-26 18:01:00+08:00')
+  expect(wrapper.text()).toContain('2026-12-26 10:01:00 UTC')
 })

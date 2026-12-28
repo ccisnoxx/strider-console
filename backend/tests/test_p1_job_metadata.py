@@ -23,13 +23,14 @@ from strider_console.models import (
 )
 from strider_console.services import access
 from strider_console.services.resources import job_slot
+from tests.fixtures_release import CURRENT_STRIDER_VERSION
 from tests._sqlite_compat import make_sqlite_engine
 
-MANIFEST_YAML = """apiVersion: strider.console/v1
+MANIFEST_YAML = f"""apiVersion: strider.console/v1
 project: proj_meta
 framework:
   name: strider
-  version: 1.0.0a2
+  version: {CURRENT_STRIDER_VERSION}
 spiders:
   - name: books
     kind: Spider
@@ -69,7 +70,7 @@ def _setup_meta_env(tmp_path: Path):
                 lock_digest="sha256:" + "c" * 64,
                 manifest=MANIFEST_YAML,
                 registry={"books": "proj_meta.workers:build_books"},
-                framework_version="1.0.0a2",
+                framework_version=CURRENT_STRIDER_VERSION,
                 validation={"verified": True},
             )
         )
@@ -305,7 +306,7 @@ def test_job_metadata_lifecycle_pause_reason_and_active_run_projection(tmp_path:
                             "id": "rel_meta_1",
                             "git_sha": "a" * 40,
                             "image_digest": "sha256:" + "b" * 64,
-                            "framework_version": "1.0.0a2",
+                            "framework_version": CURRENT_STRIDER_VERSION,
                         },
                         "deployment": {
                             "id": "dep_meta_prod",
@@ -483,6 +484,12 @@ def test_healthz_requires_current_schema_revision(tmp_path: Path):
         pre_rollup = client.get("/healthz")
         assert pre_rollup.status_code == 503
         assert pre_rollup.get_json() == {"database": "migration_required", "revision": "0019"}
+
+        with engine.begin() as conn:
+            conn.execute(sa.text("UPDATE alembic_version SET version_num = '0020'"))
+        pre_clock = client.get("/healthz")
+        assert pre_clock.status_code == 503
+        assert pre_clock.get_json() == {"database": "migration_required", "revision": "0020"}
 
         with engine.begin() as conn:
             conn.execute(

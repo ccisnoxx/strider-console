@@ -9,8 +9,11 @@ import sqlalchemy as sa
 from strider_console.manifest import (
     ManifestError,
     parse_manifest,
+    available_recovery_modes,
+    supports_seed_plan,
     uses_nodes,
-    valid_recovery_plan,
+    valid_binding_meta,
+    valid_cooperation_binding,
     valid_targets,
 )
 from strider_console.profiles import get_profile
@@ -26,7 +29,15 @@ from strider_console.models import (
 from strider_console.services import access as access_svc
 from strider_console.services.access import NotFound, Session, authorize
 from strider_console.services.nodes import NoCapacity, allocate
-from strider_console.services.publications import live
+from strider_console.services.pending import (
+    expiry,
+    latest_start,
+    lock_pending,
+    record_terminal_block,
+    selected_id,
+    selected_trigger,
+)
+from strider_console.services.publications import current_release, live
 from strider_console.services.run_directives import new_control_run_id
 from strider_console.services.resources import (
     Busy,
@@ -113,6 +124,8 @@ def verified_entries(conn, target):
     if proof and not live(target.id, proof):
         raise NotReady
     version = conn.execute(sa.select(release).where(release.c.id == target.release_id)).one()
+    if not current_release(version.framework_version):
+        raise NotReady
     try:
         manifest = parse_manifest(version.manifest, framework_version=version.framework_version)
     except ManifestError as exc:
@@ -131,6 +144,7 @@ def verified_entries(conn, target):
     ):
         raise NotReady
     recovery = target.readiness.get("recovery") or {}
+    cooperation = target.readiness.get("cooperation")
     from strider_console.services.publications import FACTORY_SPEC
 
     result = {}
@@ -149,14 +163,25 @@ def verified_entries(conn, target):
         if (
             reg_target == entry.factory
             and (
+                (not entry.cooperative and (
+                    cooperation is None or (isinstance(cooperation, dict) and cooperation.get("entry") != name)
+                ))
+                or (
+                    not entry.recovery_modes
+                    and supports_seed_plan(target.readiness)
+                    and valid_cooperation_binding(cooperation, entry)
+                    and (uses_nodes(target.readiness) or (
+                        type(target.readiness.get("capacity")) is int
+                        and target.readiness["capacity"] >= 1 + entry.cooperative_consumers
+                    ))
+                )
+            )
+            and (
                 not entry.recovery_modes
                 or (
                     proof
                     and (recovery.get(name) or {}).get("modes") == list(entry.recovery_modes)
-                    and isinstance((recovery.get(name) or {}).get("plan"), dict)
-                    and valid_recovery_plan(
-                        {"mode": entry.recovery_modes[0], **recovery[name]["plan"]}
-                    )
+                    and valid_binding_meta(recovery[name].get("plan"))
                 )
             )
             and (
@@ -175,18 +200,21 @@ def verified_entry(conn, target, name):
     return entry
 
 
-def _prepare(conn, current, target, supplied, runtime_id):
+def _prepare(conn, current, target, supplied, *, dry_run, frozen=False):
     if not isinstance(current.parameters, dict):
         raise NotReady
     entry = verified_entry(conn, target, current.entry)
-    if current.recovery_mode not in ("none", *entry.recovery_modes):
+    if current.recovery_mode not in ("none", *available_recovery_modes(entry, target.readiness)) or (
+        current.recovery_mode != "none" and (target.readiness.get("cooperation") or {}).get("entry") == entry.name
+    ):
         raise NotReady
     resolve_settlement(entry, target.bindings, target.readiness, current.acceptance_rules)
-    parameters = entry.resolve(current.parameters | supplied)
+    parameters = entry.resolve(supplied if frozen else current.parameters | supplied)
     try:
         profile = get_profile(getattr(current, "resource_profile", None) or entry.resource_profile)
     except ValueError as exc:
         raise NotReady from exc
+    runtime_id = new_control_run_id(spider=not entry.is_script, directive_kind="dry_run" if dry_run else None)
     keys = resource_keys(
         current.id,
         entry.name,
@@ -202,7 +230,7 @@ def _prepare(conn, current, target, supplied, runtime_id):
         deployment_id=target.id,
         capabilities=entry.capabilities,
     )
-    return parameters, keys, profile
+    return parameters, keys, profile, runtime_id
 
 
 def _record_start(
@@ -442,21 +470,9 @@ def _utc_text(value) -> str:
 
 
 def _worker_has_open_manual_review(conn, worker) -> bool:
-    if worker.owner_epoch is None:
-        return False
-    from strider_console.services.evidence import is_manual_closed
+    from strider_console.services.evidence import has_open_manual_review
 
-    ev = run_event.c
-    opened = conn.scalar(
-        sa.select(ev.id)
-        .where(
-            ev.execution_id == worker.id,
-            ev.owner_epoch == worker.owner_epoch,
-            ev.source == "manual",
-        )
-        .limit(1)
-    )
-    return bool(opened) and not is_manual_closed(conn, worker.id, worker.owner_epoch)
+    return has_open_manual_review(conn, worker.id, worker.owner_epoch)
 
 
 def _holder_blocks_replace(conn, workers) -> str | None:
@@ -469,7 +485,95 @@ def _holder_blocks_replace(conn, workers) -> str | None:
     return None
 
 
-def decide(
+def _queue_request(current, target, response, existing, *, mode, holder, now, source, caller,
+                   parameters, schedule_limit):
+    """入槽和合并共用同一份胜出意图。槽位首次预算不得随替换或计划触发延长。"""
+    replace = mode == "REPLACE" and holder is not None
+    selected = existing is None or source == "manual" or existing.source != "manual"
+    rules = current.mutex_rules
+    seconds = int(rules.get("replace_timeout_seconds", 300) if replace
+                  else rules.get("wait_timeout_seconds", 3600))
+    deadline = existing.deadline_at if existing else now + timedelta(seconds=seconds)
+    if existing and replace:
+        deadline = min(deadline, now + timedelta(seconds=seconds))
+    pid = existing.id if existing else f"pt_{uuid4().hex}"
+    winner = response["trigger_id"] if selected else selected_id(existing)
+    response.update(
+        decision="QUEUED",
+        reason="replacing_active_run" if replace else (
+            "coalesced_into_pending" if existing else "queued_waiting"
+        ),
+        pending_trigger_id=pid,
+        selected_trigger_id=winner,
+        deadline_at=_utc_text(min(deadline, schedule_limit) if selected and schedule_limit else deadline),
+    )
+    values = {"updated_at": now, "deadline_at": deadline, "selected_trigger_id": winner}
+    if selected:
+        values.update(source=source, caller=caller, supplied_parameters=parameters)
+    if replace:
+        response["replacing_run_id"] = holder
+        values.update(mode=mode, state="STOPPING_OLD", target_run_id=holder)
+    if existing:
+        values["coalesced_count"] = existing.coalesced_count + 1
+        return {"op": "update", "id": pid, "values": values}
+    values.update(
+        id=pid, job_id=current.id, active_slot=current.id, environment=target.environment,
+        origin_trigger_id=winner, coalesced_count=0,
+    )
+    if not replace:
+        values.update(mode=mode, state="WAITING")
+    return {"op": "insert", "values": values}
+
+
+def decide(conn, current, target, **request):
+    """持有作业锁。资源或成员锁等待可能跨过两种截止，保存点保证过期时没有副作用。"""
+    if not request.pop("respect_pending", True) or request.get("skip_reason"):
+        return _decide(conn, current, target, active_pending=None, **request)
+    if not request.get("allow_queue", True):
+        # 试运行只看等待槽，不替普通触发修改它。
+        slot = conn.execute(sa.select(pending_trigger).where(
+            pending_trigger.c.active_slot == current.id
+        ).with_for_update()).one_or_none()
+        return _decide(conn, current, target, active_pending=slot, **request)
+
+    slot = lock_pending(conn, current, target)
+    info = request.get("schedule_info")
+    limit = latest_start(request["scheduled_at"], info) if info else None
+    replace = (current.mutex_rules or {}).get("overlap") == "REPLACE"
+    while slot or limit or replace:
+        with conn.begin_nested() as sp:
+            result = _decide(conn, current, target, active_pending=slot, **request)
+            if result["decision"] not in ("ACCEPTED", "QUEUED"):
+                return result
+            # 首次入槽也可能在锁定旧 START 时耗尽替换预算。与 STOP 一起回滚。
+            deadline = None
+            if replace and result["decision"] == "QUEUED":
+                deadline = conn.scalar(sa.select(pending_trigger.c.deadline_at).where(
+                    pending_trigger.c.id == result["pending_trigger_id"]
+                ))
+            now = conn.scalar(sa.select(sa.func.utc_timestamp(6)))
+            stop = expiry(slot, selected_trigger(conn, slot), now) if slot else None
+            expired = deadline is not None and now >= deadline
+            if not stop and not expired and (limit is None or now <= limit):
+                return result
+            sp.rollback()
+        if stop:
+            # 原槽等锁期间过期。结束原意图，新请求只按自己的计划与预算重新受理。
+            record_terminal_block(
+                conn, current, slot, state=stop[0], reason=stop[1], now=now,
+                blocked_by=slot.target_run_id,
+            )
+            slot = None
+        if limit and now > limit:
+            request["skip_reason"] = "misfire_expired"
+            break
+        if expired and not stop:
+            request["skip_reason"] = "replace_timeout"
+            break
+    return _decide(conn, current, target, active_pending=None, **request)
+
+
+def _decide(
     conn,
     current,
     target,
@@ -483,8 +587,10 @@ def decide(
     skip_reason=None,
     allow_queue=True,
     allow_replace=True,
-    respect_pending=True,
+    active_pending,
+    frozen_parameters=False,
     source_override=None,
+    selected_trigger_id=None,
     dry_run: bool = False,
     dry_run_options: dict | None = None,
 ):
@@ -499,7 +605,13 @@ def decide(
     }
     if dry_run:
         response.update(source="dry_run", is_dry_run=True)
+    if selected_trigger_id:
+        response["selected_trigger_id"] = selected_trigger_id
+    schedule_limit = None
     if schedule_info:
+        schedule_limit = latest_start(scheduled_at, schedule_info)
+        if not skip_reason and conn.scalar(sa.select(sa.func.utc_timestamp(6))) > schedule_limit:
+            skip_reason = "misfire_expired"
         response.update(
             source="schedule", schedule=schedule_info, environment=schedule_info["environment"]
         )
@@ -510,10 +622,11 @@ def decide(
     elif response["environment"] != target.environment:
         response.update(decision="BLOCKED", reason="schedule_scope_changed")
     else:
-        runtime_id = new_control_run_id(directive_kind="dry_run" if dry_run else None)
         eff_profile = None
         try:
-            parameters, keys, eff_profile = _prepare(conn, current, target, supplied, runtime_id)
+            parameters, keys, eff_profile, runtime_id = _prepare(
+                conn, current, target, supplied, dry_run=dry_run, frozen=frozen_parameters
+            )
             # 先以非加锁读检查当前作业槽：调用方已持 job 行锁，避免在 REPLACE 分支先锁 resource_claim 再锁 execution 形成反向锁序。
             owner = conn.scalar(
                 sa.select(resource_claim.c.crawl_run_id).where(
@@ -523,14 +636,6 @@ def decide(
             if owner:
                 raise Busy(owner, True)
             # 作业槽已释放但尚存在活跃等待/停旧槽时，严禁新触发（含干跑）绕过等待槽插队或令 STOPPING_OLD 孤儿化。
-            active_pending = None
-            if respect_pending:
-                pt = pending_trigger.c
-                active_pending = conn.execute(
-                    sa.select(pending_trigger)
-                    .where(pt.active_slot == current.id)
-                    .with_for_update()
-                ).one_or_none()
             if active_pending is not None:
                 rules = current.mutex_rules if isinstance(current.mutex_rules, dict) else {}
                 overlap_mode = rules.get("overlap", "SKIP")
@@ -542,30 +647,11 @@ def decide(
                     response.update(decision="SKIPPED", reason="job_overlap")
                 else:
                     now = conn.scalar(sa.select(sa.func.utc_timestamp(6)))
-                    override_params = source == "manual" or active_pending.source != "manual"
-                    response.update(
-                        decision="QUEUED",
-                        reason="coalesced_into_pending",
-                        pending_trigger_id=active_pending.id,
-                        deadline_at=_utc_text(active_pending.deadline_at),
+                    pending_action = _queue_request(
+                        current, target, response, active_pending, mode=active_pending.mode,
+                        holder=None, now=now, source=source, caller=caller,
+                        parameters=parameters, schedule_limit=schedule_limit,
                     )
-                    pending_action = {
-                        "op": "update",
-                        "id": active_pending.id,
-                        "values": {
-                            "coalesced_count": active_pending.coalesced_count + 1,
-                            "updated_at": now,
-                            **(
-                                {
-                                    "source": source,
-                                    "caller": caller,
-                                    "supplied_parameters": supplied,
-                                }
-                                if override_params
-                                else {}
-                            ),
-                        },
-                    }
             else:
                 node = None
                 if uses_nodes(target.readiness):
@@ -607,161 +693,31 @@ def decide(
                 overlap_mode = rules.get("overlap", "SKIP")
                 if not allow_queue or not same_scope or overlap_mode == "SKIP":
                     response.update(decision="SKIPPED", reason="job_overlap")
-                elif overlap_mode == "COALESCE_ONE":
-                    now = conn.scalar(sa.select(sa.func.utc_timestamp(6)))
-                    wait_sec = int(rules.get("wait_timeout_seconds", 3600))
-                    deadline = now + timedelta(seconds=wait_sec)
-                    pt = pending_trigger.c
-                    existing = conn.execute(
-                        sa.select(pending_trigger)
-                        .where(pt.active_slot == current.id)
-                        .with_for_update()
-                    ).one_or_none()
-                    if existing is None:
-                        pid = f"pt_{uuid4().hex}"
-                        response.update(
-                            decision="QUEUED",
-                            reason="queued_waiting",
-                            pending_trigger_id=pid,
-                            deadline_at=_utc_text(deadline),
-                        )
-                        pending_action = {
-                            "op": "insert",
-                            "values": {
-                                "id": pid,
-                                "job_id": current.id,
-                                "active_slot": current.id,
-                                "environment": target.environment,
-                                "mode": "COALESCE_ONE",
-                                "state": "WAITING",
-                                "source": source,
-                                "caller": caller,
-                                "origin_trigger_id": response["trigger_id"],
-                                "target_run_id": None,
-                                "supplied_parameters": supplied,
-                                "coalesced_count": 0,
-                                "deadline_at": deadline,
-                                "updated_at": now,
-                            },
-                        }
-                    else:
-                        override_params = source == "manual" or existing.source != "manual"
-                        # 保持首次入槽的 deadline_at 不被周期性定时触发无限顺延，防止旧运行卡死时等待槽永不过期。
-                        new_deadline = existing.deadline_at
-                        response.update(
-                            decision="QUEUED",
-                            reason="coalesced_into_pending",
-                            pending_trigger_id=existing.id,
-                            deadline_at=_utc_text(new_deadline),
-                        )
-                        pending_action = {
-                            "op": "update",
-                            "id": existing.id,
-                            "values": {
-                                "coalesced_count": existing.coalesced_count + 1,
-                                "updated_at": now,
-                                **(
-                                    {
-                                        "source": source,
-                                        "caller": caller,
-                                        "supplied_parameters": supplied,
-                                    }
-                                    if override_params
-                                    else {}
-                                ),
-                            },
-                        }
-                elif overlap_mode == "REPLACE":
-                    if not allow_replace:
-                        response.update(decision="BLOCKED", reason="forbidden")
-                    else:
-                        from strider_console.services.stops import (
-                            lock_members,
-                            request_stop,
-                            still_active,
-                        )
+                elif active_pending and active_pending.environment != target.environment:
+                    response.update(decision="BLOCKED", reason="schedule_scope_changed")
+                elif overlap_mode == "REPLACE" and not allow_replace:
+                    response.update(decision="BLOCKED", reason="forbidden")
+                elif overlap_mode in ("COALESCE_ONE", "REPLACE"):
+                    workers = []
+                    if overlap_mode == "REPLACE":
+                        from strider_console.services.stops import lock_members, request_stop, still_active
 
-                        # 严格保持全局锁序：已持 job 锁 -> pending_trigger -> execution -> START/STOP。
-                        pt = pending_trigger.c
-                        existing = conn.execute(
-                            sa.select(pending_trigger)
-                            .where(pt.active_slot == current.id)
-                            .with_for_update()
-                        ).one_or_none()
                         workers = lock_members(conn, holder)
-                        blocked_reason = _holder_blocks_replace(conn, workers)
-                        if blocked_reason:
-                            response.update(decision="BLOCKED", reason=blocked_reason)
-                        else:
-                            for worker in workers:
-                                if still_active(worker) and worker.desired_state == "RUN":
-                                    request_stop(conn, worker)
-                            now = conn.scalar(sa.select(sa.func.utc_timestamp(6)))
-                            replace_sec = int(rules.get("replace_timeout_seconds", 300))
-                            deadline = now + timedelta(seconds=replace_sec)
-                            if existing is None:
-                                pid = f"pt_{uuid4().hex}"
-                                response.update(
-                                    decision="QUEUED",
-                                    reason="replacing_active_run",
-                                    pending_trigger_id=pid,
-                                    replacing_run_id=holder,
-                                    deadline_at=_utc_text(deadline),
-                                )
-                                pending_action = {
-                                    "op": "insert",
-                                    "values": {
-                                        "id": pid,
-                                        "job_id": current.id,
-                                        "active_slot": current.id,
-                                        "environment": target.environment,
-                                        "mode": "REPLACE",
-                                        "state": "STOPPING_OLD",
-                                        "source": source,
-                                        "caller": caller,
-                                        "origin_trigger_id": response["trigger_id"],
-                                        "target_run_id": holder,
-                                        "supplied_parameters": supplied,
-                                        "coalesced_count": 0,
-                                        "deadline_at": deadline,
-                                        "updated_at": now,
-                                    },
-                                }
-                            else:
-                                override_params = source == "manual" or existing.source != "manual"
-                                same_target = (
-                                    existing.state == "STOPPING_OLD"
-                                    and existing.target_run_id == holder
-                                )
-                                eff_deadline = existing.deadline_at if same_target else deadline
-                                response.update(
-                                    decision="QUEUED",
-                                    reason="replacing_active_run",
-                                    pending_trigger_id=existing.id,
-                                    replacing_run_id=holder,
-                                    deadline_at=_utc_text(eff_deadline),
-                                )
-                                pending_action = {
-                                    "op": "update",
-                                    "id": existing.id,
-                                    "values": {
-                                        "mode": "REPLACE",
-                                        "state": "STOPPING_OLD",
-                                        "target_run_id": holder,
-                                        "coalesced_count": existing.coalesced_count + 1,
-                                        "deadline_at": eff_deadline,
-                                        "updated_at": now,
-                                        **(
-                                            {
-                                                "source": source,
-                                                "caller": caller,
-                                                "supplied_parameters": supplied,
-                                            }
-                                            if override_params
-                                            else {}
-                                        ),
-                                    },
-                                }
+                    now = conn.scalar(sa.select(sa.func.utc_timestamp(6)))
+                    blocked_reason = _holder_blocks_replace(conn, workers)
+                    if schedule_limit and now > schedule_limit:
+                        response.update(decision="SKIPPED", reason="misfire_expired")
+                    elif blocked_reason:
+                        response.update(decision="BLOCKED", reason=blocked_reason)
+                    else:
+                        for worker in workers:
+                            if still_active(worker) and worker.desired_state == "RUN":
+                                request_stop(conn, worker)
+                        pending_action = _queue_request(
+                            current, target, response, active_pending, mode=overlap_mode,
+                            holder=holder, now=now, source=source, caller=caller,
+                            parameters=parameters, schedule_limit=schedule_limit,
+                        )
                 else:
                     response.update(decision="SKIPPED", reason="job_overlap")
 

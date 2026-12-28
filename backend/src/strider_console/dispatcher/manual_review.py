@@ -12,21 +12,26 @@ from redis import RedisError
 
 from strider_console.adapters.strider.dispatch import Conflict, Unavailable, Unconfirmed
 from strider_console.adapters.strider.evidence import settlement as read_settlement
+from strider_console.dispatcher.cooperation import (
+    archived_cooperation_seal,
+    finalize_aborted_group,
+    group_successes,
+)
 from strider_console.dispatcher.isolation import IoDeadlineExceeded, engine_db_lock
 from strider_console.models import crawl_run, execution, resource_claim, run_event, run_operation
-from strider_console.services import access, resources
+from strider_console.services import access, diagnostic_summary, resources
 from strider_console.services.commits import archived_watermarks
 from strider_console.services.evidence import (
     Archive,
     NOW,
-    _assess_and_release,
+    assess_group,
     apply_observation,
-    has_open_manual_review,
-    is_manual_closed,
+    review_state,
 )
 from strider_console.services.settlement import verify_snapshot_settlement
 from strider_console.services.snapshots import effective, member_snapshot, request_digest
-from strider_console.services.stops import TERMINAL, lock_attempt, lock_members, still_active
+from strider_console.services.stops import TERMINAL, locally_unstarted, lock_attempt, lock_members, still_active
+from strider_console.services.task_facts import dispatch_gap
 
 op = run_operation.c
 
@@ -59,11 +64,10 @@ def _reject_op(conn, row, grant, run, reason: str, details: dict | None = None):
     )
 
 
-def _latest_assessment(conn, execution_id: str, owner_epoch: int | None, is_group: bool) -> dict:
+def _latest_assessment(conn, execution_id: str, owner_epoch: int | None) -> dict:
     ev = run_event.c
-    query = sa.select(ev.payload).where(ev.execution_id == execution_id, ev.source == "assessment")
-    if not is_group and owner_epoch is not None:
-        query = query.where(ev.owner_epoch == owner_epoch)
+    query = sa.select(diagnostic_summary.event_payload).where(ev.execution_id == execution_id, ev.source == "assessment")
+    query = query.where(ev.owner_epoch == owner_epoch)
     row = conn.scalar(query.order_by(ev.observed_at.desc(), ev.event_key.desc()).limit(1))
     return row if isinstance(row, dict) else {}
 
@@ -82,7 +86,7 @@ def _held_claims(conn, run_id: str) -> dict[str, int]:
 
 def _display_claims(claims: dict[str, int]) -> dict[str, int]:
     """人工复核只展示业务占用，计算槽由退出核实状态单独管理。"""
-    return {key: gen for key, gen in claims.items() if not key.startswith('["job",')}
+    return {key: gen for key, gen in claims.items() if not key.startswith(('["job",', '["cooperation",'))}
 
 
 def _check_expected_generations(
@@ -104,7 +108,7 @@ def _check_expected_generations(
     return {key: orig[key] for key in sorted(expected)}
 
 
-def _observe_external(control, snapshot, start_digest, members_info=None, *, watermarks=None):
+def _observe_external(control, snapshot, start_digest, members_info=None, *, watermarks=None, seal=None):
     """在平台数据库事务外重新查询可信控制端与业务存储/队列现场。"""
     if members_info is None:
         try:
@@ -145,20 +149,27 @@ def _observe_external(control, snapshot, start_digest, members_info=None, *, wat
     except (RedisError, IoDeadlineExceeded, KeyError, TypeError, ValueError) as exc:
         raise _Rejected("control_unavailable") from exc
 
-    group_decision = None
+    # 已确认未启动或失败的组没有全员成功封存。人工核销仍需独立核对在途工作。
+    aborted = len(records) < len(snapshot["members"]) or any(
+        result["status"] in ("failed", "stopped") for result in member_results.values()
+    )
     try:
-        with control.business_client(snapshot) as client:
-            decision = control.group(snapshot, client).settle(records)
-            if decision is not None:
-                group_decision = decision.succeeded
+        group_decision = None if aborted else group_successes(control, snapshot, records, seal)
     except (Conflict, ValueError, RedisError):
         group_decision = None
 
     route = control.routes.get(snapshot["deployment"]["id"])
-    facts = read_settlement(route, snapshot, watermarks=watermarks) if isinstance(route, dict) else None
+    facts = None
+    if isinstance(route, dict):
+        facts = read_settlement(
+            route, snapshot, watermarks=watermarks,
+            expected_cooperation_seal=seal if group_decision is not None else None,
+            aborted_group=aborted,
+        )
     return {
         "group": {
             "members": member_results,
+            "aborted": aborted,
             "decision": group_decision,
             "facts": facts,
         }
@@ -196,8 +207,21 @@ def _inventory_work_state(snapshot: dict, facts: dict | None) -> str:
         and _non_negative_int(leased)
     ):
         return "UNKNOWN"
+    if "cooperation" in snapshot or "pending_root_acks" in queue:
+        if not _non_negative_int(queue.get("pending_root_acks")):
+            return "UNKNOWN"
+        if queue["pending_root_acks"]:
+            return "BUSY"
     if processing > 0 or pending_acks > 0 or leased > 0:
         return "BUSY"
+    if adapter.requires_task_table or adapter.requires_batch_config:
+        tasks = (facts.get("check") or {}).get("tasks") or {}
+        dispatch = tasks.get("dispatch")
+        reason = dispatch_gap(dispatch)
+        if reason == "dispatch_pending":
+            return "BUSY"
+        if reason or inv.get("task_dispatch") != dispatch["counts"]:
+            return "UNKNOWN"
     return "IDLE"
 
 
@@ -219,13 +243,15 @@ def _evidence_summary(
         "delivery_status": assessment.get("delivery_status", "unknown"),
         "risks": assessment.get("risks", []),
         "conflicts": assessment.get("conflicts", []),
-        "inventory": (facts or {}).get("inventory"),
+        "inventory": diagnostic_summary.inventory_summary((facts or {}).get("inventory")),
         "inventory_state": inventory_state,
     }
 
 
 def _validate_target_identity(conn, run, execution_id: str, req: dict):
     is_group = "members" in run.snapshot
+    local = set()
+    versions = {}
     if is_group:
         workers = lock_members(conn, run.id)
         by_id = {w.id: w for w in workers}
@@ -250,7 +276,11 @@ def _validate_target_identity(conn, run, execution_id: str, req: dict):
             ):
                 raise _Rejected("identity_conflict")
             starts[w.id] = st
-            members_info.append((member, st.request_digest))
+            versions[w.id] = (st.claim_epoch, st.phase, w.owner_epoch)
+            if locally_unstarted(w, st.phase):
+                local.add(w.id)
+            else:
+                members_info.append((member, st.request_digest))
         worker = leader
         start = starts[leader.id]
         snapshot = run.snapshot
@@ -271,18 +301,19 @@ def _validate_target_identity(conn, run, execution_id: str, req: dict):
         workers = [worker]
         members_info = None
 
-    if req.get("expected_owner_epoch") is not None and worker.owner_epoch != req["expected_owner_epoch"]:
+    expected = 0 if worker.id in local else worker.owner_epoch
+    if req.get("expected_owner_epoch") is not None and expected != req["expected_owner_epoch"]:
         raise _Rejected("owner_epoch_mismatch")
 
     orig = resources.original_claims(conn, worker.id)
     held = _held_claims(conn, run.id)
-    open_review = has_open_manual_review(conn, worker.id, worker.owner_epoch)
+    open_review, closed = review_state(conn, run.id, worker.id)
 
     if req["mode"] == "reverify":
         if not held and not open_review:
             raise _Rejected(
                 "already_closed"
-                if is_manual_closed(conn, worker.id, worker.owner_epoch)
+                if closed
                 else "no_held_claims"
             )
         if req.get("expected_generations"):
@@ -293,7 +324,7 @@ def _validate_target_identity(conn, run, execution_id: str, req: dict):
         if not held:
             raise _Rejected(
                 "already_closed"
-                if is_manual_closed(conn, worker.id, worker.owner_epoch)
+                if closed
                 else "no_held_claims"
             )
         _check_expected_generations(
@@ -308,6 +339,8 @@ def _validate_target_identity(conn, run, execution_id: str, req: dict):
         "snapshot": snapshot,
         "orig": orig,
         "members_info": members_info,
+        "local": local,
+        "versions": versions,
     }
 
 
@@ -389,7 +422,9 @@ def process_manual_review(engine: sa.Engine, control) -> bool:
             snapshot = ctx["snapshot"]
             start_digest = ctx["start"].request_digest
             members_info = ctx["members_info"]
+            seal = archived_cooperation_seal(conn, ctx["workers"]) if ctx["is_group"] else None
             initial_claim_epoch = ctx["start"].claim_epoch
+            initial_versions, initial_local = ctx["versions"], ctx["local"]
             initial_worker_observed = {w.id: w.observed_at for w in ctx["workers"]}
             initial_summary_revs = (
                 _latest_summary_revisions(conn, run.id)
@@ -407,7 +442,8 @@ def process_manual_review(engine: sa.Engine, control) -> bool:
         observed = None
         try:
             observed = _observe_external(
-                control, snapshot, start_digest, members_info, watermarks=watermarks
+                control, snapshot, start_digest, members_info, watermarks=watermarks,
+                **({"seal": seal} if ctx["is_group"] else {}),
             )
         except _Rejected as exc:
             external_error = exc
@@ -453,7 +489,10 @@ def process_manual_review(engine: sa.Engine, control) -> bool:
 
             try:
                 ctx = _validate_target_identity(conn, run, row.execution_id, req)
-                if ctx["start"].claim_epoch != initial_claim_epoch:
+                if (
+                    ctx["start"].claim_epoch != initial_claim_epoch
+                    or ctx["versions"] != initial_versions or ctx["local"] != initial_local
+                ):
                     raise _Rejected("stale_execution")
                 current_worker_observed = {w.id: w.observed_at for w in ctx["workers"]}
                 current_summary_revs = (
@@ -464,6 +503,7 @@ def process_manual_review(engine: sa.Engine, control) -> bool:
                 if (
                     current_worker_observed != initial_worker_observed
                     or current_summary_revs != initial_summary_revs
+                    or (ctx["is_group"] and archived_cooperation_seal(conn, ctx["workers"]) != seal)
                 ):
                     # 外部只读期间并发对账已推进 observed_at 或 delivery_summary 修订：
                     # 丢弃过时读数（既不覆写已封口阶段，也不误拒工单），以最新水位自动重试。
@@ -473,6 +513,15 @@ def process_manual_review(engine: sa.Engine, control) -> bool:
                     orig = ctx["orig"]
                     times = {"observed_at": NOW, "observation_failed_at": None}
 
+                    # 旧终态不会被迟到的运行中观测覆盖，但也不能代替本次逐成员的退出核验。
+                    live = observed["group"]["members"] if ctx["is_group"] else {leader.id: observed["single"][0]}
+                    all_terminal = all(
+                        w.id in ctx["local"] or live[w.id]["status"] in TERMINAL for w in ctx["workers"]
+                    )
+                    if req["mode"] == "release_verified_exit" and not all_terminal:
+                        raise _Rejected("still_active")
+
+                    aborted = False
                     if not ctx["is_group"]:
                         result, facts = observed["single"]
                         if result["owner_epoch"] < (leader.owner_epoch or 0):
@@ -492,15 +541,9 @@ def process_manual_review(engine: sa.Engine, control) -> bool:
                     else:
                         group_obs = observed["group"]
                         facts = group_obs["facts"]
-                        leader_res = group_obs["members"][leader.id]
-                        if leader_res["owner_epoch"] < (leader.owner_epoch or 0):
-                            raise _Rejected("stale_owner_epoch")
-                        if (
-                            req["mode"] == "release_verified_exit"
-                            and leader_res["owner_epoch"] != req["expected_owner_epoch"]
-                        ):
-                            raise _Rejected("owner_epoch_mismatch")
                         for w in ctx["workers"]:
+                            if w.id in ctx["local"]:
+                                continue
                             m_meta = next(
                                 m for m in ctx["snapshot"]["members"] if m["execution_id"] == w.id
                             )
@@ -509,11 +552,24 @@ def process_manual_review(engine: sa.Engine, control) -> bool:
                             if m_res["owner_epoch"] < (w.owner_epoch or 0):
                                 apply_observation(conn, w, m_snap, m_res, None, times)
                                 raise _Rejected("stale_owner_epoch")
+                            if req["mode"] == "release_verified_exit" and m_res["owner_epoch"] != w.owner_epoch:
+                                raise _Rejected("owner_epoch_mismatch")
                             apply_observation(conn, w, m_snap, m_res, None, times)
                         updated_workers = lock_members(conn, run.id)
                         updated_leader = next(w for w in updated_workers if w.id == leader.id)
-                        if (
-                            group_obs["decision"] is not None
+                        aborted = any(
+                            w.exit_status == "NOT_STARTED" or w.control_status in ("failed", "stopped")
+                            for w in updated_workers
+                        )
+                        # 取消组库存没有 ACK 封存。重读同代终态与平台冲突时不得借它释放占用。
+                        if group_obs["aborted"] != aborted or any(
+                            w.evidence_status == "CONFLICT" for w in updated_workers
+                        ):
+                            raise _Rejected("evidence_conflict")
+                        if all_terminal and aborted and resources.owns_claims(conn, updated_leader, ctx["snapshot"]):
+                            finalize_aborted_group(conn, updated_workers, updated_leader, ctx["snapshot"])
+                        elif (
+                            all_terminal and group_obs["decision"] is not None
                             and all(
                                 w.exit_status == "VERIFIED"
                                 and w.control_status == "succeeded"
@@ -523,36 +579,35 @@ def process_manual_review(engine: sa.Engine, control) -> bool:
                             and resources.owns_claims(conn, updated_leader, ctx["snapshot"])
                         ):
                             archive = Archive(conn, updated_leader, updated_leader.owner_epoch)
-                            archive.add(
-                                "cooperation",
-                                {"outcome": "settled", "succeeded": group_obs["decision"]},
-                            )
-                            _assess_and_release(
-                                archive,
-                                updated_leader,
-                                ctx["snapshot"],
-                                leader_res["observation"].get("receipt"),
-                                facts,
-                                [],
-                                False,
-                                group_succeeded=group_obs["decision"],
+                            assess_group(
+                                archive, updated_workers, ctx["snapshot"],
+                                {key: res["observation"] for key, res in group_obs["members"].items()},
+                                facts, group_obs["decision"],
                             )
 
                     updated_acceptance = conn.scalar(
                         sa.select(crawl_run.c.acceptance_status).where(crawl_run.c.id == run.id)
                     )
                     assessment = _latest_assessment(
-                        conn, updated_leader.id, updated_leader.owner_epoch, ctx["is_group"]
+                        conn, updated_leader.id, updated_leader.owner_epoch
                     )
                     remaining_held = _held_claims(conn, run.id)
                     inventory_state = _inventory_work_state(ctx["snapshot"], facts)
                     summary = _evidence_summary(
                         updated_leader, updated_acceptance, assessment, facts, inventory_state
                     )
+                    if (
+                        aborted and all_terminal and remaining_held
+                        and "cooperation_aborted" in assessment.get("risks", ())
+                    ):
+                        # 取消组没有正常结算回合。让详情读到本次库存，核销时仍须实时重查。
+                        Archive(conn, updated_leader, updated_leader.owner_epoch).add(
+                            "assessment", {**assessment, "inventory": summary["inventory"]},
+                        )
 
                     # 情况 1：通过实时重查，标准证据状态机已自然完成结算（或确认未启动）并释放全部占用。
                     if not remaining_held and (
-                        summary["settled"] or updated_leader.exit_status == "NOT_STARTED"
+                        summary["settled"] or all(w.exit_status == "NOT_STARTED" for w in updated_workers)
                     ):
                         outcome = "not_started" if updated_leader.exit_status == "NOT_STARTED" else "settled"
                         archive = Archive(conn, updated_leader, updated_leader.owner_epoch)
@@ -589,7 +644,7 @@ def process_manual_review(engine: sa.Engine, control) -> bool:
                     if req["mode"] == "reverify":
                         if summary["conflicts"]:
                             reject_reason = "evidence_conflict"
-                        elif updated_leader.control_status not in TERMINAL:
+                        elif not all_terminal:
                             reject_reason = "still_active"
                         else:
                             reject_reason = "evidence_incomplete"
@@ -608,7 +663,8 @@ def process_manual_review(engine: sa.Engine, control) -> bool:
                         )
 
                     # 情况 3：release_verified_exit 模式 —— 严格复核物理退出、在途租约与原代次后再释放。
-                    if updated_leader.owner_epoch != req["expected_owner_epoch"]:
+                    epoch = 0 if updated_leader.id in ctx["local"] else updated_leader.owner_epoch
+                    if epoch != req["expected_owner_epoch"]:
                         raise _Rejected("owner_epoch_mismatch", {"evidence_summary": summary})
                     if any(still_active(w) for w in updated_workers):
                         raise _Rejected("still_active", {"evidence_summary": summary})
@@ -618,6 +674,8 @@ def process_manual_review(engine: sa.Engine, control) -> bool:
                         unverified = updated_leader.exit_status != "VERIFIED"
                     if unverified:
                         raise _Rejected("exit_unverified", {"evidence_summary": summary})
+                    if aborted and updated_acceptance == "PENDING":
+                        raise _Rejected("evidence_incomplete", {"evidence_summary": summary})
                     if inventory_state == "BUSY":
                         raise _Rejected("in_flight_work_remaining", {"evidence_summary": summary})
                     if inventory_state != "IDLE":

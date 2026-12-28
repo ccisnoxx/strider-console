@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Enforce that ``0019`` appears only in historical migration compatibility material.
 
-The current platform schema is 0020.  Revision 0019 remains part of the Alembic
+The current platform schema is 0021.  Revision 0019 remains part of the Alembic
 history and its compatibility tests, but it must not reappear in current release
 configuration or runtime documentation.
 """

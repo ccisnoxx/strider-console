@@ -9,23 +9,26 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from typing import Any
 from uuid import uuid4
 
 DIRECTIVE_TTL_SECONDS = 7 * 86400
 MAX_DIRECTIVE_BYTES = 320 * 1024  # 兼容最大 256 KiB 检查点 JSON + 元信息包装
-_DIRECTIVE_TAG_BY_KIND = {"dry_run": "d", "checkpoint": "c"}
+_DIRECTIVE_TAG_BY_KIND = {"dry_run": "d", "checkpoint": "c", "sinks": "e", "dry_sinks": "a"}
 _DIRECTIVE_KIND_BY_TAG = {v: k for k, v in _DIRECTIVE_TAG_BY_KIND.items()}
 
 
-def new_control_run_id(*, directive_kind: str | None = None) -> str:
+def new_control_run_id(*, directive_kind: str | None = None, spider: bool = False) -> str:
     """生成符合 run_[0-9a-f]{32} 的不可变 control_run_id。
 
     标准 uuid4() 的第 13 位恒为 '4'、第 17 位恒属于 '89ab'；对必须携带受控指令
-    （dry_run / script_checkpoint 恢复）的运行，改写为 RFC 4122 永不生成的
-    version=(d|c) 且 variant='f' 标记位，使 Worker 在指令键缺失/淘汰/过期时
+    （事务目标、dry_run 或 script_checkpoint 恢复）的运行，改写为 RFC 4122 永不生成的
+    version=(a|c|d|e) 且 variant='f' 标记位，使 Worker 在指令键缺失/淘汰/过期时
     能够无歧义 fail-closed 拒启，严禁静默降级为无指令生产运行。
     """
+    if spider:
+        directive_kind = {None: "sinks", "dry_run": "dry_sinks"}[directive_kind]
     raw = uuid4().hex
     if directive_kind is None:
         return f"run_{raw}"
@@ -56,7 +59,11 @@ def assert_required_directives(control_run_id: str, directives: dict[str, Any] |
         return
     if not isinstance(directives, dict):
         raise RuntimeError("missing_required_run_directives")
-    if required == "dry_run" and directives.get("dry_run") is not True:
+    if required in ("sinks", "dry_sinks") and not re.fullmatch(
+        r"sha256:[0-9a-f]{64}", str(directives.get("sink_digest"))
+    ):
+        raise RuntimeError("missing_required_sink_directive")
+    if required in ("dry_run", "dry_sinks") and directives.get("dry_run") is not True:
         raise RuntimeError("missing_required_dry_run_directive")
     if required == "checkpoint" and not isinstance(directives.get("checkpoint_in"), dict):
         raise RuntimeError("missing_required_checkpoint_directive")
@@ -80,6 +87,52 @@ def canonical_json_sha256(payload: Any) -> str:
     return "sha256:" + hashlib.sha256(canonical_json_bytes(payload)).hexdigest()
 
 
+def sink_digest(runtime_id, parameters, server, database, targets, write_policy):
+    return canonical_json_sha256([runtime_id, parameters, server, database, targets, write_policy])
+
+
+def frozen_sink_directive(snapshot):
+    """从本次执行持有的物理键还原唯一库身份，按冻结策略逐表校验。"""
+    from strider_console.services import resources
+
+    keys = snapshot["resource_keys"]
+    targets = snapshot["deployment"]["sink_targets"]
+    policy = snapshot["resource_policy"]
+    mode = policy["sink_lock"]
+    tables = set(targets.values())
+    locations = {
+        (parts[1], parts[2])
+        for parts in map(json.loads, keys)
+        if parts[0] in ("mysql", "mysql_concurrent", "mysql_partition") and parts[3] in tables
+    }
+    if len(locations) != 1:
+        raise ValueError("ambiguous_sink_database")
+    server, database = locations.pop()
+    if server not in snapshot["deployment"]["bindings"].values():
+        raise ValueError("unbound_sink_database")
+    for table in tables:
+        if mode == "exclusive_table":
+            key = resources.mysql_key(server, database, table)
+        elif mode == "partition_mutex":
+            value = snapshot["parameters"][policy["partition_param"]]
+            if value != policy["partition_value"]:
+                raise ValueError("unbound_partition")
+            key = resources.mysql_partition_key(server, database, table, policy["partition_column"], value)
+        elif mode == "concurrent_write":
+            key = resources.mysql_concurrent_key(server, database, table, snapshot["job_id"])
+        else:
+            raise ValueError("unsupported_sink_lock")
+        if key not in keys:
+            raise ValueError("incomplete_sink_locks")
+    write_policy = policy["write_policy"] if mode == "concurrent_write" else None
+    result = {"sink_digest": sink_digest(
+        snapshot["runtime_run_id"], snapshot["parameters"], server, database, targets, write_policy,
+    )}
+    if write_policy:
+        result["write_policy"] = write_policy
+    return result
+
+
 def build_run_directives(
     snapshot: dict[str, Any],
     *,
@@ -88,6 +141,11 @@ def build_run_directives(
 ) -> dict[str, Any] | None:
     """从冻结快照与已验证的检查点载荷构造受控运行指令；无指令需求时返回 None。"""
     directives: dict[str, Any] = {}
+    if snapshot.get("deployment", {}).get("sink_targets") and snapshot.get("spider_kind") != "PythonScript":
+        expected = "dry_sinks" if snapshot.get("dry_run") else "sinks"
+        if expected_directive_kind(snapshot["control_run_id"]) != expected:
+            raise ValueError("sink_guard_not_required_by_run_id")
+        directives.update(frozen_sink_directive(snapshot))
     if snapshot.get("dry_run") is True:
         directives["dry_run"] = True
         opts = snapshot.get("dry_run_options")
@@ -151,6 +209,10 @@ def parse_and_verify_directives(
     ):
         raise ValueError("directive_digest_mismatch")
     out: dict[str, Any] = {}
+    if "sink_digest" in data:
+        out["sink_digest"] = data["sink_digest"]
+        if "write_policy" in data:
+            out["write_policy"] = data["write_policy"]
     if data.get("dry_run") is True:
         out["dry_run"] = True
         ts = data.get("timeout_seconds")

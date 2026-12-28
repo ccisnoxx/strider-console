@@ -23,6 +23,7 @@ from strider_console.adapters.strider.redis_identity import ensure_redis_identit
 from strider_console.services import publications
 from strider_console.services.publications import Rejected
 from strider_console.services.snapshots import request_digest
+from tests.fixtures_release import CURRENT_STRIDER_VERSION
 
 
 class _FakeInfoSchemaCursor:
@@ -36,15 +37,14 @@ class _FakeInfoSchemaCursor:
 
     def execute(self, sql, params=None):
         self._last_sql = sql
-        if "information_schema.COLUMNS" in sql:
+        if "SELECT DATABASE()" in sql:
+            self._last_rows = [("biz_db", "mysql_uuid_probe")]
+        elif "information_schema.COLUMNS" in sql:
             self._last_rows = list(self._columns)
         elif "information_schema.STATISTICS" in sql:
             self._last_rows = list(self._statistics)
         else:
             self._last_rows = []
-
-    def fetchone(self):
-        return ("biz_db", "mysql_uuid_probe")
 
     def fetchall(self):
         return list(self._last_rows)
@@ -191,6 +191,7 @@ def test_preflight_observe_readiness_and_publications_end_to_end_auto_probe(redi
         def close_connection(self, _conn, _cursor):
             pass
 
+    from tests.fixtures_settlement import single_route
     class _FakePipe(MysqlPipeline):
         def __init__(self, db, *, insert_policy=InsertPolicy.UPSERT):
             self.pipeline_id = "orders_sink"
@@ -209,11 +210,10 @@ def test_preflight_observe_readiness_and_publications_end_to_end_auto_probe(redi
         with redis_inst.client() as client:
             ns = "sync_orders:run_probe_1"
             queue = RedisLeaseQueue(ns, redis_client=client)
-            outbox = RedisEventOutboxStore(ns, redis_client=client)
+            outbox = RedisEventOutboxStore(ns, redis_client=client).for_run("run_probe_1")
             pipe = _FakePipe(_FakeDB(cursor), insert_policy=insert_policy)
             parser = object.__new__(Spider)
-            receipt_store = object.__new__(MysqlReceiptStore)
-            receipt_store.commit_table = "strider_sink_commits"
+            receipt_store = MysqlReceiptStore(pipe.to_db)
             ctx = SimpleNamespace(
                 queue=queue,
                 event_outbox=outbox,
@@ -224,7 +224,7 @@ def test_preflight_observe_readiness_and_publications_end_to_end_auto_probe(redi
                 ),
                 run_id="run_probe_1",
                 queue_namespace=ns,
-                sink_health=lambda: [{"delivery_guarantee": "transactional"}],
+                _sink_router=single_route(pipe, receipt_store),
             )
             worker = SimpleNamespace(
                 context=ctx,
@@ -238,7 +238,11 @@ def test_preflight_observe_readiness_and_publications_end_to_end_auto_probe(redi
                 "app_redis": {"kind": "redis", "instance": ident.dataset_id, "db": 0, "generation": 1},
                 "app_mysql": {"kind": "mysql", "instance": "mysql_uuid_probe", "db": "biz_db"},
             }
-            return _observe(worker, bindings_spec, resource_policy=resource_policy)
+            with (
+                patch("strider.pipelines.resolve_commit_evidence", return_value=True),
+                patch("strider_console.adapters.strider.commit_schema.check_commit_schema"),
+            ):
+                return _observe(worker, bindings_spec, resource_policy=resource_policy)
 
     part_policy = {"sink_lock": "partition_mutex", "partition_param": "shard_id", "partition_column": "shard_id"}
     good_cursor = _FakeInfoSchemaCursor(
@@ -269,7 +273,7 @@ def test_preflight_observe_readiness_and_publications_end_to_end_auto_probe(redi
         "project: auto_iso\n"
         "framework:\n"
         "  name: strider\n"
-        "  version: 1.0.0a2\n"
+        f"  version: {CURRENT_STRIDER_VERSION}\n"
         "spiders:\n"
         "  - name: sync_orders\n"
         "    kind: Spider\n"
@@ -309,7 +313,7 @@ def test_preflight_observe_readiness_and_publications_end_to_end_auto_probe(redi
         "git_sha": "3" * 40,
         "manifest": manifest_text,
         "registry": registry,
-        "framework_version": "1.0.0a2",
+        "framework_version": CURRENT_STRIDER_VERSION,
         "lock_digest": readiness_mod.installed_lock(),
         "validation": {
             "image_id": digest,
@@ -352,7 +356,7 @@ def test_preflight_observe_readiness_and_publications_end_to_end_auto_probe(redi
             "actual": {
                 **obs_ok,
                 "python_version": preflight_mod.platform.python_version(),
-                "strider": "1.0.0a2",
+                "strider": CURRENT_STRIDER_VERSION,
             },
         },
     ):
@@ -375,7 +379,7 @@ def test_preflight_observe_readiness_and_publications_end_to_end_auto_probe(redi
                     "source_digest": digest,
                     "lock_digest": build["lock_digest"],
                     "python_version": build["validation"]["python_version"],
-                    "framework_version": "1.0.0a2",
+                    "framework_version": CURRENT_STRIDER_VERSION,
                     "manifest": manifest_text,
                     "registry": registry,
                     "passed": True,

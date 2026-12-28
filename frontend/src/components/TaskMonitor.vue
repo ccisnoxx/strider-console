@@ -14,7 +14,8 @@ const recordedAt = computed(
       .at(-1)?.observed_at,
 )
 const stock = computed(() => monitor.value?.stock)
-const settled = computed(() => monitor.value?.settlement)
+const settled = computed(() => monitor.value?.confirmed ? monitor.value.settlement : null)
+const retained = computed(() => monitor.value?.retained ?? (!monitor.value?.confirmed ? monitor.value?.settlement : null))
 const result = computed(() => props.run.run_result)
 const queue = computed(() => props.run.inventory?.queue)
 const missing: Record<string, string> = {
@@ -25,6 +26,10 @@ const missing: Record<string, string> = {
   invalid_outcome: '留存凭据含异常状态',
   binding_mismatch: '任务源与运行快照不符',
   unavailable: '任务源暂不可读',
+  dispatch_pending: '仍有派发或任务节点待处理',
+  dispatch_missing: '无法确认任务派发库存',
+  stock_missing: '无法核实任务源库存',
+  unsupported_upstream_diagnostics: '当前框架未提供任务诊断',
 }
 </script>
 
@@ -42,7 +47,7 @@ const missing: Record<string, string> = {
         <span class="tc-label">任务源库存 · 全部运行</span>
         <strong>{{ stock?.total ?? '未知' }}<small v-if="stock"> 条任务</small></strong>
         <template v-if="stock">
-          <span>待领取 {{ stock.todo }} · 处理中 {{ stock.doing }}</span>
+          <span>待领取 {{ stock.todo ?? '未知' }} · 处理中 {{ stock.doing ?? '未知' }}</span>
           <span>成功 {{ stock.succeeded }} · 失败 {{ stock.failed }}</span>
         </template>
         <span v-else-if="monitor?.stock_missing" class="stale">
@@ -54,13 +59,13 @@ const missing: Record<string, string> = {
         <strong>{{ settled?.done ?? '未知' }}<small v-if="settled"> 条任务</small></strong>
         <template v-if="settled">
           <span>成功 {{ settled.succeeded }} · 失败 {{ settled.failed }}</span>
-          <span>{{ monitor?.confirmed ? '与同代执行回执一致' : '已留存凭据小计' }}</span>
+          <span>与同代执行回执一致</span>
         </template>
         <span v-else-if="run.exit_status === 'VERIFIED'" class="stale">
           {{ missing[monitor?.missing ?? ''] ?? '结算证据不足' }}
         </span>
         <span v-else-if="run.exit_status !== 'NOT_STARTED'">等待本轮结算凭据</span>
-        <span v-if="monitor?.retained">留存 {{ monitor.retained.done }} 条（失败 {{ monitor.retained.failed }}），非总数</span>
+        <span v-if="retained">待核对记录 {{ retained.done ?? '未知' }} 条（失败 {{ retained.failed ?? '未知' }}）</span>
         <span v-if="monitor?.missing && result?.source_failed">执行回执记录失败 {{ result.source_failed }} 条</span>
       </div>
       <div>

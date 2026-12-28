@@ -800,7 +800,7 @@ onUnmounted(() => {
             >
               <code>{{ current.pending_trigger.target_run_id }}</code>
             </button>
-            可信退出并释放作业槽后自动启动（截止 {{ formatUtcShort(current.pending_trigger.deadline_at) }}）。
+            核实退出并释放作业槽后再受理（截止 {{ formatUtcShort(current.pending_trigger.deadline_at) }}）。
           </template>
           <template v-else>
             <strong>单槽合并等待中：</strong>
@@ -813,13 +813,16 @@ onUnmounted(() => {
               · 参数摘要 <code>{{ current.pending_trigger.parameter_digest.slice(0, 12) }}</code>
             </span>
             <span v-if="current.pending_trigger.parameter_keys?.length">
-              · 覆盖字段 {{ current.pending_trigger.parameter_keys.join('、') }}
+              · 参数字段 {{ current.pending_trigger.parameter_keys.join('、') }}
             </span>
             <span v-if="current.pending_trigger.origin_trigger_id">
               · 原触发 <code>{{ current.pending_trigger.origin_trigger_id }}</code>
             </span>
             · 截止 {{ formatUtcShort(current.pending_trigger.deadline_at) }}。
           </template>
+          <span v-if="current.pending_trigger.selected_trigger_id && current.pending_trigger.selected_trigger_id !== current.pending_trigger.origin_trigger_id">
+            · 当前触发 <code>{{ current.pending_trigger.selected_trigger_id }}</code>
+          </span>
         </div>
         <ElButton
           v-if="data.can_stop"

@@ -79,12 +79,12 @@ def _snapshot_binding(conn, job, run_snapshot):
     claims = original_claims(conn, worker.id)
     if not claims or set(claims) != set(snapshot["resource_keys"]):
         raise Conflict
-    # 核实退出后计算槽（job 与 node）可先行释放；写入核对仍须持有全部原业务资源。
+    # 核实退出后可先释放计算槽。写入核对仍须持有全部原业务资源。
     required = claims.copy()
     if job.kind == "uncertain" and worker.exit_status == "VERIFIED":
         required.pop(job_slot(snapshot["job_id"]), None)
         for k in list(required):
-            if json.loads(k)[0] == "node":
+            if json.loads(k)[0] in ("node", "cooperation"):
                 required.pop(k, None)
     c = resource_claim.c
     held = {}

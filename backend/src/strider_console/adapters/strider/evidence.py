@@ -1,12 +1,13 @@
 """控制层可信视图与运行结算的只读观察。连接配置不进入观察结果。"""
 
 import os
+import re
+from dataclasses import asdict
 
 import sqlalchemy as sa
 from redis import Redis, RedisError
-from strider import RedisEventOutboxStore
+from strider import RedisEventOutboxStore, control
 from strider.control import AdminRunView
-from strider_console.diagnostics_compat import event_inventory, queue_inventory
 from strider.queue import QueueConnectionError, RedisLeaseQueue
 
 from strider_console.adapters.strider.commits import (
@@ -22,7 +23,12 @@ from strider_console.adapters.strider.redis_identity import (
 from strider_console.io_deadline import IoDeadlineExceeded, remaining_io_timeout
 from strider_console.services import artifact_verifier, checkpoints, logs
 from strider_console.services.delivery import DELIVERY, storage_observation
-from strider_console.services.settlement import verify_snapshot_settlement
+from strider_console.services.settlement import (
+    same_redis_process,
+    uses_native_spider_inventory,
+    uses_native_task_inventory,
+    verify_snapshot_settlement,
+)
 
 IDENTITY = ("host_id", "supervisor_id", "pid", "process_birth_time", "execution_ref")
 TERMINAL = ("succeeded", "failed", "stopped")
@@ -44,6 +50,9 @@ def _result(raw):
     ):
         if key in raw:
             result[key] = raw[key] if type(raw[key]) is int and raw[key] >= 0 else None
+    seal = raw.get("cooperation_seal")
+    if isinstance(seal, str) and re.fullmatch(r"[0-9a-f]{40}", seal):
+        result["cooperation_seal"] = seal
     if raw.get("execution_status") in TERMINAL:
         result["execution_status"] = raw["execution_status"]
     delivery = raw.get("delivery_status")
@@ -60,6 +69,61 @@ def _result(raw):
     return result
 
 
+def _same_execution(record, view):
+    # AdminRunView 会规范化部分字段。不能让 True 与代次 1、PID 1 相等。
+    for field in (
+        *IDENTITY, "run_id", "owner_epoch", "execution_backend", "owner_lease_expires_at",
+        "activation_stage", "launch_pending", "termination_unverified",
+    ):
+        value = getattr(record, field)
+        if field not in view or type(view[field]) is not type(value) or view[field] != value:
+            return False
+    return view.get("status") == record.status.value and type(record.owner_epoch) is int
+
+
+def _exit_observation(record, view, observation):
+    """用 a3 原生模型核对执行对象，再与独立的管理视图逐项对照。"""
+    raw = observation["exit_proof"]
+    observation["exit_proof"] = None
+    if not _same_execution(record, view):
+        observation["exit_issue"] = "exit_identity_mismatch"
+        return
+    if raw is None and record.exit_proof is None:
+        return
+    if not isinstance(raw, dict) or raw.get("run_id") != record.run_id:
+        observation["exit_issue"] = "exit_identity_mismatch"
+        return
+    epoch = raw.get("owner_epoch")
+    if type(epoch) is int and 0 < epoch < record.owner_epoch:
+        observation["stale_exit_epoch"] = epoch
+        return
+    backend = record.execution_backend
+    model = control.DockerExitProof if backend == "docker" else control.LocalExitProof
+    try:
+        proof = model(**raw)
+    except (TypeError, ValueError):
+        observation["exit_issue"] = "invalid_exit_proof"
+        return
+    if (
+        proof != record.exit_proof or not proof.matches(record)
+        or record.termination_unverified
+        or (record.status.is_terminal and record.owner_lease_expires_at is not None)
+    ):
+        observation["exit_issue"] = "exit_identity_mismatch"
+        return
+    if (
+        type(record.exit_code) is not int or type(observation["exit_code"]) is not int
+        or observation["exit_code"] != proof.exit_code
+        or (record.status == control.RunStatus.SUCCEEDED and proof.exit_code != 0)
+    ):
+        observation["exit_issue"] = "control_exit_mismatch"
+        return
+    observation["exit_proof"] = asdict(proof)
+    # record_exit_proof 可以早于 release_owner。此时可归档作对照，不能核销占用。
+    if record.status.is_terminal:
+        observation["exit_identity_verified"] = True
+
+
 def execution_observation(record):
     view = AdminRunView(record)
     observation = {
@@ -73,50 +137,48 @@ def execution_observation(record):
             "finished_at",
         )
     }
-    observation["identity"] = {key: view[key] for key in IDENTITY if view[key] is not None}
-    # 1.0.0a2 AdminRunView omits compatibility fields retained by Console's
-    # RunRecord shim. Read them from the record when the view has no value.
-    for key in ("exit_proof", "exit_code", "finished_at", "termination_unverified", "launch_pending"):
-        if observation.get(key) is None and hasattr(record, key):
-            observation[key] = getattr(record, key)
-    if getattr(record, "execution_backend", None) == "docker":
-        if view["launch_pending"]:
+    observation["identity"] = {key: view[key] for key in IDENTITY if view.get(key) is not None}
+    _exit_observation(record, view, observation)
+    if record.execution_backend == "docker":
+        if record.launch_pending:
             # 创建前落库的是计划名，只有实际容器 ID 才能用于对照退出证明。
             observation["planned_ref"] = observation["identity"].pop("execution_ref", None)
         elif (
-            # cancel_unsent 原子终态：已登记计划、撤销引用并撤回租约。
-            # Docker 查空和创建超时保留计划引用和未核实标记，不能走此路径。
-            record.status.value == "stopped"
+            # a3 cancel_unsent 在 spawn 前原子撤回计划和租约。激活会写入
+            # process_started_at 并推进到 activated，创建不明仍保留计划引用。
+            not observation.get("exit_issue") and not observation.get("stale_exit_epoch")
+            and record.status == control.RunStatus.STOPPED
             and view["activation_stage"] == "spawned"
             and view["owner_epoch"] > 0
             and view["supervisor_id"]
-            and view["finished_at"] is not None
+            and view["host_id"]
+            and view["finished_at"] == record.finished_at and record.finished_at is not None
             and not view["termination_unverified"]
             and all(
-                view[k] is None
+                k in view and view[k] is None and getattr(record, k) is None
                 for k in (
                     "owner_lease_expires_at",
                     "execution_ref",
                     "pid",
                     "process_birth_time",
                     "process_started_at",
-                    "worker_activated_at",
                     "worker_heartbeat_at",
                     "terminal_receipt",
                     "exit_code",
-                    "exit_proof",
                 )
             )
+            and record.exit_proof is None
         ):
             observation["creation_cancelled"] = True
     if getattr(record, "run_context", None):
         observation["seeds"] = {"cursor": record.seed_cursor, "complete": record.seed_complete}
     raw = view["terminal_receipt"]
-    if raw:
+    if raw is not None:
         # Redis 原生回执按 Run 存放，无内嵌 ID；文件回执若有 ID 必须一致。
-        epoch = raw.get("owner_epoch")
+        epoch = raw.get("owner_epoch") if isinstance(raw, dict) else None
         if (
-            raw.get("run_id", record.run_id) != record.run_id
+            not isinstance(raw, dict)
+            or raw.get("run_id", record.run_id) != record.run_id
             or type(epoch) is not int
             or not 0 < epoch <= record.owner_epoch
         ):
@@ -133,28 +195,106 @@ def execution_observation(record):
     return observation
 
 
-def _queue_keys(client, queue, snapshot):
-    # 只读物理索引。get_request_state 可能顺带清理过期死信，不适合准入检查。
-    from strider_console.adapters.strider.diagnostics import plain_request
+def _group_inventory(queue, box, snapshot, ident, expected_seal, *, aborted_group):
+    # ACK 与普通墓碑独立。只接受框架同次核实过的全组读数，不用第二次 SCARD 补值。
+    from strider.diagnostics import event_inventory as native_events
+    from strider.diagnostics import queue_inventory as native_queue
 
-    pipe = client.pipeline(transaction=False)
-    pipe.zrange(queue.key_ready, 0, -1)
-    pipe.zrange(queue.key_delayed, 0, -1)
-    pipe.zrange(queue.key_completed, 0, -1)
-    ready, delayed, completed = pipe.execute()
-    pending = sorted(set(ready) | set(delayed))
-    if pending:
-        payloads = client.hmget(queue.key_payload, pending)
-        for key, body in zip(pending, payloads):
-            if not body or not plain_request(body, snapshot["runtime_run_id"], key):
-                raise ValueError("待消费请求与冻结运行身份不符")
-    return pending, sorted(set(completed))
+    if not aborted_group and not expected_seal:
+        return None
+    stats = native_queue(queue, expected_cooperation_seal=expected_seal)
+    scope = stats.scope
+    if (
+        scope.namespace != queue.queue_id or len(scope.sources) != 1
+        or scope.sources[0].process_run_id != ident.process_run_id
+    ):
+        return None
+    if aborted_group:
+        # 仅用于人工核销的在途检查，不产生组成功事实。
+        stats = dict(stats)
+        stats.pop("cooperative_acks", None)
+    elif (
+        "cooperative_acks" in stats.missing
+        or scope.runtime_run_id != snapshot["runtime_run_id"]
+        or not scope.index_generation or scope.cooperation_seal != expected_seal
+    ):
+        return None
+    else:
+        stats.require("cooperative_acks")
+    # 该队列及事件共享按运行隔离的命名空间。保留整个命名空间内尚未排空的事实。
+    outbox = native_events(box)
+    if outbox.scope.sources != scope.sources:
+        return None
+    return dict(stats), dict(outbox)
 
 
-def _inventory(endpoint, snapshot, *, admission=False):
+def _check_prepared_group(client, queue, snapshot, plan, source):
+    """只验重跑 seeder 发送前的空屏障。调用时 F11 已 WATCH 组、投种、回执和结果索引。"""
+    group, seeds, header = queue.key_cooperation, queue.key_seed_proofs, queue.key_cooperative_ack_header
+    if (plan.runtime_run_id != snapshot["runtime_run_id"] or plan.seeder_id != snapshot["control_run_id"]
+            or plan.to_dict() != snapshot["cooperation"]):
+        raise ValueError("协作准备身份不匹配")
+    # a4 在成员到齐前返回 ack_evidence_incomplete。只有三份原始头一致才认定处于准备阶段。
+    identity = plan.identity(snapshot["entry"], snapshot["parameters"])
+    size = len(plan.members)
+    with client.pipeline() as pipe:
+        pipe.hmget(group, "generation", "dataset", "identity", "state", "arrivals", "proposal", "member:1")
+        pipe.hlen(group)
+        pipe.hmget(seeds, "generation", "dataset", "count")
+        pipe.hlen(seeds)
+        pipe.hmget(header, "generation", "dataset", "identity", "runtime", "size", "total", "source",
+                   "count", "roots", "tail", "digest", "seal")
+        pipe.hlen(header)
+        pipe.exists(queue.key_cooperative_acks, queue.key_run_results, queue.key_fence)
+        for key in (group, seeds, header):
+            pipe.pttl(key)
+        info, fields, seed, seed_fields, ack, ack_fields, occupied, *ttls = pipe.execute()
+    gen, dataset, frozen, state, arrivals, proposal, seeder = info
+    if (
+        not gen or not dataset or frozen != identity or state != "open" or proposal != "" or seeder is not None
+        or not arrivals or not arrivals.isdecimal() or int(arrivals) >= size or fields != 6 + 3 * int(arrivals)
+        or seed_fields != 3 or seed != [gen, dataset, "0"]
+        or ack_fields != 12 or ack != [
+            gen, dataset, identity, plan.runtime_run_id, str(size), str(plan.seed_count), source,
+            "0", "0", "", "", "",
+        ]
+        or occupied or ttls != [-1, -1, -1]
+    ):
+        raise ValueError("协作组准备证据不完整")
+
+
+def _native_inventory(queue, box, ident, db, *, preparing_group=False):
+    from strider.diagnostics import RedisSource, event_inventory, queue_inventory
+
+    stats = queue_inventory(queue)
+    # 运行独占整个命名空间。全新协作组可能已 prepare，此时只核空闲，不据此确认组 ACK。
+    events = event_inventory(box)
+    sources = (RedisSource(queue.queue_id, db, ident.process_run_id),)
+    if (
+        stats.scope.sources != sources or events.scope.sources != sources
+        or stats.scope.runtime_run_id is not None or events.scope.runtime_run_id is not None
+        or stats.missing.get("cooperative_acks") != (
+            "ack_evidence_incomplete" if preparing_group else "F02_unavailable"
+        )
+    ):
+        raise ValueError("运行库存来源不匹配")
+    for field in ("ready", "processing", "delayed", "completed", "dead", "uncertain",
+                  "staged", "pending_acks", "pending_root_acks", "failure_receipts", "prior_failures"):
+        stats.require(field)
+    for field in ("pending", "leased", "succeeded", "dead"):
+        events.require(field)
+    return dict(stats), dict(events)
+
+
+def _inventory(endpoint, snapshot, *, admission=False, expected_cooperation_seal=None, aborted_group=False,
+               prepared_plan=None):
     if not endpoint:
         return None, ["queue_unconfigured"]
     namespace = snapshot["entry"] + ":" + snapshot["runtime_run_id"]
+    ordinary = uses_native_spider_inventory(snapshot)
+    task = uses_native_task_inventory(snapshot)
+    native = ordinary or task or (admission and (snapshot.get("settlement") or {}).get("version") == "2")
+    before_claim = False
     db = endpoint.get("db", 0)
     try:
         timeout = remaining_io_timeout(2.0)
@@ -169,21 +309,35 @@ def _inventory(endpoint, snapshot, *, admission=False):
                 return None, ["queue_binding_mismatch"]
             queue = RedisLeaseQueue(namespace, redis_client=client)
             box = RedisEventOutboxStore(namespace, redis_client=client)
-            stats = queue_inventory(queue)
-            outbox = event_inventory(box)
-            pipe = client.pipeline(transaction=False)
-            pipe.zcard(queue.key_completed)
-            pipe.get(queue.key_tombstone_evictions)
-            cooperative = "cooperation" in snapshot
-            if cooperative:
-                pipe.scard(queue.key_cooperative_acks)
-            extra = pipe.execute()
-            stats["completed"] = int(extra[0] or 0)
-            stats["tombstone_evictions"] = int(extra[1] or 0)
-            if cooperative:
-                stats["cooperative_acks"] = int(extra[2] or 0)
-            if admission:
-                stats["pending_keys"], stats["completed_keys"] = _queue_keys(client, queue, snapshot)
+            if "cooperation" in snapshot and not admission:
+                group = _group_inventory(
+                    queue, box, snapshot, ident, expected_cooperation_seal, aborted_group=aborted_group
+                )
+                if group is None:
+                    return None, ["cooperative_acks_unavailable"]
+                stats, outbox = group
+                if read_redis_identity(client) != ident:
+                    return None, ["queue_binding_mismatch"]
+            elif native:
+                if prepared_plan is not None:
+                    _check_prepared_group(client, queue, snapshot, prepared_plan, ident.process_run_id)
+                stats, outbox = _native_inventory(queue, box, ident, db, preparing_group=prepared_plan is not None)
+                # 首次领取才创建基线。此处只记录没看见领取痕迹，结算仍默认缺证。
+                if "tombstone_evictions" not in stats:
+                    before_claim = not any(stats.values()) and not client.exists(
+                        queue.key_fence, queue.key_tombstone_evictions, queue.key_eviction_baseline
+                    )
+            else:
+                from strider_console.diagnostics_compat import event_inventory, queue_inventory
+
+                stats = queue_inventory(queue)
+                outbox = event_inventory(box)
+                raw = client.get(queue.key_tombstone_evictions)
+                if raw is not None and not (isinstance(raw, str) and raw.isdecimal()):
+                    return None, ["queue_unavailable"]
+                stats["tombstone_evictions"] = int(raw) if raw is not None else 0
+            if native and read_redis_identity(client) != ident:
+                return None, ["queue_binding_mismatch"]
     except RedisIdentityMissing:
         return None, ["queue_identity_missing"]
     except RedisIdentityInvalid:
@@ -196,6 +350,12 @@ def _inventory(endpoint, snapshot, *, admission=False):
         if stats[k]
     ]
     pending.extend(f"queue.{key}" for key in ("pending_acks", "failure_receipts") if stats.get(key))
+    if not admission and (ordinary or (task and not before_claim)) and "tombstone_evictions" not in stats:
+        pending.append("queue_evidence_lost")
+    if native and stats["prior_failures"]:
+        pending.append("queue.prior_failures")
+    if stats.get("pending_root_acks"):
+        pending.append("queue.pending_root_acks")
     pending.extend(f"outbox.{k}" for k in ("pending", "leased", "dead") if outbox[k])
     frozen_proc = (snapshot.get("deployment", {}).get("redis_identity") or {}).get("process_run_id")
     identity = {
@@ -204,8 +364,12 @@ def _inventory(endpoint, snapshot, *, admission=False):
         "process_run_id": ident.process_run_id,
         "restarted": bool(frozen_proc and ident.process_run_id != frozen_proc),
     }
+    # 新任务既可能投请求也可能直接提交 Item，发送前就得能核验无领取的情况。
+    if task and admission and (not before_claim or not same_redis_process(snapshot, identity)):
+        pending.append("queue_unverified")
     return {
         "queue": stats,
+        **({"before_first_claim": True} if before_claim else {}),
         "outbox": outbox,
         "task_dispatch": "NOT_APPLICABLE",
         "identity": identity,
@@ -392,6 +556,11 @@ def settlement(
     *,
     tasks_only=False,
     admission=False,
+    seed_prefix=None,
+    seed_intent=None,
+    prepared_plan=None,
+    expected_cooperation_seal=None,
+    aborted_group=False,
     watermarks=None,
     batch_limit: int | None = None,
     time_budget_sec: float | None = None,
@@ -441,22 +610,34 @@ def settlement(
         if cp_report is not None:
             out["checkpoint"] = cp_report
         return out
+    if admission and adapter.version == "2":
+        from strider_console.adapters.strider.admission import read_admission
+
+        return read_admission(config, snapshot, adapter, batch_limit=batch_limit,
+                              time_budget_sec=time_budget_sec, seed_prefix=seed_prefix,
+                              seed_intent=seed_intent, prepared_plan=prepared_plan)
     kind = snapshot.get("spider_kind", "Spider")
     if not adapter.requires_redis:
         # 退出后内存队列已不存在。只采信同代回执中的末次统计，不借用 Redis 或补零。
         inventory, gaps = None, []
     else:
-        inventory, gaps = _inventory(config.get("redis"), snapshot, admission=admission)
+        inventory, gaps = _inventory(
+            config.get("redis"), snapshot, admission=admission,
+            expected_cooperation_seal=expected_cooperation_seal, aborted_group=aborted_group,
+        )
     check = None
     if config.get("mysql"):
         try:
             connect_timeout = remaining_io_timeout(2.0)
             read_timeout = remaining_io_timeout(3.0)
         except IoDeadlineExceeded:
+            if admission:
+                raise
             return {"inventory": inventory, "check": None, "gaps": gaps}
         engine = sa.create_engine(
             sa.URL.create("mysql+pymysql", **config["mysql"]),
             hide_parameters=True,
+            isolation_level="REPEATABLE READ",
             connect_args={
                 "init_command": "SET SESSION TRANSACTION READ ONLY",
                 "connect_timeout": connect_timeout,

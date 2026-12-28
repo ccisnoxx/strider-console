@@ -27,6 +27,8 @@ const blocks: Record<string, string> = {
   exit_unverified: '旧实例尚未确认退出。',
   progress_gap: '已投种的请求既无提交证据，也不在队列中。',
   queue_unverified: '队列与已提交键无法对应。',
+  recovery_read_failed: '恢复核验读取失败，需检查业务证据后再试。',
+  source_changed: '原执行的状态或代次已变化，旧恢复决定已取消。',
   stale_execution: '该实例已有后继，已刷新当前状态。',
   target_occupied: '新运行的目标空间已有数据。',
   target_unverified: '目标数据、收据或提交证据不一致。',
@@ -66,6 +68,33 @@ const arTriggers: Record<AutoRecoveryAttempt['trigger_reason'], string> = {
   delivery_incomplete: '交付验收未通过',
   unsafe_state: '不安全状态闸门',
 }
+
+const evaluationReasons: Record<string, string> = {
+  policy_mismatch: '失败原因未命中策略',
+  user_stopped: '已请求停止',
+  manual_recovery: '人工恢复已受理',
+  waiting_for_exit: '等待退出证明',
+  waiting_for_evidence: '等待验收证据',
+  waiting_for_manual: '等待人工操作结果',
+  window_expired: '已超过恢复评估窗口',
+  invalid_roster: '执行成员与冻结名单不符',
+  unknown_failure_time: '无法确定失败时间',
+}
+const recovery = computed(() => props.run.auto_recovery_status)
+const decision = computed(() => {
+  const status = recovery.value
+  if (!status) return '接口未提供本次恢复状态，可刷新运行详情。'
+  if (status.state === 'PENDING') return '等待首次恢复评估'
+  if (status.state === 'WAITING') return evaluationReasons[status.reason ?? ''] ?? '等待重新评估'
+  if (status.state === 'NOT_REQUIRED') return '无需自动恢复'
+  if (status.state === 'UNKNOWN') return '暂无可确认的恢复决定'
+  return arStates[status.state].label
+})
+const attempts = computed(() => {
+  const current = recovery.value?.attempt
+  const history = props.run.auto_recovery_attempts ?? []
+  return current ? [current, ...history.filter(row => row.id !== current.id)] : history
+})
 
 const isScriptCheckpoint = computed(
   () =>
@@ -172,8 +201,10 @@ const prompt = ref<{ kind: Kind; execution: string; key: string }>()
 const busy = ref(false)
 const notice = ref('')
 let disposed = false
+let operationTimer: number
 onUnmounted(() => {
   disposed = true
+  clearTimeout(operationTimer)
 })
 
 function ask(kind: Kind) {
@@ -193,7 +224,7 @@ async function submit() {
       { key: intent.key },
     )
     while (!disposed && op.state === 'PENDING') {
-      await new Promise(resolve => window.setTimeout(resolve, 800))
+      await new Promise<void>(resolve => { operationTimer = window.setTimeout(resolve, 800) })
       if (disposed) return
       op = await request<Operation>(path + '/operations/' + op.id)
     }
@@ -359,7 +390,7 @@ async function submit() {
     </div>
     <p v-else-if="interrupted && run.exit_status === 'VERIFIED' && run.held.length" class="muted">
       <template v-if="!supportsRecover">当前运行类型不支持接续恢复（仅支持释放占用后独立重跑）。</template>
-      <template v-else-if="run.recovery_mode === 'none'">此作业未开启恢复。</template>
+      <template v-else-if="run.recovery_mode === 'none'">此作业未开启原地接续。</template>
       <template v-else-if="run.seeds?.cursor == null">缺少投种证据，不能恢复。</template>
       <template v-else-if="run.recovery_mode === 'consume_only' && !run.seeds.complete">
         只消费模式要求先投完全部种子。
@@ -368,7 +399,7 @@ async function submit() {
     </p>
 
     <div
-      v-if="run.auto_recovery_policy?.enabled || run.auto_recovery_attempts?.length"
+      v-if="run.auto_recovery_policy?.enabled || attempts.length"
       class="auto-recovery-box"
       aria-label="自动恢复记录"
     >
@@ -382,8 +413,16 @@ async function submit() {
           }}分）
         </span>
       </div>
-      <div v-if="run.auto_recovery_attempts?.length" class="auto-recovery-list">
-        <div v-for="att in run.auto_recovery_attempts" :key="att.id" class="ar-row">
+      <p v-if="!recovery?.attempt" role="status">
+        本次执行 · {{ decision }}
+        <span v-if="recovery?.state !== 'WAITING' && recovery?.reason && evaluationReasons[recovery.reason]" class="muted">
+          · {{ evaluationReasons[recovery.reason] }}
+        </span>
+      </p>
+      <div v-if="attempts.length" class="auto-recovery-list">
+        <div v-for="att in attempts" :key="att.id" class="ar-row">
+          <strong v-if="att.id === recovery?.attempt?.id">本次执行</strong>
+          <span v-else class="muted">恢复链记录</span>
           <span class="mono">#{{ att.attempt_no }}</span>
           <span class="badge" :class="arStates[att.state].tone">{{ arStates[att.state].label }}</span>
           <span>{{ att.strategy === 'recover' ? '接续恢复' : '独立重跑' }}</span>
@@ -400,7 +439,6 @@ async function submit() {
           </button>
         </div>
       </div>
-      <p v-else class="muted" style="margin: 6px 0 0">尚未触发自动恢复排程。</p>
     </div>
 
     <ActionDialog

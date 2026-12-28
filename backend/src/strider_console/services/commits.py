@@ -31,7 +31,7 @@ MAX_INLINE_CONFLICTS = 50
 LOOKUP_CHUNK = 500
 
 
-def valid_commit(row, run, sink, table):
+def valid_commit(row, run, sink, table, *, version):
     if not isinstance(row, dict) or (
         row.get("run_id") != run
         or row.get("sink_id") != sink
@@ -56,6 +56,22 @@ def valid_commit(row, run, sink, table):
         value = row.get(field)
         if value is not None and (type(value) is not int or value < 0):
             return False
+    if version == "2":
+        reserved, committed = row["receipt_reserved_count"], row["committed_count"]
+        status = "ignored" if not committed else "committed" if committed == reserved else "partial_ignored"
+        sizes = row.get("statement_sizes")
+        if (
+            row["fencing_token"] < 0 or row["status"] != status
+            or type(row.get("first_receipt_id")) is not int or row["first_receipt_id"] <= 0
+            or not isinstance(sizes, list) or type(row.get("statement_count")) is not int
+            or row["statement_count"] != len(sizes)
+            or any(type(size) is not int or size <= 0 for size in sizes) or sum(sizes) != reserved
+            or "affected_rows" not in row or any(k not in row for k in BREAKDOWN)
+            or (not row["breakdown_ambiguous"] and any(row[k] is None for k in BREAKDOWN))
+        ):
+            return False
+    elif version != "1":
+        return False
     if row["breakdown_ambiguous"]:
         return all(row.get(k) is None for k in BREAKDOWN)
     if any(
@@ -113,7 +129,7 @@ def _fetch_existing_by_ids(conn, key: dict, ids: list[str]) -> dict[str, dict]:
     return existing
 
 
-def _extract_evidence(row: dict) -> dict:
+def commit_evidence(row: dict, version: str) -> dict:
     # 不归档任意扩展字段、SQL 或业务正文。
     return {
         k: row.get(k)
@@ -127,8 +143,16 @@ def _extract_evidence(row: dict) -> dict:
             *BREAKDOWN,
             "affected_rows",
             "breakdown_ambiguous",
+            *(("evidence_source", "ok", "first_receipt_id", "statement_count", "statement_sizes")
+              if version == "2" else ()),
         )
     }
+
+
+def update_evidence_digest(digest, commit_id, evidence):
+    """按提交 ID 有序核对完整事实。避免同量替换或原地修改沿用旧封口。"""
+    digest.update(json.dumps([commit_id, evidence], sort_keys=True, separators=(",", ":")).encode())
+    digest.update(b"\n")
 
 
 class ArchivedWatermarks(dict):
@@ -357,41 +381,13 @@ def _stream_seal_digest_and_reserved(
     key: dict,
     *,
     need_reserved: bool,
+    evidence_digest=None,
     extra_items: dict[str, dict] | None = None,
 ) -> tuple[str | None, Counter | None]:
     """封口阶段按 commit_id 游标流式分块计算完整 digest 及（必要时）收据覆盖 Counter，避免全量驻留内存。"""
     dc = delivery_commit.c
     extra = dict(extra_items or {})
-    if not extra:
-        h = hashlib.sha256()
-        reserved = Counter() if need_reserved else None
-        count = 0
-        last_cid: str | None = None
-        while True:
-            stmt = (
-                sa.select(dc.commit_id, dc.evidence).filter_by(**key)
-                if need_reserved
-                else sa.select(dc.commit_id).filter_by(**key)
-            )
-            if last_cid is not None:
-                stmt = stmt.where(dc.commit_id > last_cid)
-            chunk = conn.execute(stmt.order_by(dc.commit_id).limit(LOOKUP_CHUNK)).all()
-            if not chunk:
-                break
-            for row in chunk:
-                cid = row[0]
-                count += 1
-                h.update(cid.encode("ascii"))
-                h.update(b"\n")
-                if need_reserved and reserved is not None:
-                    ev = row[1]
-                    reserved[ev["request_id"], ev["fencing_token"]] += ev["receipt_reserved_count"]
-            last_cid = chunk[-1][0]
-            if len(chunk) < LOOKUP_CHUNK:
-                break
-        return ("sha256:" + h.hexdigest() if count else None), reserved
-
-    # 非持久化预演且有未落库增量时，按序归并流式数据库块与本批有序增量
+    # 按序归并数据库块及尚未持久化的预演增量。
     extra_sorted = sorted(extra.items())
     extra_idx = 0
     h = hashlib.sha256()
@@ -406,6 +402,8 @@ def _stream_seal_digest_and_reserved(
         h.update(b"\n")
         if need_reserved and reserved is not None and ev is not None:
             reserved[ev["request_id"], ev["fencing_token"]] += ev["receipt_reserved_count"]
+            if evidence_digest is not None:
+                update_evidence_digest(evidence_digest, cid, ev)
 
     while True:
         stmt = (
@@ -524,6 +522,7 @@ def _collect(
     seal=None,
     after_commit_id=None,
     prior_projection=None,
+    version,
 ):
     dc = delivery_commit.c
     incoming_ids = [
@@ -535,12 +534,16 @@ def _collect(
 
     batch_current = {}
     conflicts = {}
+    first_commits = {}
     for row in rows:
-        if not valid_commit(row, run, key["sink_id"], table):
+        if not valid_commit(row, run, key["sink_id"], table, version=version):
             issues.add("invalid_evidence")
             continue
         cid = row["commit_id"]
-        evidence = _extract_evidence(row)
+        if version == "2" and first_commits.setdefault(row["first_receipt_id"], cid) != cid:
+            issues.add("invalid_evidence")
+            continue
+        evidence = commit_evidence(row, version)
         original = existing_subset.get(cid, batch_current.get(cid))
         if original is not None and evidence != original:
             conflicts[cid] = evidence
@@ -754,8 +757,12 @@ def _revision(conn, key, summary, basis):
     return revision
 
 
-def summarize(conn, snapshot, inputs, *, persist):
+def summarize(conn, snapshot, inputs, *, persist, empty_source=False):
     """归档调用方已锁定本次执行。原始证据、紧凑摘要修订、验收和占用在一个平台事务内更新。"""
+    from strider_console.services.settlement import verify_snapshot_settlement
+
+    adapter = verify_snapshot_settlement(snapshot)
+    version = adapter.version if adapter else None
     limits = snapshot["acceptance_rules"].get("min_inserted", {})
     res_policy = snapshot.get("resource_policy") or {}
     expected_write_policy = (
@@ -769,6 +776,8 @@ def summarize(conn, snapshot, inputs, *, persist):
         key = {"crawl_run_id": snapshot["crawl_run_id"], "sink_id": sink}
         source = inputs.get(sink, {"error": "unavailable"})
         issues = {source["error"]} if "error" in source else set()
+        if version not in ("1", "2"):
+            issues.add("unsupported_settlement")
         rows = source.get("commits")
         recheck_unchanged = bool(source.get("recheck_unchanged"))
         recheck_deferred = bool(source.get("recheck_deferred"))
@@ -844,10 +853,17 @@ def summarize(conn, snapshot, inputs, *, persist):
                 and isinstance(prior_cov, dict)
                 and prior_cov.get("complete") is True
                 and isinstance(seal, dict)
+                # 空提交的完备性还取决于本轮任务账本，不能仅凭提交表未变化复用。
+                and (arch_cnt > 0 or empty_source)
                 and arch_cnt == reusable_summary.get("commit_count")
                 and seal.get("source_count") == arch_cnt
                 and (arch_cnt == 0 or (seal.get("min_commit_id") == arch_min and seal.get("max_commit_id") == arch_max))
                 and seal.get("receipt_count") == prior_basis.get("receipt_count")
+                and (version == "1" or (arch_cnt == 0 and seal.get("receipt_count") == 0) or (
+                    source.get("evidence_digest")
+                    and source["evidence_digest"] == prior_basis.get("evidence_digest")
+                    and _receipt_digest(source.get("receipts")) == prior_basis.get("receipt_digest")
+                ))
             ):
                 reused = dict(reusable_summary)
                 if persist:
@@ -915,6 +931,7 @@ def summarize(conn, snapshot, inputs, *, persist):
                 issues,
                 persist,
                 incremental=True,
+                version=version,
                 seal=source.get("seal"),
                 after_commit_id=source.get("after_commit_id"),
                 prior_projection=prior_proj,
@@ -944,12 +961,19 @@ def summarize(conn, snapshot, inputs, *, persist):
             )
             # 封口或存在非扫描阻断收据校验（如 commit_missing）时流式分块计算 digest/reserved；中间分页零全量回读。
             if (sealed_now or need_reserved) and projection["commit_count"] > 0:
+                evidence_digest = hashlib.sha256() if version == "2" and need_reserved else None
                 streamed_digest, reserved = _stream_seal_digest_and_reserved(
                     conn,
                     key,
                     need_reserved=need_reserved,
+                    evidence_digest=evidence_digest,
                     extra_items=unpersisted_extra if not persist else None,
                 )
+                if evidence_digest is not None and evidence_digest.hexdigest() != source.get("evidence_digest"):
+                    issues.add("commit_conflict")
+                    watermark["sealed"] = False
+                    watermark.update(cursor=None, rescan_required=True)
+                    sealed_now = False
                 commit_digest = streamed_digest if sealed_now else None
             else:
                 commit_digest, reserved = None, (Counter() if need_reserved else None)
@@ -974,6 +998,7 @@ def summarize(conn, snapshot, inputs, *, persist):
                 issues,
                 persist,
                 incremental=False,
+                version=version,
                 seal=source.get("seal"),
                 after_commit_id=source.get("after_commit_id"),
             )
@@ -987,6 +1012,22 @@ def summarize(conn, snapshot, inputs, *, persist):
             projection_to_persist = _apply_projection_items(
                 _empty_projection(), list(current.items())
             )
+        # 显式零结算可以证明没有待覆盖的写入。缺页、历史冲突和插入门槛仍按原规则处理。
+        coverage = summary["coverage"]
+        if (
+            empty_source and rows == [] and summary["commit_count"] == 0
+            and (summary["min_inserted"] is None or snapshot["spider_kind"] == "Spider")
+            and coverage["gaps"] == ["no_evidence"]
+            and coverage["receipts"] == coverage["covered"] == 0
+        ):
+            coverage.update(complete=True, gaps=[])
+            if snapshot["spider_kind"] == "Spider":
+                # 已证明零执行且整个事务范围为空。保留真实提交数和空明细，不生成合成提交。
+                coverage["empty_execution"] = True
+                summary.update(dict.fromkeys(_AGG_FIELDS, 0))
+                gate = summary["min_inserted"]
+                if gate:
+                    gate["verdict"] = "FAILED" if gate["minimum"] else "PASSED"
         if conflicts:
             sorted_conflicts = sorted(conflicts)
             summary["coverage"]["conflicting_ids"] = sorted_conflicts[:MAX_INLINE_CONFLICTS]
@@ -1052,6 +1093,7 @@ def summarize(conn, snapshot, inputs, *, persist):
                     None if receipts is None else len({req_id for req_id, _ in receipts})
                 ),
                 "receipt_digest": _receipt_digest(receipts),
+                **({"evidence_digest": source["evidence_digest"]} if "evidence_digest" in source else {}),
                 "watermark": watermark,
                 "conflict_count": len(conflicts),
                 "conflicts": compact_conflicts,
@@ -1106,6 +1148,7 @@ def summarize(conn, snapshot, inputs, *, persist):
                 if prior_sealed_rev is not None:
                     basis["verified_sealed_revision"] = prior_sealed_rev
                 for field in (
+                    "evidence_digest",
                     "receipt_count",
                     "receipt_distinct",
                     "receipt_distinct_requests",

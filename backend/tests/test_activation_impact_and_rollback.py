@@ -16,6 +16,9 @@ import sqlalchemy as sa
 from strider_console.api import create_app
 from strider_console.models import (
     audit_log,
+    crawl_run,
+    dispatch_outbox,
+    resource_claim,
     deployment,
     deployment_default,
     job,
@@ -23,13 +26,14 @@ from strider_console.models import (
     release,
 )
 from strider_console.services import access
+from tests.fixtures_release import CURRENT_STRIDER_VERSION
 from tests._sqlite_compat import make_sqlite_engine
 
-MANIFEST_V1 = """apiVersion: strider.console/v1
+MANIFEST_V1 = f"""apiVersion: strider.console/v1
 project: proj_rel
 framework:
   name: strider
-  version: "1.0.0a2"
+  version: "{CURRENT_STRIDER_VERSION}"
 entries:
   - name: script_sync
     kind: PythonScript
@@ -95,14 +99,14 @@ entries:
     parameters:
       type: object
       additionalProperties: false
-      properties: {}
+      properties: {{}}
 """
 
-MANIFEST_V2_COMPAT = """apiVersion: strider.console/v1
+MANIFEST_V2_COMPAT = f"""apiVersion: strider.console/v1
 project: proj_rel
 framework:
   name: strider
-  version: "1.0.0a2"
+  version: "{CURRENT_STRIDER_VERSION}"
 entries:
   - name: script_sync
     kind: PythonScript
@@ -171,15 +175,15 @@ entries:
     parameters:
       type: object
       additionalProperties: false
-      properties: {}
+      properties: {{}}
 """
 
 # 故意移除 legacy_script、收紧 limit 上限、升级到 python-browser 且移除 file_cursor 恢复能力
-MANIFEST_V3_BREAKING = """apiVersion: strider.console/v1
+MANIFEST_V3_BREAKING = f"""apiVersion: strider.console/v1
 project: proj_rel
 framework:
   name: strider
-  version: "1.0.0a2"
+  version: "{CURRENT_STRIDER_VERSION}"
 entries:
   - name: script_sync
     kind: PythonScript
@@ -250,10 +254,10 @@ def _setup_impact_env(tmp_path: Path):
         conn.execute(project.insert().values(id="proj_secret", repository="repo_secret"))
 
         for rel_id, sha, manifest_text, fw in (
-            ("rel_v1", "1" * 40, MANIFEST_V1, "1.0.0a2"),
-            ("rel_v2", "2" * 40, MANIFEST_V2_COMPAT, "1.0.0a2"),
-            ("rel_v3_break", "3" * 40, MANIFEST_V3_BREAKING, "1.0.0a2"),
-            ("rel_v4_proto", "4" * 40, MANIFEST_V1.replace("1.0.0a2", "2.0.0"), "2.0.0"),
+            ("rel_v1", "1" * 40, MANIFEST_V1, CURRENT_STRIDER_VERSION),
+            ("rel_v2", "2" * 40, MANIFEST_V2_COMPAT, CURRENT_STRIDER_VERSION),
+            ("rel_v3_break", "3" * 40, MANIFEST_V3_BREAKING, CURRENT_STRIDER_VERSION),
+            ("rel_v4_proto", "4" * 40, MANIFEST_V1.replace(CURRENT_STRIDER_VERSION, "2.0.0"), "2.0.0"),
         ):
             conn.execute(
                 release.insert().values(
@@ -278,7 +282,7 @@ def _setup_impact_env(tmp_path: Path):
                 lock_digest="sha256:" + "8" * 64,
                 manifest=MANIFEST_V1.replace("proj_rel", "proj_secret"),
                 registry={"script_sync": "pkg:build_sync"},
-                framework_version="1.0.0a2",
+                framework_version=CURRENT_STRIDER_VERSION,
                 validation={"verified": True, "git_ref": "refs/heads/main"},
                 created_at=t0,
             )
@@ -643,7 +647,7 @@ def test_wp45_audit_regressions_default_only_diff_and_invalid_target_manifest(tm
                         "lock_digest": "sha256:" + "5" * 64,
                         "manifest": manifest_default_only,
                         "registry": {"script_sync": "pkg:build_sync"},
-                        "framework_version": "1.0.0a2",
+                        "framework_version": CURRENT_STRIDER_VERSION,
                         "validation": {"verified": True, "git_ref": "refs/tags/def"},
                         "created_at": t_now,
                     },
@@ -655,7 +659,7 @@ def test_wp45_audit_regressions_default_only_diff_and_invalid_target_manifest(tm
                         "lock_digest": "sha256:" + "6" * 64,
                         "manifest": "apiVersion: broken/v0\ninvalid: [",
                         "registry": {},
-                        "framework_version": "1.0.0a2",
+                        "framework_version": CURRENT_STRIDER_VERSION,
                         "validation": {"verified": True, "git_ref": "refs/tags/bad"},
                         "created_at": t_now,
                     },
@@ -865,3 +869,51 @@ def test_wp45_controlled_rollback_candidate_and_execution(tmp_path: Path):
             .order_by(audit_log.c.id.asc())
         ).scalars().all()
         assert activated_objs == ["dep_v1", "dep_v2", "dep_v1"]
+
+
+def test_old_deployment_with_live_heartbeat_cannot_accept_or_reactivate(tmp_path: Path):
+    app, engine, token, *_ = _setup_impact_env(tmp_path)
+    client = app.test_client()
+    headers = {"Authorization": f"Bearer {token}"}
+    with engine.begin() as conn:
+        conn.execute(
+            release.update().where(release.c.id == "rel_v1").values(
+                framework_version="1.0.0a3", manifest=MANIFEST_V1.replace(CURRENT_STRIDER_VERSION, "1.0.0a3")
+            )
+        )
+
+    live = _mock_heartbeat_factory({"dep_v1", "dep_v2", "dep_pinned_only"})
+    with patch("strider_console.services.publications.heartbeat", side_effect=live):
+        for action in ("runs", "dry-run"):
+            response = client.post(
+                f"/api/v1/jobs/job_sync_1/{action}", json={"parameters": {}},
+                headers={**headers, "Idempotency-Key": f"switch-{action}"},
+            )
+            assert response.status_code == 200
+            assert response.get_json()["decision"] == "BLOCKED"
+            assert response.get_json()["reason"] == "deployment_not_ready"
+        with engine.connect() as conn:
+            for table in (crawl_run, dispatch_outbox, resource_claim):
+                assert conn.scalar(sa.select(sa.func.count()).select_from(table)) == 0
+
+        current = client.post(
+            "/api/v1/deployments/dep_v2/activate", json={"expected_revision": 1}, headers=headers
+        )
+        assert current.status_code == 200
+        assert current.get_json()["revision"] == 2
+        info = client.get("/api/v1/projects/proj_rel?environment=prod", headers=headers).get_json()
+        candidate = info["rollback_candidate"]
+        assert candidate["deployment_id"] == "dep_v1" and not candidate["ready"]
+        assert candidate["reason"] == "framework_version_mismatch"
+        impact = client.get("/api/v1/deployments/dep_v1/impact", headers=headers).get_json()
+        assert not impact["can_activate"]
+        assert {"code": "deployment_not_ready", "reason": "framework_version_mismatch"} in impact["blockers"]
+        denied = client.post(
+            "/api/v1/deployments/dep_v1/activate", json={"expected_revision": 2}, headers=headers
+        )
+        assert denied.status_code == 409 and denied.get_json() == {"error": "deployment_not_ready"}
+        with engine.connect() as conn:
+            active = conn.execute(
+                sa.select(deployment_default).where(deployment_default.c.project_id == "proj_rel")
+            ).one()
+            assert (active.deployment_id, active.revision) == ("dep_v2", 2)

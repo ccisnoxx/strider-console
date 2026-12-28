@@ -34,8 +34,8 @@ from strider_console.services import (
     settlement,
     triggers,
 )
+from tests.fixtures_release import CURRENT_STRIDER_VERSION as FW
 
-FW = "1.0.0a2"
 SHA_A = "sha256:" + "a" * 64
 
 

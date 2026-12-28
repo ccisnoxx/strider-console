@@ -41,6 +41,7 @@ from strider_console.models import (
     trigger_record,
 )
 from strider_console.node_agent import NodeAgent, NodeConfig
+from strider_console.release_manifest import load_release_manifest
 from strider_console.services import (
     access,
     alerts,
@@ -54,8 +55,10 @@ from strider_console.services import (
 )
 from strider_console.services.snapshots import request_digest
 from tests._sqlite_compat import make_sqlite_engine
+from tests.test_c06_mysql import transaction_store
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
+FRAMEWORK = load_release_manifest(REPO_ROOT / "release-manifest.json")["strider"]["version"]
 
 
 def _manifest_yaml(project_id: str, entry: str) -> str:
@@ -64,7 +67,7 @@ def _manifest_yaml(project_id: str, entry: str) -> str:
         f"project: {project_id}\n"
         "framework:\n"
         "  name: strider\n"
-        "  version: 1.0.0a2\n"
+        f"  version: {FRAMEWORK}\n"
         "spiders:\n"
         f"  - name: {entry}\n"
         "    kind: Spider\n"
@@ -128,7 +131,7 @@ def _setup_local_project(
         "source_digest": digest,
         "lock_digest": digest,
         "python_version": "3.12.11",
-        "framework_version": "1.0.0a2",
+        "framework_version": FRAMEWORK,
         "manifest": manifest_text,
         "registry": registry,
         "passed": True,
@@ -154,7 +157,7 @@ def _setup_local_project(
         "entries": {entry: "Spider"},
         "image_id": digest,
         "python": "3.12.11",
-        "strider": "1.0.0a2",
+        "strider": FRAMEWORK,
         "registry_digest": request_digest(registry),
         "bindings": bindings,
         "redis_generations": {"app_redis": 1},
@@ -405,7 +408,7 @@ def test_stage5_node_agent_log_proxy_metrics_and_alertmanager_closed_loop(
             "source_digest": digest,
             "lock_digest": digest,
             "python_version": "3.12.11",
-            "framework_version": "1.0.0a2",
+            "framework_version": FRAMEWORK,
             "manifest": _manifest_yaml(project_id, entry),
             "registry": registry,
             "passed": True,
@@ -430,7 +433,7 @@ def test_stage5_node_agent_log_proxy_metrics_and_alertmanager_closed_loop(
         "entries": {entry: "Spider"},
         "image_id": digest,
         "python": "3.12.11",
-        "strider": "1.0.0a2",
+        "strider": FRAMEWORK,
         "registry_digest": request_digest(registry),
         "bindings": bindings,
         "redis_generations": {"app_redis": 1},
@@ -1359,8 +1362,17 @@ def test_p3_canonical_claim_lock_order_and_scheduler_deadlock_retry(
     assert {r["job_id"] for r in res} == {j1, j2}
 
 
+@pytest.fixture
+def histogram_store():
+    if os.getenv("CONSOLE_C06_MYSQL_SOCKET"):
+        with transaction_store() as store:
+            yield store
+    else:
+        yield None
+
+
 def test_p3_runtime_latency_histograms_and_run_deeplink_route(
-    console_engine, redis_factory, tmp_path, monkeypatch
+    console_engine, redis_factory, tmp_path, monkeypatch, histogram_store
 ):
     """P3-1 + P3-2 回归：
     1. 真实 scheduler.tick + dispatcher.cycle (START 确认 -> STOP 确认 -> 退出核实) 驱动全部 4 个延迟直方图产生真实观测计数。
@@ -1384,8 +1396,25 @@ def test_p3_runtime_latency_histograms_and_run_deeplink_route(
     ctrl_redis = redis_factory("s5_hist_ctrl")
     biz_redis = redis_factory("s5_hist_biz")
 
+    if histogram_store:
+        mysql = histogram_store.route["business"]["mysql"]
+        instance = histogram_store.server
+    else:
+        # 无专用业务库时只替换空表读取。Redis 准入、START、STOP 和指标仍走真实入口。
+        from collections import Counter
+
+        from strider_console.adapters.strider import evidence
+
+        def empty_storage(_engine, snapshot, **kwargs):
+            sink, = snapshot["deployment"]["sink_targets"]
+            return {"inputs": {sink: {"receipts": Counter(), "commits": []}}, "gaps": [], "failures": []}
+
+        monkeypatch.setattr(evidence, "storage_observation", empty_storage)
+        mysql = {"database": "s5_db"}
+        instance = "mysql_srv_s5"
     env = _setup_local_project(
-        console_engine, pub_root, biz_redis, project_id="s5_hist", entry="hist_sync", table="hist_items"
+        console_engine, pub_root, biz_redis, project_id="s5_hist", entry="hist_sync", table="orders",
+        mysql_instance=instance, mysql_db=mysql["database"],
     )
     due = datetime.now(UTC).replace(tzinfo=None) - timedelta(seconds=2)
     with console_engine.begin() as conn:
@@ -1422,7 +1451,7 @@ def test_p3_runtime_latency_histograms_and_run_deeplink_route(
         "redis": ctrl_redis.endpoint,
         "business": {
             "redis": biz_redis.endpoint,
-            "mysql": {"host": "127.0.0.1", "port": 3306, "username": "u", "password": "p", "database": "s5_db"},
+            "mysql": mysql,
         },
     }
     ctrl = Control({env["target_id"]: route})

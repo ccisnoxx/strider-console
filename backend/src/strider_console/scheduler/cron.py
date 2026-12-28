@@ -7,6 +7,8 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from croniter import CroniterError, croniter
 
+from strider_console.services.pending import schedule_window
+
 
 class InvalidSchedule(ValueError):
     pass
@@ -212,7 +214,7 @@ class ScheduleSpec:
         result: dict = {"times": [self._format_pair(moment)]}
         if catch_up_minutes is not None:
             try:
-                latest = moment + timedelta(minutes=catch_up_minutes)
+                latest = moment + schedule_window(self.kind, catch_up_minutes)
                 result["latest_start_at"] = self._format_pair(latest)
             except OverflowError as exc:
                 raise InvalidSchedule("invalid_window") from exc

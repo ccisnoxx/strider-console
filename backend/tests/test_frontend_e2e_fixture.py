@@ -22,4 +22,4 @@ def test_frontend_e2e_fixture_seeds_current_platform_schema_revision(tmp_path: P
     with engine.connect() as conn:
         revision = conn.scalar(sa.text("SELECT version_num FROM alembic_version"))
 
-    assert revision == PLATFORM_SCHEMA_REVISION == "0020"
+    assert revision == PLATFORM_SCHEMA_REVISION == "0021"

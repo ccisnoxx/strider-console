@@ -32,13 +32,15 @@ from strider_console.services.settlement import (
     verify_snapshot_settlement,
 )
 from strider_console.services.snapshots import request_digest
+from tests.fixtures_release import CURRENT_STRIDER_VERSION
+from tests.fixtures_settlement import freeze_transaction
 
 
 def _manifest_yaml(
     project_name: str,
     spiders_block: str,
     *,
-    framework_version: str = "1.0.0a2",
+    framework_version: str = CURRENT_STRIDER_VERSION,
 ) -> str:
     return (
         "apiVersion: strider.console/v1\n"
@@ -116,7 +118,7 @@ def _write_publication_files(
     plan_bindings: dict,
     checks_extra: dict | None = None,
     environment: str = "prod",
-    framework_version: str = "1.0.0a2",
+    framework_version: str = CURRENT_STRIDER_VERSION,
 ):
     artifacts_path = pub_root / "artifacts.json"
     targets_path = pub_root / "targets.json"
@@ -271,7 +273,7 @@ def test_unregistered_settlement_adapter_rejected_at_deployment_job_activation_a
                 lock_digest="sha256:" + "a" * 64,
                 manifest=manifest_text,
                 registry={"metrics_sync": "analytics.worker:build"},
-                framework_version="1.0.0a2",
+                framework_version=CURRENT_STRIDER_VERSION,
                 validation={"verified": True},
             )
         )
@@ -616,3 +618,89 @@ def test_activation_rejects_job_with_unsupported_acceptance_rules(console_engine
         )
         assert status == 409
         assert reply == {"error": "incompatible_job"}
+
+
+@pytest.mark.parametrize("kind", ["Spider", "AirSpider", "TaskSpider", "BatchSpider"])
+def test_a3_freezes_v2_and_only_reads_explicit_v1_history(kind):
+    from dataclasses import replace
+    from types import SimpleNamespace
+
+    from strider_console.adapters.strider.dispatch import InvalidStart, start_inputs
+    from strider_console.services.settlement import check_recovery_settlement, require_start_settlement
+
+    kinds = ("mysql",) if kind == "AirSpider" else ("mysql", "redis")
+    text = _manifest_yaml(
+        "orders", _spider_block("sync", "orders.worker:build", kind=kind, connections=kinds),
+        framework_version=CURRENT_STRIDER_VERSION,
+    )
+    entry = parse_manifest(text).spiders["sync"]
+    dep = {"sink_targets": {"default:orders": "orders"}}
+    if kind == "TaskSpider":
+        dep["task_table"] = "tasks"
+    if kind == "BatchSpider":
+        dep["batch"] = {"name": "daily", "table": "batches", "source": "tasks",
+                        "runs_table": "strider_batch_runs", "not_due_parameters_digest": request_digest({})}
+    target = SimpleNamespace(
+        bindings={k: f"{k}_orders" for k in kinds},
+        readiness={**dep, "ready": True, "strict": True, "delivery": ["transactional"],
+                   "resources": {k: {"kind": k} for k in kinds}},
+    )
+    desc = resolve_settlement(entry, target.bindings, target.readiness, {})
+    assert desc["version"] == "2" and desc["config_digest"]
+    current = {"spider_kind": kind, "deployment": dep, "settlement": desc, "acceptance_rules": {}}
+    require_start_settlement(current)
+    check_recovery_settlement(current, entry, target)
+    if kind == "BatchSpider":
+        foreign = {**dep["batch"], "runs_table": "historical_runs"}
+        with pytest.raises(UnsupportedSettlement):
+            resolve_settlement(entry, target.bindings, {**target.readiness, "batch": foreign}, {})
+        alternate = freeze_transaction({**current, "deployment": {**dep, "batch": foreign}})
+        with pytest.raises(UnsupportedSettlement):
+            require_start_settlement(alternate)
+        assert verify_snapshot_settlement(freeze_transaction(alternate, version="1")).version == "1"
+    legacy = {**current, "settlement": {**desc, "version": "1"}}
+    assert verify_snapshot_settlement(legacy).version == "1"
+    with pytest.raises(UnsupportedSettlement):
+        resolve_settlement(replace(entry, settlement_adapter=desc["adapter_id"], settlement_version="1"),
+                           target.bindings, target.readiness, {})
+    for bad in (None, {**desc, "version": "3"}, {**desc, "config_digest": "wrong"},
+                {k: v for k, v in desc.items() if k != "version"}):
+        unknown = {**current, "settlement": bad}
+        assert verify_snapshot_settlement(unknown) is None
+        assert observe_settlement({}, unknown)["gaps"] == ["unsupported_settlement"]
+        with pytest.raises(UnsupportedSettlement):
+            check_recovery_settlement(unknown, entry, target)
+    for frozen in (legacy, {k: v for k, v in current.items() if k != "settlement"}):
+        with pytest.raises(InvalidStart, match="unsupported_settlement"):
+            start_inputs(frozen, request_digest(frozen), None)
+        with pytest.raises(UnsupportedSettlement):
+            check_recovery_settlement(frozen, entry, target)
+    target.readiness["sink_targets"] = {"default:orders": "other"}
+    with pytest.raises(UnsupportedSettlement):
+        check_recovery_settlement(current, entry, target)
+
+
+def test_activation_explains_adapter_version_change_with_same_id():
+    from types import SimpleNamespace
+
+    def manifest(version):
+        declaration = f"    settlement:\n      adapter: strider.spider.transactional\n      version: '{version}'\n"
+        return parse_manifest(_manifest_yaml(
+            "books", _spider_block("sync", "books.worker:build", settlement_yaml=declaration),
+            framework_version=CURRENT_STRIDER_VERSION,
+        ))
+
+    job_row = SimpleNamespace(id="j", display_name="sync", entry="sync", recovery_mode="none",
+                              resource_profile=None, parameters={}, acceptance_rules={})
+    target = SimpleNamespace(
+        bindings={"app_redis": "ds", "app_mysql": "db"},
+        readiness={"ready": True, "strict": True, "delivery": ["transactional"],
+                   "sink_targets": {"default:books": "books"},
+                   "resources": {"app_mysql": {"kind": "mysql"}, "app_redis": {"kind": "redis"}}},
+    )
+    forward = releases._evaluate_job_compatibility(job_row, target, manifest("2"), manifest("1"))
+    assert forward["compatible"] and forward["entry_changes"] == [
+        {"field": "settlement_version", "before": "1", "after": "2"},
+    ]
+    backward = releases._evaluate_job_compatibility(job_row, target, manifest("1"), manifest("2"))
+    assert not backward["compatible"] and backward["issues"][0]["code"] == "unsupported_settlement"

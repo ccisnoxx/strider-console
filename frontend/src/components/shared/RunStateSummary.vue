@@ -53,7 +53,7 @@ const deliverySummaryText = computed(() => {
     return expectedTotal ? `待独立核验 ${expectedTotal} 项产物` : '独立产物验收契约'
   }
   if (isProcessExit.value) return '进程完成契约（无框架事务交付）'
-  if (current.batch_monitor?.origin === 'not_due') return '本次未开批'
+  if (current.batch_monitor?.origin === 'not_due') return current.batch_monitor.confirmed ? '本次未开批' : '未开批记录待核对'
   if (current.delivery_summaries?.length) return `已核对 ${current.delivery_summaries.length} 个目标端`
   if (current.run_result?.succeeded != null) return `成功请求 ${current.run_result.succeeded}`
   return '交付读数未知'
@@ -71,7 +71,7 @@ const triggerLabel = computed(() => {
 const dispatchLabel = computed(() => {
   const labels: Record<string, string> = {
     PENDING: '等待派发', CLAIMED: '已领取', SENDING: '正在发送', CONFIRMED: '已确认',
-    UNKNOWN: '派发待核对', FAILED: '派发失败',
+    UNKNOWN: '派发待核对', FAILED: '派发失败', REJECTED: '派发已拒绝',
   }
   return labels[props.run?.dispatch_phase ?? ''] ?? props.run?.dispatch_phase ?? '未观测'
 })
@@ -87,6 +87,7 @@ const activationLabel = computed(() => {
 const nextStep = computed(() => {
   const run = props.run
   if (!run) return ''
+  if (run.dispatch_phase === 'REJECTED') return '查看拒绝原因，核对运行配置后再发起'
   if (run.dispatch_phase === 'UNKNOWN' || run.activation_stage === 'unknown') return '等待控制端确认，必要时进入人工核对'
   if (run.dispatch_phase && !['CONFIRMED'].includes(run.dispatch_phase)) return '等待 Dispatcher 完成派发'
   if (run.exit_status === 'UNVERIFIED' || run.evidence_status === 'CONFLICT') return '检查退出和交付证据，保留资源占用'
@@ -108,6 +109,9 @@ const nextStep = computed(() => {
         <span v-if="run.runtime_stack && run.runtime_stack !== 'python'" class="badge mono">
           {{ run.runtime_stack }}
         </span>
+        <button class="run-link" type="button" :disabled="busy" @click="$emit('reload')">
+          刷新运行详情
+        </button>
         <div v-if="stopAction" class="run-actions">
           <ElButton
             type="danger"

@@ -39,13 +39,14 @@ from strider_console.models import (
 from strider_console.services import access, alerts, details, resources, snapshots
 from strider_console.services.snapshots import effective, request_digest
 from strider_console.services.triggers import attach_claims
+from tests.fixtures_release import CURRENT_STRIDER_VERSION
 from tests._sqlite_compat import make_sqlite_engine
 
-MANIFEST_AR = """apiVersion: strider.console/v1
+MANIFEST_AR = f"""apiVersion: strider.console/v1
 project: p4_ar
 framework:
   name: strider
-  version: 1.0.0a2
+  version: {CURRENT_STRIDER_VERSION}
 spiders:
   - name: books
     kind: Spider
@@ -65,7 +66,7 @@ spiders:
     parameters:
       type: object
       additionalProperties: false
-      properties: {}
+      properties: {{}}
   - name: air
     kind: AirSpider
     factory: p4_ar.workers:build_air
@@ -81,7 +82,7 @@ spiders:
     parameters:
       type: object
       additionalProperties: false
-      properties: {}
+      properties: {{}}
 """
 
 
@@ -102,7 +103,7 @@ def _setup_env(tmp_path: Path, monkeypatch, *, environment: str = "prod"):
         "ready": True,
         "backend": "local",
         "identity": "ident_ar1",
-        "strider": "1.0.0a2",
+        "strider": CURRENT_STRIDER_VERSION,
         "strict": True,
         "delivery": ["transactional"],
         "entries": {"air": "AirSpider"},
@@ -150,7 +151,7 @@ def _setup_env(tmp_path: Path, monkeypatch, *, environment: str = "prod"):
                 lock_digest="sha256:" + "2" * 64,
                 manifest=MANIFEST_AR,
                 registry={"books": "p4_ar.workers:build_books", "air": "p4_ar.workers:build_air"},
-                framework_version="1.0.0a2",
+                framework_version=CURRENT_STRIDER_VERSION,
                 validation={"verified": True},
             )
         )
@@ -417,6 +418,7 @@ def _seed_single_run(
                 activation_stage="activated",
                 owner_epoch=1,
                 exit_status=exit_status,
+                unverified_since=sa.func.utc_timestamp(6) if exit_status == "UNVERIFIED" else None,
                 exit_code=exit_code,
                 evidence_status=evidence_status,
             )
@@ -424,7 +426,8 @@ def _seed_single_run(
         conn.execute(
             crawl_run.update()
             .where(crawl_run.c.id == run_id)
-            .values(acceptance_status=acceptance_status)
+            .values(acceptance_status=acceptance_status, recovery_failure_at=sa.func.utc_timestamp(6),
+                    recovery_due_at=sa.func.utc_timestamp(6))
         )
         now_dt = datetime.now(UTC).replace(tzinfo=None)
         conn.execute(
@@ -453,7 +456,7 @@ def _seed_single_run(
                     "activation_stage": "activated",
                     "termination_unverified": False,
                     "launch_pending": False,
-                    "seeds": {"cursor": 2},
+                    "seeds": {"cursor": 2, "complete": False},
                     "identity": {"pid": 1234},
                 },
             )
@@ -501,7 +504,8 @@ def _fail_execution(engine, run_id: str, exec_id: str, *, job_id: str, exit_code
         conn.execute(
             crawl_run.update()
             .where(crawl_run.c.id == run_id)
-            .values(acceptance_status="FAILED")
+            .values(acceptance_status="FAILED", recovery_failure_at=sa.func.utc_timestamp(6),
+                    recovery_due_at=sa.func.utc_timestamp(6))
         )
         now_dt = datetime.now(UTC).replace(tzinfo=None)
         conn.execute(
@@ -530,7 +534,7 @@ def _fail_execution(engine, run_id: str, exec_id: str, *, job_id: str, exit_code
                     "activation_stage": "activated",
                     "termination_unverified": False,
                     "launch_pending": False,
-                    "seeds": {"cursor": 2},
+                    "seeds": {"cursor": 2, "complete": False},
                     "identity": {"pid": 1234},
                 },
             )
@@ -579,7 +583,8 @@ def test_oom_backoff_chain_and_exhausted_alert(tmp_path: Path, monkeypatch):
 
     fake_control = MagicMock()
     fake_control.routes = {"dep_ar1": {"control": "redis://fake"}}
-    fake_record = SimpleNamespace(successor_run_id=None, seed_cursor=2, seed_complete=False)
+    fake_record = SimpleNamespace(successor_run_id=None, seed_cursor=2, seed_complete=False,
+                                  seed_verified=2, seed_generation="g", seed_dataset="data", seed_intent=None)
     fake_current = {
         "status": "failed",
         "owner_epoch": 1,
@@ -587,7 +592,7 @@ def test_oom_backoff_chain_and_exhausted_alert(tmp_path: Path, monkeypatch):
             "termination_unverified": False,
             "launch_pending": False,
             "exit_proof": {"exit_code": 137, "source": "local", "observed_at": "2026-01-01T00:00:00Z"},
-            "seeds": {"cursor": 2},
+            "seeds": {"cursor": 2, "complete": False},
             "identity": {"pid": 1234},
         },
     }
@@ -603,6 +608,7 @@ def test_oom_backoff_chain_and_exhausted_alert(tmp_path: Path, monkeypatch):
                 "completed_keys": [],
                 "ready": 2,
                 "delayed": 0,
+                "completed": 0,
                 "tombstone_evictions": 0,
             },
             "outbox": {"succeeded": 0},
@@ -643,9 +649,14 @@ def test_oom_backoff_chain_and_exhausted_alert(tmp_path: Path, monkeypatch):
         assert det["auto_recovery_policy"]["max_retries"] == 2
         assert len(det["auto_recovery_attempts"]) == 1
         assert det["auto_recovery_attempts"][0]["state"] == "ACCEPTED"
+        # 原地接续沿用 Run ID，新执行不能把上一代的 ACCEPTED 当作自己的决定。
+        assert det["execution_id"] == exec2_id
+        assert det["auto_recovery_status"]["state"] == "UNKNOWN"
 
     # 第 2 次执行再次 OOM 失败 -> 指数退避 30 * 2^1 = 60s
     _fail_execution(engine, run_id, exec2_id, job_id="job_oom", exit_code=137)
+    with engine.begin() as conn:
+        assert details.detail(conn, op_actor, run_id)["auto_recovery_status"]["state"] == "PENDING"
     t1 = t0 + timedelta(seconds=90)
     assert schedule_auto_recoveries(engine, now=t1) == 1
     with engine.connect() as conn:
@@ -705,8 +716,6 @@ def test_hard_gates_user_stop_unverified_conflict_manual_review(tmp_path: Path, 
         "window_seconds": 3600,
         "window_max_restarts": 5,
     }
-    now = datetime.now(UTC).replace(tzinfo=None)
-
     # A. 用户主动停止：绝不重启也不生成 attempt
     eng_stop, op_stop, _, _ = _setup_env(tmp_path / "case_stop", monkeypatch, environment="prod")
     _seed_single_run(
@@ -718,8 +727,9 @@ def test_hard_gates_user_stop_unverified_conflict_manual_review(tmp_path: Path, 
         desired_state="STOP",
         exit_code=0,
     )
-    assert schedule_auto_recoveries(eng_stop, now=now) == 0
+    assert schedule_auto_recoveries(eng_stop) == 0
     with eng_stop.connect() as conn:
+        assert conn.scalar(sa.select(crawl_run.c.recovery_evaluation)) == "user_stopped"
         assert conn.execute(sa.select(auto_recovery_attempt)).all() == []
         assert conn.execute(sa.select(alert_notification)).all() == []
 
@@ -757,7 +767,12 @@ def test_hard_gates_user_stop_unverified_conflict_manual_review(tmp_path: Path, 
     for sub, expected_detail, kwargs in cases:
         eng, op_id, _, _ = _setup_env(tmp_path / sub, monkeypatch, environment="prod")
         run_id, _ = _seed_single_run(eng, job_id=f"job_{sub}", policy=policy, owner_id=op_id, **kwargs)
-        assert schedule_auto_recoveries(eng, now=now) == 1
+        # 未核实要实际等待 30 秒，冲突和人工核对立即阻断。
+        observed = datetime.now(UTC).replace(tzinfo=None)
+        if expected_detail == "exit_unverified":
+            assert schedule_auto_recoveries(eng, now=observed) == 0
+            observed += timedelta(seconds=30)
+        assert schedule_auto_recoveries(eng, now=observed) == 1
         with eng.connect() as conn:
             row = conn.execute(sa.select(auto_recovery_attempt)).one()
             assert row.crawl_run_id == run_id

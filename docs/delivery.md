@@ -8,7 +8,7 @@
 
 | 字段 | 作用 |
 | --- | --- |
-| `console.schema_revision` | 平台数据库要求的 Alembic 迁移版本（当前 `0020`） |
+| `console.schema_revision` | 平台数据库要求的 Alembic 迁移版本（当前 `0021`） |
 | `console.python_version` / `base_image` | 运行时 Python 与基础镜像版本 |
 | `strider.commit` / `tag` / `version` | 固定依赖的 Strider 源码提交、不可变标签与精确包版本 |
 | `strider.wheel_sha256` | 已发布 release wheel 文件的整包 SHA-256 |
@@ -33,7 +33,7 @@
 
 ```sh
 ./scripts/prepare-delivery \
-  --wheel /path/to/strider-1.0.0a2-py3-none-any.whl \
+  --wheel /path/to/strider-1.0.0a4-py3-none-any.whl \
   --write-evidence .delivery/verification.json
 ```
 
@@ -47,17 +47,17 @@
   --write-evidence .delivery/verification.json
 ```
 
-脚本会验证指定仓库中存在 `strider.commit`（`7bd66bc3775b9b49b5985d5795030dcdb4ac876f`），通过 `git archive` 导出纯净源码树并用 `uv --no-cache build --wheel` 构建，再以显式源码重建溯源模式（`--strider-repo ... --allow-source-rebuild`）与该提交的 `git archive` 逐文件比对、核验 `content_sha256` 并在核验证据中记录新制品的完整 `wheel_sha256`。
+脚本会验证指定仓库中存在 `strider.commit`（`bf2fc25d45581a97ba74cdc81d63246d1014a50e`），通过 `git archive` 导出纯净源码树并用 `uv --no-cache build --wheel` 构建，再以显式源码重建溯源模式（`--strider-repo ... --allow-source-rebuild`）与该提交的 `git archive` 逐文件比对、核验 `content_sha256` 并在核验证据中记录新制品的完整 `wheel_sha256`。
 
 ## 3. 单独执行交付核验（`scripts/verify-delivery`）
 
 ```sh
 # 1. 核验预制 wheel（默认同时强校验整包 wheel_sha256 与确定性 content_sha256）
-python3 scripts/verify-delivery --wheel .delivery/strider-1.0.0a2-py3-none-any.whl
+python3 scripts/verify-delivery --wheel .delivery/strider-1.0.0a4-py3-none-any.whl
 
 # 1b. 若为本地从固定 Git 提交重建的 wheel，必须同时指定 --strider-repo 与 --allow-source-rebuild
 python3 scripts/verify-delivery \
-  --wheel .delivery/strider-1.0.0a2-py3-none-any.whl \
+  --wheel .delivery/strider-1.0.0a4-py3-none-any.whl \
   --strider-repo /path/to/strider \
   --allow-source-rebuild
 
@@ -69,16 +69,28 @@ python3 scripts/verify-delivery --check-remote
 
 # 4. 生成绑定当前 Console 提交与制品摘要的复验证据
 .venv/bin/python scripts/verify-delivery \
-  --wheel .delivery/strider-1.0.0a2-py3-none-any.whl \
+  --wheel .delivery/strider-1.0.0a4-py3-none-any.whl \
   --installed --require-exact-version \
   --write-evidence .delivery/verification.json
 ```
 
-后台派发进程启动时（`Control.__init__`）也会自动执行运行时能力矩阵探测；若误装不兼容的旧版 `strider`（例如缺少 `create_run_once`、`RedisCooperation` 或 `resolve_commit_evidence`），进程会直接失败退出，不会带着残缺协议运行。
+### C01 实装准入
 
-## 4. 当前版本验收矩阵与实测记录
+当前未发布候选为 Strider 1.0.0a4，提交 `bf2fc25d45581a97ba74cdc81d63246d1014a50e`。清单中的 `LOCAL-ONLY-bf2fc25d4558` 是本地标识，未创建远端标签，wheel_url 留空。使用方式 B 传入实际 wheel。本版应核对 186 个 strider/ 文件，整包及内容摘要以联合清单为准。若本地有对应 Git 对象，可以在同一命令中核对两项摘要、固定提交和实装包。
 
-在保持 Web 进程不加载控制路由和业务代码的前提下，当前交付版本（Alembic 修订 `0020`）已补齐以下核心闭环并完成自动化与实栈复验：
+```sh
+.venv/bin/python scripts/verify-delivery \
+  --wheel .delivery/strider-1.0.0a4-py3-none-any.whl \
+  --strider-repo /path/to/strider --verify-file-sha256 --installed
+```
+
+- CLI 的 `--installed`、Dispatcher 的 Control 初始化、Node Agent 加载部署共用只读检查。清单按显式 `--manifest`、环境变量 `CONSOLE_RELEASE_MANIFEST`、项目文件的顺序选取。没有清单或无法读取即拒绝。实装必须精确匹配包版本、导入目录、框架文件数与内容摘要。兼容保留 `--require-exact-version`。部署发布物也必须指定相同版本。
+- Console 支持的 API 为 `strider.console/v1`。控制、证据、存储、Redis 身份、Strider 事务结算适配器要求字符串 `"3"/"2"/"3"/"1"/"2"`。清单和 `strider.protocols.console_protocols()` 须各自匹配，完整列出九项能力且不重复。另核对原生接口、参数及控制记录的内存往返。即使九项能力齐全，a3 的控制与存储协议仍为 v2。a2、a3 及缺证版本均禁止启动新执行。PythonScript 仍按 v1，历史事务结果须按原冻结版本读取。
+- 原始 wheel 整包和 Git 对象在交付时校验。后台启动不依赖保留压缩包或 Git 目录，不发命令、不写业务表。探针不证明结算、独立退出、恢复或真实写入已完成。C01 不自动放行 G1，仍须验证新事务适配器、旧快照、协作证据、预检及完整业务链。
+
+## 4. 验收矩阵与历史实测记录
+
+下表列出 Alembic 修订 `0020` 的历史覆盖范围和复验入口。当前两仓候选的验收结论须以同一组制品的实际结果为准。
 
 | 验收域 | 覆盖能力与关键约束 | 回归与实栈验收依据 |
 | --- | --- | --- |
@@ -117,26 +129,45 @@ print('Web isolation OK')
 # 4. 联合发布清单、预制 wheel 与实机/本地端到端验收（支持叠加 --mysql-url / --redis-url / --check-remote / --require-published）
 .venv/bin/python scripts/verify-e2e-live \
   --mode local-smoke \
-  --wheel .delivery/strider-1.0.0a2-py3-none-any.whl \
+  --wheel .delivery/strider-1.0.0a4-py3-none-any.whl \
   --write-evidence .delivery/e2e-acceptance.json
 ```
 
 ### 当前已知交付边界
 
-- **上游 Strider 候选发布状态**：`release-manifest.json` 中 `strider.published` 当前仍为 `false`，维护者需按第 5 节完成标签与 wheel 公开推送后，外部使用者方可在无本地输入条件下全自动重建。
+- **上游 Strider 候选发布状态**　清单标记 `strider.published=false`，下载地址为空。请单独取得清单锁定的 a4 wheel。发布后再用 `--check-remote` 核实远端可达性，运行时兼容性仍按第 3 节验证。
+
+#### 在专用引擎重放实机专项
+
+在干净检出的仓库根目录运行 [replay-console](../scripts/replay-console)。使用 Python 3.12 和一次性、独占的 Linux Docker 引擎。引擎须支持本地镜像 RepoDigests，提供容器可用的 `/usr/bin/docker` 和 `/var/run/docker.sock`，允许在构建时安装 Python 依赖。须预先创建指向该引擎的独立 context，禁止指向共享环境。容器、卷和自建网络必须为空。以下镜像标签取自当前联合清单。
+
+```bash
+ctx=console-replay
+for image in python:3.12.11-slim-bookworm redis:7.4.5-bookworm mysql:8.4.6; do
+  docker --context "$ctx" pull "$image" || exit 1
+done
+python3.12 scripts/replay-console --context "$ctx" \
+  --wheel .delivery/strider-1.0.0a4-py3-none-any.whl \
+  --output .delivery/replay-$(date +%Y%m%d-%H%M%S)
+```
+
+入口校验 wheel 文件摘要并在新镜像内核验原生能力，生成驱动所需的冻结记录，无需历史验收目录。默认依次执行 [146 项必验集合](../backend/tests/replay_cases.txt)（`special`）、F11 三档规模（`scale`）、`g1`、`g2`、`faults` 和 `c10`。前两组逐项核对 JUnit，缺项、替换、重复、跳过或失败均不通过。其余组按场景核对驱动完成记录。仅无 Git 元数据的导出副本需显式传入 `--base-commit` 和 40 位基线提交，不能据此认定已正式提交。
+
+输出目录必须尚不存在，保留本地日志和专项 XML。检查退出码、末行 `COMPLETE` 及引擎清理结果。结束后回收专用引擎。使用 `--suite` 选跑仅证明对应分组。常规 CI 不自动执行本入口，实机专项也不代替浏览器、升级回滚等完整联合验收。
+
+### 平台库从 0020 切换到 0021
+
+升级前暂停新增受理、排程和派发，核对未决执行、恢复尝试与活跃等待槽，在写者退出后备份。先用隔离库运行 `scripts/verify-mysql-migrations`。该脚本包含降库步骤，只可用于可丢弃的测试库。业务库升级按部署手册执行，所有 Console 进程应使用同一修订。旧版写者不维护新增时点与胜出触发 ID，不能混跑。
+
+- 新列均可空。[0021](../backend/migrations/versions/0021_recovery_and_pending.py) 不按创建时间补造历史异常，也不批量重排失败运行。旧执行若仍未核实，从首次可信观察开始计时并记录来源。已有阻断保留。切换前逐条核对旧的未决失败和占用。
+- 新槽冻结胜出请求的参数和计划来源。旧单次入槽仍按原触发记录和参数增量处理。旧槽已合并且无法还原胜出者时，记录 `pending_origin_unknown` 并中止，需核对原请求与已发送的 STOP。排队截止限制受理与晋升，不撤销已受理的运行。
+- 降回 0020 会删除本次新增的计时、评估进度与胜出来源。回退前停写、保存新事实，核对在途操作与可恢复的成套备份。无法无损恢复时保持暂停，不能直接降库继续派发。
 
 ## 5. 维护者公开发布 Strider 候选清单
 
-当前 `release-manifest.json` 中 `strider.published` 为 `false`，表示固定候选尚未推送到公开上游仓库。维护者执行以下发布动作后，外部使用者即可零本地输入完成重建：
+以下流程仅适用于另行获准发布、已通过协议验证且尚未公开的新候选。执行前将示例的提交、标签、版本和 wheel 文件名替换为该候选的实际值。
 
-1. 在 Strider 上游仓库为固定提交打不可变注解标签并推送：
-   ```sh
-   git -C /path/to/strider tag -a master 7bd66bc3775b9b49b5985d5795030dcdb4ac876f -m "Strider 1.0.0a2"
-   git -C /path/to/strider push origin master
-   ```
-2. 创建对应 GitHub Release `master`，上传经 `verify-delivery --verify-file-sha256` 校验通过的 `strider-1.0.0a2-py3-none-any.whl`（如需从全新构建重新生成，请同步更新 `release-manifest.json` 中的 `wheel_sha256`；`content_sha256` 保持不变）。
-3. 将 `release-manifest.json` 中 `strider.published` 改为 `true`，运行只读验证确认公网可达：
-   ```sh
-   python3 scripts/verify-delivery --check-remote
-   ```
+1. 获准发布后，为已验收的固定提交创建不可变发布标签并核实其指向。不得将本地标识或分支名直接作为发布标签。
+2. 上传经完整摘要核验的同一 wheel，将实际标签和下载地址写入清单。若制品字节不同，先重新验包并归档摘要。
+3. 确认远端来源可用后，将 `strider.published` 置为 true，再执行 `python3 scripts/verify-delivery --check-remote`。未通过时不得按公开发布交付。
 4. 在全新远端克隆目录执行 `./scripts/prepare-delivery --write-evidence .delivery/verification.json` 与 `.venv/bin/python scripts/verify-e2e-live --require-published --check-remote --mysql-url <DSN> --redis-url <URL> --write-evidence .delivery/e2e-acceptance.json`，确认独立重建与全量实机回归全部通过。

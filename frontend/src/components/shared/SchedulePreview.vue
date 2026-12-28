@@ -131,7 +131,7 @@ const emit = defineEmits<{
     </div>
 
     <label v-if="writable">
-      {{ kind === 'date' ? '错过允许延迟窗口（分钟，填 0 表示错过即跳过）' : '补跑窗口（分钟）' }}
+      {{ kind === 'date' ? '允许延迟（分钟，填 0 仍有 60 秒轮询宽限）' : '补跑窗口（分钟）' }}
       <ElInput
         :model-value="catchUpMinutes"
         aria-label="补跑窗口"
@@ -146,7 +146,7 @@ const emit = defineEmits<{
         采用固定周期（<code>fixed_rate</code>）：从计划时刻等间隔推进，不随单次执行耗时顺延。重叠冲突遵循作业重叠策略。
       </template>
       <template v-else-if="kind === 'date'">
-        单次定时到期触发一次后将自动关闭，不会重复执行；填 0 分钟表示错过即跳过（保留 60 秒轮询宽限）。
+        单次计划触发后自动关闭。延迟填 0 时保留 60 秒轮询宽限。排队也受此截止时间限制，过期后不再受理。
       </template>
       <template v-else>
         按日历 Cron 周期触发；重叠冲突遵循作业重叠策略。
@@ -174,7 +174,7 @@ const emit = defineEmits<{
         <time :datetime="time.utc">{{ time.utc.slice(0, 19).replace('T', '\n') }}</time>
       </div>
       <div v-if="preview.latest_start_at" class="time-pair latest-row">
-        <span>最晚允许启动：{{ preview.latest_start_at.local.replace('T', ' ') }}</span>
+        <span>最晚受理时间 {{ preview.latest_start_at.local.replace('T', ' ') }}</span>
         <span>{{ preview.latest_start_at.utc.slice(0, 19).replace('T', ' ') }} UTC</span>
       </div>
     </section>

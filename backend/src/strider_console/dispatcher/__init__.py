@@ -11,9 +11,11 @@ from strider_console.adapters.strider.dispatch import (
     AtCapacity,
     Conflict,
     Control,
+    InvalidStart,
     RejectedRecovery,
     Unavailable,
     Unconfirmed,
+    start_inputs,
 )
 from strider_console.dispatcher.isolation import (
     OUTCOME_NOOP,
@@ -133,6 +135,20 @@ def _intent(conn, ticket: Claim):
     return row
 
 
+def _node_not_ready(conn, row, worker, start):
+    # 全组尚未发送时可等待恢复。已有成员越过发送边界后，拒绝本次未发成员，
+    # 复用组取消流程请求同伴停止。已发成员仍须按各自原代次核实退出。
+    if row.snapshot.get("members") and conn.scalar(
+        sa.select(sa.exists().where(
+            out.execution_id.in_([m["execution_id"] for m in row.snapshot["members"]]),
+            out.action == "START", out.phase.in_(("SENDING", "UNKNOWN", "CONFIRMED")),
+        ))
+    ):
+        cancel_unstarted(conn, worker, start, rejected=True, reason="node_not_ready")
+        return
+    _write(conn, row, "PENDING", {"reason": "node_not_ready"})
+
+
 def _bind(control: Control, row, *, sending: bool):
     snapshot = row.snapshot
     if (
@@ -167,6 +183,7 @@ def send(engine: sa.Engine, control: Control, ticket: Claim, *, runtime_metrics=
     """执行 START 派发；返回显式路由三态 outcome，本地早退/未触及远端一律返回 OUTCOME_NOOP。"""
     from strider_console.dispatcher.recovery import (
         Blocked,
+        _with_prefix,
         _fetch_business_facts,
         _read_previous_control,
         _validate_business_facts,
@@ -196,19 +213,23 @@ def send(engine: sa.Engine, control: Control, ticket: Claim, *, runtime_metrics=
                 from strider_console.services.nodes import may_send
 
                 if not may_send(conn, row.snapshot):
-                    _write(conn, row, "PENDING", {"reason": "node_not_ready"})
+                    _node_not_ready(conn, row, worker, start)
                     return OUTCOME_NOOP
             is_script_cp_recovery = bool(
                 isinstance(worker.recovery, dict)
                 and worker.recovery.get("kind") == "script_checkpoint"
             )
-            needs_check = bool(row.recovery or row.snapshot.get("parent_run_id"))
             needs_fresh_check = bool(
-                row.snapshot.get("parent_run_id")
-                and not row.recovery
+                not row.recovery
                 and worker.role != "consumer"
+                and (
+                    row.snapshot.get("parent_run_id")
+                    or ("cooperation" not in row.snapshot and "sink_targets" in row.snapshot["deployment"])
+                )
             )
-            if needs_check:
+            needs_check = bool(row.recovery or row.snapshot.get("parent_run_id") or needs_fresh_check)
+            check_claims = needs_check or "cooperation" in row.snapshot
+            if check_claims:
                 if not resource_service.owns_claims(conn, worker, row.snapshot):
                     cancel_unstarted(conn, worker, start, rejected=True, reason="resource_changed")
                     return OUTCOME_NOOP
@@ -252,6 +273,8 @@ def send(engine: sa.Engine, control: Control, ticket: Claim, *, runtime_metrics=
     remote_contacted = False
     try:
         service = _bind(control, row, sending=True)
+        # 在 prepare_group、模板及指令写入前识别本地协议错误。只允许 CLAIMED 的同代领取者拒绝。
+        options, _ = start_inputs(row.snapshot, row.request_digest, script_cp_in)
         if "cooperation" in row.snapshot:
             # prepare_group 仅访问业务 Redis，不应把其本地/业务身份冲突误记为控制路由健康成功。
             control.prepare_group(row.snapshot)
@@ -265,10 +288,13 @@ def send(engine: sa.Engine, control: Control, ticket: Claim, *, runtime_metrics=
                     control, source, prev_ctrl_id, prev_digest, raise_transport=True
                 )
                 remote_contacted = True
-                facts = _fetch_business_facts(route, source)
+                facts = _with_prefix(_fetch_business_facts, prev_record)(route, source)
                 ext_payload = ("recovery", prev_record, prev_current, facts)
             elif needs_fresh_check:
-                facts = _fetch_business_facts(route, row.snapshot)
+                if "cooperation" in row.snapshot:
+                    facts = _fetch_business_facts(route, row.snapshot, prepared_plan=options["cooperation"])
+                else:
+                    facts = _fetch_business_facts(route, row.snapshot)
                 ext_payload = ("fresh", facts)
     except (Unavailable, IoDeadlineExceeded) as exc:
         if service is not None:
@@ -280,11 +306,15 @@ def send(engine: sa.Engine, control: Control, ticket: Claim, *, runtime_metrics=
             service.store.redis_client.close()
             service = None
         ext_error = ("conflict", exc)
-    except Blocked as exc:
+    except (Blocked, InvalidStart) as exc:
         if service is not None:
             service.store.redis_client.close()
             service = None
         ext_error = ("blocked", exc)
+    except Exception:
+        if service is not None:
+            service.store.redis_client.close()
+        raise
 
     # 阶段 3：短事务重新锁定 execution 与 START，核验状态/代次未漂移后置为 SENDING。
     with engine_db_lock(engine):
@@ -314,9 +344,9 @@ def send(engine: sa.Engine, control: Control, ticket: Claim, *, runtime_metrics=
 
                 if not may_send(conn, row.snapshot):
                     service.store.redis_client.close()
-                    _write(conn, row, "PENDING", {"reason": "node_not_ready"})
+                    _node_not_ready(conn, row, worker, start)
                     return OUTCOME_NOOP
-            if needs_check:
+            if check_claims:
                 try:
                     if not resource_service.owns_claims(conn, worker, row.snapshot):
                         raise Blocked("resource_changed")
@@ -347,7 +377,7 @@ def send(engine: sa.Engine, control: Control, ticket: Claim, *, runtime_metrics=
                             conn, source, previous, prev_record, prev_current
                         )
                         evidence = _validate_business_facts(conn, source, facts, cursor=cursor)
-                        if any(worker.recovery[k] != v for k, v in evidence.items()):
+                        if any(worker.recovery.get(k) != v for k, v in evidence.items()):
                             raise Blocked("target_unverified")
                     elif ext_payload is not None and ext_payload[0] == "fresh":
                         _validate_business_facts(conn, row.snapshot, ext_payload[1], fresh=True)
@@ -432,6 +462,8 @@ def _observe(
         else:
             result = control.observe(service, row.snapshot, row.request_digest, sending=sending)
         phase = "CONFIRMED"
+    except InvalidStart as exc:
+        phase, result = "REJECTED", {"reason": str(exc)}
     except RejectedRecovery:
         phase, result = "REJECTED", {"reason": "recovery_rejected"}
     except AtCapacity:

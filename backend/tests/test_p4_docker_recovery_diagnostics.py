@@ -10,6 +10,7 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 from uuid import uuid4
 
+import pytest
 import sqlalchemy as sa
 
 from strider_console.adapters.strider.diagnostics import _can_publish
@@ -29,9 +30,11 @@ from strider_console.models import (
     run_operation,
     trigger_record,
 )
+from strider_console.release_manifest import PROTOCOL_VERSIONS
 from strider_console.services import access, nodes, publications, resources, snapshots
 from strider_console.services.snapshots import effective, request_digest, supports_operation
 from strider_console.services.triggers import attach_claims
+from tests.fixtures_release import CURRENT_STRIDER_VERSION
 from tests._sqlite_compat import make_sqlite_engine
 
 MANIFEST_DOCKER_REC = """apiVersion: strider.console/v1
@@ -127,16 +130,23 @@ def test_docker_diagnostics_remote_drain_gate_and_operation_matrix():
     assert {"insufficient_slots", "project_quota_exceeded", "all_nodes_stale"} <= TRANSIENT_BLOCK_REASONS
 
 
-def test_docker_same_node_multislot_recover_and_cross_node_failover_rerun(tmp_path: Path, monkeypatch):
+@pytest.mark.parametrize(
+    ("version", "legacy"), [("1.0.0a2", True), (CURRENT_STRIDER_VERSION, True), (CURRENT_STRIDER_VERSION, False)]
+)
+def test_docker_same_node_multislot_recover_and_cross_node_failover_rerun(
+    tmp_path: Path, monkeypatch, version, legacy
+):
     pub_root = tmp_path / "pub"
     monkeypatch.setenv("CONSOLE_PUBLICATIONS", str(pub_root))
     engine = make_sqlite_engine(tmp_path / "p4_drec.db")
     checks = {
         "image_id": "sha256:" + "1" * 64,
         "python": "3.12.11",
-        "strider": "1.0.0a2",
+        "strider": version,
         "strict": True,
     }
+    if not legacy:
+        checks["docker_seed_protocol"] = dict(PROTOCOL_VERSIONS)
     checks_digest = publications.node_checks(checks)
     ident = "ident_p4_drec"
     rec_plan = {"binding_id": "b1", "snapshot_id": "s1", "seed_count": 10}
@@ -150,9 +160,9 @@ def test_docker_same_node_multislot_recover_and_cross_node_failover_rerun(tmp_pa
                 git_sha="1" * 40,
                 image_digest="sha256:" + "1" * 64,
                 lock_digest="sha256:" + "2" * 64,
-                manifest=MANIFEST_DOCKER_REC,
+                manifest=MANIFEST_DOCKER_REC.replace("1.0.0a2", version),
                 registry={"books": "p4_drec.workers:build_books"},
-                framework_version="1.0.0a2",
+                framework_version=version,
                 validation={"verified": True},
             )
         )
@@ -174,8 +184,9 @@ def test_docker_same_node_multislot_recover_and_cross_node_failover_rerun(tmp_pa
                     "delivery": ["transactional"],
                     "backend": "docker",
                     "identity": ident,
-                    "strider": "1.0.0a2",
+                    "strider": version,
                     "node_checks": checks_digest,
+                    **({} if legacy else {"docker_seed_protocol": checks["docker_seed_protocol"]}),
                     "sink_targets": {"books_sink": "books_tbl"},
                     "recovery": {"books": {"modes": ["checkpoint", "consume_only"], "plan": rec_plan}},
                     "resources": {
@@ -300,30 +311,50 @@ def test_docker_same_node_multislot_recover_and_cross_node_failover_rerun(tmp_pa
             )
         )
 
-    # 1. P0-1: 锁定版 strider 禁止 Docker 后端使用 recovery_mode!=none 或原地 recover，应明确拒绝
-    with patch("strider_console.api.platform_engine", return_value=engine):
-        client = create_app().test_client()
-        bad_job = client.post(
-            "/api/v1/jobs",
-            json={
-                "project_id": "p4_drec",
-                "environment": "prod",
-                "entry": "books",
-                "expected_default_revision": 1,
-                "recovery_mode": "checkpoint",
-            },
-            headers={"Authorization": f"Bearer {op_tok}"},
-        )
-        assert bad_job.status_code == 400
-        assert bad_job.get_json()["error"] == "unsupported_recovery"
+    if legacy:
+        # 历史节点未核验投种协议，不能创建恢复作业或原地恢复。
+        with patch("strider_console.api.platform_engine", return_value=engine):
+            client = create_app().test_client()
+            bad_job = client.post(
+                "/api/v1/jobs",
+                json={
+                    "project_id": "p4_drec",
+                    "environment": "prod",
+                    "entry": "books",
+                    "expected_default_revision": 1,
+                    "recovery_mode": "checkpoint",
+                },
+                headers={"Authorization": f"Bearer {op_tok}"},
+            )
+            if version == "1.0.0a2":
+                assert bad_job.status_code == 409
+                assert bad_job.get_json()["error"] == "entry_not_ready"
+            else:
+                assert bad_job.status_code == 400
+                assert bad_job.get_json()["error"] == "unsupported_recovery"
 
-        sub_rec = client.post(
-            f"/api/v1/runs/{run_id}/recover",
-            json={"execution_id": ex_id},
-            headers={"Authorization": f"Bearer {op_tok}", "Idempotency-Key": "k-rec-1"},
-        )
-        assert sub_rec.status_code == 409
-        assert sub_rec.get_json()["error"] == "unsupported_release"
+            sub_rec = client.post(
+                f"/api/v1/runs/{run_id}/recover",
+                json={"execution_id": ex_id},
+                headers={"Authorization": f"Bearer {op_tok}", "Idempotency-Key": "k-rec-1"},
+            )
+            assert sub_rec.status_code == 409
+            assert sub_rec.get_json()["error"] == "unsupported_release"
+
+            denied = client.post(
+                f"/api/v1/runs/{run_id}/rerun",
+                json={"execution_id": ex_id},
+                headers={"Authorization": f"Bearer {op_tok}", "Idempotency-Key": "legacy-rerun"},
+            )
+            assert denied.status_code == 409 and denied.get_json()["error"] == "unsupported_release"
+        return
+
+    with engine.connect() as conn:
+        frozen = conn.scalar(sa.select(crawl_run.c.snapshot).where(crawl_run.c.id == run_id))
+    assert supports_operation(frozen, "recover")
+    assert effective(frozen, "new", "next", {"node": {**placements, "slots": [2, 3]}})["deployment"]["node"]["slots"] == [2, 3]
+    with pytest.raises(ValueError, match="前序控制节点"):
+        effective(frozen, "new", "next", {"node": {**placements, "id": "node-b"}})
 
     # 2. 释放运行 1 全部占用并把 node-a 停收，验证 Docker 独立 rerun 自动跨节点故障漂移至 node-b（占 2 槽）
     with engine.connect() as conn:
@@ -353,7 +384,10 @@ def test_docker_same_node_multislot_recover_and_cross_node_failover_rerun(tmp_pa
         "check": {"gaps": [], "inputs": {"books_sink": {"receipts": Counter(), "commits": []}}},
         "inventory": {
             "task_dispatch": "NOT_APPLICABLE",
-            "queue": {"pending_keys": [], "completed_keys": [], "ready": 0, "delayed": 0},
+            "queue": {
+                "pending_keys": [], "completed_keys": [],
+                "ready": 0, "delayed": 0, "completed": 0, "tombstone_evictions": 0,
+            },
             "outbox": {"succeeded": 0},
         },
         "gaps": [],
@@ -381,11 +415,11 @@ def test_cooperative_rerun_dispatch_consumer_seeder_profile_and_digest_guard(tmp
     pub_root = tmp_path / "pub_coop"
     monkeypatch.setenv("CONSOLE_PUBLICATIONS", str(pub_root))
     engine = make_sqlite_engine(tmp_path / "p4_coop_rerun.db")
-    manifest_coop = """apiVersion: strider.console/v1
+    manifest_coop = f"""apiVersion: strider.console/v1
 project: p4_coop
 framework:
   name: strider
-  version: 1.0.0a2
+  version: {CURRENT_STRIDER_VERSION}
 spiders:
   - name: books
     kind: Spider
@@ -405,9 +439,10 @@ spiders:
     parameters:
       type: object
       additionalProperties: false
-      properties: {}
+      properties: {{}}
 """
-    checks = {"image_id": "sha256:" + "1" * 64, "python": "3.12.11", "strider": "1.0.0a2", "strict": True}
+    checks = {"image_id": "sha256:" + "1" * 64, "python": "3.12.11", "strider": CURRENT_STRIDER_VERSION, "strict": True}
+    checks["docker_seed_protocol"] = dict(PROTOCOL_VERSIONS)
     checks_digest = publications.node_checks(checks)
     ident = "ident_coop1"
     with engine.begin() as conn:
@@ -421,7 +456,7 @@ spiders:
                 lock_digest="sha256:" + "2" * 64,
                 manifest=manifest_coop,
                 registry={"books": "p4_coop.workers:build_books"},
-                framework_version="1.0.0a2",
+                framework_version=CURRENT_STRIDER_VERSION,
                 validation={"verified": True},
             )
         )
@@ -443,10 +478,11 @@ spiders:
                     "delivery": ["transactional"],
                     "backend": "docker",
                     "identity": ident,
-                    "strider": "1.0.0a2",
+                    "strider": CURRENT_STRIDER_VERSION,
                     "node_checks": checks_digest,
+                    "docker_seed_protocol": checks["docker_seed_protocol"],
                     "sink_targets": {"books_sink": "books_tbl"},
-                    "cooperation": {"entry": "books", "consumers": 1, "binding_id": "b1", "snapshot_id": "s1"},
+                    "cooperation": {"entry": "books", "consumers": 1, "binding_id": "b1", "snapshot_id": "s1", "seed_count": 3},
                     "resources": {
                         "app_redis": {"kind": "redis", "db": 0, "generation": 1},
                         "app_mysql": {"kind": "mysql", "db": "appdb"},
@@ -556,7 +592,10 @@ spiders:
         "check": {"gaps": [], "inputs": {"books_sink": {"receipts": Counter(), "commits": []}}},
         "inventory": {
             "task_dispatch": "NOT_APPLICABLE",
-            "queue": {"pending_keys": [], "completed_keys": [], "ready": 0, "delayed": 0},
+            "queue": {
+                "pending_keys": [], "completed_keys": [],
+                "ready": 0, "delayed": 0, "completed": 0, "tombstone_evictions": 0,
+            },
             "outbox": {"succeeded": 0},
         },
         "gaps": [],
@@ -568,6 +607,13 @@ spiders:
         rr = conn.execute(sa.select(run_operation).where(run_operation.c.id == op_id_rr)).one()
         assert rr.state == "ACCEPTED", rr.reason
         child_id = rr.response["crawl_run_id"]
+        parent = conn.scalar(sa.select(crawl_run.c.snapshot).where(crawl_run.c.id == run_id))
+        child = conn.scalar(sa.select(crawl_run.c.snapshot).where(crawl_run.c.id == child_id))
+        assert child["cooperation"]["seed_count"] == parent["cooperation"]["seed_count"] == 3
+        assert child["runtime_run_id"] != parent["runtime_run_id"]
+        assert {m["control_run_id"] for m in parent["members"]}.isdisjoint(
+            m["control_run_id"] for m in child["members"]
+        )
         child_execs = conn.execute(sa.select(execution).where(execution.c.crawl_run_id == child_id)).all()
         consumer = next(e for e in child_execs if e.role == "consumer")
         out_row = conn.execute(
@@ -586,7 +632,10 @@ spiders:
         "check": {"gaps": [], "inputs": {"books_sink": {"receipts": Counter(), "commits": []}}},
         "inventory": {
             "task_dispatch": "NOT_APPLICABLE",
-            "queue": {"pending_keys": ["already_seeded"], "completed_keys": [], "ready": 1, "delayed": 0},
+            "queue": {
+                "pending_keys": ["already_seeded"], "completed_keys": [],
+                "ready": 1, "delayed": 0, "completed": 0, "tombstone_evictions": 0,
+            },
             "outbox": {"succeeded": 0},
         },
         "gaps": [],
@@ -626,7 +675,7 @@ spiders:
     agent._redis = MagicMock()
     agent._redis.get.return_value = json.dumps({"profile": "heavy-mem", "digest": "wrong_digest"}).encode()
     agent.store = MagicMock()
-    agent.store.get_run.return_value = SimpleNamespace(
+    agent.store.get.return_value = SimpleNamespace(
         request_digest="real_digest",
         cooperation=SimpleNamespace(seeder_id="run_seeder_1"),
     )

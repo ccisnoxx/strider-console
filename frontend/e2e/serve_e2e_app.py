@@ -26,6 +26,7 @@ from strider_console.manifest import parse_manifest  # noqa: E402
 from strider_console.models import (  # noqa: E402
     alert_state,
     audit_log,
+    auto_recovery_attempt,
     crawl_run,
     deployment,
     deployment_default,
@@ -37,6 +38,7 @@ from strider_console.models import (  # noqa: E402
     resource_claim,
     run_business_metrics,
     run_checkpoint,
+    run_event,
     trigger_record,
 )
 from strider_console.services import access, resources  # noqa: E402
@@ -46,12 +48,13 @@ from strider_console.services.run_directives import (  # noqa: E402
     canonical_json_sha256,
 )
 from tests._sqlite_compat import make_sqlite_engine  # noqa: E402
+from tests.fixtures_release import CURRENT_STRIDER_VERSION  # noqa: E402
 
-MANIFEST_E2E = """apiVersion: strider.console/v1
+MANIFEST_E2E = f"""apiVersion: strider.console/v1
 project: proj_e2e
 framework:
   name: strider
-  version: "1.0.0a2"
+  version: "{CURRENT_STRIDER_VERSION}"
 entries:
   - name: resumable_script
     kind: PythonScript
@@ -136,7 +139,7 @@ entries:
 
 
 def _seed_db(db_path: Path):
-    parsed_manifest = parse_manifest(MANIFEST_E2E, framework_version="1.0.0a2")
+    parsed_manifest = parse_manifest(MANIFEST_E2E, framework_version=CURRENT_STRIDER_VERSION)
     e2e_contracts = {
         name: expected_script_contract(entry)
         for name, entry in parsed_manifest.entries.items()
@@ -166,7 +169,7 @@ def _seed_db(db_path: Path):
                     "resumable_script": "e2e_pkg._entries:build_resumable",
                     "partner_sync": "e2e_pkg._entries:build_partner",
                 },
-                framework_version="1.0.0a2",
+                framework_version=CURRENT_STRIDER_VERSION,
                 validation={"verified": True},
             )
         )
@@ -199,7 +202,7 @@ def _seed_db(db_path: Path):
                     "resumable_script": "e2e_pkg._entries:build_resumable",
                     "partner_sync": "e2e_pkg._entries:build_partner",
                 },
-                framework_version="1.0.0a2",
+                framework_version=CURRENT_STRIDER_VERSION,
                 validation={"verified": True, "git_ref": "refs/tags/v0.9"},
                 created_at=now - timedelta(hours=4),
             )
@@ -645,9 +648,79 @@ def _seed_db(db_path: Path):
     return engine
 
 
+def _recovery_fixture(app, engine):
+    """仅控制 E2E 临时库中的两条运行。浏览器始终走正式详情接口。"""
+    rid, child = "run_recovery", "run_successor"
+    with engine.begin() as conn:
+        template = conn.scalar(sa.select(crawl_run.c.snapshot).where(crawl_run.c.id == "run_cp_e2e_1"))
+        for key in (rid, child):
+            conn.execute(trigger_record.insert().values(
+                id="tr_" + key, job_id="job_mall_a", trigger_key=key, caller="e2e_op",
+                source="manual" if key == rid else "auto_recovery", decision="ACCEPTED",
+                request_digest="c" * 64, response={"crawl_run_id": key},
+            ))
+            snapshot = dict(
+                template, trigger_id="tr_" + key, crawl_run_id=key, execution_id="exec_" + key,
+                runtime_run_id="rt_" + key, control_run_id="ctrl_" + key,
+                auto_recovery_policy={"enabled": True, "strategy": "rerun_only", "max_retries": 2,
+                                      "window_seconds": 3600, "window_max_restarts": 3},
+            )
+            conn.execute(crawl_run.insert().values(
+                id=key, trigger_id=snapshot["trigger_id"], snapshot=snapshot,
+                runtime_run_id=snapshot["runtime_run_id"], parent_run_id=rid if key == child else None,
+                acceptance_status="FAILED" if key == rid else "PASSED",
+            ))
+            conn.execute(execution.insert().values(
+                id=snapshot["execution_id"], crawl_run_id=key, role="worker", slot=0, attempt=1,
+                control_ref="ctrl-e2e", namespace="e2e", control_run_id=snapshot["control_run_id"],
+                owner_epoch=1, control_status="failed" if key == rid else "succeeded",
+                exit_status="VERIFIED", evidence_status="CONFIRMED", exit_code=int(key == rid),
+            ))
+            conn.execute(dispatch_outbox.insert().values(
+                id="out_" + key, execution_id=snapshot["execution_id"], action="START",
+                request_digest="c" * 64, phase="CONFIRMED",
+            ))
+            conn.execute(run_event.insert().values(
+                id="ev_" + key, crawl_run_id=key, execution_id=snapshot["execution_id"], owner_epoch=1,
+                source="assessment", event_key="1", occurred_at=sa.func.utc_timestamp(6),
+                payload={"settled": True, "acceptance_status": "FAILED" if key == rid else "PASSED"},
+            ))
+
+    @app.post("/__e2e__/recovery/<state>")
+    def set_recovery(state):
+        if state not in {"PENDING", "SCHEDULED", "EXECUTING", "ACCEPTED", "CANCELLED",
+                         "BLOCKED", "EXHAUSTED", "MANUAL", "NOT_REQUIRED"}:
+            return "", 400
+        now = datetime.now(UTC).replace(tzinfo=None)
+        with engine.begin() as conn:
+            conn.execute(auto_recovery_attempt.delete().where(auto_recovery_attempt.c.id == "ar_e2e"))
+            conn.execute(run_event.delete().where(run_event.c.id == "manual_e2e"))
+            conn.execute(crawl_run.update().where(crawl_run.c.id == rid).values(
+                recovery_failure_at=now,
+                recovery_due_at=now if state in ("PENDING", "MANUAL") else None,
+                recovery_evaluation="policy_mismatch" if state == "NOT_REQUIRED" else None,
+            ))
+            if state == "MANUAL":
+                conn.execute(run_event.insert().values(
+                    id="manual_e2e", source="manual", event_key="1", owner_epoch=1,
+                    crawl_run_id=rid, execution_id="exec_" + rid, occurred_at=now,
+                    payload={"reason": "manual_review_requested"},
+                ))
+            elif state not in ("PENDING", "NOT_REQUIRED"):
+                conn.execute(auto_recovery_attempt.insert().values(
+                    id="ar_e2e", project_id="proj_e2e", environment="prod", job_id="job_mall_a",
+                    crawl_run_id=rid, root_crawl_run_id=rid, source_execution_id="exec_" + rid,
+                    attempt_no=1, policy_revision=1, strategy="rerun", trigger_reason="runtime_failed",
+                    state=state, scheduled_at=now + timedelta(seconds=60) if state == "SCHEDULED" else now,
+                    target_crawl_run_id=child if state == "ACCEPTED" else None,
+                    target_execution_id="exec_" + child if state == "ACCEPTED" else None,
+                ))
+        return "", 204
+
+
 def main() -> int:
     port = int(os.environ.get("PLAYWRIGHT_E2E_PORT", "28765"))
-    ui_root = REPO_ROOT / "frontend" / "dist"
+    ui_root = Path(os.environ.get("PLAYWRIGHT_UI_ROOT", REPO_ROOT / "frontend" / "dist"))
     if not (ui_root / "index.html").is_file():
         print(f"Missing built frontend dist at {ui_root}", file=sys.stderr)
         return 2
@@ -663,6 +736,7 @@ def main() -> int:
             ),
         ):
             app = create_app()
+            _recovery_fixture(app, engine)
             server = make_server("127.0.0.1", port, app, threaded=True)
 
             def _stop(_sig, _frame):

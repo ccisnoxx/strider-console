@@ -15,6 +15,7 @@ from strider_console.manifest import (
     SCRIPT_KIND,
     VERSION_RE,
     Spider,
+    valid_binding_meta,
     valid_identifier,
     valid_targets,
 )
@@ -335,20 +336,82 @@ def _isolation_verified(policy: dict | None, sink_targets: dict, sink_isolation:
     return True
 
 
-def _observe(worker, bindings_spec: dict, resource_policy: dict | None = None):
+def _standard_not_due_path(worker):
+    """a3 即使未到期也会运行 add_task、外层回调和关闭逻辑。直接写库不会产生 sink 收据。"""
+    from strider import BatchSpider
+    from strider.core.base_parser import BaseParser, TaskParser
+
+    return (
+        getattr(worker.run_blocking, "__func__", None) is BatchSpider.run_blocking
+        and getattr(worker.start, "__func__", None) is BatchSpider.start
+        and getattr(worker.run, "__func__", None) is BatchSpider.run
+        and getattr(worker.add_task, "__func__", None) is TaskParser.add_task
+        and getattr(worker.close, "__func__", None) is BaseParser.close
+        and not callable(worker._begin_callback) and not callable(worker._end_callback)
+    )
+
+
+def observe_sinks(worker):
+    """a4 的 ctx.pipelines 仅含默认首槽。只读已构造的路由，不能重新调用管线工厂。"""
+    from strider.pipelines import resolve_commit_evidence
+    from strider.pipelines.mysql_pipeline import MysqlPipeline
+    from strider.pipelines.receipt import IdempotentPipelineWrapper
+    from strider.pipelines.sink_router import resolve_pipeline_id
+
+    from strider_console.adapters.strider import commit_schema
+
+    ctx = worker.context
+    pipeline = worker.pipeline
+    router = ctx._sink_router
+    if router._allow_legacy_item_pipelines:
+        raise TypeError("不能预先冻结逐条指定的动态管线")
+    targets, policies = {}, {}
+    for route, slots in [("default", router._default_slots), *router._named_route_slots.items()]:
+        for slot in slots:
+            for target in slot:
+                pipe, sink_id = target.pipe, target.pid
+                # a4 的能力探针按 default 解析包装器。先独立验证路由收据身份，再核验内层原生 DML。
+                if (
+                    not isinstance(pipe, IdempotentPipelineWrapper)
+                    or pipe._store is not ctx.receipt_store or pipe._pipeline_name != sink_id
+                    or resolve_pipeline_id(pipe, route) != sink_id
+                    or target.guarantee != "transactional"
+                    or not resolve_commit_evidence(pipe._inner, ctx.receipt_store)
+                ):
+                    raise TypeError("需要同一目标的事务收据和原生提交证据")
+                table = _pipeline_table(pipe._inner)
+                policy = _pipeline_write_policy(pipe._inner)
+                if targets.setdefault(sink_id, table) != table or policies.setdefault(sink_id, policy) != policy:
+                    raise TypeError("同一路由的并发实例声明了不同写入目标")
+    if (
+        not valid_targets(targets) or targets.keys() != router._static_ids
+        or getattr(ctx.receipt_store, "commit_table", None) != commit_schema.COMMITS
+        or getattr(ctx.receipt_store, "_receipt_table", None) != commit_schema.RECEIPTS
+        or getattr(ctx.receipt_store, "_fence_table", None) != commit_schema.FENCES
+    ):
+        raise TypeError("写入端身份或证据表不匹配")
+    if (
+        not isinstance(pipeline, MysqlPipeline)
+        or not any(getattr(p, "_inner", p) is pipeline for p in ctx.pipelines)
+        or not pipeline.supports_receipt_store(ctx.receipt_store)
+    ):
+        raise TypeError("需要同库事务收据")
+
+    # a4 execute_batch_in_transaction 在收据库取连接，同配置的管线池仍可能指向旧实例。
+    return targets, policies, ctx.receipt_store._db
+
+
+def _observe(worker, bindings_spec: dict, resource_policy: dict | None = None, *, resolved_parameters=None):
     from strider import (
         AirSpider,
         BatchSpider,
         InMemoryEventOutboxStore,
-        RedisEventOutboxStore,
         Spider,
         TaskSpider,
     )
-    from strider.pipelines import resolve_commit_evidence
-    from strider.pipelines.mysql_pipeline import MysqlPipeline
-    from strider.pipelines.sink_router import resolve_pipeline_id
     from strider.queue import InMemoryLeaseQueue, RedisLeaseQueue
 
+    from strider_console.adapters.strider import commit_schema
     from strider_console.adapters.strider.redis_identity import read_redis_identity
 
     ctx = worker.context
@@ -360,6 +423,17 @@ def _observe(worker, bindings_spec: dict, resource_policy: dict | None = None):
     bindings = {}
     redis_process_ids = {}
     redis_generations = {}
+    # a3 RuntimeContext 将 Redis 事件箱绑定到本次运行，不能按视图的具体类型判断后端。
+    events = None
+    if task or isinstance(parser, Spider):
+        from strider.diagnostics import event_inventory
+
+        events = event_inventory(ctx.event_outbox)
+        if (
+            events.scope.backend != "redis_outbox" or events.scope.runtime_run_id != ctx.run_id
+            or events.scope.namespace != ctx.queue.queue_id or len(events.scope.sources) != 1
+        ):
+            raise TypeError("任务事件与实际运行或队列不匹配")
     if (
         isinstance(parser, AirSpider)
         and isinstance(ctx.queue, InMemoryLeaseQueue)
@@ -370,7 +444,7 @@ def _observe(worker, bindings_spec: dict, resource_policy: dict | None = None):
     elif (
         isinstance(parser, (Spider, TaskSpider, BatchSpider))
         and isinstance(ctx.queue, RedisLeaseQueue)
-        and isinstance(ctx.event_outbox, RedisEventOutboxStore)
+        and events is not None
         and redis_alias is not None
     ):
         kind = "Spider"
@@ -388,6 +462,9 @@ def _observe(worker, bindings_spec: dict, resource_policy: dict | None = None):
             "instance": ident.dataset_id,
             "db": int(client.client_info()["db"]),
         }
+        origin = events.scope.sources[0]
+        if origin.db != observed_redis["db"] or origin.process_run_id != ident.process_run_id:
+            raise TypeError("任务事件与队列所在 Redis 实例不匹配")
         if "generation" in spec:
             observed_redis["generation"] = ident.generation
         elif ident.generation != 1:
@@ -399,64 +476,47 @@ def _observe(worker, bindings_spec: dict, resource_policy: dict | None = None):
         raise TypeError("爬虫类型与实际队列或事件后端不匹配")
 
     stats = worker.executor.stats()
-    pipeline = worker.pipeline
-    targets = {}
-    pipe_write_policies = {}
-    for pipe in ctx.pipelines:
-        sink_id = resolve_pipeline_id(pipe)
-        table = _pipeline_table(pipe)
-        if not table or not resolve_commit_evidence(pipe, ctx.receipt_store):
-            raise TypeError("需要可验证的事务提交证据与目标表")
-        targets[sink_id] = table
-        pipe_write_policies[sink_id] = _pipeline_write_policy(pipe)
-    if (
-        not valid_targets(targets)
-        or len(targets) != len(ctx.pipelines)
-        or getattr(ctx.receipt_store, "commit_table", None) != "strider_sink_commits"
-    ):
-        raise TypeError("写入端身份或证据表不匹配")
-    sink = next(p for p in ctx.pipelines if p.pipeline_id == pipeline.pipeline_id)
-    if (
-        not isinstance(pipeline, MysqlPipeline)
-        or sink.pipeline_id != pipeline.pipeline_id
-        or not pipeline.supports_receipt_store(ctx.receipt_store)
-    ):
-        raise TypeError("需要同库事务收据")
-
-    db = pipeline.to_db
+    targets, pipe_write_policies, db = observe_sinks(worker)
     batch_config = None
     if task:
-        from strider.core.task_runtime import MysqlBatchCoordinator, MysqlTaskSource
-        from strider.diagnostics import dispatch_inventory, task_inventory
+        from strider.core.task_runtime import MysqlBatchCoordinator
 
+        from strider_console.adapters.strider.batches import batch_facts
+        from strider_console.adapters.strider.commits import ReadConnection
+        from strider_console.adapters.strider.tasks import check_task_source, task_facts
+        from strider_console.manifest import valid_current_batch
+        from strider_console.services.task_facts import fresh_source
+
+        if parser is not worker or worker.runner.context is not ctx or worker.runner is not worker._task_runner:
+            raise TypeError("任务运行器与实际 Worker 不匹配")
         source = worker.runner.task_source
-        if (
-            not isinstance(source, MysqlTaskSource)
-            or source.db is not db
-            or not valid_identifier(source.task_table)
-            or task_inventory(source).missing
-            or dispatch_inventory(worker.runner.dispatch_store, ctx.run_id).missing
-        ):
-            raise TypeError("任务源或派发表与部署不匹配")
+        check_task_source(source, worker.runner.dispatch_store, db)
         if kind == "BatchSpider":
+            from strider_console.services.snapshots import request_digest
+
             coordinator = worker.runner.batch_coordinator
             if (
                 not isinstance(coordinator, MysqlBatchCoordinator)
                 or coordinator._db is not db
                 or not valid_identifier(coordinator._table)
                 or coordinator._legacy_unscoped_batch_table
-                or worker.runner._max_batches != 1
+                or worker.runner._max_batches != 1 or worker.runner.config.keep_alive
             ):
                 raise TypeError("单批协调器与部署不匹配")
             batch_config = {
                 "source": source.task_table,
                 "table": coordinator._table,
                 "name": coordinator.batch_name,
+                "runs_table": worker.batch_runs_table,
+                "not_due_parameters_digest": (
+                    request_digest(resolved_parameters)
+                    if resolved_parameters is not None and _standard_not_due_path(worker) else None
+                ),
             }
-            runs_table = getattr(worker, "batch_runs_table", None)
-            if not valid_identifier(runs_table):
-                raise TypeError("批次运行记录表名称无效")
-            batch_config["runs_table"] = runs_table
+            if not valid_current_batch(batch_config) or worker.batch_runs_table != coordinator.batch_runs_table:
+                raise TypeError("批次运行记录表与同版协调器不匹配")
+        elif worker.runner.batch_coordinator is not None:
+            raise TypeError("普通任务不能使用批次协调器")
 
     sink_isolation = {}
     lock_mode = (
@@ -466,13 +526,19 @@ def _observe(worker, bindings_spec: dict, resource_policy: dict | None = None):
     )
     conn, cursor = db.get_connection()
     try:
+        if task:
+            cursor.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+            cursor.execute("START TRANSACTION WITH CONSISTENT SNAPSHOT, READ ONLY")
         cursor.execute("SELECT DATABASE(), @@server_uuid")
-        database, server = cursor.fetchone()
-        cursor.execute("SELECT run_id,request_id FROM strider_sink_receipts LIMIT 0")
-        cursor.execute("SELECT run_id,request_id FROM strider_task_fences LIMIT 0")
-        cursor.execute("SELECT run_id,sink_id,commit_id,result FROM strider_sink_commits LIMIT 0")
+        # a3 默认使用流式 SSCursor，下一条语句前须连同结果结束标志一起读完。
+        (database, server), = cursor.fetchall()
+        commit_schema.check_commit_schema(cursor)
+        for ledger in (commit_schema.RECEIPTS, commit_schema.FENCES, commit_schema.COMMITS):
+            cursor.execute(f"SELECT * FROM {ledger} LIMIT 0")
+            cursor.fetchall()
         for table in set(targets.values()):
             cursor.execute(f"SELECT 1 FROM {table} LIMIT 0")
+            cursor.fetchall()
         if lock_mode in ("partition_mutex", "concurrent_write"):
             for sink_id, table in sorted(targets.items()):
                 sink_isolation[sink_id] = probe_mysql_sink_isolation(
@@ -482,19 +548,20 @@ def _observe(worker, bindings_spec: dict, resource_policy: dict | None = None):
                     policy=resource_policy,
                     pipeline_write_policy=pipe_write_policies.get(sink_id),
                 )
-        if batch_config:
-            cursor.execute(
-                "SELECT id,batch_name,batch_epoch,opening_stage,is_done,total_count,done_count,"
-                f"fail_count FROM {batch_config['table']} LIMIT 0"
+        if task:
+            reader = ReadConnection(conn)
+            facts = (
+                batch_facts(reader, batch_config, ctx.run_id)
+                if batch_config else task_facts(reader, source.task_table, ctx.run_id)
             )
-            cursor.execute(f"SELECT id,state,batch_epoch FROM {batch_config['source']} LIMIT 0")
-            if batch_config.get("runs_table"):
-                cursor.execute(
-                    "SELECT runtime_run_id,coordinator,batch_name,origin,batch_id,batch_epoch,"
-                    f"closed_by FROM {batch_config['runs_table']} LIMIT 0"
-                )
+            if not fresh_source(kind, facts):
+                raise TypeError("任务库存、运行收据、开批或派发状态未通过预检")
     finally:
-        db.close_connection(conn, cursor)
+        try:
+            if task:
+                conn.rollback()
+        finally:
+            db.close_connection(conn, cursor)
 
     return {
         "name": ctx.config.spider_name,
@@ -512,11 +579,11 @@ def _observe(worker, bindings_spec: dict, resource_policy: dict | None = None):
         "outbox": outbox,
         "seeded": stats.seeded_count,
         "enqueued": stats.enqueue_attempted,
-        "events": sum(ctx.event_outbox.stats().values()),
-        "pipeline": sink.pipeline_id,
+        "events": sum((events if events is not None else ctx.event_outbox.stats()).values()),
+        "pipeline": worker.pipeline.pipeline_id,
         "sink_targets": targets,
         **({"sink_isolation": sink_isolation} if sink_isolation else {}),
-        "delivery": [s["delivery_guarantee"] for s in ctx.sink_health()],
+        "delivery": ["transactional"] * len(targets),
         **({"redis_process_ids": redis_process_ids} if redis_process_ids else {}),
         **({"redis_generations": redis_generations} if redis_generations else {}),
         "bindings": {
@@ -526,11 +593,28 @@ def _observe(worker, bindings_spec: dict, resource_policy: dict | None = None):
     }
 
 
-def _plan_meta(plan) -> dict:
-    meta = {"binding_id": plan.binding_id, "snapshot_id": plan.snapshot_id}
-    if getattr(plan, "seed_count", None) is not None:
-        meta["seed_count"] = plan.seed_count
-    return meta
+def _cooperation_binding(target):
+    binding = getattr(target, "__strider_cooperation_binding__", None)
+    if isinstance(binding, str):
+        plan = getattr(target, "__strider_cooperation_plan__", None)
+        if not isinstance(plan, dict) or "binding_id" in plan:
+            return None
+        binding = {"binding_id": binding, **plan}
+    return binding if valid_binding_meta(binding) else None
+
+
+def _recovery_plans(target, modes):
+    from strider.control import RecoveryPlan
+
+    # Worker 对每种请求模式只接受一份原生计划，不能用字典覆盖重名声明。
+    plans = getattr(target, "__strider_recovery_plans__", ())
+    declared = [p for p in plans if isinstance(p, RecoveryPlan) and p.mode in modes]
+    if len(declared) != len(modes) or {p.mode for p in declared} != set(modes):
+        return None
+    bindings = [{k: v for k, v in p.to_dict().items() if k != "mode"} for p in declared]
+    if not all(valid_binding_meta(meta) and meta == bindings[0] for meta in bindings):
+        return None
+    return bindings[0], next(p for p in declared if p.mode == modes[0])
 
 
 def _observe_script(runner, parameters: dict) -> dict:
@@ -705,46 +789,33 @@ def inspect_worker(*, run_id, parameters, stop_event):
             target = getattr(importlib.import_module(module), attr)
             options = {}
             if parameters.get("cooperative_consumers"):
-                binding = getattr(target, "__strider_cooperation_binding__", None)
-                if isinstance(binding, dict):
-                    actual["cooperation_binding"] = binding
-                elif isinstance(binding, str) and binding:
-                    plan = getattr(target, "__strider_cooperation_plan__", None)
-                    if isinstance(plan, dict):
-                        actual["cooperation_binding"] = {"binding_id": binding, **plan}
-                    else:
-                        errors.append("cooperation_contract")
-                else:
+                binding = _cooperation_binding(target)
+                if binding is None:
                     errors.append("cooperation_contract")
+                else:
+                    actual["cooperation_binding"] = binding
                 options["control_run_id"] = "run_" + uuid4().hex
             if parameters.get("recovery_modes"):
                 from strider.control import RunContext
 
-                plans = getattr(target, "__strider_recovery_plans__", None)
-                by_mode = {p.mode: p for p in plans} if plans else {}
-                declared = parameters["recovery_modes"]
-                if not all(mode in by_mode for mode in declared):
+                plans = _recovery_plans(target, parameters["recovery_modes"])
+                if plans is None:
                     errors.append("recovery_contract")
                 else:
-                    metas = [_plan_meta(by_mode[mode]) for mode in declared]
-                    if any(meta != metas[0] for meta in metas[1:]):
-                        errors.append("recovery_contract")
-                    else:
-                        actual["recovery_plan"] = metas[0]
-                        sample = by_mode[declared[0]]
-                        options["run_context"] = RunContext(
-                            "run_" + uuid4().hex,
-                            run_id,
-                            sample,
-                            previous_control_run_id=run_id,
-                            resume_from=0,
-                        )
+                    actual["recovery_plan"], sample = plans
+                    options["run_context"] = RunContext(
+                        "run_" + uuid4().hex, run_id, sample, previous_control_run_id=run_id
+                    )
+            # 工厂可能消耗参数。留存解析后的原值供批次钩子路径核对。
             worker = target(
-                run_id=run_id, parameters=parameters["parameters"], stop_event=stop_event, **options
+                run_id=run_id, parameters=dict(parameters["parameters"]), stop_event=stop_event, **options
             )
             phase = "capabilities"
             try:
-                actual.update(_observe(worker, parameters["bindings"], parameters.get("resource_policy")))
+                actual.update(_observe(
+                    worker, parameters["bindings"], parameters.get("resource_policy"),
+                    resolved_parameters=parameters["parameters"],
+                ))
                 if "run_context" in options and worker.run_context != options["run_context"]:
                     errors.append("recovery_context")
             finally:

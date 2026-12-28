@@ -459,7 +459,9 @@ def test_f1_diagnostics_external_io_runs_outside_platform_transaction(tmp_path):
 
 def test_f1_recovery_external_io_runs_outside_platform_transaction(tmp_path):
     """验证 recovery.process_recovery 外部只读核对期间不持有平台写锁，且代次变化后阶段 3 拒绝。"""
+    from strider_console.services.snapshots import request_digest
     from tests._sqlite_compat import make_sqlite_engine
+    from tests.fixtures_settlement import freeze_transaction
 
     db_file = tmp_path / "f1_rec.sqlite"
     engine = make_sqlite_engine(db_file)
@@ -478,7 +480,26 @@ def test_f1_recovery_external_io_runs_outside_platform_transaction(tmp_path):
             exit_status="VERIFIED",
         )
         dep_id = snapshot["deployment"]["id"]
+        # 重跑快照与部署使用同一套 v2 事务合同，资源重新按新运行 ID 计算。
+        targets = {"default:main": "tbl_job_f1r"}
+        bindings = {"queue": "redis1", "out": "srv1"}
+        readiness = {
+            "ready": True, "strict": True, "delivery": ["transactional"], "sink_targets": targets,
+            "resources": {"queue": {"kind": "redis", "db": 0}, "out": {"kind": "mysql", "db": "biz_db"}},
+        }
+        snapshot["deployment"]["sink_targets"] = targets
+        snapshot["resource_keys"] = resources.resource_keys(
+            "job_f1r", "demo_spider", tuple(bindings), bindings, readiness, ctrl_id,
+        )
+        freeze_transaction(snapshot)
         with engine.begin() as conn:
+            conn.execute(deployment.update().where(deployment.c.id == dep_id).values(
+                bindings=bindings, readiness=readiness,
+            ))
+            conn.execute(crawl_run.update().where(crawl_run.c.id == run_id).values(snapshot=snapshot))
+            conn.execute(dispatch_outbox.update().where(dispatch_outbox.c.execution_id == exec_id).values(
+                request_digest=request_digest(snapshot),
+            ))
             access.create_account(conn, "f1r_admin", "StrongPass_12345678!", [("f1rp", "prod")])
             op_id_acc = access.create_account(conn, "f1r_op", "StrongOpPass_123456!")
             adm_tok = access.login(conn, "f1r_admin", "StrongPass_12345678!")["access_token"]
@@ -505,7 +526,9 @@ def test_f1_recovery_external_io_runs_outside_platform_transaction(tmp_path):
         fake_entry = SimpleNamespace(
             name="demo_spider",
             kind="Spider",
-            connections=(),
+            is_script=False,
+            connections=tuple(bindings),
+            settlement_adapter=None,
             parameters=(),
             recovery_modes=(),
             cooperative=False,
@@ -522,8 +545,6 @@ def test_f1_recovery_external_io_runs_outside_platform_transaction(tmp_path):
         fake_ctrl.routes = {dep_id: {"business": {}}}
 
         with patch("strider_console.dispatcher.recovery.verified_entry", return_value=fake_entry), \
-             patch("strider_console.dispatcher.recovery.resolve_settlement", return_value=None), \
-             patch("strider_console.dispatcher.recovery.resources.resource_keys", return_value=snapshot["resource_keys"]), \
              patch("strider_console.dispatcher.recovery._fetch_business_facts", side_effect=fake_fetch):
             t = threading.Thread(target=process_recovery, args=(engine, fake_ctrl))
             t.start()

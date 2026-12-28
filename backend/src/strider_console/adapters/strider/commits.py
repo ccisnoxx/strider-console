@@ -1,20 +1,31 @@
 """在同一个只读 MySQL 快照内读取目标端事务收据与提交证据，支持每 sink 游标增量与单轮预算控制。"""
 
+import hashlib
 import json
 import os
 import time
 from collections import Counter
+from contextlib import contextmanager
 
 import pymysql
 import sqlalchemy as sa
 
+from strider_console.adapters.strider.commit_schema import check_commit_schema
 from strider_console.io_deadline import IoDeadlineExceeded, remaining_io_timeout
+from strider_console.services.commits import commit_evidence, update_evidence_digest, valid_commit
 from strider_console.services.resources import matches_mysql_binding
+from strider_console.services.settlement import uses_native_spider_inventory, verify_snapshot_settlement
 
 DEFAULT_COMMIT_BATCH_LIMIT = 500
 DEFAULT_RECEIPT_ROW_LIMIT = 50000
 DEFAULT_EVIDENCE_TIME_BUDGET_SEC = 2.5
 _REQ_ID_CHUNK = 200
+COMMIT_COLUMNS = "commit_id, request_id, target_table, fencing_token, write_policy, result"
+RECEIPT_COLUMNS = "request_id, fencing_token"
+
+
+class InvalidEvidence(ValueError):
+    """证据行不满足读取合同，与存储暂不可用分开处理。"""
 
 
 def default_evidence_batch_limit() -> int:
@@ -48,10 +59,10 @@ def default_receipt_row_limit() -> int:
 
 
 class ReadConnection:
-    """向框架只读查询借出当前事务的游标，连接和事务仍由 SQLAlchemy 管理。"""
+    """只借出当前 DBAPI 连接的游标，事务仍归预检或 SQLAlchemy 管理。"""
 
-    def __init__(self, conn):
-        self.raw = conn.connection
+    def __init__(self, raw):
+        self.raw = raw
 
     def get_connection(self):
         return self.raw, self.raw.cursor()
@@ -63,13 +74,15 @@ class ReadConnection:
 def _decode_commit_rows(run_id: str, sink_id: str, page_rows) -> list[dict]:
     commits = []
     for cid, request_id, table, token, policy, raw_metrics in page_rows:
-        metrics = json.loads(raw_metrics) if isinstance(raw_metrics, (str, bytes)) else raw_metrics
+        try:
+            metrics = json.loads(raw_metrics) if isinstance(raw_metrics, (str, bytes)) else raw_metrics
+        except ValueError as exc:
+            raise InvalidEvidence("提交指标无法解析") from exc
         if not isinstance(metrics, dict):
-            raise ValueError("invalid commit metrics payload")
+            raise InvalidEvidence("提交指标缺少结果对象")
         commits.append(
             {
                 **metrics,
-                "evidence_source": "sink_commit",
                 "commit_id": cid,
                 "run_id": run_id,
                 "sink_id": sink_id,
@@ -82,29 +95,34 @@ def _decode_commit_rows(run_id: str, sink_id: str, page_rows) -> list[dict]:
     return commits
 
 
-def _read_commit_page(conn, run_id: str, sink_id: str, *, after_commit_id: str | None, batch_limit: int):
+def _scope(conn, *, receipts=False, filtered=False):
+    """冻结标识区分大小写。数据页、收据、封口及诊断不能继承业务表的宽松排序规则。"""
+    column = "pipeline_name" if receipts else "sink_id"
+    if conn.dialect.name == "sqlite":
+        scope = f"WHERE run_id=:run COLLATE BINARY AND {column}=:sink COLLATE BINARY"
+        return scope + (" AND request_id COLLATE BINARY IN :req_ids" if filtered else "")
+    scope = f"WHERE run_id=CAST(:run AS BINARY) AND {column}=CAST(:sink AS BINARY)"
+    return scope + (" AND CAST(request_id AS BINARY) IN :req_ids" if filtered else "")
+
+
+def _read_commit_page(conn, run_id: str, sink_id: str, *, after_commit_id: str | None,
+                      batch_limit: int, bounds=None):
     """按 commit_id 稳定游标分批读取提交证据，并在同一只读快照中读取完整封口水位。"""
     params = {"run": run_id, "sink": sink_id, "limit": batch_limit + 1}
-    where = "WHERE run_id=:run AND sink_id=:sink"
+    where = _scope(conn)
     if after_commit_id:
         where += " AND commit_id > :after"
         params["after"] = after_commit_id
     rows = conn.execute(
         sa.text(
-            "SELECT commit_id, request_id, target_table, fencing_token, write_policy, result "
+            f"SELECT {COMMIT_COLUMNS} "
             f"FROM strider_sink_commits {where} ORDER BY commit_id LIMIT :limit"
         ),
         params,
     ).all()
     has_more = len(rows) > batch_limit
     commits = _decode_commit_rows(run_id, sink_id, rows[:batch_limit])
-    total_count, min_id, max_id = conn.execute(
-        sa.text(
-            "SELECT COUNT(*), MIN(commit_id), MAX(commit_id) "
-            "FROM strider_sink_commits WHERE run_id=:run AND sink_id=:sink"
-        ),
-        {"run": run_id, "sink": sink_id},
-    ).one()
+    total_count, min_id, max_id = bounds or _read_commit_seal_stats(conn, run_id, sink_id)
     seal = {
         "source_count": int(total_count or 0),
         "min_commit_id": min_id,
@@ -115,7 +133,61 @@ def _read_commit_page(conn, run_id: str, sink_id: str, *, after_commit_id: str |
     return commits, seal
 
 
-def _read_filtered_inputs(conn, run_id: str, sink_id: str, request_ids: set[str]):
+def _read_all_commits(conn, run, sink):
+    """准入不能沿用旧水位。在同一事务读到末页，再与源端范围逐项对照。"""
+    bounds = _read_commit_seal_stats(conn, run, sink)
+    rows = []
+    for page, seal in _commit_pages(conn, run, sink, bounds, default_evidence_batch_limit()):
+        rows.extend(page)
+    return rows, seal
+
+
+def _commit_pages(conn, run, sink, bounds, limit, deadline=None):
+    after, count = None, 0
+    while True:
+        remaining_io_timeout(3.0)
+        if deadline is not None and time.monotonic() >= deadline:
+            raise _ReadDeferred
+        page, seal = _read_commit_page(
+            conn, run, sink, after_commit_id=after, batch_limit=limit, bounds=bounds,
+        )
+        for row in page:
+            cid = row["commit_id"]
+            if (not isinstance(cid, str) or (after is not None and cid <= after)
+                    or (not count and cid != bounds[1])):
+                raise InvalidEvidence("提交游标或首项不一致")
+            count += 1
+            after = cid
+        if not seal["has_more"]:
+            if count != bounds[0] or after != bounds[2]:
+                raise InvalidEvidence("提交范围不完整")
+            yield page, seal
+            return
+        if not page or count >= bounds[0]:
+            raise InvalidEvidence("提交游标未推进或水位不一致")
+        yield page, seal
+
+
+class _ReadDeferred(Exception):
+    """本轮剩余预算不足以证明封口。"""
+
+
+def _receipt_columns(identities):
+    return RECEIPT_COLUMNS if identities is None else RECEIPT_COLUMNS + ", id, item_key"
+
+
+def _count_receipts(rows, identities):
+    for request, token, *identity in rows:
+        if identities is not None:
+            receipt_id, item_key = identity
+            if (not request or not item_key or type(token) is not int or token < 0
+                    or type(receipt_id) is not int or receipt_id < 1 or receipt_id in identities):
+                raise InvalidEvidence("收据身份不完整")
+            identities[receipt_id] = (request, token)
+        yield request, token
+
+
+def _read_filtered_inputs(conn, run_id: str, sink_id: str, request_ids: set[str], identities):
     """仅按目标 request_id 集合查询收据与提交证据，供诊断路径避免扫描大运行全表。"""
     req_list = sorted(request_ids)
     receipts: Counter = Counter()
@@ -123,19 +195,18 @@ def _read_filtered_inputs(conn, run_id: str, sink_id: str, request_ids: set[str]
     if not req_list:
         return receipts, commits
     receipt_stmt = sa.text(
-        "SELECT request_id, fencing_token FROM strider_sink_receipts "
-        "WHERE run_id=:run AND pipeline_name=:sink AND request_id IN :req_ids"
+        f"SELECT {_receipt_columns(identities)} FROM strider_sink_receipts "
+        + _scope(conn, receipts=True, filtered=True)
     ).bindparams(sa.bindparam("req_ids", expanding=True))
     commit_stmt = sa.text(
-        "SELECT commit_id, request_id, target_table, fencing_token, write_policy, result "
+        f"SELECT {COMMIT_COLUMNS} "
         "FROM strider_sink_commits "
-        "WHERE run_id=:run AND sink_id=:sink AND request_id IN :req_ids ORDER BY commit_id"
+        f"{_scope(conn, filtered=True)} ORDER BY commit_id"
     ).bindparams(sa.bindparam("req_ids", expanding=True))
     for idx in range(0, len(req_list), _REQ_ID_CHUNK):
         chunk = req_list[idx : idx + _REQ_ID_CHUNK]
-        receipts.update(
-            conn.execute(receipt_stmt, {"run": run_id, "sink": sink_id, "req_ids": chunk}).tuples()
-        )
+        receipt_rows = conn.execute(receipt_stmt, {"run": run_id, "sink": sink_id, "req_ids": chunk})
+        receipts.update(_count_receipts(receipt_rows, identities))
         rows = conn.execute(commit_stmt, {"run": run_id, "sink": sink_id, "req_ids": chunk}).all()
         commits.extend(_decode_commit_rows(run_id, sink_id, rows))
     return receipts, commits
@@ -165,7 +236,7 @@ def _read_commit_seal_stats(conn, run_id: str, sink_id: str) -> tuple[int, str |
     total_count, min_id, max_id = conn.execute(
         sa.text(
             "SELECT COUNT(*), MIN(commit_id), MAX(commit_id) "
-            "FROM strider_sink_commits WHERE run_id=:run AND sink_id=:sink"
+            f"FROM strider_sink_commits {_scope(conn)}"
         ),
         {"run": run_id, "sink": sink_id},
     ).one()
@@ -177,7 +248,7 @@ def _read_receipt_count(conn, run_id: str, sink_id: str) -> int:
         conn.execute(
             sa.text(
                 "SELECT COUNT(*) FROM strider_sink_receipts "
-                "WHERE run_id=:run AND pipeline_name=:sink"
+                + _scope(conn, receipts=True)
             ),
             {"run": run_id, "sink": sink_id},
         ).scalar()
@@ -192,6 +263,7 @@ def _read_bounded_receipts(
     *,
     max_receipt_rows: int | None,
     known_total: int | None = None,
+    identities=None,
 ):
     if max_receipt_rows is not None:
         total = _read_receipt_count(conn, run_id, sink_id) if known_total is None else known_total
@@ -199,16 +271,92 @@ def _read_bounded_receipts(
             return None, "receipt_budget_exceeded"
         if total == 0:
             return Counter(), None
-    receipts = Counter(
-        conn.execute(
-            sa.text(
-                "SELECT request_id, fencing_token FROM strider_sink_receipts "
-                "WHERE run_id=:run AND pipeline_name=:sink"
-            ),
-            {"run": run_id, "sink": sink_id},
-        ).tuples()
+    rows = conn.execute(
+        sa.text(
+            f"SELECT {_receipt_columns(identities)} FROM strider_sink_receipts "
+            + _scope(conn, receipts=True)
+        ),
+        {"run": run_id, "sink": sink_id},
     )
-    return receipts, None
+    return Counter(_count_receipts(rows, identities)), None
+
+
+def _verify_v2(conn, target, run, sink, table, identities, limit, deadline):
+    """仅在收据阶段对账。分页之间没有共享事务，封口必须重新核实同一快照的内容。"""
+    receipts = target["receipts"]
+    rows = target["commits"]
+    if receipts is None:
+        if not all(valid_commit(row, run, sink, table, version="2") for row in rows):
+            raise InvalidEvidence("分页提交明细不完整")
+        return
+
+    seal = target.get("seal")
+    if target.get("incremental") and seal["source_count"] != len(rows):
+        bounds = (seal["source_count"], seal["min_commit_id"], seal["max_commit_id"])
+        if bounds[0] > len(identities):
+            raise InvalidEvidence("可核验的首收据不足")
+        pages = _commit_pages(conn, run, sink, bounds, limit, deadline)
+    else:
+        pages = [(rows, seal)]
+
+    digest, reserved = hashlib.sha256(), Counter()
+    for page, _ in pages:
+        for row in page:
+            if not valid_commit(row, run, sink, table, version="2"):
+                raise InvalidEvidence("提交明细不完整")
+            key = row["request_id"], row["fencing_token"]
+            if identities.pop(row["first_receipt_id"], None) != key:
+                raise InvalidEvidence("首收据缺失、重复或跨代")
+            reserved[key] += row["receipt_reserved_count"]
+            update_evidence_digest(digest, row["commit_id"], commit_evidence(row, "2"))
+    if reserved != receipts:
+        target["error"] = "receipt_mismatch"
+    elif deadline is not None and time.monotonic() >= deadline:
+        raise _ReadDeferred
+    else:
+        target["evidence_digest"] = digest.hexdigest()
+
+
+@contextmanager
+def _sink_read(conn, target, run, sink, table, version, limit, deadline):
+    identities = {} if version == "2" else None
+    try:
+        yield identities
+        if "error" in target or target.get("recheck_deferred"):
+            return
+        if version == "2":
+            _verify_v2(conn, target, run, sink, table, identities, limit, deadline)
+        else:
+            # v1 仅在历史快照显式冻结该版本时按原始表来源解码。
+            for row in target["commits"]:
+                row.setdefault("evidence_source", "sink_commit")
+    except (sa.exc.DBAPIError, pymysql.MySQLError) as exc:
+        db_error = getattr(exc, "orig", exc)
+        target["error"] = (
+            "missing_schema" if db_error.args and db_error.args[0] in (1054, 1146) else "unavailable"
+        )
+    except InvalidEvidence:
+        target["error"] = "invalid_evidence"
+    except _ReadDeferred:
+        if not target.get("incremental"):
+            target["error"] = "evidence_scan_incomplete"
+            return
+        target.update(receipts=None, stage="verify_receipts")
+        target["seal"].update(receipts_pending=True, budget_exhausted=True)
+        target.pop("recheck_unchanged", None)
+
+
+def _outside_frozen_sinks(cursor, run, sinks):
+    """同一只读快照中排除遗漏的 sink，不能由各自的分页计数推出全量覆盖。"""
+    for ledger, column in (("strider_sink_commits", "sink_id"), ("strider_sink_receipts", "pipeline_name")):
+        cursor.execute(
+            f"SELECT 1 FROM {ledger} WHERE run_id=CAST(%s AS BINARY) "
+            f"AND CAST({column} AS BINARY) NOT IN %s LIMIT 1",
+            (run, tuple(sinks)),
+        )
+        if cursor.fetchall():
+            return True
+    return False
 
 
 def read_inputs(
@@ -225,12 +373,6 @@ def read_inputs(
     sink_states: dict[str, dict] | None = None,
     start_sink: str | None = None,
 ):
-    from strider.pipelines.receipt import MysqlReceiptStore
-
-    try:
-        store = MysqlReceiptStore(ReadConnection(conn), receipt_table="strider_sink_receipts")
-    except TypeError:
-        store = MysqlReceiptStore(ReadConnection(conn), commit_table="strider_sink_commits")
     run = snapshot["runtime_run_id"]
     inputs = ReadInputsResult()
 
@@ -263,6 +405,22 @@ def read_inputs(
 
     sink_targets = snapshot["deployment"]["sink_targets"]
     all_sinks = sorted(sink_targets.keys())
+    adapter = verify_snapshot_settlement(snapshot)
+    if adapter is None or not adapter.requires_mysql or adapter.version not in ("1", "2"):
+        return ReadInputsResult({sink: {"error": "unsupported_settlement"} for sink in all_sinks})
+    version = adapter.version
+    if version == "2":
+        if conn.dialect.name != "mysql":
+            return ReadInputsResult({sink: {"error": "missing_schema"} for sink in all_sinks})
+        try:
+            with conn.connection.cursor() as cursor:
+                check_commit_schema(cursor)
+                if _outside_frozen_sinks(cursor, run, all_sinks):
+                    return ReadInputsResult({sink: {"error": "unexpected_sink"} for sink in all_sinks})
+        except ValueError:
+            return ReadInputsResult({sink: {"error": "missing_schema"} for sink in all_sinks})
+        except (pymysql.MySQLError, sa.exc.DBAPIError):
+            return ReadInputsResult({sink: {"error": "unavailable"} for sink in all_sinks})
 
     if batch_limit is not None and request_ids is None:
         unfinished_sinks = [
@@ -295,9 +453,11 @@ def read_inputs(
             if sink in ordered_unfinished:
                 remaining_unfinished = max(0, remaining_unfinished - 1)
             continue
-        try:
+        with _sink_read(conn, target, run, sink, table, version, batch_limit, deadline) as identities:
+            # 历史调用保留 v1 的只读列和开销，v2 在相同查询中取真实收据身份。
+            identity_args = {"identities": identities} if identities is not None else {}
             if request_ids is not None:
-                receipts, commits = _read_filtered_inputs(conn, run, sink, set(request_ids))
+                receipts, commits = _read_filtered_inputs(conn, run, sink, set(request_ids), identities)
                 target["receipts"] = receipts
                 target["commits"] = commits
                 continue
@@ -309,7 +469,7 @@ def read_inputs(
                 is_sealed_recheck = prior_stage == "sealed_recheck"
 
                 if is_sealed_recheck:
-                    # 阶段 3（已封口复核）：绝不抢占未完成 sink 预算；有余量时仅以轻量聚合核对未变化。
+                    # 阶段 3（已封口复核）：绝不抢占未完成 sink 预算；v2 需精确复核来源。
                     if deadline is not None and time.monotonic() >= deadline:
                         target["commits"] = []
                         target["incremental"] = True
@@ -353,7 +513,12 @@ def read_inputs(
                         target["after_commit_id"] = after
                         target["stage"] = "sealed_recheck"
                         target["recheck_unchanged"] = True
-                        if receipt_total == 0:
+                        if version == "2":
+                            target["receipts"], _ = _read_bounded_receipts(
+                                conn, run, sink, max_receipt_rows=receipt_cap,
+                                known_total=receipt_total, identities=identities,
+                            )
+                        elif receipt_total == 0:
                             target["receipts"] = Counter()
                         if prior.get("receipt_distinct_requests") is not None:
                             target["receipt_distinct_requests"] = prior["receipt_distinct_requests"]
@@ -404,7 +569,7 @@ def read_inputs(
                         partial_unfinished.append(sink)
                         continue
                     receipts, rec_err = _read_bounded_receipts(
-                        conn, run, sink, max_receipt_rows=receipt_cap, known_total=receipt_total
+                        conn, run, sink, max_receipt_rows=receipt_cap, known_total=receipt_total, **identity_args
                     )
                     target["stage"] = "verify_receipts"
                     if rec_err:
@@ -461,7 +626,7 @@ def read_inputs(
                             partial_unfinished.append(sink)
                             continue
                         receipts, rec_err = _read_bounded_receipts(
-                            conn, run, sink, max_receipt_rows=receipt_cap
+                            conn, run, sink, max_receipt_rows=receipt_cap, **identity_args
                         )
                         if rec_err:
                             target["error"] = rec_err
@@ -512,7 +677,7 @@ def read_inputs(
                     partial_unfinished.append(sink)
                     continue
                 receipts, rec_err = _read_bounded_receipts(
-                    conn, run, sink, max_receipt_rows=receipt_cap
+                    conn, run, sink, max_receipt_rows=receipt_cap, **identity_args
                 )
                 target["stage"] = "verify_receipts"
                 if rec_err:
@@ -521,18 +686,25 @@ def read_inputs(
                     target["receipts"] = receipts
             else:
                 receipts, rec_err = _read_bounded_receipts(
-                    conn, run, sink, max_receipt_rows=receipt_cap
+                    conn, run, sink, max_receipt_rows=receipt_cap, **identity_args
                 )
                 if rec_err:
                     target["error"] = rec_err
                     continue
                 target["receipts"] = receipts
-                target["commits"] = store.read_commits(run, sink)
-        except (sa.exc.SQLAlchemyError, pymysql.MySQLError):
-            target["error"] = "unavailable"
-        except (TypeError, ValueError):
-            # 证据表的 JSON 不是约定的提交结果对象。不能将解析失败解释为空提交。
-            target["error"] = "invalid_evidence"
+                target["commits"], target["seal"] = _read_all_commits(conn, run, sink)
+
+    # 事务范围全空时再查本运行的 fence。单独残留的请求痕迹也不能当作从未执行。
+    if (
+        request_ids is None and uses_native_spider_inventory(snapshot) and inputs
+        and all(not d.get("error") and d.get("commits") == [] and d.get("receipts") == {}
+                and (d.get("seal") or {}).get("source_count") == 0 for d in inputs.values())
+    ):
+        has_fence = conn.execute(sa.text(
+            "SELECT 1 FROM strider_task_fences WHERE run_id=CAST(:run AS BINARY) LIMIT 1"
+        ), {"run": run}).first() is not None
+        for data in inputs.values():
+            data["run_fence"] = has_fence
 
     # 计算并写入下一轮跨轮轮转起点：优先从本轮零机会被跳过的未完成 sink 开始，其次严格轮转跳过队首。
     next_sink: str | None = None

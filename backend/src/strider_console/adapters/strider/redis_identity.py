@@ -101,20 +101,10 @@ def _parse_fields(schema_raw, dataset_raw, generation_raw, process_run_id: str) 
 
 def read_redis_identity(client) -> RedisIdentity:
     """严格只读地读取持久数据集身份与当前进程 run_id；绝不在只读路径自动创建。"""
-    raw = client.hgetall(REDIS_IDENTITY_KEY)
-    if not raw:
+    fields = client.hmget(REDIS_IDENTITY_KEY, "schema_version", "dataset_id", "generation")
+    if all(value is None for value in fields) and not client.exists(REDIS_IDENTITY_KEY):
         raise RedisIdentityMissing("queue_identity_missing")
-    decoded = {}
-    for k, v in raw.items():
-        tk = _text(k)
-        if tk is not None:
-            decoded[tk] = v
-    return _parse_fields(
-        decoded.get("schema_version"),
-        decoded.get("dataset_id"),
-        decoded.get("generation"),
-        _process_run_id(client),
-    )
+    return _parse_fields(*fields, _process_run_id(client))
 
 
 def ensure_redis_identity(

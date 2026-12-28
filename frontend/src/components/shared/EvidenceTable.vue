@@ -107,6 +107,7 @@ const gaps: Record<string, string> = {
   unavailable: '读取失败',
   invalid_evidence: '证据无效',
   receipt_mismatch: '提交与收据不匹配',
+  unexpected_sink: '发现冻结范围外的写入目标，需核对收据与提交',
   no_evidence: '没有提交证据',
   commit_missing: '提交记录缺失',
   commit_conflict: '同一提交编号存在冲突',

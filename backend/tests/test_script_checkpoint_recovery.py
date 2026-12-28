@@ -21,6 +21,7 @@ from strider_console.adapters.strider.evidence import settlement as read_settlem
 from strider_console.adapters.strider.output import DockerLoggingBackend
 from strider_console.dispatcher import auto_recovery, recovery as recovery_dispatcher, send as dispatch_send
 from strider_console.manifest import ManifestError, parse_manifest
+from strider_console.release_manifest import load_release_manifest
 from strider_console.models import (
     account,
     auto_recovery_attempt,
@@ -62,9 +63,12 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 CHECKPOINT_EXAMPLE_DIR = REPO_ROOT / "examples" / "python-checkpoint-script"
 
 
+FRAMEWORK_VERSION = load_release_manifest()["strider"]["version"]
+
+
 def test_manifest_bundler_and_docker_policy_for_file_cursor(console_engine, tmp_path: Path):
     manifest_text = (CHECKPOINT_EXAMPLE_DIR / "manifest.yaml").read_text(encoding="utf-8")
-    parsed = parse_manifest(manifest_text, framework_version="1.0.0a2")
+    parsed = parse_manifest(manifest_text, framework_version=FRAMEWORK_VERSION)
     entry = parsed.entries["resumable_sync"]
     assert entry.capabilities.checkpoint_mode == "file_cursor"
     assert entry.capabilities.checkpoint_max_bytes == 65536
@@ -73,11 +77,11 @@ def test_manifest_bundler_and_docker_policy_for_file_cursor(console_engine, tmp_
     # 非法 checkpoint 配置被拒绝
     bad_size = manifest_text.replace("max_bytes: 65536", "max_bytes: 9999999")
     with pytest.raises(ManifestError, match="max_bytes"):
-        parse_manifest(bad_size, framework_version="1.0.0a2")
+        parse_manifest(bad_size, framework_version=FRAMEWORK_VERSION)
 
     bad_fmt = manifest_text.replace("format: json", "format: pickle")
     with pytest.raises(ManifestError, match="format"):
-        parse_manifest(bad_fmt, framework_version="1.0.0a2")
+        parse_manifest(bad_fmt, framework_version=FRAMEWORK_VERSION)
 
     # CI 打包脚手架成功生成包含 checkpoint_mode='file_cursor' 的只读绑定模块
     art_out = tmp_path / "artifacts.json"
@@ -143,7 +147,7 @@ def test_manifest_bundler_and_docker_policy_for_file_cursor(console_engine, tmp_
                 lock_digest="sha256:" + "b" * 64,
                 manifest=manifest_text,
                 registry={"resumable_sync": "_strider_script_entries:resumable_sync"},
-                framework_version="1.0.0a2",
+                framework_version=FRAMEWORK_VERSION,
                 validation={"kind": "local", "verified": True},
             )
         )
@@ -164,7 +168,7 @@ def test_manifest_bundler_and_docker_policy_for_file_cursor(console_engine, tmp_
                     "strict": True,
                     "resources": {},
                     "backend": "docker",
-                    "strider": "1.0.0a2",
+                    "strider": FRAMEWORK_VERSION,
                     "entries": {"resumable_sync": "PythonScript"},
                     "entry_contracts": {"resumable_sync": expected_script_contract(entry)},
                     "identity": "ident_cp_d1",
@@ -383,7 +387,7 @@ class _FakeControl:
 
 def _seed_docker_checkpoint_env(conn, *, auto_policy: dict | None = None):
     manifest_text = (CHECKPOINT_EXAMPLE_DIR / "manifest.yaml").read_text(encoding="utf-8")
-    parsed = parse_manifest(manifest_text, framework_version="1.0.0a2")
+    parsed = parse_manifest(manifest_text, framework_version=FRAMEWORK_VERSION)
     entry = parsed.entries["resumable_sync"]
 
     conn.execute(project.insert().values(id="demo_checkpoint_script", repository="https://example.com/cp.git"))
@@ -409,7 +413,7 @@ def _seed_docker_checkpoint_env(conn, *, auto_policy: dict | None = None):
             lock_digest="sha256:" + "e" * 64,
             manifest=manifest_text,
             registry={"resumable_sync": "_strider_script_entries:resumable_sync"},
-            framework_version="1.0.0a2",
+            framework_version=FRAMEWORK_VERSION,
             validation={"kind": "local", "verified": True},
         )
     )
@@ -430,7 +434,7 @@ def _seed_docker_checkpoint_env(conn, *, auto_policy: dict | None = None):
                 "strict": True,
                 "resources": {},
                 "backend": "docker",
-                "strider": "1.0.0a2",
+                "strider": FRAMEWORK_VERSION,
                 "entries": {"resumable_sync": "PythonScript"},
                 "entry_contracts": {"resumable_sync": expected_script_contract(entry)},
                 "identity": "ident_cp_e2e",
