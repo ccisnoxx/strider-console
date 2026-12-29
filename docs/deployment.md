@@ -34,10 +34,10 @@
 
 ### 步骤 1：准备并校验 Strider 制品
 
-在仓库根目录执行（离线/预发布时传入 `--wheel` 或 `--strider-repo`，参见 `docs/delivery.md`）：
+清单已固定 [Strider 1.0.0a6 预发布](https://github.com/ccisnoxx/strider/releases/tag/v1.0.0a6)。按[独立交付手册](delivery.md)准备同版原件。生产切换仍须核对最终镜像并另行授权。
 
 ```sh
-./scripts/prepare-delivery --wheel /path/to/strider-1.0.0a5-py3-none-any.whl
+./scripts/prepare-delivery --write-evidence .delivery/verification.json
 ```
 
 构建镜像时，`deploy/compose/console.Dockerfile` 会在镜像内再次运行 `scripts/verify-delivery --wheel` 与 `--installed --require-exact-version`，拒绝任何摘要或能力不符的制品。
@@ -113,7 +113,7 @@ curl -fsS http://127.0.0.1:8080/healthz
    - `concurrent_write`：仅允许幂等 `write_policy`（`upsert` 或 `ignore_duplicate`，禁止 `strict`）。自动探测要求 `MysqlPipeline.insert_policy` 与清单声明一致，且目标表除单列 `AUTO_INCREMENT PRIMARY KEY` 外至少存在一个业务唯一索引；结算期同时逐条核对实际提交的 `write_policy`，不符即以 `write_policy_mismatch` 拒绝结算。
    - 无论输出表采用何种策略，`TaskSpider` 的任务源表与 `BatchSpider` 的任务源表/批次协调器始终保持独占锁，不降级。
 
-当前清单锁定 a5（`370748d`），沿用 a4 的五项协议和数据库结构。下文涉及 a4 的同版要求也适用于 a5。切换时应将各进程、镜像和部署清单一起对齐 a5，保留历史快照中的原版本。
+清单锁定 `v1.0.0a6`（`98500c1`），沿用 a4、a5 的五项协议和平台库修订 `0021`。下文的同版要求也适用于 a6。切换时应将各进程、镜像和部署清单一起对齐，保留历史快照的原版本。业务库收据续读触发器须另行获准并停写安装，未安装时完整读取。
 
 ### 从 a3 切换到 a4
 
@@ -298,9 +298,9 @@ Console 从原生 `RunRecord` 读取本代证明，核对 `AdminRunView`、控�
 5. 上线前可运行 `./scripts/verify-e2e-live --mode local-smoke`（可按需追加 `--mysql-url <dsn> --redis-url <url>`）执行交付兼容、三类代表任务与实机往返一站式门禁核验。
 6. 若新部署与旧版本共享业务存储且发生协议切换，遵循平台 `cold_cutover_required` 保护：先排空并结算旧版本运行，再隔离存储完成冷切换。
 
-## 8. 两仓本地候选的切换限制（未发布）
+## 8. Strider 1.0.0a6 的切换限制
 
-当前工作树扩展了原生能力探针。正式清单所指的旧 a5 不含新增方法。只允许在隔离环境使用内容、导入位置和能力都匹配的配对制品。联调的临时清单不能用于部署。正式切换前停写、排空、核实部署修订和所有节点的匹配制品，新旧 Dispatcher 不并行写入。
+公开旧 a5 缺少 a6 所需入口。正式切换前停写，排空或隔离未决运行和工单，核实所有节点的配套制品，禁止新旧 Dispatcher 并行写入。回退时保留新证据，恢复匹配的 Console、清单、框架和镜像，旧端不得接管 a6 未决执行。
 
 ### START 与停止
 
@@ -317,7 +317,7 @@ Console 从原生 `RunRecord` 读取本代证明，核对 `AdminRunView`、控�
 - 恢复工单保留原拒绝码，已知原因见 `result.evidence_reason`，自动恢复见 `detail`，发送前拒绝见未启动事件。请求集合不一致、已完成无提交和缺收据分别显示。新普通 Spider 允许凭已冻结并履行的逐请求证明核实分流、合法零输出和校验跳过。未确认的义务报 `output_pending`，证明与目标、行数或代次不符报 `output_mismatch`。旧队列仍按各目标请求集合一致、已完成必有提交核验。
 
 
-### 逐请求恢复和后台收据续读（本地配对候选）
+### 逐请求恢复和后台收据续读
 
 两仓须同时具备 `bind_output_routes(..., retain_proof=...)` 与 `receipt_progress`。升级前排空原执行、恢复工单和待发 START，旧运行留原读写端处理。可恢复的普通 Redis Spider 完成记录会将独立容量基线标为 `1:output:v1`。同一命名空间不能混写证明策略。部分写入后中断或改变路由不得靠重开租约消除原义务。首次决定后继和发送前各核一次完整 F11。即使合法零输出或校验跳过，终态记录、输出索引和完成墓碑也须对应，缺证不得恢复。最终业务门槛独立核算。回退前先用新读端排空，禁止重置基线或清除历史证明来切换版本。
 

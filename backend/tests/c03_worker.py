@@ -8,7 +8,7 @@ from strider.control import RecoveryPlan
 
 
 def build_s(*, run_id, parameters, stop_event):
-    assert version("strider") == "1.0.0a5"
+    assert version("strider") == "1.0.0a6"
     if parameters.get("threads") == 2:
         raise RuntimeError("本例应非零退出")
     if parameters.get("threads") == 3:

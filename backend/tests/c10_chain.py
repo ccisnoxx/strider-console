@@ -36,7 +36,7 @@ def prepare(kind, stack, api, bindings, origin):
     meta = dict(repository="local_g1", git_sha=baked["git_sha"], git_ref=baked["git_sha"],
                 source_digest=baked["source_digest"], image_digest=os.environ["G1_DIGEST"],
                 image_id=os.environ["G1_ID"], lock_digest=g1.readiness.installed_lock(),
-                python_version=g1.platform.python_version(), framework_version="1.0.0a5",
+                python_version=g1.platform.python_version(), framework_version="1.0.0a6",
                 manifest=baked["manifest"], registry=baked["registry"], passed=True)
     spec = dict(project_id="g1", environment="test", release_id="build", pool="private", backend="docker",
                 control_ref="control", config_revision="cfg1", binding_revision="bind1", bindings=bindings)

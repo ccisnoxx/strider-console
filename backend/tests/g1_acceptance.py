@@ -42,7 +42,7 @@ REGISTRY = {"orders": "g1_worker:build_orders"}
 SINK = "default:main"
 MANIFEST = """apiVersion: strider.console/v1
 project: g1
-framework: {name: strider, version: 1.0.0a5}
+framework: {name: strider, version: 1.0.0a6}
 spiders:
   - name: orders
     kind: Spider
@@ -147,7 +147,7 @@ def prepare(api, bindings, env):
     meta = dict(repository="local_g1", git_sha=base, git_ref=base, source_digest=source,
                 image_digest=os.environ["G1_DIGEST"], image_id=os.environ["G1_ID"],
                 lock_digest=readiness.installed_lock(), python_version=platform.python_version(),
-                framework_version="1.0.0a5", manifest=MANIFEST, registry=REGISTRY, passed=True)
+                framework_version="1.0.0a6", manifest=MANIFEST, registry=REGISTRY, passed=True)
     spec = dict(project_id="g1", environment="test", release_id="build", pool="private", backend="local",
                 control_ref="control", config_revision="cfg1", binding_revision="bind1", bindings=bindings)
     ROOT.mkdir()
@@ -299,7 +299,7 @@ def execute(case, api, engine, job, supervisor):
             sql.execute("SELECT id,amount FROM orders ORDER BY id")
             assert sql.fetchall() == ((1, 100), (2, 200))
             sql.execute("SELECT request_id FROM strider_sink_receipts WHERE run_id=%s", (cid,))
-            assert {r[0] for r in sql.fetchall()} == set(actual.values())
+            assert sorted(r[0] for r in sql.fetchall()) == sorted(actual.values())
             sql.execute("SELECT commit_id,request_id FROM strider_sink_commits WHERE run_id=%s", (cid,))
             assert sql.fetchall() == ((max(actual), actual[max(actual)]),)
         else:
@@ -371,8 +371,12 @@ def verify(api, engine, snap, proof, case, actual, *, repeat=False):
         if case == "unavailable":
             assert detail["inventory"] is None
         elif case == "missing":
-            assert summary["coverage"]["receipts"] == 2 and summary["coverage"]["covered"] == 1
-            assert not summary["coverage"]["complete"] and page["total_count"] == 1
+            # v2 遇到孤立收据会提前终止，不能把已读前缀当作全量统计。
+            coverage = summary["coverage"]
+            assert "receipt_mismatch" in coverage["gaps"] and not coverage["complete"], coverage
+            assert coverage["receipts"] is coverage["covered"] is coverage["ratio"] is None, coverage
+            assert summary["commit_count"] == page["total_count"] == 1
+            assert [(x["commit_id"], x["request_id"]) for x in page["items"]] == [(max(actual), actual[max(actual)])]
         elif case == "mysql":
             assert not summary["coverage"]["complete"] and not page["items"]
         elif case == "baseline":
