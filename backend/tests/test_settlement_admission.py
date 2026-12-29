@@ -32,6 +32,7 @@ from strider_console.services.settlement import (
     verify_snapshot_settlement,
 )
 from strider_console.services.snapshots import request_digest
+from tests.fixtures_settlement import observed_governance
 from tests.fixtures_release import CURRENT_STRIDER_VERSION
 from tests.fixtures_settlement import freeze_transaction
 
@@ -160,6 +161,7 @@ def _write_publication_files(
     manifest = parse_manifest(manifest_text, framework_version=framework_version)
     checks = {
         "entries": {name: e.kind for name, e in manifest.spiders.items()},
+        "queue_governance": observed_governance(*(n for n, e in manifest.spiders.items() if e.kind != "AirSpider")),
         "image_id": digest,
         "python": "3.12.13",
         "strider": framework_version,
@@ -255,6 +257,7 @@ def test_unregistered_settlement_adapter_rejected_at_deployment_job_activation_a
         "ready": True,
         "strict": True,
         "entries": {"metrics_sync": "Spider"},
+        "queue_governance": observed_governance("metrics_sync"),
         "delivery": ["transactional"],
         "sink_targets": {"mysql_default": "analytics_items"},
         "resources": {
@@ -648,6 +651,28 @@ def test_a3_freezes_v2_and_only_reads_explicit_v1_history(kind):
     desc = resolve_settlement(entry, target.bindings, target.readiness, {})
     assert desc["version"] == "2" and desc["config_digest"]
     current = {"spider_kind": kind, "deployment": dep, "settlement": desc, "acceptance_rules": {}}
+    if kind != "AirSpider":
+        with pytest.raises(InvalidStart, match="unsupported_settlement"):
+            start_inputs(current, request_digest(current), None)
+        assert verify_snapshot_settlement(current)
+        with pytest.raises(UnsupportedSettlement) as error:
+            check_recovery_settlement(current, entry, target)
+        assert error.value.evidence_reason == "missing_queue_governance"
+        with pytest.raises(UnsupportedSettlement) as version:
+            require_start_settlement({**current, "settlement": {**desc, "version": "other"}})
+        assert version.value.evidence_reason is None
+        target.readiness["queue_governance"] = observed_governance("sync")
+        dep["queue_governance"] = dict(target.readiness["queue_governance"]["sync"])
+        dep["queue_governance"]["max_completed_tombstones"] += 1
+        with pytest.raises(UnsupportedSettlement) as error:
+            check_recovery_settlement(current, entry, target)
+        assert error.value.evidence_reason is None
+        dep["queue_governance"]["max_completed_tombstones"] -= 1
+        target.readiness["queue_governance"]["sync"]["max_completed_tombstones"] = 100000.0
+        with pytest.raises(UnsupportedSettlement) as error:
+            check_recovery_settlement(current, entry, target)
+        assert error.value.evidence_reason is None
+        target.readiness["queue_governance"] = observed_governance("sync")
     require_start_settlement(current)
     check_recovery_settlement(current, entry, target)
     if kind == "BatchSpider":

@@ -163,9 +163,33 @@ def test_native_declaration_cannot_downgrade_console_contract(monkeypatch, key, 
     ("content_sha256", "sha256:" + "0" * 64, "实装内容摘要"),
 ])
 def test_wrong_installation_rejected_at_three_entries(tmp_path, monkeypatch, key, value, reason):
-    spec = load_release_manifest(REPO_ROOT / "release-manifest.json")
+    # 以当前配对制品为基线，每次只破坏一项，避免先触发另一处不匹配。
+    spec = load_release_manifest()
     spec["strider"][key] = value
     _reject_at_three_entries(tmp_path, monkeypatch, spec, reason)
+
+
+@pytest.mark.parametrize("module", ["strider.runtime_bindings", "strider.pipelines.receipt_progress", "strider.exact_view"])
+def test_missing_candidate_module_reaches_startup_checks(tmp_path, module):
+    # 进程内已导入的适配器会掩盖旧版在模块加载阶段就失败的问题。
+    program = """
+import sys
+from pathlib import Path
+import pytest
+sys.modules[sys.argv[1]] = None
+from strider_console.adapters.strider.dispatch import Control
+from strider_console.node_agent import NodeConfigError, load_deployment_context
+from strider_console.release_manifest import IncompatibleStriderError, probe_installed_strider
+
+with pytest.raises(IncompatibleStriderError, match="缺少必需模块"):
+    probe_installed_strider()
+with pytest.raises(RuntimeError, match="缺少必需模块"):
+    Control({})
+with pytest.raises(NodeConfigError, match="缺少必需模块"):
+    load_deployment_context(Path("not-created"), "dep", "node")
+"""
+    env = dict(os.environ, PYTHONPATH=os.pathsep.join(map(str, sys.path)))
+    subprocess.run([sys.executable, "-c", program, module], cwd=tmp_path, env=env, check=True)
 
 
 def test_capability_list_rejects_equal_length_substitution(tmp_path, monkeypatch):
@@ -221,9 +245,12 @@ def test_probe_requires_frozen_cooperation_identity(lost):
 
     class Group:
         def prepare(self): ...
+        def verify_prepared(self, *, source): ...
         def settle(self, records): ...
+        def settlement_view(self, records, *, expected_cooperation_seal): ...
 
-    Group.prepare.__module__ = Group.settle.__module__ = "strider.control"
+    for method in (Group.prepare, Group.verify_prepared, Group.settle, Group.settlement_view):
+        method.__module__ = "strider.control"
     ctrl = SimpleNamespace(
         RunRecord=Record, CooperationPlan=SimpleNamespace(from_dict=parse), RedisCooperation=Group,
     )

@@ -194,7 +194,7 @@ const errors: Record<string, string> = {
   invalid_cooperation: '协作执行配置与清单 cooperative_consumers 或 Docker 后端要求不匹配。',
   invalid_target: '部署目标字段、后端类型或命名空间格式无效。',
   invalid_node_route: '远程节点路由命名空间或后端上报与部署计划不一致。',
-  isolation_unverified: '目标输出表未通过细粒度资源锁预检（索引或幂等写入策略核验失败）。',
+  isolation_unverified: '目标表共享写入未通过预检。请核对唯一索引、幂等策略及分区表的 BEFORE 触发器和元数据可见性。无法核实时请申请核准整表独占（exclusive_table）后重新预检。',
   artifact_missing: '部署目标引用的制品编号不在 artifacts.json 中。',
   artifact_invalid: '部署目标引用的制品未通过构建校验，请先排查对应制品诊断项。',
   image_mismatch: '运行镜像与制品不一致。',

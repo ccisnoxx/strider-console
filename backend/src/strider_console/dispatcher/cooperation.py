@@ -58,17 +58,10 @@ def archived_cooperation_seal(conn, workers):
     return seals.pop() if len(seals) == 1 else None
 
 
-def group_successes(control, snapshot, records, seal):
-    if not seal or len(records) != len(snapshot["members"]):
-        return None
-    with control.business_client(snapshot) as client:
-        decision = control.group(snapshot, client).settle(records, expected_cooperation_seal=seal)
-    if (
-        decision is None or decision.cooperation_seal != seal
-        or type(decision.succeeded) is not int or decision.succeeded < 0
-    ):
-        return None
-    return decision.succeeded
+def group_successes(facts):
+    queue = ((facts or {}).get("inventory") or {}).get("queue") or {}
+    count = queue.get("cooperative_acks")
+    return count if type(count) is int and count >= 0 else None
 
 
 def _read_group(control, snapshot, *, watermarks=None, seal=None):
@@ -87,11 +80,12 @@ def _read_group(control, snapshot, *, watermarks=None, seal=None):
         finally:
             service.store.redis_client.close()
 
-    succeeded = group_successes(control, snapshot, records, seal)
+    route = control.routes[snapshot["deployment"]["id"]]
+    facts = settlement(route, snapshot, watermarks=watermarks, expected_cooperation_seal=seal,
+                       group_records=records)
+    succeeded = group_successes(facts)
     if succeeded is None:
         raise ValueError("Cooperation rejected")
-    route = control.routes[snapshot["deployment"]["id"]]
-    facts = settlement(route, snapshot, watermarks=watermarks, expected_cooperation_seal=seal)
     # 仅分页未完成时允许归档进度。绑定、库存等缺口仍阻止组结算。
     if facts.get("gaps") or set((facts.get("check") or {}).get("gaps", ())) - {"evidence_scan_incomplete"}:
         raise ValueError("Cooperation rejected")

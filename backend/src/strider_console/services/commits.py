@@ -3,11 +3,13 @@
 import hashlib
 import json
 import re
+import time
 from collections import Counter
 from datetime import UTC, datetime, timedelta
 
 import sqlalchemy as sa
 
+from strider_console.io_deadline import IoDeadlineExceeded, remaining_io_timeout
 from strider_console.models import (
     crawl_run,
     delivery_commit,
@@ -247,6 +249,7 @@ def archived_watermarks(conn, run_id: str) -> ArchivedWatermarks:
             "max_commit_id": basis.get(
                 "verified_max_commit_id", commit_range.get("last") if commit_range else None
             ),
+            "receipt_progress": basis.get("receipt_progress"),
             "receipt_count": basis.get("receipt_count"),
             "receipt_distinct_requests": basis.get("receipt_distinct_requests"),
         }
@@ -376,12 +379,23 @@ def _rebuild_projection_streaming(conn, key: dict, extra_items: list[tuple[str, 
     return proj
 
 
+def seal_expired(source):
+    deadline = source.get("seal_deadline")
+    if deadline is None:
+        return False
+    try:
+        return remaining_io_timeout(deadline - time.monotonic(), minimum=0) <= 0
+    except IoDeadlineExceeded:
+        return True
+
+
 def _stream_seal_digest_and_reserved(
     conn,
     key: dict,
     *,
     need_reserved: bool,
     evidence_digest=None,
+    source,
     extra_items: dict[str, dict] | None = None,
 ) -> tuple[str | None, Counter | None]:
     """封口阶段按 commit_id 游标流式分块计算完整 digest 及（必要时）收据覆盖 Counter，避免全量驻留内存。"""
@@ -406,6 +420,8 @@ def _stream_seal_digest_and_reserved(
                 update_evidence_digest(evidence_digest, cid, ev)
 
     while True:
+        if seal_expired(source):
+            return None, None
         stmt = (
             sa.select(dc.commit_id, dc.evidence).filter_by(**key)
             if need_reserved
@@ -785,6 +801,11 @@ def summarize(conn, snapshot, inputs, *, persist, empty_source=False):
 
         # 已封口复核未变化：按精确 verified_sealed_revision 核对平台归档统计一致后直接复用，避免全量回读与收据重算。
         recheck_fallback = False
+        if recheck_unchanged and seal_expired(source):
+            recheck_deferred = True
+            recheck_unchanged = False
+            issues.add("evidence_scan_incomplete")
+            source = dict(source, receipts=None, seal=dict(source["seal"], receipts_pending=True, budget_exhausted=True))
         if recheck_unchanged and not issues:
             reusable_summary = None
             reusable_rev = None
@@ -847,7 +868,7 @@ def summarize(conn, snapshot, inputs, *, persist, empty_source=False):
             ).one()
             arch_cnt = int(arch_cnt or 0)
             if (
-                reusable_summary is not None
+                reusable_summary is not None and not seal_expired(source)
                 and isinstance(prior_wm, dict)
                 and prior_wm.get("sealed") is True
                 and isinstance(prior_cov, dict)
@@ -868,6 +889,10 @@ def summarize(conn, snapshot, inputs, *, persist, empty_source=False):
                 reused = dict(reusable_summary)
                 if persist:
                     updated_basis = dict(prior_basis)
+                    if "receipt_progress" in source:
+                        updated_basis["receipt_progress"] = source["receipt_progress"]
+                    else:
+                        updated_basis.pop("receipt_progress", None)
                     updated_basis["scan_stage"] = "sealed_recheck"
                     updated_basis["commits_sealed"] = True
                     updated_basis["watermark"] = reused["watermark"]
@@ -967,9 +992,16 @@ def summarize(conn, snapshot, inputs, *, persist, empty_source=False):
                     key,
                     need_reserved=need_reserved,
                     evidence_digest=evidence_digest,
+                    source=source,
                     extra_items=unpersisted_extra if not persist else None,
                 )
-                if evidence_digest is not None and evidence_digest.hexdigest() != source.get("evidence_digest"):
+                if seal_expired(source):
+                    issues.add("evidence_scan_incomplete")
+                    watermark["sealed"] = sealed_now = False
+                    source = dict(source, receipts=None, seal=dict(source["seal"], receipts_pending=True,
+                                                                 budget_exhausted=True))
+                    receipts_obj = reserved = None
+                elif evidence_digest is not None and evidence_digest.hexdigest() != source.get("evidence_digest"):
                     issues.add("commit_conflict")
                     watermark["sealed"] = False
                     watermark.update(cursor=None, rescan_required=True)
@@ -1093,6 +1125,8 @@ def summarize(conn, snapshot, inputs, *, persist, empty_source=False):
                     None if receipts is None else len({req_id for req_id, _ in receipts})
                 ),
                 "receipt_digest": _receipt_digest(receipts),
+                **({"receipt_progress": source["receipt_progress"]}
+                   if "receipt_progress" in source and commits_sealed_now else {}),
                 **({"evidence_digest": source["evidence_digest"]} if "evidence_digest" in source else {}),
                 "watermark": watermark,
                 "conflict_count": len(conflicts),
@@ -1135,6 +1169,10 @@ def summarize(conn, snapshot, inputs, *, persist, empty_source=False):
                     else {}
                 ),
             }
+            # 统计后或重核提交中途也可能超时。只携带待验证位置，下一轮必须重算 scope。
+            if (budget_exhausted and commits_sealed_now and prior_entry is not None
+                    and "receipt_progress" not in basis and "receipt_progress" in prior_entry[2]):
+                basis["receipt_progress"] = prior_entry[2]["receipt_progress"]
             if recheck_deferred and prior_entry is not None:
                 # 延后复核时保留上一次已验证封口修订号与收据摘要，避免超过固定历史窗口后无法精确找回。
                 prior_sealed_rev = prior_entry[2].get("verified_sealed_revision")
@@ -1149,6 +1187,7 @@ def summarize(conn, snapshot, inputs, *, persist, empty_source=False):
                     basis["verified_sealed_revision"] = prior_sealed_rev
                 for field in (
                     "evidence_digest",
+                    "receipt_progress",
                     "receipt_count",
                     "receipt_distinct",
                     "receipt_distinct_requests",

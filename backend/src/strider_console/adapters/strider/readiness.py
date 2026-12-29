@@ -246,6 +246,7 @@ def inspect(
     merged_targets = {}
     merged_isolation = {}
     entry_targets = {}
+    governance = {}
     entry_deliveries = {}
     entry_contracts = {}
     redis_process_ids = {}
@@ -282,6 +283,8 @@ def inspect(
             if alias in redis_generations and redis_generations[alias] != gen:
                 raise Rejected("binding_mismatch")
             redis_generations[alias] = gen
+        if entry.kind != "AirSpider":
+            governance[name] = actual["queue_governance"]
         targets = actual["sink_targets"]
         delivery = actual["delivery"]
         if delivery != ["transactional"] * len(targets):
@@ -322,6 +325,8 @@ def inspect(
         }
         if secret_providers:
             capabilities["secret_providers"] = secret_providers
+    if governance:
+        capabilities["queue_governance"] = governance
     if task_tables:
         capabilities["task_tables"] = task_tables
     if batches:

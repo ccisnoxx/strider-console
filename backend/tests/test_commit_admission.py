@@ -232,3 +232,16 @@ def test_v2_rejects_damaged_metrics(change):
     row = _commit_row("Run", 1)
     assert valid_commit(row, "Run", "main_sink", "items", version="2")
     assert not valid_commit({**row, **change}, "Run", "main_sink", "items", version="2")
+
+
+@pytest.mark.parametrize("reason", ["different_sink_requests", "completed_without_commit", "missing_receipts",
+                                    "unrecognized_detail"])
+def test_rejected_operation_retains_only_known_evidence_reasons(pending_pair, monkeypatch, reason):
+    engine, control = pending_pair
+    monkeypatch.setattr(recovery, "settlement", lambda *a, **kw: {"gaps": ["exact_unavailable"], "reason": reason})
+    recovery.process_recovery(engine, control)
+    with engine.connect() as conn:
+        op = run_operation.c
+        row = conn.execute(sa.select(op.reason, op.response).where(op.state == "REJECTED")).one()
+        assert row.reason == "target_unverified"
+        assert row.response == (None if reason == "unrecognized_detail" else {"evidence_reason": reason})

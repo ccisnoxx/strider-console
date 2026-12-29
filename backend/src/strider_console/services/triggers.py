@@ -208,6 +208,12 @@ def _prepare(conn, current, target, supplied, *, dry_run, frozen=False):
         current.recovery_mode != "none" and (target.readiness.get("cooperation") or {}).get("entry") == entry.name
     ):
         raise NotReady
+    from strider_console.services.settlement import valid_queue_governance
+
+    if not entry.is_script and entry.kind != "AirSpider":
+        governance = target.readiness.get("queue_governance")
+        if not isinstance(governance, dict) or not valid_queue_governance(governance.get(entry.name)):
+            raise NotReady
     resolve_settlement(entry, target.bindings, target.readiness, current.acceptance_rules)
     parameters = entry.resolve(supplied if frozen else current.parameters | supplied)
     try:

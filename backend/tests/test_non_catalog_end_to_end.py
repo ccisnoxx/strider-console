@@ -25,6 +25,7 @@ from strider_console.models import (
 from strider_console.services import access, publications, releases, schedules, triggers
 from strider_console.services.evidence import apply_observation
 from strider_console.services.snapshots import request_digest
+from tests.fixtures_settlement import observed_governance
 from tests.fixtures_release import CURRENT_STRIDER_VERSION
 
 
@@ -135,6 +136,7 @@ def _setup_project(
                 "capacity": 2,
                 "checks": {
                     "entries": {entry_name: "Spider"},
+                    "queue_governance": observed_governance(entry_name),
                     "image_id": digest,
                     "python": "3.12.13",
                     "strider": CURRENT_STRIDER_VERSION,

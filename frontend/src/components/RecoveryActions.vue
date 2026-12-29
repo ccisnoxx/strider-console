@@ -3,7 +3,7 @@ import { computed, onUnmounted, ref } from 'vue'
 import { ElButton } from 'element-plus'
 import { Play, RotateCcw } from 'lucide-vue-next'
 import { message, request } from '../api'
-import { autoRecoveryStrategyLabels, modes } from '../api/jobs'
+import { autoRecoveryStrategyLabels, exactRecoveryCondition, modes } from '../api/jobs'
 import { utc, type AutoRecoveryAttempt, type Detail } from '../api/runs'
 import ActionDialog from './shared/ActionDialog.vue'
 
@@ -14,7 +14,7 @@ type Kind = 'recover' | 'rerun'
 type Operation = {
   id: string
   state: 'PENDING' | 'REJECTED' | 'ACCEPTED'
-  result: { crawl_run_id: string }
+  result: { crawl_run_id: string; evidence_reason?: string }
   reason: string
 }
 
@@ -31,6 +31,19 @@ const blocks: Record<string, string> = {
   source_changed: '原执行的状态或代次已变化，旧恢复决定已取消。',
   stale_execution: '该实例已有后继，已刷新当前状态。',
   target_occupied: '新运行的目标空间已有数据。',
+  queue_changed: '发送前队列或事件证据已变化，请重新核对运行。',
+  incomplete_index: '队列索引引用的记录缺失，请核对请求和成功结果。',
+  evicted_or_missing_baseline: '完成记录已被容量淘汰或缺少基线，无法确认队列历史。',
+  unsupported_settlement: '原运行的结算配置不支持接续，请核对部署版本和预检结果。',
+  output_pending: '请求已冻结输出目标，尚未完成确认。请核对中断前的写入进度。',
+  output_mismatch: '请求输出证明与当前代次、目标或收据不一致。',
+  different_sink_requests: '各写入目标的请求集合不一致，当前无法按请求分流接续。',
+  completed_without_commit: '已完成请求缺少目标提交，当前无法核实零输出或跳过校验。',
+  missing_receipts: '提交对应的收据缺失，请核对业务库中的收据和提交记录。',
+  orphan_receipt: '收据没有匹配的提交，请核对同批写入记录。',
+  request_not_in_queue: '提交的请求已无法在当前队列中核实。',
+  missing_queue_governance: '缺少队列保留策略，请重新预检部署。',
+  expired_tombstone: '请求的完成记录已超过保留期，无法核实完成历史。',
   target_unverified: '目标数据、收据或提交证据不一致。',
   settlement_unverified: '仍有未核实的事件或请求。',
   deployment_not_ready: '原部署当前不可用。',
@@ -117,6 +130,16 @@ const supportsRecover = computed(() => {
     !props.run.cooperation &&
     ['Spider', 'AirSpider'].includes(props.run.spider_kind ?? '')
   )
+})
+const exactRecovery = computed(() =>
+  supportsRecover.value && props.run.spider_kind === 'Spider' &&
+  Boolean(props.run.recovery_mode && props.run.recovery_mode !== 'none'),
+)
+const startFailure = computed(() => {
+  if (props.run.exit_status !== 'NOT_STARTED') return
+  const key = props.run.instance.attempt === 1 ? 'not_started' : props.run.instance.attempt + ':not_started'
+  const event = props.run.events.find(e => e.source === 'console' && e.action === key)
+  return blocks[event?.evidence_reason ?? '']
 })
 const supportsRerun = computed(
   () =>
@@ -235,7 +258,9 @@ async function submit() {
       return
     }
     notice.value =
-      op.state === 'REJECTED' ? blocks[op.reason] ?? '未通过准入检查，请核对原运行。' : ''
+      op.state === 'REJECTED'
+        ? blocks[op.result?.evidence_reason ?? ''] ?? blocks[op.reason] ?? '未通过准入检查，请核对原运行。'
+        : ''
     emit('refresh')
   } catch (e) {
     notice.value = message(e)
@@ -398,6 +423,8 @@ async function submit() {
       原资源仍被占用，结算前不能独立重跑。
     </p>
 
+    <p v-if="exactRecovery" class="muted">{{ exactRecoveryCondition }}</p>
+    <p v-if="startFailure" class="muted">{{ startFailure }}</p>
     <div
       v-if="run.auto_recovery_policy?.enabled || attempts.length"
       class="auto-recovery-box"

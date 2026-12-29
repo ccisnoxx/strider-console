@@ -55,19 +55,47 @@ def barrier(client, run, stage):
 def build(batch, run_id):
     client = Redis(host="g1biz", decode_responses=True)
     ns = "orders:" + run_id
-    db = database()
-    source = MysqlTaskSource("jobs", ["id"], mysqldb=db)
-    dispatch = MysqlTaskDispatchStore(db, task_table="jobs", fenced_with_task_table=True)
-    pipe = MysqlPipeline(db=db, target_table="orders", pipeline_id="main", insert_policy="strict")
+    drift = os.environ["G1_BUSINESS"] == "orders_taskdrift" and client.get("c10:drift")
+    table = "other_jobs" if drift else "jobs"
+    if drift:
+        import atexit
+        import threading
+        from strider.core.runtime_config import MysqlConfig
+
+        before = set(threading.enumerate())
+        cfg = MysqlConfig(host="g1db", username="root", password=os.environ["G1_PASSWORD"],
+                          database=os.environ["G1_BUSINESS"])
+        pipe = MysqlPipeline(mysql_config=cfg, target_table="orders", pipeline_id="main", insert_policy="strict")
+        db = pipe.to_db
+        queue = RedisLeaseQueue(ns, host="g1biz")
+        owned, borrowed = queue.get_shared_redis_client().client_id(), client.client_id()
+
+        # 不替换 Worker.close。仅当启跑前的清理已完成，才在进程退出前写入本次核验标记。
+        def check_closed(_owned_client):
+            assert db.connect_pool is None
+            assert owned not in {int(row["id"]) for row in client.client_list()}
+            assert client.client_id() == borrowed
+            assert not set(threading.enumerate()) - before
+            client.set("c10:closed", run_id)
+            client.close()
+
+        # 保留自建客户端的强引用，防止析构断开连接掩盖漏关。
+        atexit.register(check_closed, queue.get_shared_redis_client())
+    else:
+        db = database()
+        pipe = MysqlPipeline(db=db, target_table="orders", pipeline_id="main", insert_policy="strict")
+        queue = RedisLeaseQueue(ns, redis_client=client)
+    source = MysqlTaskSource(table, ["id"], mysqldb=db)
+    dispatch = MysqlTaskDispatchStore(db, task_table=table, fenced_with_task_table=True)
     settings = {}
     if batch:
         settings.update(batch_coordinator=MysqlBatchCoordinator("calendar", "daily", mysqldb=db),
                         max_batches=1, batch_record_table="calendar", batch_name="daily")
     worker = (Batches if batch else Tasks)(
-        task_table="jobs", task_keys=["id"], task_source=source, dispatch_store=dispatch,
+        task_table=table, task_keys=["id"], task_source=source, dispatch_store=dispatch,
         run_id=run_id, thread_count=1, check_task_interval=0.05, keep_alive=False,
         max_dispatch_retries=1, task_lease_seconds=4,
-        queue=RedisLeaseQueue(ns, redis_client=client),
+        queue=queue,
         event_outbox=RedisEventOutboxStore(ns, redis_client=client),
         pipelines=[pipe], receipt_store=MysqlReceiptStore(db), **settings,
     )

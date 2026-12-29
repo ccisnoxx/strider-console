@@ -1,7 +1,7 @@
 """仅用于发送和恢复准入。F11 会话内完成取证，平台事务内只读临时索引。"""
 
 from collections import Counter
-from contextlib import closing, contextmanager
+from contextlib import ExitStack, closing, contextmanager
 import hashlib
 import sqlite3
 from time import monotonic
@@ -16,7 +16,7 @@ from strider.db.mysqldb import MysqlConnectionError, MysqlDB
 from strider.diagnostics import InventoryUnavailable
 from strider.exact_view import ReadBudget, SeedPrefix, exact_view
 from strider.pipelines.receipt import MysqlReceiptStore
-from strider.queue import QueueConnectionError, RedisLeaseQueue
+from strider.queue import QueueConnectionError, QueueGovernanceConfig, RedisLeaseQueue
 
 from strider_console.adapters.strider.commit_schema import check_commit_schema
 from strider_console.adapters.strider.commits import (
@@ -31,8 +31,8 @@ from strider_console.adapters.strider.redis_identity import (
 from strider_console.io_deadline import IoDeadlineExceeded, remaining_io_timeout
 from strider_console.models import delivery_commit
 from strider_console.services.commits import commit_evidence, update_evidence_digest, valid_commit
-from strider_console.services.resources import matches_mysql_binding
-from strider_console.services.settlement import valid_acceptance_rules
+from strider_console.services.resources import matches_mysql_binding, redis_key
+from strider_console.services.settlement import valid_acceptance_rules, valid_queue_governance
 
 
 class _SnapshotDB(MysqlDB):
@@ -77,31 +77,49 @@ def _verify_storage(db, snapshot, targets):
 
 
 @contextmanager
-def _queue(endpoint, snapshot, prefix, intent):
+def _queue(stack, endpoint, snapshot, prefix, intent):
+    from strider.runtime_bindings import bind_output_routes
+    from strider_console.services.run_directives import retain_output_proof
+
     if endpoint is None:
-        yield None, None
+        yield None, None, ()
         return
     namespace = snapshot["entry"] + ":" + snapshot["runtime_run_id"]
     timeout = remaining_io_timeout(2)
-    with Redis(**endpoint, decode_responses=True, socket_connect_timeout=timeout, socket_timeout=timeout) as client:
-        box = RedisEventOutboxStore(namespace, redis_client=client)
-        # F11 监视队列。将数据集身份和影响准入的事件索引也纳入共同读取区间。
-        with client.pipeline() as guard:
-            guard.watch(REDIS_IDENTITY_KEY, box.key_ready, box.key_leased, box.key_dead,
-                        box.key_succeeded, box.key_data, box.key_meta)
-            identity = read_redis_identity(client)
-            if not matches_redis_binding(snapshot["resource_keys"], identity, endpoint.get("db", 0), namespace):
-                raise InventoryUnavailable("queue", "binding_mismatch")
-            queue = RedisLeaseQueue(namespace, redis_client=client)
-            if intent:
-                guard.watch(queue.key_seed_proofs)
-                prefix = _bound_prefix(client, queue, prefix, intent)
-            yield queue, prefix
-            guard.multi()
-            guard.info("server")
-            info, = guard.execute()
-            if info["run_id"] != identity.process_run_id:
-                raise InventoryUnavailable("queue", "connection_changed")
+    client = stack.enter_context(Redis(**endpoint, decode_responses=True, socket_connect_timeout=timeout, socket_timeout=timeout))
+    box = RedisEventOutboxStore(namespace, redis_client=client)
+    # F11 监视队列。将数据集身份和影响准入的事件索引也纳入共同读取区间。
+    with client.pipeline() as guard:
+        keys = (REDIS_IDENTITY_KEY, box.key_ready, box.key_leased, box.key_dead,
+                    box.key_succeeded, box.key_data, box.key_meta)
+        guard.watch(*keys)
+        identity = read_redis_identity(client)
+        if not matches_redis_binding(snapshot["resource_keys"], identity, endpoint.get("db", 0), namespace):
+            raise InventoryUnavailable("queue", "binding_mismatch")
+        frozen = snapshot["deployment"].get("queue_governance")
+        if frozen is not None and not valid_queue_governance(frozen):
+            raise InventoryUnavailable("queue", "invalid_queue_governance")
+        queue = RedisLeaseQueue(namespace, redis_client=client,
+                                governance=QueueGovernanceConfig(**frozen) if frozen else None)
+        if snapshot["spider_kind"] == "Spider" and not snapshot.get("cooperation"):
+            bind_output_routes(queue, [
+                redis_key(identity.dataset_id, endpoint.get("db", 0), kind, namespace, generation=identity.generation)
+                for kind in ("queue", "outbox")
+            ], retain_proof=retain_output_proof(snapshot))
+        if frozen is None:
+            # 历史运行只有无墓碑时才不依赖 TTL。监视到读完，防止空读后再新增。
+            guard.watch(queue.key_completed)
+            if client.zcard(queue.key_completed):
+                raise InventoryUnavailable("queue", "missing_queue_governance")
+        if intent:
+            guard.watch(queue.key_seed_proofs)
+            prefix = _bound_prefix(client, queue, prefix, intent)
+        yield queue, prefix, keys
+        guard.multi()
+        guard.info("server")
+        info, = guard.execute()
+        if info["run_id"] != identity.process_run_id:
+            raise InventoryUnavailable("queue", "connection_changed")
 
 
 def _fingerprint(cid, evidence):
@@ -136,6 +154,17 @@ class AdmissionProof:
         if seconds <= 0:
             raise IoDeadlineExceeded("io_deadline_exceeded")
         return seconds
+
+    def verify_send(self):
+        from strider_console.adapters.strider.dispatch import InvalidStart
+
+        try:
+            self.remaining()
+            self.verify_view()
+            self.remaining()
+        except (InventoryUnavailable, IoDeadlineExceeded) as exc:
+            reason = exc.reason if isinstance(exc, InventoryUnavailable) else "deadline"
+            raise InvalidStart("target_unverified", evidence_reason=reason) from exc
 
     def _consume(self, rows):
         for row in rows:
@@ -218,21 +247,28 @@ def _bound_prefix(client, queue, prefix, intent):
     return SeedPrefix(prefix.generation, prefix.dataset, prefix.count + 1)
 
 
-def _read(config, snapshot, adapter, proof, seconds, seed_prefix, seed_intent, prepared_plan):
+def _read(config, snapshot, adapter, proof, seconds, seed_prefix, seed_intent, prepared_plan, send_stack):
     from strider_console.adapters.strider.evidence import _inventory
 
     inventory, gaps = None, []
     endpoint = config.get("redis") if adapter.requires_redis else None
     if adapter.requires_redis and not endpoint:
         raise InventoryUnavailable("queue", "queue_unconfigured")
-    with (
-        closing(_reader(config["mysql"])) as db,
-        _queue(endpoint, snapshot, seed_prefix, seed_intent) as (queue, prefix),
-    ):
-        with exact_view(
-            proof.run, queue=queue, receipt_store=MysqlReceiptStore(db), sink_ids=sorted(proof.targets),
-            page_size=proof.page_size, seed_prefix=prefix,
-        ) as view:
+    # 一般读取随函数返回关闭。恢复 START 由同一次 send 持有至控制写入边界。
+    with ExitStack() as local:
+        stack = send_stack if send_stack is not None else local
+        if send_stack is not None:
+            # 许可准备失败或失去所有权时可能跳过归档复核，仍须释放本地索引。
+            stack.callback(proof.close)
+        db = stack.enter_context(closing(_reader(config["mysql"])))
+        with _queue(stack, endpoint, snapshot, seed_prefix, seed_intent) as (queue, prefix, keys):
+            options = {"send_keys": keys} if send_stack is not None else {}
+            view = stack.enter_context(exact_view(
+                proof.run, queue=queue, receipt_store=MysqlReceiptStore(db), sink_ids=sorted(proof.targets),
+                page_size=proof.page_size, seed_prefix=prefix, **options,
+            ))
+            if send_stack is not None:
+                proof.verify_view = view.verify_send
             if queue is not None:
                 inventory, gaps = _inventory(endpoint, snapshot, admission=True, prepared_plan=prepared_plan)
                 if inventory is None:
@@ -253,7 +289,7 @@ def _read(config, snapshot, adapter, proof, seconds, seed_prefix, seed_intent, p
 
 
 def read_admission(config, snapshot, adapter, *, batch_limit=None, time_budget_sec=None,
-                   seed_prefix=None, seed_intent=None, prepared_plan=None):
+                   seed_prefix=None, seed_intent=None, prepared_plan=None, send_stack=None):
     page_size = default_evidence_batch_limit() if batch_limit is None else batch_limit
     seconds = default_evidence_time_budget_sec()
     proof = None
@@ -262,7 +298,7 @@ def read_admission(config, snapshot, adapter, *, batch_limit=None, time_budget_s
         proof.remaining()
         if not valid_acceptance_rules(snapshot.get("acceptance_rules"), proof.targets):
             raise InventoryUnavailable("view", "unsupported_rule")
-        return _read(config, snapshot, adapter, proof, seconds, seed_prefix, seed_intent, prepared_plan)
+        return _read(config, snapshot, adapter, proof, seconds, seed_prefix, seed_intent, prepared_plan, send_stack)
     except IoDeadlineExceeded:
         reason = "deadline"
     except InventoryUnavailable as exc:

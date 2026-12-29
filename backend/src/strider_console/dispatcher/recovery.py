@@ -95,7 +95,11 @@ def _verify_exit_for_recovery(conn, run, worker, start, members, kind: str) -> N
 
 
 class Blocked(Exception):
-    """可向操作者展示的拒绝原因。"""
+    """外层原因保持兼容，具体证据只取框架约定的枚举。"""
+
+    def __init__(self, reason, *, evidence_reason=None):
+        super().__init__(reason)
+        self.evidence_reason = evidence_reason
 
 
 def _read_previous_control(
@@ -187,18 +191,27 @@ def _with_prefix(read, record):
     return partial(read, seed_prefix=prefix, seed_intent=record.seed_intent)
 
 
-def _fetch_business_facts(route, snapshot, *, seed_prefix=None, seed_intent=None, prepared_plan=None):
+def _fetch_business_facts(route, snapshot, *, seed_prefix=None, seed_intent=None, prepared_plan=None, send_stack=None):
     """在平台事务外只读采集业务 Redis 与业务 MySQL 结算事实。"""
     options = {"seed_prefix": seed_prefix, "seed_intent": seed_intent} if seed_prefix else {}
     if prepared_plan is not None:
         options["prepared_plan"] = prepared_plan
+    if send_stack is not None:
+        options["send_stack"] = send_stack
     facts = settlement(route, snapshot, admission=True, **options)
     if "exact_unavailable" in facts.get("gaps", ()):
         if facts.get("reason") in ("unavailable", "deadline", "cannot_open_snapshot", "inconsistent_or_unavailable",
                                    "connection_changed", "deadline_after_exec", "queue_unavailable"):
             raise Unavailable("business_unavailable")
-        raise Blocked("settlement_unverified" if facts.get("reason") == "settlement_unverified"
-                      else "target_unverified")
+        reason = facts.get("reason")
+        if reason == "settlement_unverified":
+            raise Blocked(reason)
+        detail = reason if reason in (
+            "different_sink_requests", "completed_without_commit", "missing_receipts",
+            "output_pending", "output_mismatch", "incomplete_index", "evicted_or_missing_baseline",
+            "orphan_receipt", "request_not_in_queue", "missing_queue_governance", "expired_tombstone",
+        ) else None
+        raise Blocked("target_unverified", evidence_reason=detail)
     check = facts.get("check") or {}
     tasks = check.get("tasks") or {}
     if (
@@ -566,7 +579,7 @@ def _validate_recovery_platform(conn, run, operation):
     try:
         check_recovery_settlement(snapshot, entry, target)
     except UnsupportedSettlement as exc:
-        raise Blocked(exc.reason) from exc
+        raise Blocked(exc.reason, evidence_reason=exc.evidence_reason) from exc
     if (
         target.release_id != snapshot["release"]["id"]
         or resources.resource_keys(
@@ -685,7 +698,7 @@ def _build_rerun_snapshot(run, target, entry, runtime_id: str):
     return snapshot, keys
 
 
-def _reject_recovery_op(conn, row, grant, run, reason: str):
+def _reject_recovery_op(conn, row, grant, run, reason: str, *, evidence_reason=None):
     access.audit(
         conn,
         grant.action,
@@ -701,7 +714,8 @@ def _reject_recovery_op(conn, row, grant, run, reason: str):
     conn.execute(
         run_operation.update()
         .where(run_operation.c.id == row.id)
-        .values(session_ref=None, state="REJECTED", reason=reason)
+        .values(session_ref=None, state="REJECTED", reason=reason,
+                response={"evidence_reason": evidence_reason} if evidence_reason else None)
     )
 
 
@@ -746,11 +760,11 @@ def process_recovery(engine, control):
                 )
             return
 
-        precheck_error = None
+        precheck_error = precheck_detail = None
         try:
             ctx = _validate_recovery_platform(conn, run, candidate)
         except Blocked as exc:
-            precheck_error = str(exc)
+            precheck_error, precheck_detail = str(exc), exc.evidence_reason
         except resources.NotReady:
             precheck_error = "deployment_not_ready"
 
@@ -761,7 +775,7 @@ def process_recovery(engine, control):
                 .with_for_update(skip_locked=True)
             ).first()
             if row:
-                _reject_recovery_op(conn, row, grant, run, precheck_error)
+                _reject_recovery_op(conn, row, grant, run, precheck_error, evidence_reason=precheck_detail)
             return
 
         plan = {
@@ -793,6 +807,7 @@ def process_recovery(engine, control):
 
     # 阶段 2：事务外只读核验控制 Redis 与业务存储/队列（不持平台数据库锁）。
     external_error = None
+    evidence_reason = None
     external_data = {}
     try:
         route = control.routes.get(plan["target_id"])
@@ -841,6 +856,7 @@ def process_recovery(engine, control):
             external_data = {"facts": facts}
     except Blocked as exc:
         external_error = str(exc)
+        evidence_reason = exc.evidence_reason
     except (Unavailable, IoDeadlineExceeded, RedisError):
         external_error = "deployment_not_ready"
     except Exception:
@@ -884,7 +900,7 @@ def process_recovery(engine, control):
             conn.execute(update.values(state="REJECTED", reason="operation_changed"))
             return
         if external_error is not None:
-            _reject_recovery_op(conn, row, grant, run, external_error)
+            _reject_recovery_op(conn, row, grant, run, external_error, evidence_reason=evidence_reason)
             return
 
         try:
@@ -1076,7 +1092,7 @@ def process_recovery(engine, control):
                     )
                 }
         except Blocked as exc:
-            reason = str(exc)
+            reason, evidence_reason = str(exc), exc.evidence_reason
         except resources.Busy:
             reason = "resource_busy"
         except (resources.NotReady, Unavailable):
@@ -1085,4 +1101,4 @@ def process_recovery(engine, control):
             grant.record(conn, "accepted", trigger_id=result["trigger_id"])
             conn.execute(update.values(state="ACCEPTED", response=result))
             return
-        _reject_recovery_op(conn, row, grant, run, reason)
+        _reject_recovery_op(conn, row, grant, run, reason, evidence_reason=evidence_reason)

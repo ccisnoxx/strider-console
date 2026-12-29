@@ -8,7 +8,7 @@ from strider import control
 from strider_console.adapters.strider.dispatch import InvalidStart, start_inputs
 from strider_console.adapters.strider.preflight import _cooperation_binding, _recovery_plans
 from strider_console.manifest import valid_binding_meta, valid_recovery_plan
-from strider_console.services.resources import mysql_key
+from strider_console.services.resources import mysql_key, redis_key
 from strider_console.services.run_directives import new_control_run_id
 from strider_console.services.snapshots import request_digest
 from tests.fixtures_settlement import freeze_transaction
@@ -27,7 +27,10 @@ def test_seed_count_parity(count):
     run_id = new_control_run_id(spider=True)
     snapshot = {
         "entry": "orders", "spider_kind": "Spider", "control_run_id": run_id,
-        "resource_keys": [mysql_key("server", "db", "orders")], "parameters": {},
+        "resource_keys": [
+            mysql_key("server", "db", "orders"),
+            *(redis_key("ds", 0, kind, f"orders:{run_id}", generation=1) for kind in ("queue", "outbox")),
+        ], "parameters": {},
         "resource_policy": {"sink_lock": "exclusive_table"},
         "runtime_run_id": run_id, "recovery_plan": recovery, "recovery_mode": "checkpoint",
     }

@@ -61,7 +61,7 @@ type Target = {
 type Claim = { kind: string; generation: number }
 type RecordEvent = {
   source: string; owner_epoch: number | null; occurred_at: string | null; observed_at: string
-  action?: string; status?: string; reason?: string; exit_code?: number | null; backend?: string
+  action?: string; status?: string; reason?: string; evidence_reason?: string; exit_code?: number | null; backend?: string
   activation_stage?: string; acceptance_status?: Verdict; released?: Claim[]
   delivery_revisions?: Record<string, number>
   checkpoint_id?: string; state?: string; mode?: string; attempt?: number

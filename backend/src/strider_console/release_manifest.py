@@ -275,7 +275,8 @@ def _record_capabilities(ctrl) -> dict[str, bool]:
         return (
             _native_api(getattr(ctrl, "RunService", None), "create_run_once",
                         None, "probe", "sample", {}, "a" * 64, recovery_plan=None,
-                        previous_control_run_id=None, cooperation=None)
+                        previous_control_run_id=None, cooperation=None, before_publish=None, attachments=())
+            and _native_api(getattr(ctrl, "RedisRunStore", None), "lookup_creation", None, "probe")
             and all(hasattr(ctrl, name) for name in (
                 "RunIdentityConflictError", "RunCreationUnconfirmedError", "RecoveryRejectedError",
                 "QuotaExceededError",
@@ -302,7 +303,9 @@ def _record_capabilities(ctrl) -> dict[str, bool]:
             and type(plan.seed_count) is int and plan.seed_count == 1
             and round_trip(cooperation=plan).cooperation == plan
             and _native_api(ctrl.RedisCooperation, "prepare", None)
+            and _native_api(ctrl.RedisCooperation, "verify_prepared", None, source="process")
             and _native_api(ctrl.RedisCooperation, "settle", None, [])
+            and _native_api(ctrl.RedisCooperation, "settlement_view", None, [], expected_cooperation_seal="seal")
         )
 
     def admin_view():
@@ -340,6 +343,10 @@ def _record_capabilities(ctrl) -> dict[str, bool]:
 def _capability_checks() -> dict[str, bool]:
     import strider.control as ctrl
     import strider.pipelines as pipes
+    import strider.exact_view as exact
+    import strider.runtime_bindings as bindings
+    import strider.pipelines.receipt_progress as progress
+    from strider.control import worker_entry
     from strider.pipelines.receipt import MysqlReceiptStore
     try:
         import strider.diagnostics as diag
@@ -350,7 +357,9 @@ def _capability_checks() -> dict[str, bool]:
 
     return {
         **_record_capabilities(ctrl),
-        "diagnostics.queue_inventory": _native_api(diag, "queue_inventory", None),
+        "diagnostics.queue_inventory": (
+            _native_api(diag, "queue_inventory", None) and _native_api(diag, "queue_inventory_guard", None)
+        ),
         "diagnostics.event_inventory": _native_api(diag, "event_inventory", None),
         "diagnostics.task_inventory": (
             _native_api(diag, "task_inventory", None)
@@ -363,6 +372,22 @@ def _capability_checks() -> dict[str, bool]:
         "pipelines.commit_evidence": (
             _native_api(pipes, "resolve_commit_evidence", None, None)
             and _native_api(MysqlReceiptStore, "read_commits", None, "probe", "sink")
+            and _native_api(bindings, "describe_mysql_sinks", None, None)
+            and _native_api(bindings, "describe_task_source", None, None, None)
+            and _native_api(bindings, "describe_batch", None, None)
+            and _native_api(bindings, "verify_task_runner", None)
+            and _native_api(bindings, "close_unstarted_worker", None)
+            and _native_api(bindings, "standard_not_due_path", None)
+            and _native_api(worker_entry, "connect_worker_store", {})
+            and _native_api(bindings, "describe_redis", None)
+            and _native_api(worker_entry, "load_target", "module:factory")
+            and _native_api(bindings, "bind_mysql_writes", None, {})
+            and _native_api(bindings, "bind_output_routes", None, [], retain_proof=False)
+            and _native_api(progress, "receipt_epoch", None)
+            and _native_api(progress, "ReceiptProgress", (), scope=[], total=0, prior=None)
+            and _native_api(exact, "exact_view", "probe", send_keys=())
+            and _native_api(getattr(exact, "ExactView", None), "verify_send", None)
+            and _native_api(exact, "verify_receipt_batches", "probe", "sink", (), ())
         ),
     }
 

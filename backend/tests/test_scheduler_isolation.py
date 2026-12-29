@@ -10,6 +10,7 @@ import threading
 import time
 from collections import Counter
 from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
 from unittest.mock import patch
 from uuid import uuid4
 
@@ -34,6 +35,7 @@ from strider_console.models import (
 )
 from strider_console.services import access, publications, releases, schedules, stops, triggers
 from strider_console.services.snapshots import request_digest
+from tests.fixtures_settlement import observed_governance
 from tests.fixtures_release import CURRENT_STRIDER_VERSION
 
 
@@ -127,6 +129,7 @@ def _setup_route_project(engine, pub_root, biz_redis, *, project_id: str, entry:
                 "capacity": 8,
                 "checks": {
                     "entries": {entry: "Spider"},
+                    "queue_governance": observed_governance(entry),
                     "image_id": digest,
                     "python": "3.12.11",
                     "strider": CURRENT_STRIDER_VERSION,
@@ -332,10 +335,13 @@ class _FakeControl:
         return None
 
     def bind(self, snapshot: dict, *, sending: bool):
-        return snapshot["deployment"]["id"]
+        return SimpleNamespace(
+            deployment_id=snapshot["deployment"]["id"],
+            store=SimpleNamespace(redis_client=SimpleNamespace(close=lambda: None)),
+        )
 
     def observe(self, service, snapshot: dict, digest: str, *, sending: bool) -> dict:
-        dep_id = service
+        dep_id = service.deployment_id
         rid = snapshot["control_run_id"]
         if dep_id == self.bad_dep_id and self.bad_down:
             time.sleep(self.bad_delay)
@@ -361,7 +367,7 @@ class _FakeControl:
         }
 
     def stop(self, service, snapshot: dict, digest: str) -> dict:
-        dep_id = service
+        dep_id = service.deployment_id
         rid = snapshot["control_run_id"]
         if dep_id == self.bad_dep_id and self.bad_down:
             time.sleep(self.bad_delay)
@@ -527,7 +533,7 @@ def test_unhealthy_route_backlog_does_not_delay_healthy_route_start_and_stop(
                 sa.select(execution).where(execution.c.crawl_run_id == good_stop_run_id)
             ).one()
             start_out = conn.execute(
-                sa.select(dispatch_outbox)
+                sa.select(dispatch_outbox, execution.c.control_run_id)
                 .join(execution)
                 .where(execution.c.crawl_run_id == good_start_run_id, dispatch_outbox.c.action == "START")
             ).one()
@@ -540,6 +546,7 @@ def test_unhealthy_route_backlog_does_not_delay_healthy_route_start_and_stop(
 
         assert stop_ex.control_status == "stopped" and stop_ex.exit_status == "VERIFIED"
         assert start_out.phase == "CONFIRMED"
+        assert fake_ctrl.created_ids == [start_out.control_run_id]
         assert bad_claims_held == 60
 
         # 等待后台进行中的 2 个坏路由探测结束后，坏路由应进入退避状态
@@ -984,8 +991,6 @@ def test_multiple_faulty_routes_saturate_normal_pool_while_healthy_stop_arrives_
 
         def inspect_settlement(self, _snapshot, _result):
             return None
-
-    from types import SimpleNamespace
 
     policy = DispatchPolicy(
         max_workers=2,

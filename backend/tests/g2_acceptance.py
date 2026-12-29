@@ -25,7 +25,7 @@ from strider_console.services.run_directives import frozen_sink_directive
 import g1_acceptance as g1
 
 GROUPS = ("retry", "drain_before", "drain_after")
-CASES = {**dict.fromkeys(GROUPS, 0), "conflict": 2, "checkpoint": 1, "consume_only": 2, "deterministic_reseed": 3}
+CASES = {**dict.fromkeys(GROUPS, 0), "none": 0, "conflict": 2, "checkpoint": 1, "consume_only": 2, "deterministic_reseed": 3}
 REGISTRY = {"orders": "g2_worker:orders"}
 
 
@@ -109,7 +109,11 @@ def execute(case, api, engine, job, agents, ctrl, client, sql):
     rid = accepted["crawl_run_id"]
     with engine.connect() as conn:
         snap = conn.scalar(sa.select(crawl_run.c.snapshot).where(crawl_run.c.id == rid))
-    assert snap["deployment"]["docker_seed_protocol"] == PROTOCOL_VERSIONS
+    if case == "none":
+        assert snap["recovery_mode"] == "none" and snap["retain_output_proof"] is False
+        assert "cooperation" not in snap and "recovery_plan" not in snap
+    else:
+        assert snap["deployment"]["docker_seed_protocol"] == PROTOCOL_VERSIONS
     runtime = snap["runtime_run_id"]
     queue = RedisLeaseQueue("orders:" + runtime, redis_client=client)
     print("ACCEPT", case, rid, runtime, snap.get("cooperation"), snap.get("recovery_plan"))
@@ -117,7 +121,19 @@ def execute(case, api, engine, job, agents, ctrl, client, sql):
         check_drain(case, api, engine, snap, ctrl, agents, client)
         return
     g1.dispatch()
-    if case == "retry":
+    if case == "none":
+        agent = agents[snap["deployment"]["node"]["id"]]
+        cid = snap["control_run_id"]
+        launch(agent, cid)
+        finish(agent, cid, seeded=False)
+        results = client.hgetall(queue.key_run_results)
+        assert client.get(queue.key_eviction_baseline) == "1"
+        assert len(results) == 2 and not any(key.startswith("output:") for key in results)
+        for raw in results.values():
+            record = json.loads(raw)
+            assert record["state"] == "succeeded" and record["lease_token"] and "output" not in record
+        print("ACK", case, len(results), "baseline=1 without output proofs or indexes")
+    elif case == "retry":
         seal = run_group(snap, agents, ctrl, client, queue, sql)
         # 故意丢掉已经封存的一条成功明细，平台必须保留占用，不能按成员成功数补齐。
         missing = client.spop(queue.key_cooperative_acks)
@@ -158,7 +174,8 @@ def execute(case, api, engine, job, agents, ctrl, client, sql):
                 resource_claim.c.crawl_run_id == rid
             ))
             attempts = conn.execute(sa.select(execution).where(execution.c.crawl_run_id == rid)).all()
-            assert len(attempts) == 2 and all(row.exit_status == "VERIFIED" for row in attempts)
+            assert len(attempts) == (1 if case == "none" else 2)
+            assert all(row.exit_status == "VERIFIED" for row in attempts)
             for row in attempts:
                 proof, = conn.scalars(sa.select(run_event.c.payload).where(
                     run_event.c.execution_id == row.id, run_event.c.owner_epoch == row.owner_epoch,
@@ -179,6 +196,41 @@ def check_drain(case, api, engine, snap, ctrl, agents, client):
     other = agents[second["node"]["id"]]
     cid = first["control_run_id"]
     store = agent.supervisor.store
+    if case == "drain_before":
+        # 保留真实两节点、组准备、占用和控制端。仅把同伴的报告在资源复核后改为报错。
+        from unittest.mock import patch
+        from strider_console.profiles import profile_redis_key
+        from strider_console.services import resources
+        from strider_console.services.run_directives import run_directive_redis_key
+
+        ns = agent.context.node_namespace
+        keys = (profile_redis_key(ns, cid), run_directive_redis_key(ns, cid))
+        ticket = claim(engine, route=(snap["deployment"]["control_ref"], ns))
+        assert ticket and not store.get(cid) and not store.redis_client.exists(*keys)
+        held = api.call(f"/runs/{rid}")["held"]
+        owns, read = resources.owns_claims, g1.publications.read_file
+        checks = 0
+
+        def after_lock(*args):
+            nonlocal checks
+            assert owns(*args)
+            checks += 1
+            return True
+
+        def report(path):
+            data = read(path)
+            if checks == 2 and path.endswith(f"/nodes/{other.config.node_id}/status.json"):
+                return dict(data, error="node_error")
+            return data
+
+        with patch.object(resources, "owns_claims", after_lock), patch.object(g1.publications, "read_file", report):
+            send(engine, ctrl, ticket)
+        with engine.connect() as conn:
+            start = conn.execute(sa.select(g1.dispatch_outbox).where(g1.dispatch_outbox.c.id == ticket.intent_id)).one()
+        assert checks == 2 and start.phase == "PENDING" and start.confirmation["reason"] == "node_not_ready"
+        assert not store.get(cid) and not store.redis_client.exists(*keys)
+        assert held and api.call(f"/runs/{rid}")["held"] == held
+        print("A06 GROUP", ticket.epoch, start.phase, start.confirmation, len(held))
     if case == "drain_after":
         ticket = claim(engine, route=(snap["deployment"]["control_ref"], agent.context.node_namespace))
         assert ticket
@@ -262,7 +314,7 @@ def launch(agent, cid, *, takeover=False):
     return current
 
 
-def finish(agent, cid, code=0):
+def finish(agent, cid, code=0, *, seeded=True):
     sup = agent.supervisor
     ident = sup.store.get(cid).execution_ref[7:]
     result = subprocess.check_output(["docker", "wait", ident], text=True, timeout=40)
@@ -298,7 +350,8 @@ def finish(agent, cid, code=0):
     assert end.terminal_receipt["owner_epoch"] == end.owner_epoch
     assert control.AdminRunView(end)["terminal_receipt"] == end.terminal_receipt
     if not code:
-        assert end.status == control.RunStatus.SUCCEEDED and end.seed_complete
+        assert end.status == control.RunStatus.SUCCEEDED
+        assert end.seed_complete if seeded else not end.has_seed_plan
         assert end.terminal_receipt["run_result"]["delivery_status"] == "complete"
     else:
         assert end.status == control.RunStatus.FAILED

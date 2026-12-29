@@ -39,6 +39,7 @@ from strider_console.models import (
 from strider_console.services import access, details, publications, releases, schedules
 from strider_console.services.evidence import needs_review
 from strider_console.services.snapshots import request_digest
+from tests.fixtures_settlement import observed_governance
 from tests.fixtures_settlement import freeze_transaction
 
 
@@ -75,19 +76,27 @@ def _manifest(project_id: str, entry: str) -> str:
     )
 
 
-def _setup_env(engine, pub_root, ctrl_redis, biz_redis, *, project_id="books", entry="books_sync"):
+def _setup_env(engine, pub_root, ctrl_redis, biz_redis, *, project_id="books", entry="books_sync",
+               ledger=None, mode="none"):
     with biz_redis.client() as r:
         ident = ensure_redis_identity(r, f"ds_{project_id}", generation=1)
 
     manifest_text = _manifest(project_id, entry)
     registry = {entry: f"{project_id}.workers:build_{entry}"}
+    sink, table = "books_sink", "books"
+    if ledger:
+        registry[entry] = "tests.c03_worker:redis_orders"
+        manifest_text = manifest_text.replace(f"{project_id}.workers:build_{entry}", registry[entry])
+        if mode != "none":
+            manifest_text = manifest_text.replace("mode: none", f"modes: [{mode}]")
+        sink, table = "default:main", "orders"
     digest = "sha256:" + "c" * 64
     build_id = f"rel_{project_id}_1"
     target_id = f"dep_{project_id}_1"
-    mysql_uuid = "mysql_srv_mr_1"
+    mysql_uuid = ledger.server if ledger else "mysql_srv_mr_1"
     bindings = {
         "app_redis": {"kind": "redis", "instance": ident.dataset_id, "db": 0, "generation": 1},
-        "app_mysql": {"kind": "mysql", "instance": mysql_uuid, "db": "biz_db"},
+        "app_mysql": {"kind": "mysql", "instance": mysql_uuid, "db": ledger.name if ledger else "biz_db"},
     }
     artifacts = {
         build_id: {
@@ -132,6 +141,7 @@ def _setup_env(engine, pub_root, ctrl_redis, biz_redis, *, project_id="books", e
         "capacity": 4,
         "checks": {
             "entries": {entry: "Spider"},
+            "queue_governance": observed_governance(entry),
             "image_id": digest,
             "python": "3.12.11",
             "strider": version("strider"),
@@ -139,14 +149,18 @@ def _setup_env(engine, pub_root, ctrl_redis, biz_redis, *, project_id="books", e
             "bindings": bindings,
             "redis_generations": {"app_redis": 1},
             "redis_process_ids": {"app_redis": ident.process_run_id},
-            "pipeline": "books_sink",
+            "pipeline": sink,
             "delivery": ["transactional"],
-            "sink_targets": {"books_sink": "books"},
+            "sink_targets": {sink: table},
             "strict": True,
             "preflight_pids": {entry: 2001},
         },
         "error": None,
     }
+    if mode != "none":
+        status_payload["checks"]["recovery"] = {
+            entry: {"modes": [mode], "plan": {"binding_id": "orders", "snapshot_id": "one", "seed_count": 1}},
+        }
     (live_dir / "status.json").write_text(json.dumps(status_payload), encoding="utf-8")
 
     with engine.begin() as conn:
@@ -184,7 +198,8 @@ def _setup_env(engine, pub_root, ctrl_redis, biz_redis, *, project_id="books", e
                 "environment": "prod",
                 "entry": entry,
                 "expected_default_revision": 1,
-                "min_inserted": {"books_sink": 1},
+                "min_inserted": {sink: 1},
+                "recovery_mode": mode,
             },
         )
         assert st == 201
@@ -203,7 +218,9 @@ def _setup_env(engine, pub_root, ctrl_redis, biz_redis, *, project_id="books", e
         "redis": ctrl_redis.endpoint,
         "business": {
             "redis": biz_redis.endpoint,
-            "mysql": {"host": "127.0.0.1", "port": 3306, "username": "u", "password": "p", "database": "biz_db"},
+            "mysql": ledger.route["business"]["mysql"] if ledger else {
+                "host": "127.0.0.1", "port": 3306, "username": "u", "password": "p", "database": "biz_db",
+            },
         },
     }
     return {
@@ -606,6 +623,12 @@ def test_release_verified_exit_closes_irrecoverable_gap_without_faking_passed(
         r.zadd(q.key_processing, {lease.request_id: score})
         assert q.ack(lease.request_id, lease.lease_token)
         assert r.pexpire(q.key_completed, 0)
+        assert r.delete(q.key_eviction_baseline)
+        r.hset(q.key_pending_root_acks, "root", "pending")
+        pending = release_after_review("rel-pending-root")
+        assert pending["state"] == "REJECTED" and pending["reason"] == "in_flight_work_remaining"
+        assert len(client.get(f"/api/v1/runs/{run_id}", headers=op_headers).get_json()["held"]) == 3
+        r.hdel(q.key_pending_root_acks, "root")
     res_ok = release_after_review("rel-ok-1")
     assert res_ok["state"] == "ACCEPTED" and res_ok["reason"] == "manual_verified_release"
     assert res_ok["result"]["released"] == expected_gens

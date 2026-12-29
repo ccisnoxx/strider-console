@@ -132,3 +132,43 @@ def test_prior_activity_survives_disappearance_and_intermediate_read_gap(empty_r
     assert assess() == ("UNKNOWN", False, 3)
     del source["error"]
     assert assess() == (("PASSED", True, 0) if trace == "unavailable" else ("UNKNOWN", False, 3))
+
+
+@pytest.mark.parametrize("mode", ["none", "checkpoint", "consume_only", "deterministic_reseed"])
+def test_claimed_spider_requires_native_inventory_until_repaired(empty_run, mode):
+    from strider.queue import RedisLeaseQueue
+    from tests.test_redis_identity_restart import _fake_storage_check
+
+    snap, inst, receipt, source, assess = empty_run
+    snap["recovery_mode"] = mode
+    receipt["run_result"]["succeeded"] = 1
+    source.clear()
+    source.update(_fake_storage_check(snap, "main_sink", "items", ["req"])["inputs"]["main_sink"])
+    with inst.client() as client:
+        queue = RedisLeaseQueue(f"{snap['entry']}:{snap['runtime_run_id']}", redis_client=client)
+        queue.enqueue("req", "{}")
+        lease, = queue.claim("worker", lease_seconds=30, count=1)
+        queue.ack(lease.request_id, lease.lease_token)
+        assert _inventory(inst.endpoint, snap)[1] == []
+        baseline = client.get(queue.key_eviction_baseline)
+        client.delete(queue.key_eviction_baseline)
+        assert assess() == ("UNKNOWN", False, 3)
+        assert _inventory(inst.endpoint, snap)[1] == ["queue_evidence_lost"]
+        client.set(queue.key_eviction_baseline, baseline)
+        for key, gap in [
+            (queue.key_lease, "queue_unavailable"),
+            (queue.key_prior_failures, "queue.prior_failures"),
+            (queue.key_pending_root_acks, "queue.pending_root_acks"),
+        ]:
+            client.hset(key, "unfinished", "1")
+            assert _inventory(inst.endpoint, snap)[1] == [gap]
+            assert assess() == ("UNKNOWN", False, 3)
+            client.delete(key)
+        assert assess() == assess() == ("PASSED", True, 0)
+
+
+@pytest.mark.parametrize("mode", ["checkpoint", "consume_only", "deterministic_reseed"])
+def test_unclaimed_recovery_cannot_use_empty_spider_exemption(empty_run, mode):
+    snap, _, _, _, assess = empty_run
+    snap["recovery_mode"] = mode
+    assert assess() == ("UNKNOWN", False, 3)

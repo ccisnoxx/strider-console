@@ -55,6 +55,8 @@ backend/tests/test_c10_mysql.py::test_batch_opening_identity_and_closure[coordin
 backend/tests/test_c10_mysql.py::test_batch_opening_identity_and_closure[duplicate-invalid_opening]
 backend/tests/test_c10_mysql.py::test_batch_opening_identity_and_closure[origin='takeover'-invalid_opening]
 backend/tests/test_c10_mysql.py::test_batch_opening_identity_and_closure[source_table='other'-invalid_opening]
+backend/tests/test_c10_mysql.py::test_default_task_close_before_run[guard]
+backend/tests/test_c10_mysql.py::test_default_task_close_before_run[preflight]
 backend/tests/test_c10_mysql.py::test_dispatch_pending_and_terminal_identity
 backend/tests/test_c10_mysql.py::test_fresh_task_requires_current_preflight_after_redis_restart[False]
 backend/tests/test_c10_mysql.py::test_fresh_task_requires_current_preflight_after_redis_restart[True]
@@ -87,6 +89,7 @@ backend/tests/test_c10_mysql.py::test_snapshot_and_preflight_are_read_only[True]
 backend/tests/test_c10_mysql.py::test_takeover_peer_close_and_next_generation
 backend/tests/test_c10_mysql.py::test_task_queue_requires_native_evidence[False-pending_root_acks]
 backend/tests/test_c10_mysql.py::test_task_queue_requires_native_evidence[True-prior_failures]
+backend/tests/test_c10_mysql.py::test_unstarted_batch_owns_source_and_coordinator
 backend/tests/test_c10_mysql.py::test_worker_from_preflight_to_settlement[batch]
 backend/tests/test_c10_mysql.py::test_worker_from_preflight_to_settlement[empty]
 backend/tests/test_c10_mysql.py::test_worker_from_preflight_to_settlement[not_due]

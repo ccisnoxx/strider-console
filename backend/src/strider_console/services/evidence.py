@@ -9,6 +9,7 @@ import sqlalchemy as sa
 from strider_console.models import crawl_run, execution, resource_claim, run_event
 from strider_console.profiles import placement_slots
 from strider_console.services import diagnostic_summary
+from strider_console.services.commits import seal_expired
 from strider_console.services.delivery import (
     assess_observation,
     delivery_summaries,
@@ -16,7 +17,7 @@ from strider_console.services.delivery import (
     spider_activity,
 )
 from strider_console.services.settlement import (
-    uses_native_spider_inventory,
+    allows_empty_spider,
     uses_native_task_inventory,
     verify_snapshot_settlement,
 )
@@ -703,7 +704,7 @@ def _assess_and_release(log, projection, snapshot, receipt, settlement, conflict
         and inventory.get("before_first_claim") and log.saw_task_queue()
     ):
         gaps.append("queue_evidence_lost")
-    activity = spider_activity(inventory, facts["check"]) if uses_native_spider_inventory(snapshot) else None
+    activity = spider_activity(inventory, facts["check"]) if allows_empty_spider(snapshot) else None
     empty_spider = (
         compute and group_succeeded is None and gaps == ["queue_evidence_lost"]
         and empty_spider_evidence(projection, snapshot, receipt, inventory, facts["check"])
@@ -720,6 +721,10 @@ def _assess_and_release(log, projection, snapshot, receipt, settlement, conflict
         delivery_summaries(log.conn, snapshot, facts["check"], persist=True, empty_spider=empty_spider)
         if compute else []
     )
+    # 无法读取业务库时仍可能有历史摘要，此轮没有待检查的封口读。
+    inputs = (facts["check"] or {}).get("inputs", {})
+    if summaries and any(seal_expired(source) for source in inputs.values()):
+        gaps.append("evidence_scan_incomplete")
     if empty_spider and summaries and all(s["coverage"].get("empty_execution") for s in summaries):
         gaps.remove("queue_evidence_lost")
     assessment, unsettled = assess_observation(

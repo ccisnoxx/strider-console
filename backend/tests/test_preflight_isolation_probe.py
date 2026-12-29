@@ -39,6 +39,8 @@ class _FakeInfoSchemaCursor:
         self._last_sql = sql
         if "SELECT DATABASE()" in sql:
             self._last_rows = [("biz_db", "mysql_uuid_probe")]
+        elif "information_schema.TRIGGERS" in sql:
+            self._last_rows = getattr(self, "trigger_rows", [(0, 1, 0, 0)])
         elif "information_schema.COLUMNS" in sql:
             self._last_rows = list(self._columns)
         elif "information_schema.STATISTICS" in sql:
@@ -66,6 +68,15 @@ def test_probe_mysql_sink_isolation_partition_mutex_matrix():
         "verified_indexes": ["PRIMARY"],
         "source": "information_schema",
     }
+
+    # 不可见、仅有可部分撤销的全局授权、可见且有改写，以及可直接核实的表级授权。
+    for rows, allowed in [([], False), ([(0, 0, 0, 0)], False), ([(1, 1, 0, 0)], False),
+                          ([(0, 1, 0, 1)], False), ([(1, 0, 1, 0)], True)]:
+        c1.trigger_rows = rows
+        result = probe_mysql_sink_isolation(c1, "biz_db", "orders", policy=pol)
+        assert result["unique_constraint"] is allowed
+        if not allowed:
+            assert result["error"] == "partition_trigger_unverified"
 
     # 2. 自增代理主键 + 含分区列的复合唯一索引 -> 通过
     c2 = _FakeInfoSchemaCursor(

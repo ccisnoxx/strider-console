@@ -1,5 +1,6 @@
 """a4 C10。只限一次性 C10 Docker 网络和专属控制、业务、平台存储。"""
 from contextlib import closing, ExitStack
+from dataclasses import replace
 from pathlib import Path
 import hashlib
 import json
@@ -14,6 +15,7 @@ from redis import Redis
 import sqlalchemy as sa
 from strider import Request, control
 from strider.core.serialization import serialize_request_v2
+from strider.diagnostics import event_inventory
 from strider.core.task_runtime import MysqlBatchCoordinator, MysqlTaskSource
 from strider_console.adapters.strider.dispatch import Control
 from strider_console.adapters.strider.evidence import settlement
@@ -214,11 +216,14 @@ def check_business(case, epoch, sql, api, detail):
     run = detail["runtime_run_id"]
     expected = int(case not in ("taskempty", "batchdue", "taskexpired", "batchexpired"))
     targets = [100 * i + 1 for i in range(1, epoch + 1)] if case.startswith("batch") else [1]
+    if case == "taskrerun":
+        targets = [1, 2]
     if not expected:
         targets = []
     audit = read(sql, "SELECT action,target FROM dml_audit ORDER BY seq")
     assert list(audit) == [("INSERT", target) for target in targets]
-    assert list(read(sql, "SELECT id,amount FROM orders ORDER BY id")) == [(target, 100) for target in targets]
+    amounts = [(1, 100), (2, 200)] if case == "taskrerun" else [(target, 100) for target in targets]
+    assert list(read(sql, "SELECT id,amount FROM orders ORDER BY id")) == amounts
     receipts = read(sql, "SELECT request_id,pipeline_name,fencing_token FROM strider_sink_receipts WHERE run_id=%s", run)
     commits = read(sql, "SELECT request_id,sink_id,fencing_token,commit_id,result FROM strider_sink_commits "
                    "WHERE run_id=%s", run)
@@ -280,7 +285,7 @@ def check_result(case, epoch, detail, record, claims):
             assert monitor["batch_epoch"] == epoch and monitor["batch_id"] == str(epoch)
             assert monitor["closed_by"] == ("peer" if case == "batchpeer" else "local")
         else:
-            assert monitor["stock"]["doing"] == 0 and monitor["stock"]["done"] == counts["done"]
+            assert monitor["stock"]["doing"] == 0 and monitor["stock"]["done"] == counts["done"] + int(case == "taskrerun")
     if pending or partial:
         assert detail["acceptance_status"] == "FAILED"
         if partial:
@@ -305,13 +310,81 @@ def check_result(case, epoch, detail, record, claims):
             assert inv["before_first_claim"] and "tombstone_evictions" not in inv["queue"]
 
 
-def execute(case, api, engine, job, agent, ctrl, client, sql, source, coord, prior=None, epoch=1, previous=None):
-    path = f"/jobs/{job}/runs"
-    headers = {"Idempotency-Key": f"c10-{case}-{epoch}"}
-    body = {"parameters": {"scenario": 0}}
-    accepted = api.call(path, body, 202, **headers)
-    assert accepted["decision"] == "ACCEPTED" and api.call(path, body, 202, **headers) == accepted
-    rid = accepted["crawl_run_id"]
+def rerun_on_peer(case, api, engine, rid, agent, stack):
+    def snapshot(rid):
+        with engine.connect() as conn:
+            return conn.scalar(sa.select(crawl_run.c.snapshot).where(crawl_run.c.id == rid))
+
+    def redis_keys(snap):
+        keys = [json.loads(key) for key in snap["resource_keys"]]
+        spaces = [key[-2:] for key in keys if key[0] == "redis"]
+        name = "orders:" + snap["runtime_run_id"]
+        assert sorted(spaces) == [["outbox", name], ["queue", name]]
+
+    parent = snapshot(rid)
+    assert parent["deployment"]["node"]["id"] == "node-a"
+    path = "/runs/" + rid
+    assert api.call(path)["exit_status"] == "VERIFIED"
+    peer = NodeAgent(replace(agent.config, node_id="node-b", log_root="/tmp/logs/node-b"))
+    peer.start(start_supervisor=False)
+    stack.callback(peer.stop)
+    assert peer._checks["task_tables"] == {"orders": "jobs"}
+    api.call("/deployments/local/nodes/node-b/register", {})
+    api.call("/deployments/local/nodes/node-a/drain", {})
+    op = api.call(path + "/rerun", {"execution_id": parent["execution_id"]}, 202,
+                  **{"Idempotency-Key": case})
+    g1.dispatch()
+    result = api.call(path + "/operations/" + op["id"])
+    assert result["state"] == "ACCEPTED", result.get("reason")
+    child = snapshot(result["result"]["crawl_run_id"])
+    assert child["parent_run_id"] == rid and child["deployment"]["node"]["id"] == "node-b"
+    for field in ("crawl_run_id", "runtime_run_id", "control_run_id"):
+        assert child[field] != parent[field]
+    redis_keys(parent)
+    redis_keys(child)
+    fact("rerun", parent=parent["runtime_run_id"], child=child["runtime_run_id"], nodes=["node-a", "node-b"])
+    return peer, child
+
+
+def check_drift(api, agent, child, client, sql):
+    # 两节点均已通过 jobs 预检，只在实际 Worker 构建时切换任务源。
+    sql.execute("CREATE TABLE other_jobs LIKE jobs")
+    sql.execute("INSERT INTO other_jobs(id) VALUES (3)")
+    client.set("c10:drift", "1")
+    before = set(client.scan_iter())
+    cid = child["control_run_id"]
+    g1.dispatch()
+    assert set(client.scan_iter()) == before
+    g2.launch(agent, cid)
+    end = g2.finish(agent, cid, 1)
+    assert "worker_sink_binding_mismatch" in end.terminal_receipt["error"]
+    assert client.get("c10:closed") == cid, client.get("c10:closed")
+    # RuntimeContext 装配时为该运行建空事件索引，只允许初始化标记，不能出现事件或队列数据。
+    box = c10_worker.RedisEventOutboxStore("orders:" + child["runtime_run_id"], redis_client=client)
+    assert set(client.scan_iter()) == before | {"c10:closed", box.key_run_index}
+    events = event_inventory(box, runtime_run_id=child["runtime_run_id"])
+    assert all(events.require(field) == 0 for field in ("pending", "leased", "succeeded", "dead"))
+    assert read(sql, "SELECT state,claim_attempt FROM jobs WHERE id=2") == ((0, 0),)
+    assert read(sql, "SELECT state,claim_attempt FROM other_jobs") == ((0, 0),)
+    assert read(sql, "SELECT action,target FROM dml_audit") == (("INSERT", 1),)
+    assert read(sql, "SELECT id,amount FROM orders") == ((1, 100),)
+    for table in ("strider_task_dispatches", "strider_sink_receipts", "strider_sink_commits"):
+        assert not read(sql, "SELECT 1 FROM " + table + " WHERE run_id=%s", cid)
+    g1.dispatch()
+    detail = api.call("/runs/" + child["crawl_run_id"])
+    assert detail["control_status"] == "failed" and detail["exit_status"] == "VERIFIED"
+    assert detail["acceptance_status"] != "PASSED"
+    fact("drift", source="other_jobs", claims=0, dml=0, closed=True, status=detail["acceptance_status"])
+
+
+def execute(case, api, engine, job, agent, ctrl, client, sql, source, coord, prior=None, epoch=1, previous=None, rid=None):
+    if rid is None:
+        path = f"/jobs/{job}/runs"
+        headers = {"Idempotency-Key": f"c10-{case}-{epoch}"}
+        body = {"parameters": {"scenario": 0}}
+        accepted = api.call(path, body, 202, **headers)
+        assert accepted["decision"] == "ACCEPTED" and api.call(path, body, 202, **headers) == accepted
+        rid = accepted["crawl_run_id"]
     with engine.connect() as conn:
         snap = conn.scalar(sa.select(crawl_run.c.snapshot).where(crawl_run.c.id == rid))
     run = snap["runtime_run_id"]
@@ -443,7 +516,7 @@ def execute(case, api, engine, job, agent, ctrl, client, sql, source, coord, pri
 
 def main(case):
     assert __debug__ and Path.cwd() == Path("/app") and os.environ["G2_NETWORK"].startswith("container:isolated-c04-")
-    assert case in ("task", "batch", "taskpending", "batchpending", "batchpeer", "tasknodes",
+    assert case in ("task", "batch", "taskrerun", "taskdrift", "taskpending", "batchpending", "batchpeer", "tasknodes",
                     "taskunsettled", "batchunsettled", "taskpartial", "batchpartial", "taskempty",
                     "batchdue", "taskexpired", "batchexpired", "tasklost", "taskack", "batchprior", "tasktakeover", "batchtakeover")
     kind = "BatchSpider" if case.startswith("batch") else "TaskSpider"
@@ -463,8 +536,17 @@ def main(case):
         conn = stack.enter_context(pymysql.connect(host="g1db", user="root", password=os.environ["G1_PASSWORD"],
                                                    database=os.environ["G1_BUSINESS"], autocommit=True))
         sql = stack.enter_context(conn.cursor())
+        rid = None
+        if case in ("taskrerun", "taskdrift"):
+            parent, _, _ = execute("task", api, engine, job, agent, ctrl, client, sql, source, coord)
+            sql.execute("INSERT INTO jobs(id) VALUES (2)")
+            agent, child = rerun_on_peer(case, api, engine, parent, agent, stack)
+            rid = child["crawl_run_id"]
         prior = Prior(kind == "BatchSpider", client, sql, stack) if case.endswith("takeover") else None
-        first = execute(case, api, engine, job, agent, ctrl, client, sql, source, coord, prior)
+        if case == "taskdrift":
+            check_drift(api, agent, child, client, sql)
+        else:
+            first = execute(case, api, engine, job, agent, ctrl, client, sql, source, coord, prior, rid=rid)
         if case == "batchtakeover":
             next_batch = coord.open_batch(task_source=source, runtime_run_id="Next", now=time.time() + 90000)
             assert next_batch.batch_epoch == 2

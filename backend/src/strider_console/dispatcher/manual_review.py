@@ -153,24 +153,20 @@ def _observe_external(control, snapshot, start_digest, members_info=None, *, wat
     aborted = len(records) < len(snapshot["members"]) or any(
         result["status"] in ("failed", "stopped") for result in member_results.values()
     )
-    try:
-        group_decision = None if aborted else group_successes(control, snapshot, records, seal)
-    except (Conflict, ValueError, RedisError):
-        group_decision = None
-
     route = control.routes.get(snapshot["deployment"]["id"])
     facts = None
     if isinstance(route, dict):
         facts = read_settlement(
             route, snapshot, watermarks=watermarks,
-            expected_cooperation_seal=seal if group_decision is not None else None,
+            expected_cooperation_seal=seal if not aborted else None,
+            group_records=records,
             aborted_group=aborted,
         )
     return {
         "group": {
             "members": member_results,
             "aborted": aborted,
-            "decision": group_decision,
+            "decision": None if aborted else group_successes(facts),
             "facts": facts,
         }
     }

@@ -35,6 +35,7 @@ from strider_console.services import access, nodes, publications, resources, sna
 from strider_console.services.snapshots import effective, request_digest, supports_operation
 from strider_console.services.triggers import attach_claims
 from tests.fixtures_release import CURRENT_STRIDER_VERSION
+from tests.fixtures_settlement import observed_governance
 from tests._sqlite_compat import make_sqlite_engine
 
 MANIFEST_DOCKER_REC = """apiVersion: strider.console/v1
@@ -179,6 +180,7 @@ def test_docker_same_node_multislot_recover_and_cross_node_failover_rerun(
                 binding_revision="bind-1",
                 bindings={"app_redis": "r1", "app_mysql": "m1"},
                 readiness={
+                    "queue_governance": observed_governance("books"),
                     "ready": True,
                     "strict": True,
                     "delivery": ["transactional"],
@@ -384,9 +386,10 @@ def test_docker_same_node_multislot_recover_and_cross_node_failover_rerun(
         "check": {"gaps": [], "inputs": {"books_sink": {"receipts": Counter(), "commits": []}}},
         "inventory": {
             "task_dispatch": "NOT_APPLICABLE",
+            "before_first_claim": True,
             "queue": {
                 "pending_keys": [], "completed_keys": [],
-                "ready": 0, "delayed": 0, "completed": 0, "tombstone_evictions": 0,
+                "ready": 0, "delayed": 0, "completed": 0,
             },
             "outbox": {"succeeded": 0},
         },
@@ -401,6 +404,11 @@ def test_docker_same_node_multislot_recover_and_cross_node_failover_rerun(
         child_id = rr.response["crawl_run_id"]
         child_run = conn.execute(sa.select(crawl_run).where(crawl_run.c.id == child_id)).one()
         assert child_run.parent_run_id == run_id
+        assert child_run.runtime_run_id != rt_id
+        original = {k for k in frozen["resource_keys"] if json.loads(k)[0] == "redis"}
+        current = {k for k in child_run.snapshot["resource_keys"] if json.loads(k)[0] == "redis"}
+        assert len(original) == len(current) == 2 and original.isdisjoint(current)
+        assert all(child_run.runtime_run_id in key for key in current)
         assert child_run.snapshot["deployment"]["node"]["id"] == "node-b"
         assert child_run.snapshot["deployment"]["node"]["slots"] == [0, 1]
         assert child_run.snapshot["resource_profile"]["name"] == "browser-medium"
@@ -473,6 +481,7 @@ spiders:
                 binding_revision="bind-1",
                 bindings={"app_redis": "r1", "app_mysql": "m1"},
                 readiness={
+                    "queue_governance": observed_governance("books"),
                     "ready": True,
                     "strict": True,
                     "delivery": ["transactional"],

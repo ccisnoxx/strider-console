@@ -24,17 +24,10 @@ def native_facts(name, *args, **kwargs):
 
 
 def check_task_source(source, store, db):
-    """未绑定源表的 a3 派发写端会将 task_table 写成空字符串。"""
-    if (
-        not isinstance(source, MysqlTaskSource)
-        or source.db is not db or not valid_identifier(source.task_table)
-        or source._legacy_unleased_mode or source.task_state != "state" or source._task_condition
-        or not isinstance(store, MysqlTaskDispatchStore)
-        or store._db is not db or store._task_table != source.task_table
-        or store._task_state != source.task_state
-        or store._dispatch_table != "strider_task_dispatches"
-        or store._tree_table != "strider_task_tree_nodes"
-    ):
+    from strider.runtime_bindings import describe_task_source
+
+    table, dispatch, tree = describe_task_source(source, store, db)
+    if not valid_identifier(table) or dispatch != "strider_task_dispatches" or tree != "strider_task_tree_nodes":
         raise TypeError("任务源或派发表与部署不匹配")
 
 
@@ -134,3 +127,44 @@ def read_tasks(conn, snapshot, server, database):
     except pymysql.MySQLError as exc:
         reason = "missing_schema" if exc.args and exc.args[0] in (1054, 1146) else "unavailable"
         return {"missing": reason}
+
+
+def queue_receipt_counts(conn, snapshot, tasks, inputs):
+    """只扣除同一快照中已确认的直接 Item。正代请求和历史聚合仍独立核验。"""
+    import sqlalchemy as sa
+    from strider.core.task_identity import compute_deterministic_seed_request_id
+
+    receipts = [data["receipts"] for data in inputs.values() if data.get("receipts")]
+    direct = {req for rows in receipts for req, token in rows if token == 0}
+    if not direct:
+        return True
+    batch = snapshot["deployment"].get("batch")
+    table = batch["source"] if batch else snapshot["deployment"]["task_table"]
+    run = snapshot["runtime_run_id"]
+    batch_id = tasks.get("batch_id") if batch else ""
+    if batch and not batch_id:
+        return False
+    dispatches = conn.execute(sa.text(
+        "SELECT task_stable_key, requeue_epoch FROM strider_task_dispatches "
+        "WHERE run_id=CAST(:run AS BINARY) AND task_table=CAST(:table AS BINARY) "
+        "AND batch_id=CAST(:batch AS BINARY) AND seed_items_committed=1 AND source_settled=1 "
+        "AND JSON_LENGTH(item_events_json)>0"
+    ), {"run": run, "table": table, "batch": batch_id})
+    missing = direct.copy()
+    for stable_key, epoch in dispatches:
+        missing.discard(compute_deterministic_seed_request_id(run, batch_id, stable_key, requeue_epoch=epoch))
+    if missing or any(token and req in direct for rows in receipts for req, token in rows):
+        return False
+    # 自定义请求即使零输出，也可能与直接投种的身份重名。
+    query = sa.text(
+        "SELECT 1 FROM strider_task_tree_nodes WHERE run_id=CAST(:run AS BINARY) "
+        "AND request_id IN :ids LIMIT 1"
+    ).bindparams(sa.bindparam("ids", expanding=True))
+    ids = list(direct)
+    for start in range(0, len(ids), 500):
+        if conn.execute(query, {"run": run, "ids": ids[start:start + 500]}).first():
+            return False
+    for data in inputs.values():
+        if data.get("receipts"):
+            data["queue_receipt_requests"] = len({req for req, token in data["receipts"] if token})
+    return True

@@ -7,7 +7,6 @@ from redis.backoff import NoBackoff
 from redis.retry import Retry
 from strider import control
 
-from strider_console.adapters.strider.evidence import execution_observation, settlement
 from strider_console.services.settlement import UnsupportedSettlement, require_start_settlement
 from strider_console.io_deadline import IoDeadlineExceeded, remaining_io_timeout
 from strider_console.manifest import supports_seed_plan, uses_nodes, valid_recovery_plan
@@ -25,7 +24,11 @@ from strider_console.services.snapshots import request_digest
 
 
 class InvalidStart(Exception):
-    """冻结请求在本地不可构造，尚未发出 START。"""
+    """本地准入失败，尚未发出 START。"""
+
+    def __init__(self, reason, *, evidence_reason=None):
+        super().__init__(reason)
+        self.evidence_reason = evidence_reason
 
 
 def frozen_cooperation(snapshot):
@@ -227,6 +230,22 @@ class Control:
             raise Conflict from exc
 
     @staticmethod
+    def has_creation(service, snapshot, digest):
+        """仅供平台能证明发送权从未消费的意图核对矛盾历史。"""
+        try:
+            record = service.store.lookup_creation(snapshot["control_run_id"])
+            if record is None:
+                return False
+            Control._checked(record, snapshot, digest, "lookup")
+            return True
+        except control.RunCreationUnconfirmedError as exc:
+            raise Unconfirmed("creation_unconfirmed") from exc
+        except RedisError as exc:
+            raise Unavailable("control_unavailable") from exc
+        finally:
+            service.store.redis_client.close()
+
+    @staticmethod
     def observe(
         service: control.RunService,
         snapshot: dict,
@@ -234,6 +253,7 @@ class Control:
         *,
         sending: bool,
         checkpoint_in: dict | None = None,
+        verify_send=None,
     ) -> dict:
         run_id = snapshot["control_run_id"]
         try:
@@ -250,23 +270,23 @@ class Control:
                     if is_seeder
                     else (prof_snap.get("name") if isinstance(prof_snap, dict) else None)
                 )
+                attachments = []
                 if dep.get("node") and effective_prof_name in BUILTIN_PROFILES:
                     # 仅向节点控制命名空间写入白名单模板名与摘要指针，严禁透传原始 Docker CLI 参数；
                     # 协作组 seeder 仅占 1 槽且可落普通节点，容器资源固定采用默认轻量模板防止超卖。
                     pointer = {"profile": effective_prof_name, "digest": digest}
                     if "cooperation" in options or "recovery_plan" in options:
                         pointer.update(identity=dep["identity"], node_checks=dep["node_checks"])
-                    service.store.redis_client.set(
-                        profile_redis_key(dep["namespace"], run_id),
-                        json.dumps(pointer, separators=(",", ":")),
-                        ex=7 * 86400,
-                    )
+                    attachments.append((profile_redis_key(dep["namespace"], run_id),
+                                        json.dumps(pointer, separators=(",", ":")).encode(), 7 * 86400))
                 if directives is not None:
-                    service.store.redis_client.set(
-                        run_directive_redis_key(dep["namespace"], run_id),
-                        canonical_json_bytes(directives),
-                        ex=DIRECTIVE_TTL_SECONDS,
-                    )
+                    attachments.append((run_directive_redis_key(dep["namespace"], run_id),
+                                        canonical_json_bytes(directives), DIRECTIVE_TTL_SECONDS))
+                if verify_send is not None:
+                    options.update(before_publish=verify_send, attachments=tuple(attachments))
+                else:
+                    for key, payload, ttl in attachments:
+                        service.store.redis_client.set(key, payload, ex=ttl)
                 result = service.create_run_once(
                     run_id, snapshot["entry"], snapshot["parameters"], digest, **options
                 )
@@ -324,6 +344,9 @@ class Control:
 
     @staticmethod
     def _checked(record, snapshot, digest, source):
+        # 旧包可能没有精确读取模块，先由 Control 初始化时的版本探针明确拒绝。
+        from strider_console.adapters.strider.evidence import execution_observation
+
         run_id = snapshot["control_run_id"]
         if record is None:
             raise Unconfirmed("not_found")
@@ -384,6 +407,8 @@ class Control:
         batch_limit: int | None = None,
         time_budget_sec: float | None = None,
     ):
+        from strider_console.adapters.strider.evidence import settlement
+
         if "cooperation" in snapshot:
             return None  # 必须由全组对账读取一次共享库存，不能按单个回执裁决。
         try:

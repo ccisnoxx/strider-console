@@ -665,6 +665,7 @@ def _mark_attempt_blocked_or_cancelled(
     reason: str,
     *,
     now_utc: datetime,
+    evidence_reason=None,
 ) -> None:
     policy = run.snapshot.get("auto_recovery_policy") or {}
     max_retries = int(policy.get("max_retries", 2))
@@ -686,7 +687,7 @@ def _mark_attempt_blocked_or_cancelled(
     conn.execute(
         auto_recovery_attempt.update()
         .where(auto_recovery_attempt.c.id == ar_row.id)
-        .values(state="BLOCKED", detail=reason[:256], updated_at=now_utc)
+        .values(state="BLOCKED", detail=evidence_reason or reason[:256], updated_at=now_utc)
     )
     _audit_auto(
         conn,
@@ -821,6 +822,7 @@ def _execute_one(engine, control, ar_id: str, job_id: str, now: datetime | None)
 
     # 阶段 2：事务外只读核验控制端与业务存储（零 DB 锁）。
     external_error = None
+    evidence_reason = None
     external_data = {}
     try:
         route = control.routes.get(plan["target_id"])
@@ -869,6 +871,7 @@ def _execute_one(engine, control, ar_id: str, job_id: str, now: datetime | None)
             external_data = {"facts": facts}
     except Blocked as exc:
         external_error = str(exc)
+        evidence_reason = exc.evidence_reason
     except (Unavailable, IoDeadlineExceeded, RedisError):
         external_error = "deployment_not_ready"
     except Exception:
@@ -895,7 +898,8 @@ def _execute_one(engine, control, ar_id: str, job_id: str, now: datetime | None)
             external_error = "source_changed"
         if external_error is not None:
             _mark_attempt_blocked_or_cancelled(
-                conn, row, run, worker_for_alert, external_error, now_utc=now_utc
+                conn, row, run, worker_for_alert, external_error, now_utc=now_utc,
+                evidence_reason=evidence_reason,
             )
             return True
 

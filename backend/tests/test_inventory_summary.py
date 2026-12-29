@@ -189,7 +189,8 @@ def test_only_admission_reads_request_ids_and_verifies_payload_identity(console_
             if v["calls"] > before.get(k, {}).get("calls", 0)
         }
         assert {"zcard", "hlen", "hmget"} <= changes
-        assert after["cmdstat_hmget"]["calls"] - before.get("cmdstat_hmget", {}).get("calls", 0) == 1
+        # 原生库存前后各读取一次数据集身份，不随请求数量逐项读取。
+        assert after["cmdstat_hmget"]["calls"] - before.get("cmdstat_hmget", {}).get("calls", 0) == 2
         assert not changes.intersection({"zrange", "zscan", "hgetall", "hscan", "smembers"})
         assert "pending_keys" not in ordinary["inventory"]["queue"]
         with pytest.raises(Blocked, match="queue_unverified"):

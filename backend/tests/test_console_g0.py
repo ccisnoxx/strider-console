@@ -258,7 +258,7 @@ def test_first_dispatch_checks_storage_before_sending(console_engine, empty_busi
 @pytest.mark.parametrize("part", ["stock", "settlement", "dispatch"])
 def test_temporary_source_gap_defers_first_dispatch(console_engine, empty_business, part):
     with console_engine.begin() as conn:
-        _prepare(conn)
+        _prepare(conn, redis_dataset="ds_g0")
     service = Mock()
     ctrl = SimpleNamespace(bind=lambda *a, **kw: service, routes={"dep_ev": {}})
     empty_business["check"]["tasks"] = {part: {"counts": None, "missing": "unavailable"}}
@@ -267,13 +267,13 @@ def test_temporary_source_gap_defers_first_dispatch(console_engine, empty_busine
     with console_engine.connect() as conn:
         assert conn.scalar(sa.select(dispatch_outbox.c.phase)) == "PENDING"
         assert conn.scalar(sa.select(execution.c.exit_status)) == "PENDING"
-        assert _held(conn) == 2
+        assert _held(conn) == 4
 
 
 @pytest.mark.parametrize("problem", [RedisError(), ValueError(), TypeError()])
 def test_creation_error_after_send_preserves_ownership(console_engine, problem, empty_business):
     with console_engine.begin() as conn:
-        _prepare(conn)
+        _prepare(conn, redis_dataset="ds_g0")
     service = Mock()
     service.create_run_once.side_effect = problem
     ctrl = SimpleNamespace(bind=lambda *a, **kw: service, observe=Control.observe, inspect_settlement=lambda *_: None)
@@ -283,13 +283,13 @@ def test_creation_error_after_send_preserves_ownership(console_engine, problem, 
     with console_engine.connect() as conn:
         assert conn.scalar(sa.select(dispatch_outbox.c.phase)) == "UNKNOWN"
         assert conn.scalar(sa.select(execution.c.exit_status)) != "NOT_STARTED"
-        assert _held(conn) == 2
+        assert _held(conn) == 4
     assert dispatcher.claim(console_engine) is None
 
 
 def test_created_record_with_wrong_digest_stays_in_manual_review(console_engine, empty_business):
     with console_engine.begin() as conn:
-        snap = _prepare(conn)
+        snap = _prepare(conn, redis_dataset="ds_g0")
     service = Mock()
     record = SimpleNamespace(run_id=snap["control_run_id"], request_digest="different")
     service.create_run_once.return_value = SimpleNamespace(record=record, created=True)
@@ -302,7 +302,7 @@ def test_created_record_with_wrong_digest_stays_in_manual_review(console_engine,
         out = conn.execute(sa.select(dispatch_outbox)).one()
         assert (out.phase, out.confirmation["reason"]) == ("UNKNOWN", "identity_conflict")
         assert conn.scalar(sa.select(execution.c.exit_status)) != "NOT_STARTED"
-        assert _held(conn) == 2
+        assert _held(conn) == 4
     assert dispatcher.claim(console_engine) is None
 
 
@@ -405,7 +405,10 @@ def test_legacy_member_totals_cannot_establish_unique_acks(redis_factory):
         business_client=lambda _: server.client(),
         group=lambda _, client: control.RedisCooperation(client, "s", plan, {}),
     )
-    assert cooperation.group_successes(ctrl, {"members": plan.members}, records, "seal") is None
+    with ctrl.business_client({}) as client:
+        with ctrl.group({}, client).settlement_view(records, expected_cooperation_seal="seal") as decision:
+            assert decision is None
+    assert cooperation.group_successes({"inventory": {"queue": {"completed": 2}}}) is None
 
 
 @pytest.mark.parametrize("peer_result,expected,delivery", [
@@ -448,3 +451,271 @@ def test_missing_reread_does_not_abort_the_whole_sweep(console_engine, field):
     with console_engine.connect() as conn:
         assert conn.scalar(sa.select(crawl_run.c.acceptance_status)) == "PENDING"
         assert _held(conn) == 4
+
+
+_REGISTRY = {"daily_sync": "tests.c03_worker:build_s"}
+
+
+def _use_script(conn, snap):
+    from tests.test_script_settlement_lifecycle import _script_entry, _script_readiness, _script_snapshot
+
+    entry = _script_entry()
+    script = _script_snapshot(entry, _script_readiness(entry))
+    for key in ("entry", "spider_kind", "runner_type", "settlement"):
+        snap[key] = script[key]
+    snap["deployment"].pop("sink_targets")
+    snap["deployment"]["script_contract"] = script["deployment"]["script_contract"]
+    snap["control_run_id"] = snap["runtime_run_id"] = new_control_run_id()
+    snap["release"].update(framework_version=CURRENT_STRIDER_VERSION, registry_digest=request_digest(_REGISTRY))
+    conn.execute(crawl_run.update().values(snapshot=snap, runtime_run_id=snap["runtime_run_id"]))
+    conn.execute(execution.update().values(control_run_id=snap["control_run_id"]))
+    conn.execute(dispatch_outbox.update().values(request_digest=request_digest(snap)))
+
+
+@pytest.mark.parametrize("change", ["healthy", "expired", "identity", "error", "revision"])
+def test_local_permit_rechecks_deployment_at_consumption(
+    console_engine, redis_factory, empty_business, tmp_path, monkeypatch, change,
+):
+    import json
+    import time
+
+    from strider_console.services.run_directives import run_directive_redis_key
+
+    inst = redis_factory()
+    monkeypatch.setenv("CONSOLE_PUBLICATIONS", str(tmp_path))
+    with console_engine.begin() as conn:
+        snap = _prepare(conn, redis_dataset="ds_g0")
+        dep = snap["deployment"]
+        dep["identity"] = "active"
+        registry = {snap["entry"]: "tests.c03_worker:build_s"}
+        snap["release"].update(registry_digest=request_digest(registry), framework_version=CURRENT_STRIDER_VERSION)
+        conn.execute(crawl_run.update().values(snapshot=snap))
+        conn.execute(dispatch_outbox.update().values(request_digest=request_digest(snap)))
+    route = dict(redis=inst.endpoint, ready=True, registry=registry, namespace=dep["namespace"],
+                 release_id=snap["release"]["id"], image_digest=snap["release"]["image_digest"],
+                 control_ref=dep["control_ref"], binding_revision=dep["binding_revision"],
+                 config_revision=dep["config_revision"])
+    ctrl = Control({dep["id"]: route})
+    status = tmp_path / "live" / dep["id"] / "status.json"
+    status.parent.mkdir(parents=True)
+    report = dict(identity=dep["identity"], observed_at=int(time.time()), capacity=1)
+    status.write_text(json.dumps(report))
+    ticket = dispatcher.claim(console_engine)
+    prepare = dispatcher._prepare_start_permit
+
+    def interrupt(*args):
+        assert prepare(*args)
+        raise InterruptedError
+
+    def before_consumption(*args):
+        assert prepare(*args)
+        if change == "revision":
+            route["binding_revision"] = "other"
+        elif change == "expired":
+            report["observed_at"] = int(time.time()) - 15
+        elif change != "healthy":
+            report[change] = "changed"
+        status.write_text(json.dumps(report))
+        return True
+
+    with patch.object(dispatcher, "_prepare_start_permit", side_effect=interrupt), pytest.raises(InterruptedError):
+        dispatcher.send(console_engine, ctrl, ticket)
+    with patch.object(dispatcher, "_prepare_start_permit", side_effect=before_consumption) as barrier:
+        dispatcher._observe_ticket(console_engine, ctrl, (ticket.intent_id, ticket.epoch))
+        barrier.assert_called_once()
+    with console_engine.connect() as conn, inst.client() as client:
+        start = conn.execute(sa.select(dispatch_outbox)).one()
+        cid = snap["control_run_id"]
+        created = control.RedisRunStore(client, dep["namespace"]).get(cid)
+        if change == "healthy":
+            assert start.phase == "CONFIRMED" and created.request_digest == request_digest(snap)
+        else:
+            assert start.phase == "PENDING" and start.confirmation == {"reason": "route_not_ready"}
+            assert created is None and _held(conn) == 4
+            assert not client.exists(run_directive_redis_key(dep["namespace"], cid))
+
+
+@pytest.mark.parametrize("case", [
+    "resume", "stop", "existing", "reserved", "changed", "legacy", "lost_reply", "consumed",
+    "bad_marker", "bad_marker_existing", "script_generation", "stop_existing", "stop_reserved",
+])
+def test_start_permit_rechecks_once_before_creation(console_engine, redis_factory, empty_business, case):
+    from concurrent.futures import ThreadPoolExecutor
+
+    from strider_console.services.stops import request_stop
+
+    engine = console_engine
+    inst = redis_factory()
+    with engine.begin() as conn:
+        snap = _prepare(conn, redis_dataset="ds_g0")
+        if case == "script_generation":
+            _use_script(conn, snap)
+    cid = snap["control_run_id"]
+    namespace = snap["deployment"]["namespace"]
+
+    def bind(*args, **kw):
+        from redis import Redis
+        client = Redis(**inst.endpoint)
+        return control.RunService(control.RedisRunStore(client, namespace), control.RedisCommandQueue(client, namespace))
+
+    ctrl = SimpleNamespace(bind=bind, observe=Control.observe, stop=Control.stop, routes={"dep_ev": {}},
+                           inspect_settlement=lambda *_: None)
+    ticket = dispatcher.claim(engine)
+    old = (ticket.intent_id, ticket.epoch)
+    prepare = dispatcher._prepare_start_permit
+
+    def interrupt(*args):
+        assert prepare(*args)
+        raise InterruptedError
+
+    def lose_reply(*args, **kw):
+        if case == "lost_reply":
+            Control.observe(*args, **kw)
+        else:
+            args[0].store.redis_client.close()
+        raise InterruptedError
+
+    with pytest.raises(InterruptedError):
+        if case in ("lost_reply", "consumed"):
+            with patch.object(ctrl, "observe", side_effect=lose_reply):
+                dispatcher.send(engine, ctrl, ticket)
+        else:
+            with patch.object(dispatcher, "_prepare_start_permit", side_effect=interrupt):
+                dispatcher.send(engine, ctrl, ticket)
+
+    runs = bind()
+    try:
+        with engine.begin() as conn:
+            start = conn.execute(sa.select(dispatch_outbox)).one()
+            assert start.phase == "SENDING"
+            if case == "legacy":
+                conn.execute(dispatch_outbox.update().values(confirmation=None))
+            elif case.startswith("bad_marker"):
+                damaged = {**start.confirmation, "start_permit_v1": str(ticket.epoch)}
+                conn.execute(dispatch_outbox.update().values(confirmation=damaged))
+            elif case == "script_generation":
+                conn.execute(resource_claim.update().values(generation=resource_claim.c.generation + 1))
+        if case in ("existing", "reserved", "bad_marker_existing", "stop_existing", "stop_reserved"):
+            runs.create_run_once(cid, snap["entry"], snap["parameters"], request_digest(snap))
+            if case in ("reserved", "stop_reserved"):
+                runs.store.redis_client.delete(runs.store._run_key(cid))
+        if case.startswith("stop"):
+            with engine.begin() as conn:
+                assert request_stop(conn, conn.execute(sa.select(execution)).one()) == "PENDING"
+                assert _held(conn) == 4
+        if case == "changed":
+            empty_business["check"]["inputs"]["main_sink"]["receipts"][("other", 1)] = 1
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            list(pool.map(lambda _: dispatcher._observe_ticket(engine, ctrl, old), range(2)))
+        dispatcher.send(engine, ctrl, ticket)
+        with engine.connect() as conn:
+            start = conn.execute(sa.select(dispatch_outbox).where(dispatch_outbox.c.action == "START")).one()
+            if case in ("stop", "changed"):
+                assert start.phase == ("CANCELLED" if case == "stop" else "REJECTED")
+                assert _held(conn) == 0
+            elif case == "script_generation":
+                assert start.phase == "REJECTED" and start.confirmation["reason"] == "resource_changed"
+                assert _held(conn) == 4
+            elif case in ("legacy", "reserved", "consumed", "bad_marker", "stop_reserved"):
+                assert start.phase == "UNKNOWN" and _held(conn) == 4
+            else:
+                assert start.phase == "CONFIRMED" and _held(conn) == 4
+                assert runs.get_run(cid).request_digest == request_digest(snap)
+            if case.startswith("stop"):
+                stop = conn.execute(sa.select(dispatch_outbox).where(dispatch_outbox.c.action == "STOP")).one()
+                assert stop.phase == {"stop": "CANCELLED", "stop_reserved": "PENDING", "stop_existing": "CONFIRMED"}[case]
+            # 在 CLAIMED 时拒绝额外递增一次，阻止原领取者提交。
+            assert start.claim_epoch == ticket.epoch + {"resume": 1, "changed": 1, "script_generation": 2}.get(case, 0)
+        if case == "stop_existing":
+            assert runs.get_run(cid).status in (control.RunStatus.STOPPING, control.RunStatus.STOPPED)
+        else:
+            expected = int(case in ("resume", "existing", "reserved", "lost_reply", "bad_marker_existing", "stop_reserved"))
+            assert runs.command_queue.stats().pending == expected
+    finally:
+        runs.store.redis_client.close()
+
+
+def _interrupt_sender(path, routes, point):
+    import os
+    from tests._sqlite_compat import make_sqlite_engine
+
+    engine = make_sqlite_engine(path)
+    ctrl = Control(routes)
+    prepare = dispatcher._prepare_start_permit
+
+    def after_prepare(*args):
+        assert prepare(*args)
+        os._exit(43)
+
+    def after_creation(*args, **kwargs):
+        assert Control.observe(*args, **kwargs)["source"] == "created"
+        os._exit(44)
+
+    boundary = (patch.object(dispatcher, "_prepare_start_permit", side_effect=after_prepare)
+                if point == "before" else patch.object(ctrl, "observe", side_effect=after_creation))
+    with boundary:
+        dispatcher.send(engine, ctrl, dispatcher.claim(engine))
+
+
+@pytest.mark.parametrize("stop", [False, True])
+@pytest.mark.parametrize("point", ["before", "after"])
+def test_dispatcher_restart_uses_durable_permit(tmp_path, redis_factory, point, stop):
+    import json
+    import subprocess
+    import sys
+    from concurrent.futures import ThreadPoolExecutor
+    from pathlib import Path
+
+    from tests._sqlite_compat import make_sqlite_engine
+
+    path = tmp_path / "platform.db"
+    engine = make_sqlite_engine(path)
+    with engine.begin() as conn:
+        snap = _prepare(conn)
+        _use_script(conn, snap)
+    engine.dispose()
+    redis = redis_factory()
+    dep = snap["deployment"]
+    routes = {dep["id"]: {"control_ref": dep["control_ref"], "namespace": dep["namespace"],
+                          "release_id": snap["release"]["id"], "registry": _REGISTRY,
+                          "ready": True, "redis": redis.endpoint}}
+    result = subprocess.run(
+        [sys.executable, "-B", "-c",
+         "import sys,json; from tests.test_console_g0 import _interrupt_sender; "
+         "_interrupt_sender(sys.argv[1],json.loads(sys.argv[2]),sys.argv[3])",
+         str(path), json.dumps(routes), point],
+        cwd=Path(__file__).resolve().parents[1], timeout=15,
+    )
+    assert result.returncode == (43 if point == "before" else 44)
+    engine = make_sqlite_engine(path)
+    ctrl = Control(routes)
+    runs = ctrl.bind(snap, sending=False)
+    try:
+        assert runs.command_queue.stats().pending == int(point == "after")
+        if stop:
+            from strider_console.services.stops import request_stop
+
+            with engine.begin() as conn:
+                assert request_stop(conn, conn.execute(sa.select(execution)).one()) == "PENDING"
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            list(pool.map(lambda _: dispatcher.reconcile(engine, ctrl, startup=True), range(2)))
+        with engine.connect() as conn:
+            start = conn.execute(sa.select(dispatch_outbox).where(dispatch_outbox.c.action == "START")).one()
+            if stop:
+                stopped = conn.execute(sa.select(dispatch_outbox).where(dispatch_outbox.c.action == "STOP")).one()
+                if point == "before":
+                    assert start.phase == stopped.phase == "CANCELLED" and not _held(conn)
+                    assert not runs.command_queue.stats().pending and runs.get_run(snap["control_run_id"]) is None
+                else:
+                    assert start.phase == stopped.phase == "CONFIRMED"
+                    assert runs.get_run(snap["control_run_id"]).status in (control.RunStatus.STOPPING, control.RunStatus.STOPPED)
+                return
+            assert start.phase == "CONFIRMED"
+            assert start.claim_epoch == (2 if point == "before" else 1)
+        cmd = runs.command_queue.consume()
+        assert cmd.run_id == snap["control_run_id"] and not runs.command_queue.stats().pending
+        assert runs.get_run(cmd.run_id).request_digest == request_digest(snap)
+    finally:
+        runs.store.redis_client.close()
+        engine.dispose()

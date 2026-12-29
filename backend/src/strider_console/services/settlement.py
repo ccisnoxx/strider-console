@@ -1,6 +1,7 @@
 """通用结算适配器注册表与准入契约。执行前必须验证结算能力，并将适配器摘要冻结进运行快照。"""
 
 from dataclasses import dataclass, replace
+import math
 
 from strider_console.manifest import (
     SAFE_ID_RE,
@@ -14,6 +15,14 @@ from strider_console.release_manifest import PROTOCOL_VERSIONS
 from strider_console.services.snapshots import request_digest
 
 TRANSACTION_VERSION = PROTOCOL_VERSIONS["settlement_adapter_version"]
+
+
+def valid_queue_governance(value):
+    if not isinstance(value, dict) or set(value) != {"completed_tombstone_ttl_seconds", "max_completed_tombstones"}:
+        return False
+    ttl, capacity = value["completed_tombstone_ttl_seconds"], value["max_completed_tombstones"]
+    return (type(ttl) in (int, float) and ttl > 0 and (type(ttl) is int or math.isfinite(ttl))
+            and type(capacity) is int and capacity >= 0)
 
 
 def uses_native_task_inventory(snapshot: dict) -> bool:
@@ -35,15 +44,20 @@ def same_redis_process(snapshot: dict, identity: dict) -> bool:
 def uses_native_spider_inventory(snapshot: dict) -> bool:
     return (
         snapshot.get("spider_kind") == "Spider" and "cooperation" not in snapshot
-        and snapshot.get("recovery_mode", "none") == "none"
         and (snapshot.get("settlement") or {}).get("version") == TRANSACTION_VERSION
     )
+
+
+def allows_empty_spider(snapshot: dict) -> bool:
+    """恢复执行必须独立证明队列连续性，不能用本次没有领取替代。"""
+    return uses_native_spider_inventory(snapshot) and snapshot.get("recovery_mode", "none") == "none"
 
 
 class UnsupportedSettlement(Exception):
     """入口、部署或验收规则没有匹配的已登记结算适配器。"""
 
-    def __init__(self, reason: str = "unsupported_settlement"):
+    def __init__(self, reason: str = "unsupported_settlement", *, evidence_reason=None):
+        self.evidence_reason = evidence_reason
         self.reason = reason
         super().__init__(reason)
 
@@ -448,8 +462,12 @@ def verify_snapshot_settlement(snapshot: dict) -> SettlementAdapter | None:
 def require_start_settlement(snapshot: dict) -> None:
     """只有与本代写端匹配的完整快照可以发 START。历史读取仍按原版解析。"""
     adapter = verify_snapshot_settlement(snapshot)
+    if (adapter and adapter.requires_redis and adapter.version == TRANSACTION_VERSION
+            and "queue_governance" not in snapshot["deployment"]):
+        raise UnsupportedSettlement(evidence_reason="missing_queue_governance")
     if (
         adapter is None or (adapter.requires_mysql and adapter.version != TRANSACTION_VERSION)
+        or (adapter.requires_redis and not valid_queue_governance(snapshot["deployment"].get("queue_governance")))
         or (adapter.requires_batch_config and not valid_current_batch(snapshot["deployment"].get("batch")))
     ):
         raise UnsupportedSettlement("unsupported_settlement")
@@ -457,6 +475,12 @@ def require_start_settlement(snapshot: dict) -> None:
 
 def check_recovery_settlement(snapshot, entry, target) -> None:
     require_start_settlement(snapshot)
+    if not entry.is_script and entry.kind != "AirSpider":
+        actual = target.readiness.get("queue_governance")
+        frozen = snapshot["deployment"].get("queue_governance")
+        if (not valid_queue_governance(frozen) or not isinstance(actual, dict)
+                or not valid_queue_governance(actual.get(entry.name)) or actual.get(entry.name) != frozen):
+            raise UnsupportedSettlement("unsupported_settlement")
     current = resolve_settlement(entry, target.bindings, target.readiness, snapshot["acceptance_rules"])
     if current != snapshot["settlement"]:
         raise UnsupportedSettlement("unsupported_settlement")

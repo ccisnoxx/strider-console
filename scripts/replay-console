@@ -20,9 +20,9 @@ ROOT = Path(__file__).resolve().parents[1]
 TESTS = ROOT / "backend/tests"
 DRIVERS = {
     "g1": ("g1_acceptance", "g1_worker", "success nonzero dead stop missing unavailable baseline proof mysql prior_failures pending_root_acks"),
-    "g2": ("g2_acceptance", "g2_worker", "retry checkpoint consume_only deterministic_reseed conflict drain_before drain_after"),
+    "g2": ("g2_acceptance", "g2_worker", "none retry checkpoint consume_only deterministic_reseed conflict drain_before drain_after"),
     "faults": ("g2_faults", "g2_worker", "stop race manual_stop rerun_stop rerun fresh live revoked wire restart backup group_backup threshold auto limit window"),
-    "c10": ("c10_chain", "c10_worker", "task batch tasktakeover batchtakeover batchpeer tasknodes taskunsettled batchunsettled taskpending batchpending taskpartial batchpartial taskempty batchdue taskexpired batchexpired tasklost taskack batchprior"),
+    "c10": ("c10_chain", "c10_worker", "task batch taskrerun taskdrift tasktakeover batchtakeover batchpeer tasknodes taskunsettled batchunsettled taskpending batchpending taskpartial batchpartial taskempty batchdue taskexpired batchexpired tasklost taskack batchprior"),
 }
 SUITES = ("special", "scale", *DRIVERS)
 
@@ -137,7 +137,7 @@ def replay(suite, image, digest, services, base, output):
                 raise TimeoutError("独占 MySQL 未就绪")
             expected = ((TESTS / "replay_cases.txt").read_text().splitlines() if suite == "special" else
                         [f"backend/tests/replay_scale.py::test_scale[{n}]" for n in (0, 10000, 100000)])
-            if len(expected) != (146 if suite == "special" else 3):
+            if len(expected) != (149 if suite == "special" else 3):
                 raise ValueError("必验清单数量异常")
             cases = [suite]
         else:

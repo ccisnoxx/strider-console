@@ -479,9 +479,107 @@ def _seed_docker_checkpoint_env(conn, *, auto_policy: dict | None = None):
     return "dep_cp_e2e", created["job_id"], op_sess
 
 
+@pytest.fixture
+def checkpoint_engine(console_engine, drift):
+    if not (drift or "").startswith("wait_"):
+        yield console_engine
+        return
+    from tests.test_c06_mysql import SOCKET, private_database
+
+    with private_database() as name:
+        engine = sa.create_engine(sa.URL.create("mysql+pymysql", username="root", database=name,
+                                                query={"unix_socket": SOCKET}),
+                                  connect_args={"init_command": "SET SESSION time_zone = '+00:00'"})
+        try:
+            execution.metadata.create_all(engine)
+            yield engine
+        finally:
+            engine.dispose()
+
+
+def _during_claim_wait(engine, after_prepare, dispatch, change):
+    import time
+    from concurrent.futures import ThreadPoolExecutor
+    from strider_console import dispatcher
+    from strider_console.models import resource_claim
+
+    report = dict(identity="ident_cp_e2e", node_id="node-b", backend="docker", capacity=4,
+                  namespace=publications.node_namespace("ns_cp_e2e", "node-b"),
+                  checks={"strider": FRAMEWORK_VERSION}, observed_at=int(time.time()))
+    peer = dict(report, node_id="node-a", namespace=publications.node_namespace("ns_cp_e2e", "node-a"))
+    reads = []
+
+    def read(path):
+        selected = peer if "/node-a/" in path else report
+        if change == "wait_group_ttl" and selected is report and peer.get("aging"):
+            time.sleep(max(0, peer["observed_at"] + publications.TTL - time.time()) + .02)
+        reads.append((selected["node_id"], time.time(), selected.get("error")))
+        return dict(selected)
+
+    with engine.connect() as blocker, ThreadPoolExecutor(1) as pool:
+        acquired = threading.Event()
+
+        def intercept(*args):
+            assert after_prepare(*args)
+            if change in ("wait_peer", "wait_group_ttl"):
+                # 仅在节点复核处提供两成员布局，派发主体仍用原检查点任务。
+                args[1].snapshot["members"] = [
+                    {"execution_id": eid, "node": {"id": nid, "capacity": 4}, "role": role}
+                    for eid, nid, role in ((args[1].execution_id, "node-b", "seeder"),
+                                           ("peer", "node-a", "consumer"))
+                ]
+            blocker.execute(sa.select(resource_claim).with_for_update()).all()
+            report["observed_at"] = int(time.time()) - (13 if change == "wait_ttl" else 0)
+            acquired.set()
+            return True
+
+        with patch.object(dispatcher, "_prepare_start_permit", intercept), patch.object(
+            publications, "read_file", side_effect=read
+        ):
+            future = pool.submit(dispatch)
+            try:
+                assert acquired.wait(5)
+                limit = time.monotonic() + 5
+                while not blocker.scalar(sa.text(
+                    "SELECT COUNT(*) FROM performance_schema.data_lock_waits w "
+                    "JOIN performance_schema.threads t ON t.THREAD_ID=w.BLOCKING_THREAD_ID "
+                    "WHERE t.PROCESSLIST_ID=CONNECTION_ID()"
+                )):
+                    if future.done():
+                        future.result()
+                        pytest.fail("未进入资源锁等待")
+                    assert time.monotonic() < limit
+                    time.sleep(.01)
+                if change == "wait_ttl":
+                    time.sleep(max(0, report["observed_at"] + publications.TTL - time.time()) + .02)
+                elif change == "wait_group_ttl":
+                    peer.update(aging=True, observed_at=int(time.time()) - 13)
+                elif change == "wait_peer":
+                    assert any(node == "node-a" for node, *_ in reads)
+                    peer["error"] = "node_error"
+                elif change == "wait_identity":
+                    report["identity"] = "different"
+                else:
+                    report["error"] = "node_error"
+            finally:
+                blocker.rollback()
+            future.result(timeout=5)
+            if change == "wait_peer":
+                assert reads[-1][0::2] == ("node-a", "node_error")
+            if change == "wait_group_ttl":
+                assert [node for node, *_ in reads[-2:]] == ["node-a", "node-b"]
+                assert reads[-2][1] < peer["observed_at"] + publications.TTL <= reads[-1][1]
+            print("A06", change, reads)
+
+
+@pytest.mark.parametrize("drift", [None, "node", "checkpoint", "late_node",
+                                   *(["wait_ttl", "wait_identity", "wait_error", "wait_peer", "wait_first", "wait_group_ttl"]
+                                     if os.getenv("CONSOLE_C06_MYSQL_SOCKET") else [])])
 def test_end_to_end_script_checkpoint_manual_recovery_cross_node_drift_and_fail_closed(
-    console_engine, tmp_path: Path
+    checkpoint_engine, tmp_path: Path, drift
 ):
+    console_engine = checkpoint_engine
+    real_report = publications.node_report
     with console_engine.begin() as conn:
         dep_id, jid, op_sess = _seed_docker_checkpoint_env(conn)
 
@@ -668,6 +766,59 @@ def test_end_to_end_script_checkpoint_manual_recovery_cross_node_drift_and_fail_
     ), patch.object(
         publications, "node_report", side_effect=_node_report_factory({"node-b"})
     ), patch.object(publications, "node_checks", return_value=None):
+        if drift:
+            from strider_console import dispatcher
+
+            prepare = dispatcher._prepare_start_permit
+
+            def interrupt(*args):
+                assert prepare(*args)
+                raise InterruptedError
+
+            if drift != "wait_first":
+                with patch.object(dispatcher, "_prepare_start_permit", side_effect=interrupt), pytest.raises(InterruptedError):
+                    dispatch_send(console_engine, fake_ctrl, ticket)
+            if drift == "checkpoint":
+                with console_engine.begin() as conn:
+                    conn.execute(run_checkpoint.update().where(
+                        run_checkpoint.c.id == w2.recovery["checkpoint_id"]
+                    ).values(payload_sha256="0" * 64))
+            nodes = set() if drift == "node" else {"node-b"}
+            from strider_console.services import resources
+            owns = resources.owns_claims
+            checks = []
+
+            def after_lock(*args):
+                result = owns(*args)
+                checks.append(result)
+                if drift == "late_node" and len(checks) == 2:
+                    nodes.clear()
+                return result
+
+            with patch.object(resources, "owns_claims", after_lock), patch.object(
+                dispatcher.Control, "has_creation", return_value=False
+            ), patch.object(
+                publications, "node_report", side_effect=_node_report_factory(nodes)
+            ):
+                def resume():
+                    if drift == "wait_first":
+                        return dispatch_send(console_engine, fake_ctrl, ticket)
+                    return dispatcher._observe_ticket(console_engine, fake_ctrl, (ticket.intent_id, ticket.epoch))
+
+                if drift.startswith("wait_"):
+                    with patch.object(publications, "node_report", real_report):
+                        _during_claim_wait(console_engine, prepare, resume, drift)
+                else:
+                    resume()
+            with console_engine.connect() as conn:
+                latest = conn.execute(sa.select(dispatch_outbox).where(dispatch_outbox.c.id == start2.id)).one()
+            assert latest.phase == ("REJECTED" if drift == "checkpoint" else "PENDING")
+            assert latest.confirmation["reason"] == ("checkpoint_invalid" if drift == "checkpoint" else "node_not_ready")
+            assert not fake_ctrl.observed_calls and not fake_redis.kv
+            if drift.startswith("wait_"):
+                assert latest.claim_epoch == ticket.epoch + (drift != "wait_first")
+                print("A06 result", ticket.epoch, latest.claim_epoch, latest.phase, latest.confirmation)
+            return
         dispatch_send(console_engine, fake_ctrl, ticket)
     assert len(fake_ctrl.observed_calls) == 1
     sent = fake_ctrl.observed_calls[0]

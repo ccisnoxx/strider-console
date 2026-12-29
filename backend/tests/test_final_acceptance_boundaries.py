@@ -49,6 +49,7 @@ from strider_console.services import (
     triggers,
 )
 from strider_console.services.snapshots import request_digest
+from tests.fixtures_settlement import observed_governance
 from tests.fixtures_release import CURRENT_STRIDER_VERSION
 from tests.test_evidence_incremental_pagination import _commit_row, _seed_run
 from tests.test_resource_lock_policies import _register_project
@@ -679,6 +680,7 @@ def test_fault_recovery_with_partition_lock_redis_restart_and_manual_closure(
     proof = publications.identity(plan, ver)
     checks = {
         "entries": {"sync_part": "Spider"},
+        "queue_governance": observed_governance("sync_part"),
         "image_id": digest,
         "python": "3.12.11",
         "strider": CURRENT_STRIDER_VERSION,

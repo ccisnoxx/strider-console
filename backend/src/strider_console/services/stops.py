@@ -61,9 +61,12 @@ def locally_unstarted(worker, start_phase):
     )
 
 
-def cancel_unstarted(conn, worker, start, *, rejected=False, reason=None):
+def cancel_unstarted(conn, worker, start, *, rejected=False, reason=None, evidence_reason=None):
     """调用方已锁定执行和 START。配额明确拒绝可能晚于 STOP 的提交。"""
     reason = reason or ("quota" if rejected else "cancelled_before_send")
+    decision = {"reason": reason}
+    if evidence_reason:
+        decision["evidence_reason"] = evidence_reason
     conn.execute(
         dispatch_outbox.update()
         .where(out.id == start.id)
@@ -71,10 +74,10 @@ def cancel_unstarted(conn, worker, start, *, rejected=False, reason=None):
             phase="REJECTED" if rejected else "CANCELLED",
             lease_until=None,
             claim_epoch=start.claim_epoch + int(start.phase == "CLAIMED"),
-            confirmation={"reason": reason},
+            confirmation=decision,
         )
     )
-    if rejected:
+    if rejected or worker.desired_state == "STOP":
         conn.execute(
             dispatch_outbox.update()
             .where(out.execution_id == worker.id, out.action == "STOP")
@@ -97,7 +100,7 @@ def cancel_unstarted(conn, worker, start, *, rejected=False, reason=None):
             .values(acceptance_status="UNKNOWN" if worker.recovery else "NOT_APPLICABLE")
         )
     released = release_claims(conn, worker.crawl_run_id, unstarted_claims(conn, worker))
-    _event(conn, worker, "not_started", {"reason": reason, "released": released})
+    _event(conn, worker, "not_started", {**decision, "released": released})
 
 
 def submit(engine: sa.Engine, operator: Session, run_id: str) -> tuple[dict, int]:
@@ -147,6 +150,21 @@ def lock_members(conn, run_id):
 
 def still_active(worker):
     return worker.control_status not in TERMINAL and worker.exit_status != "NOT_STARTED"
+
+
+def start_permit(start, control_run_id):
+    return {"start_permit_v1": start.claim_epoch, "execution_id": start.execution_id,
+            "control_run_id": control_run_id, "digest": start.request_digest}
+
+
+def unused_start_permit(start, control_run_id):
+    # 只承认新写端在调用前提交的本代凭证。历史 SENDING 或空读不提供发送权。
+    marker = start.confirmation
+    return (
+        start.phase == "SENDING" and start.action == "START"
+        and isinstance(marker, dict) and type(marker.get("start_permit_v1")) is int
+        and marker == start_permit(start, control_run_id)
+    )
 
 
 def request_stop(conn, worker):

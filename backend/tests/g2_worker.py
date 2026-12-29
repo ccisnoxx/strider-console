@@ -19,7 +19,7 @@ class Order(Item):
 
 
 def orders(*, run_id, parameters, stop_event, control_run_id=None, run_context=None):
-    member = control_run_id or run_context.control_run_id
+    member = control_run_id or (run_context.control_run_id if run_context else run_id)
     initial = run_context and run_context.previous_control_run_id is None
     client = Redis(host="g1biz", decode_responses=True)
     namespace = "orders:" + run_id

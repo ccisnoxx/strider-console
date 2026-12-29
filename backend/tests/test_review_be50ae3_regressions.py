@@ -461,7 +461,7 @@ def test_f1_recovery_external_io_runs_outside_platform_transaction(tmp_path):
     """验证 recovery.process_recovery 外部只读核对期间不持有平台写锁，且代次变化后阶段 3 拒绝。"""
     from strider_console.services.snapshots import request_digest
     from tests._sqlite_compat import make_sqlite_engine
-    from tests.fixtures_settlement import freeze_transaction
+    from tests.fixtures_settlement import freeze_transaction, observed_governance
 
     db_file = tmp_path / "f1_rec.sqlite"
     engine = make_sqlite_engine(db_file)
@@ -484,6 +484,7 @@ def test_f1_recovery_external_io_runs_outside_platform_transaction(tmp_path):
         targets = {"default:main": "tbl_job_f1r"}
         bindings = {"queue": "redis1", "out": "srv1"}
         readiness = {
+            "queue_governance": observed_governance("demo_spider"),
             "ready": True, "strict": True, "delivery": ["transactional"], "sink_targets": targets,
             "resources": {"queue": {"kind": "redis", "db": 0}, "out": {"kind": "mysql", "db": "biz_db"}},
         }

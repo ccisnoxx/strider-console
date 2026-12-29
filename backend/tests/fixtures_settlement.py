@@ -3,9 +3,19 @@
 from strider_console.services.settlement import default_adapter_for, settlement_config_digest
 
 
+def observed_governance(*entries):
+    from strider.queue import QueueGovernanceConfig
+
+    defaults = QueueGovernanceConfig()
+    return {entry: {"completed_tombstone_ttl_seconds": defaults.completed_tombstone_ttl_seconds,
+                    "max_completed_tombstones": defaults.max_completed_tombstones} for entry in entries}
+
+
 def freeze_transaction(snapshot, version="2"):
     kind = snapshot.setdefault("spider_kind", "Spider")
     dep = snapshot["deployment"]
+    if version == "2" and kind in ("Spider", "TaskSpider", "BatchSpider"):
+        dep.setdefault("queue_governance", observed_governance("entry")["entry"])
     snapshot["settlement"] = {
         "adapter_id": default_adapter_for(kind).adapter_id,
         "version": version,

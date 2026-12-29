@@ -6,7 +6,7 @@ import pytest
 
 from strider_console.adapters.strider.dispatch import InvalidStart, start_inputs
 from strider_console.adapters.strider.sink_guard import guarded_environment, launch_directives
-from strider_console.services.resources import mysql_key
+from strider_console.services.resources import mysql_key, redis_key
 from strider_console.services.run_directives import new_control_run_id, parse_and_verify_directives
 from strider_console.services.snapshots import request_digest
 from tests.fixtures_settlement import freeze_transaction
@@ -15,12 +15,14 @@ from tests.fixtures_settlement import freeze_transaction
 def snapshot(dry_run=False):
     rid = new_control_run_id(spider=True, directive_kind="dry_run" if dry_run else None)
     return freeze_transaction({
-        "spider_kind": "Spider", "runtime_run_id": rid, "control_run_id": rid,
+        "entry": "orders", "spider_kind": "Spider", "runtime_run_id": rid, "control_run_id": rid,
         "deployment": {
             "bindings": {"business": "mysql"},
             "sink_targets": {"default:main": "orders", "audit:aux": "audit_log"},
         },
-        "resource_keys": [mysql_key("mysql", "biz", table) for table in ("orders", "audit_log")],
+        "resource_keys": [
+            redis_key("ds", 0, kind, f"orders:{rid}", generation=1) for kind in ("queue", "outbox")
+        ] + [mysql_key("mysql", "biz", table) for table in ("orders", "audit_log")],
         "parameters": {"scenario": 1}, "resource_policy": {"sink_lock": "exclusive_table"},
         "dry_run": dry_run,
     })
@@ -32,7 +34,7 @@ def test_refuse_incomplete_sink_contract_before_start(fault):
     if fault == "lock":
         snap["resource_keys"].pop()
     elif fault == "server":
-        snap["resource_keys"][1] = mysql_key("other", "biz", "audit_log")
+        snap["resource_keys"][-1] = mysql_key("other", "biz", "audit_log")
     elif fault == "table":
         snap["deployment"]["sink_targets"]["audit:aux"] = "orders"
     else:

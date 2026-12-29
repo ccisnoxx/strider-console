@@ -25,6 +25,9 @@ def site(ledger, redis_factory):
     snap = ledger.snap
     snap.update(entry="c11", spider_kind="Spider", recovery_mode="checkpoint")
     snap["deployment"]["sink_targets"] = {MAIN: "orders"}
+    snap["deployment"]["queue_governance"] = {
+        "completed_tombstone_ttl_seconds": 86400, "max_completed_tombstones": 100000,
+    }
     with inst.client() as client:
         ident = ensure_redis_identity(client)
         snap["resource_keys"].extend(resources.redis_key(
@@ -392,3 +395,137 @@ def test_rerun_seeder_requires_pristine_preparation(site, console_engine, monkey
         assert "exact" not in facts
         with pytest.raises(Blocked):
             _validate(console_engine, site, facts, fresh=True)
+
+
+@pytest.mark.parametrize("ttl,capacity,reason", [
+    (48 * 3600, 4, None), (24 * 3600, 4, "expired_tombstone"), (2, 4, "expired_tombstone"),
+    (48 * 3600, 2, "evicted_or_missing_baseline"),
+])
+def test_frozen_queue_matches_original(site, console_engine, ttl, capacity, reason):
+    from strider.diagnostics import InventoryUnavailable
+    from strider.exact_view import ReadBudget, exact_view
+    from strider.queue import QueueGovernanceConfig
+    from strider_console.adapters.strider.preflight import queue_governance
+
+    config = QueueGovernanceConfig(completed_tombstone_ttl_seconds=ttl, max_completed_tombstones=capacity)
+    site.queue = RedisLeaseQueue("c11:Run", redis_client=site.client, governance=config)
+    site.snap["deployment"]["queue_governance"] = queue_governance(site.queue)
+    _populate(site)
+    oldest = site.client.zrange(site.queue.key_completed, 0, 0)[0]
+    site.client.zadd(site.queue.key_completed, {oldest: time.time() - 30 * 3600})
+
+    def original():
+        with exact_view("Run", queue=site.queue) as view:
+            cursor = None
+            while True:
+                page = view.read(cursor, budget=ReadBudget())
+                if page.complete:
+                    return page.seal
+                cursor = page.cursor
+
+    if reason:
+        with pytest.raises(InventoryUnavailable, match=reason):
+            original()
+        assert _read(site)["reason"] == reason
+    else:
+        assert original()
+        _validate(console_engine, site, _read(site), cursor=6)
+    assert int(site.client.get(site.queue.key_tombstone_evictions) or 0) == int(capacity == 2)
+
+
+@pytest.mark.parametrize("ttl", [0, None])
+def test_disabled_tombstones_rejected_at_source_and_preflight(site, ttl):
+    from strider.diagnostics import InventoryUnavailable
+    from strider.exact_view import exact_view
+    from strider.queue import QueueGovernanceConfig
+    from strider_console.adapters.strider.preflight import queue_governance
+
+    config = QueueGovernanceConfig(completed_tombstone_ttl_seconds=ttl)
+    queue = RedisLeaseQueue("c11:Run", redis_client=site.client, governance=config)
+    assert queue.enqueue("child", _serialized_req("Run", "child"))
+    lease, = queue.claim("worker")
+    assert queue.ack("child", lease.lease_token)
+    assert not site.client.zcard(queue.key_completed)
+    assert not int(site.client.get(queue.key_tombstone_evictions) or 0)
+    with pytest.raises(InventoryUnavailable, match="evicted_or_missing_baseline"):
+        with exact_view("Run", queue=queue) as view:
+            view.read()
+    with pytest.raises(TypeError, match="墓碑期限"):
+        queue_governance(queue)
+
+
+def test_exact_recovery_uses_observed_lifetime(site, console_engine):
+    _populate(site)
+    frozen = site.snap["deployment"]["queue_governance"]
+    key = site.queue.key_completed
+    first = site.client.zrange(key, 0, 0)[0]
+    site.client.zadd(key, {first: time.time() - 30 * 3600})
+    assert _read(site)["reason"] == "expired_tombstone"
+    frozen["completed_tombstone_ttl_seconds"] = 48 * 3600
+    _validate(console_engine, site, _read(site), cursor=6)
+    frozen["completed_tombstone_ttl_seconds"] = 0
+    assert _read(site)["reason"] == "invalid_queue_governance"
+    del site.snap["deployment"]["queue_governance"]
+    assert _read(site)["reason"] == "missing_queue_governance"
+    assert settlement(site.route, site.snap)["inventory"]["queue"]["tombstone_evictions"] == 0
+
+
+@pytest.mark.parametrize("reason", ["completed_without_commit", "different_sink_requests", "missing_receipts"])
+def test_exact_rejection_preserves_evidence_reason(site, reason):
+    from strider_console.dispatcher.recovery import _fetch_business_facts
+
+    if reason == "different_sink_requests":
+        site.snap["deployment"]["sink_targets"][AUX] = "audit_log"
+        freeze_transaction(site.snap)
+    site.queue.enqueue("req", _serialized_req("Run", "req"))
+    lease, = site.queue.claim("worker", lease_seconds=30, count=1)
+    if reason != "completed_without_commit":
+        assert _write(site, 1, request="req").ok
+    site.queue.ack(lease.request_id, lease.lease_token)
+    if reason == "missing_receipts":
+        site.db.execute("DELETE FROM strider_sink_receipts")
+    with pytest.raises(Blocked, match="^target_unverified$") as error:
+        _fetch_business_facts(site.route, site.snap)
+    assert error.value.evidence_reason == reason
+
+
+@pytest.mark.parametrize("fault", ["none", "omitted", "wrong_scope", "lost_ack", "false_empty", "ttl_cleanup"])
+def test_sparse_output_admission(site, console_engine, fault):
+    from strider.runtime_bindings import bind_output_routes
+
+    site.snap["deployment"]["sink_targets"][AUX] = "audit_log"
+    freeze_transaction(site.snap)
+    q = site.queue
+    identity = ensure_redis_identity(site.client)
+    bind_output_routes(q, [resources.redis_key(identity.dataset_id, 0, space, q.queue_id,
+                                               generation=identity.generation + int(fault == "wrong_scope"))
+                           for space in ("queue", "outbox")])
+    for i, (rid, kind, sink) in enumerate([
+        ("r1", "routed", MAIN), ("r2", "routed", AUX),
+        ("r3", "empty", None), ("r4", "validation_skipped", None),
+    ]):
+        assert q.enqueue(rid, _serialized_req("Run", rid))
+        lease, = q.claim("worker")
+        assert q.freeze_output(lease, "Run", kind, "result", {sink: 1} if sink else {})
+        if (sink and not (fault == "omitted" and rid == "r2")) or (fault == "false_empty" and rid == "r3"):
+            assert _write(site, i, request=rid, sink=sink or MAIN, token=lease.fencing_token).ok
+        if fault == "lost_ack" and rid == "r2":
+            assert q.nack(rid, lease.lease_token)
+            break
+        assert q.ack(rid, lease.lease_token)
+        if fault == "ttl_cleanup" and rid == "r3":
+            site.client.zadd(q.key_completed, {rid: 1})
+    if fault == "ttl_cleanup":
+        assert site.client.zcard(q.key_completed) == 3
+        assert site.client.hget(q.key_run_results, "output:r3")
+        assert not int(site.client.get(q.key_tombstone_evictions) or 0)
+    facts = _read(site)
+    if fault != "none":
+        assert facts["reason"] == ("output_pending" if fault == "lost_ack" else "output_mismatch")
+        with pytest.raises(Blocked):
+            _validate(console_engine, site, facts)
+        return
+    first = _validate(console_engine, site, facts, cursor=4)
+    assert first["prior_key_count"] == 2
+    site.db.execute("UPDATE strider_sink_receipts SET item_key='changed' WHERE request_id='r1'")
+    assert _validate(console_engine, site, _read(site), cursor=4)["exact_seal"] != first["exact_seal"]

@@ -2152,6 +2152,16 @@ def test_4_1_p1_send_redis_error_local_bind_conflict_and_strict_normalizer(conso
         base_snap = conn.scalar(sa.select(crawl_run.c.snapshot).where(crawl_run.c.id == run_id))
         # 先通过当前版本的本地 START 校验，才能触发本例要检验的前序控制读取失败。
         base_snap["release"]["framework_version"] = CURRENT_STRIDER_VERSION
+        from strider_console.models import resource_claim
+        from strider_console.services.resources import redis_key
+
+        namespace = f"{base_snap['entry']}:{base_snap['runtime_run_id']}"
+        locks = [redis_key("ds", 0, kind, namespace, generation=1) for kind in ("queue", "outbox")]
+        base_snap["resource_keys"].extend(locks)
+        for key in locks:
+            conn.execute(resource_claim.insert().values(
+                resource_key=key, crawl_run_id=run_id, generation=1, reason="active",
+            ))
         base_snap["deployment"]["sink_targets"] = {"main": "tbl_job_41"}
         base_snap["deployment"]["bindings"] = {"biz": "srv1"}
         base_snap["resource_policy"] = {"sink_lock": "exclusive_table"}
@@ -2188,6 +2198,7 @@ def test_4_1_p1_send_redis_error_local_bind_conflict_and_strict_normalizer(conso
             )
         )
         assert prev_claims is not None
+        prev_claims["claims"].update({key: 1 for key in locks})
         conn.execute(
             run_event.insert().values(
                 id="ev_41_curr_" + uuid4().hex[:8],

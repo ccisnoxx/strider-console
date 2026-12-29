@@ -54,6 +54,7 @@ from strider_console.services import (
     triggers,
 )
 from strider_console.services.snapshots import request_digest
+from tests.fixtures_settlement import observed_governance
 from tests._sqlite_compat import make_sqlite_engine
 from tests.test_c06_mysql import transaction_store
 
@@ -155,6 +156,7 @@ def _setup_local_project(
 
     checks = {
         "entries": {entry: "Spider"},
+        "queue_governance": observed_governance(entry),
         "image_id": digest,
         "python": "3.12.11",
         "strider": FRAMEWORK,
@@ -431,6 +433,7 @@ def test_stage5_node_agent_log_proxy_metrics_and_alertmanager_closed_loop(
     (pub_root / "targets.json").write_text(json.dumps(targets), encoding="utf-8")
     checks = {
         "entries": {entry: "Spider"},
+        "queue_governance": observed_governance(entry),
         "image_id": digest,
         "python": "3.12.11",
         "strider": FRAMEWORK,
@@ -808,6 +811,30 @@ def test_stage5_mysql_innodb_migration_and_concurrent_locks_gate():
         finally:
             with engine.begin() as conn:
                 resources.release_claims(conn, run_a, {key_a: gens[key_a]})
+
+        # 分区可以由不同运行同时持有。同分区、整表或并发写入模式都不能越过现有分区占用。
+        table = ("s5_mysql", f"db_{suffix}", "orders_v2")
+        left, right = (resources.mysql_partition_key(*table, "shard", n) for n in (1, 2))
+        run_b = f"run_b_{suffix}"
+        with engine.begin() as conn:
+            _seed_fk_run(conn, run_b)
+            first = resources.reserve(conn, base_job_id, [left])
+            conn.execute(resource_claim.update().where(resource_claim.c.resource_key == left).values(crawl_run_id=run_a))
+        try:
+            with engine.begin() as conn:
+                for conflicting in (left, key_a, resources.mysql_concurrent_key(*table, "writer")):
+                    with pytest.raises(resources.Busy):
+                        resources.reserve(conn, base_job_id, [conflicting])
+                second = resources.reserve(conn, base_job_id, [right])
+                conn.execute(resource_claim.update().where(resource_claim.c.resource_key == right).values(crawl_run_id=run_b))
+                assert dict(conn.execute(sa.select(resource_claim.c.resource_key, resource_claim.c.crawl_run_id)
+                                         .where(resource_claim.c.resource_key.in_([left, right]))).all()) == {
+                    left: run_a, right: run_b,
+                }
+                resources.release_claims(conn, run_b, second)
+        finally:
+            with engine.begin() as conn:
+                resources.release_claims(conn, run_a, first)
 
         # 2. 多连接 Barrier 并发竞争：6 条独立 InnoDB 连接反序申请共享双表资源，仅允许 1 位合法持有者且零未捕获死锁
         k_t1 = resources.mysql_key("s5_race", f"db_{suffix}", "shared_alpha")
@@ -1409,6 +1436,18 @@ def test_p3_runtime_latency_histograms_and_run_deeplink_route(
             sink, = snapshot["deployment"]["sink_targets"]
             return {"inputs": {sink: {"receipts": Counter(), "commits": []}}, "gaps": [], "failures": []}
 
+        # v2 首发使用 F11，不再经过结算的 storage_observation。保留真实 Redis 视图和准入判定。
+        from unittest.mock import Mock
+        from strider.exact_view import exact_view
+        from strider_console.adapters.strider import admission
+
+        def queue_view(run, *, receipt_store, sink_ids, **options):
+            assert len(sink_ids) == 1
+            return exact_view(run, **options)
+
+        monkeypatch.setattr(admission, "_reader", lambda config: Mock())
+        monkeypatch.setattr(admission, "_verify_storage", lambda *args: None)
+        monkeypatch.setattr(admission, "exact_view", queue_view)
         monkeypatch.setattr(evidence, "storage_observation", empty_storage)
         mysql = {"database": "s5_db"}
         instance = "mysql_srv_s5"

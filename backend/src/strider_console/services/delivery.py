@@ -9,7 +9,7 @@ from strider_console.services.commits import summarize
 from strider_console.services.run_directives import expected_directive_kind
 from strider_console.services.settlement import (
     same_redis_process,
-    uses_native_spider_inventory,
+    allows_empty_spider,
     uses_native_task_inventory,
     valid_acceptance_rules,
     verify_snapshot_settlement,
@@ -101,8 +101,15 @@ def _read_storage(
                         batch_limit=batch_limit,
                         time_budget_sec=time_budget_sec,
                         max_receipt_rows=max_receipt_rows,
+                        final_settlement=True,
                     )
                 )
+                # 来源歧义与 Redis 是否重启无关。重启后的额外数量下限仍由连续性检查负责。
+                if uses_native_task_inventory(snapshot) and tasks and not tasks.get("missing"):
+                    from strider_console.adapters.strider.tasks import queue_receipt_counts
+
+                    if not queue_receipt_counts(conn, snapshot, tasks, inputs):
+                        risks.gaps.add("queue_evidence_lost")
     except sa.exc.SQLAlchemyError:
         risks.gaps.add("storage_unavailable")
         return
@@ -308,7 +315,7 @@ def spider_activity(inventory, check):
 def empty_spider_evidence(worker, snapshot, receipt, inventory, check):
     """只有受控普通 Spider 可用同代零执行回执佐证首次领取前的空库。"""
     if (
-        not uses_native_spider_inventory(snapshot)
+        not allows_empty_spider(snapshot)
         or expected_directive_kind(worker.control_run_id) != "sinks"
         or worker.control_run_id != snapshot.get("runtime_run_id")
         or worker.control_run_id != snapshot.get("control_run_id")
@@ -555,7 +562,10 @@ def _check_queue_continuity(inventory, result, check, risks, *, group_succeeded=
     for data in ((check or {}).get("inputs") or {}).values():
         receipts = data.get("receipts") if isinstance(data, dict) else None
         if isinstance(receipts, dict) and receipts:
-            expected = max(expected, len({req_id for req_id, _ in receipts}))
+            count = data.get("queue_receipt_requests")
+            if count is None:
+                count = len({req_id for req_id, _ in receipts})
+            expected = max(expected, count)
         elif isinstance(data, dict) and type(data.get("receipt_distinct_requests")) is int:
             expected = max(expected, data["receipt_distinct_requests"])
     if expected <= 0:

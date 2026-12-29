@@ -20,6 +20,7 @@ from strider_console.models import (
 from strider_console.scheduler import tick
 from strider_console.services import access
 from tests.fixtures_release import CURRENT_STRIDER_VERSION
+from tests.fixtures_settlement import observed_governance
 from tests._sqlite_compat import make_sqlite_engine
 
 MANIFEST_YAML = f"""apiVersion: strider.console/v1
@@ -83,6 +84,7 @@ def _setup_sched_env(tmp_path: Path):
                 binding_revision="bind-1",
                 bindings={"app_redis": "r1", "app_mysql": "m1"},
                 readiness={
+                    "queue_governance": observed_governance("books"),
                     "ready": True,
                     "strict": True,
                     "backend": "local",

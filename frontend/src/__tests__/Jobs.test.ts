@@ -11,12 +11,16 @@ vi.mock('../api/jobs', async importOriginal => {
   const actual = await importOriginal<typeof import('../api/jobs')>()
   return {
     ...actual,
+    listResourceProfiles: async () => ({ profiles: [] }),
     jobs: (...args: unknown[]) => jobsMock(...args),
     start: (...args: unknown[]) => startMock(...args),
     batchToggleSchedules: (...args: unknown[]) => batchToggleMock(...args),
   }
 })
 
+vi.mock('../api/members', () => ({ listMembers: async () => ({ members: [] }) }))
+
+import CreateJob from '../components/CreateJob.vue'
 import Jobs from '../views/Jobs.vue'
 import SchedulePreview from '../components/shared/SchedulePreview.vue'
 
@@ -295,4 +299,26 @@ it('shows the zero-window polling tolerance and the local acceptance deadline', 
   expect(wrapper.text()).toContain('60 秒轮询宽限')
   expect(wrapper.text()).toContain('最晚受理时间 2026-12-26 18:01:00+08:00')
   expect(wrapper.text()).toContain('2026-12-26 10:01:00 UTC')
+})
+
+it('仅在选择普通 Spider 接续时提示分流、零输出和旧运行的限制', async () => {
+  const wrapper = mount(CreateJob, {
+    props: {
+      scope: { projectId: 'books', environment: 'prod' },
+      options: {
+        default_revision: 1, deployment_id: 'd1', sink_ids: ['main'],
+        entries: [{ name: 'books', kind: 'Spider', parameters: {}, recovery_modes: ['checkpoint'] }],
+      },
+    },
+    global: { stubs: { ActionDialog: ActionDialogStub, ElButton: true, ElInput: true, ParameterFields: true } },
+  })
+  await flushPromises()
+  const recovery = wrapper.findAll('select').find(field => field.find('option[value="checkpoint"]').exists())!
+  expect(wrapper.text()).not.toContain('逐请求证明')
+  await recovery.setValue('checkpoint')
+  expect(wrapper.text()).toContain('按请求分流、零输出和跳过校验需要完整的逐请求证明')
+  expect(wrapper.text()).toContain('旧运行要求各目标的请求集合一致')
+  await recovery.setValue('none')
+  expect(wrapper.text()).not.toContain('逐请求证明')
+  wrapper.unmount()
 })

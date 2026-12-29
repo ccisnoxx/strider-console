@@ -17,6 +17,7 @@ from strider import Request, control
 from strider.core.serialization import serialize_request_v2
 from strider.queue import RedisLeaseQueue
 
+from tests.fixtures_settlement import observed_governance
 from tests.fixtures_release import CURRENT_STRIDER_VERSION
 from tests.fixtures_settlement import redis_only_facts
 from strider_console import dispatcher
@@ -144,6 +145,7 @@ def _seed_single_run_with_redis(engine, redis_inst, *, dataset_id="ds_books", re
         "strict": True,
         "backend": "local",
         "entries": {"books_sync": "Spider"},
+        "queue_governance": observed_governance("books_sync"),
         "delivery": ["transactional"],
         "sink_targets": {"books_sink": "books"},
         "redis_process_ids": {"books_redis": ident.process_run_id},
@@ -548,6 +550,7 @@ def test_a3_recovery_uses_one_runtime_and_preserves_requests(redis_factory, mode
         "recovery_mode": mode, "recovery_plan": plan.to_dict(),
         "resource_keys": [
             resources.redis_key("orders", 0, "queue", f"orders_sync:{origin}", generation=1),
+            resources.redis_key("orders", 0, "outbox", f"orders_sync:{origin}", generation=1),
             resources.mysql_key("mysql", "orders_db", "orders"),
         ],
     }
@@ -854,9 +857,14 @@ def _exercise_sealed_group(console_engine, redis_factory, req_ids, *, lose_heade
     ):
         mock_engine_fn.return_value.dispose.return_value = None
         info = [(m, request_digest(member_snapshot(snapshot, m))) for m in members]
-        read = _observe_external(ctrl, snapshot, None, info, seal=seal)["group"]
+        from strider import diagnostics
+        with patch.object(diagnostics, "queue_inventory", wraps=diagnostics.queue_inventory) as scan:
+            read = _observe_external(ctrl, snapshot, None, info, seal=seal)["group"]
+        assert scan.call_count == 1
         assert read["decision"] == len(req_ids)
         assert read["facts"]["inventory"]["queue"]["cooperative_acks"] == len(req_ids)
+        if req_ids:
+            _assert_group_view_invalidation(ctrl, snapshot, info, seal, redis_inst)
         if lose_header:
             # 空集合由封存头证明。头丢失后，同样的 SCARD=0 必须保持未决。
             with redis_inst.client() as client:
@@ -1087,6 +1095,7 @@ def test_generation_bump_and_uninitialized_redis_block_settlement(console_engine
 def test_node_checks_ignores_redis_process_run_id_but_enforces_dataset_and_generation():
     base = {
         "entries": {"books_sync": "Spider"},
+        "queue_governance": observed_governance("books_sync"),
         "bindings": {
             "books_redis": {"kind": "redis", "instance": "ds_books", "db": 0, "generation": 1},
             "books_mysql": {"kind": "mysql", "instance": "mysql_books", "db": "books_db"},
@@ -1299,7 +1308,7 @@ def test_preflight_observe_uses_persistent_redis_identity_across_restart(redis_f
 
     class _FakePipe(MysqlPipeline):
         def __init__(self, db):
-            self.pipeline_id = "books_sink"
+            super().__init__(db=db, pipeline_id="books_sink", target_table="books")
             self.table = "books"
             self._db = db
 
@@ -1493,6 +1502,7 @@ def test_idempotent_deployment_reregistration_succeeds_after_redis_restart(
         "capacity": 2,
         "checks": {
             "entries": {"books_sync": "Spider"},
+            "queue_governance": observed_governance("books_sync"),
             "image_id": digest,
             "python": "3.12.13",
             "strider": CURRENT_STRIDER_VERSION,
@@ -1525,6 +1535,12 @@ def test_idempotent_deployment_reregistration_succeeds_after_redis_restart(
                 publications.checked_deployment("dep_rereg_1", ver, "prod")
         status_doc["capacity"] = 2
         status_doc["checks"]["cooperation"] = {"books_sync": meta}
+    if not cooperative:
+        governance = status_doc["checks"].pop("queue_governance")
+        (live_dir / "status.json").write_text(json.dumps(status_doc), encoding="utf-8")
+        with pytest.raises(publications.Rejected, match="preflight_failed"):
+            publications.checked_deployment("dep_rereg_1", ver, "prod")
+        status_doc["checks"]["queue_governance"] = governance
     (live_dir / "status.json").write_text(json.dumps(status_doc), encoding="utf-8")
 
     with console_engine.begin() as conn:
@@ -1564,6 +1580,27 @@ def test_idempotent_deployment_reregistration_succeeds_after_redis_restart(
 
     if cooperative:
         _check_initial_and_rerun(console_engine, actor)
+    else:
+        # 模拟历史修订。重新登记后仅新修订可以产生含实测治理参数的快照。
+        with console_engine.begin() as conn:
+            legacy = dict(conn.execute(sa.select(deployment)).mappings().one())
+            legacy["id"] = "old_books"
+            legacy["readiness"].pop("queue_governance")
+            conn.execute(deployment.insert().values(**legacy))
+            for target_id in ("old_books", "dep_rereg_1"):
+                conn.execute(job.insert().values(
+                    id=target_id, project_id="books", deployment_id=target_id, revision=1,
+                    entry="books_sync", parameters={}, mutex_rules={"overlap": "SKIP"},
+                    acceptance_rules={}, recovery_mode="none",
+                ))
+        blocked = triggers.submit(console_engine, actor, "old_books", "old", {})
+        assert blocked["decision"] == "BLOCKED" and blocked["reason"] == "deployment_not_ready"
+        assert triggers.submit(console_engine, actor, "dep_rereg_1", "new", {})["decision"] == "ACCEPTED"
+        with console_engine.connect() as conn:
+            snap, = conn.scalars(sa.select(crawl_run.c.snapshot)).all()
+            assert snap["deployment"]["queue_governance"] == governance["books_sync"]
+            old = conn.scalar(sa.select(deployment.c.readiness).where(deployment.c.id == "old_books"))
+            assert "queue_governance" not in old
 
 
 def _check_initial_and_rerun(engine, actor):
@@ -1637,3 +1674,52 @@ def _check_initial_and_rerun(engine, actor):
         assert shared == {resources.cooperation_slot(target.id)}
         assert conn.execute(sa.select(resource_claim.c.crawl_run_id, resource_claim.c.generation)
                             .where(resource_claim.c.resource_key.in_(shared))).one() == (later["crawl_run_id"], 2)
+
+
+def _assert_group_view_invalidation(ctrl, snapshot, info, seal, inst):
+    from dataclasses import replace
+
+    from strider import diagnostics
+    from strider_console.adapters.strider.redis_identity import REDIS_IDENTITY_KEY
+    from strider_console.dispatcher.manual_review import _observe_external
+
+    original = diagnostics.event_inventory
+    for fault in ("source", "database", "new_event", "generation", "seal", "lost_read", "restart"):
+        def interrupt(box):
+            if fault == "source":
+                current = original(box)
+                wrong = replace(current.scope.sources[0], db=99)
+                return diagnostics.Inventory(dict(current), replace(current.scope, sources=(wrong,)), {})
+            if fault == "database":
+                with inst.client() as client:
+                    client.swapdb(0, 1)
+                    try:
+                        return original(box)
+                    finally:
+                        client.swapdb(0, 1)
+            if fault == "lost_read":
+                raise diagnostics.InventoryUnavailable("outbox", "connection_changed")
+            if fault == "restart":
+                inst.restart(save=True)
+            else:
+                # 写后恢复原值，只有共同监视区间能证明本轮发生过变化。
+                with inst.client() as client:
+                    if fault == "new_event":
+                        client.zadd(box.key_ready, {"late": 1})
+                        client.zrem(box.key_ready, "late")
+                    elif fault == "generation":
+                        before = client.get(REDIS_IDENTITY_KEY)
+                        rotate_redis_generation(client, expected_dataset_id="ds_orders_coop")
+                        client.set(REDIS_IDENTITY_KEY, before)
+                    else:
+                        q = RedisLeaseQueue(box.namespace, redis_client=client)
+                        prior = client.hget(q.key_cooperative_ack_header, "seal")
+                        assert prior
+                        client.hset(q.key_cooperative_ack_header, "seal", "changed")
+                        client.hset(q.key_cooperative_ack_header, "seal", prior)
+            return original(box)
+
+        with patch.object(diagnostics, "event_inventory", side_effect=interrupt) as observed:
+            changed = _observe_external(ctrl, snapshot, None, info, seal=seal)["group"]
+        assert observed.call_count == 1
+        assert changed["decision"] is None and changed["facts"]["inventory"] is None, fault

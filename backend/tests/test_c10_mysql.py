@@ -113,6 +113,26 @@ def _worker_factory(site, snap, *, batch_type=Batches, **callbacks):
         worker.context.close()
 
 
+def _assert_collision_keeps_claims(conn, snap, facts, result):
+    from strider_console.models import crawl_run, execution, resource_claim
+    from strider_console.services.evidence import Archive, _assess_and_release
+    from strider_console.services.triggers import attach_claims
+
+    conn.execute(execution.update().values(exit_code=0))
+    worker = conn.execute(sa.select(execution)).one()
+    conn.execute(crawl_run.update().values(snapshot=snap))
+    generations = resources.reserve(conn, snap["job_id"], snap["resource_keys"])
+    attach_claims(conn, worker.crawl_run_id, worker.id, generations, 1)
+    receipt = dict(run_id=worker.control_run_id, owner_epoch=1, status="succeeded", exit_code=0,
+                   run_result=result.to_dict())
+    _assess_and_release(Archive(conn, worker, 1), worker, snap, receipt, facts, [], False)
+    assessment = Archive(conn, worker, 1).events["assessment"][-1]
+    assert not assessment["settled"] and "queue_evidence_lost" in assessment["risks"]
+    held = conn.execute(sa.select(resource_claim.c.resource_key, resource_claim.c.generation).where(
+        resource_claim.c.crawl_run_id == worker.crawl_run_id)).all()
+    assert dict(held) == generations
+
+
 def _assess(conn, snap, facts, result):
     worker = _worker()
     receipt = dict(run_id=worker.control_run_id, owner_epoch=1, status="succeeded", exit_code=0,
@@ -555,3 +575,296 @@ def test_fresh_task_requires_current_preflight_after_redis_restart(site, console
             site.identity = ensure_redis_identity(client)
         fresh = _snap(site, batch=batch)
         _validate_business_facts(conn, fresh, settlement(site.route, fresh, admission=True), fresh=True)
+
+
+@pytest.mark.parametrize("batch", [False, True])
+@pytest.mark.parametrize("mode", ["mixed", "request", "zero", "retry", "same_id", "same_id_empty"])
+def test_task_queue_obligations_after_restart(site, console_engine, monkeypatch, batch, mode):
+    from strider import Request, Response
+    from strider.core.task_identity import compute_deterministic_seed_request_id
+    from strider.core.task_runtime import get_task_execution_context
+
+    class LocalDownloader:
+        manages_transport_defaults = True
+
+        def open(self, ctx=None):
+            pass
+
+        def download(self, request):
+            return Response(url=request.url, status_code=200, content=b"ok")
+
+        def close(self, response=None):
+            pass
+
+    attempts = []
+
+    collision = mode in ("same_id", "same_id_empty")
+
+    def start_requests(self, task):
+        if collision or mode in ("mixed", "retry"):
+            yield Order(id=1, v=1)
+        rid = "seed_custom"
+        if collision:
+            ctx = get_task_execution_context()
+            rid = compute_deterministic_seed_request_id(
+                ctx.run_id, ctx.batch_id, ctx.task_stable_key, requeue_epoch=ctx.requeue_epoch,
+            )
+        yield Request("https://example.invalid/test", request_id=rid)
+
+    def parse(self, request, response):
+        attempts.append(request.request_id)
+        if mode == "retry" and len(attempts) == 1:
+            raise RuntimeError("首次处理失败")
+        if mode not in ("zero", "same_id_empty"):
+            yield Order(id=2, v=1)
+
+    if mode == "retry":
+        # 先写入本轮重排代次，仍由原生派发构造收据身份。
+        read_epoch = site.dispatch.get_requeue_epoch
+
+        def requeued(*args):
+            return read_epoch(*args) or site.dispatch.bump_requeue_epoch(*args)
+
+        monkeypatch.setattr(site.dispatch, "get_requeue_epoch", requeued)
+    monkeypatch.setattr(Orders, "start_requests", start_requests)
+    monkeypatch.setattr(Orders, "parse", parse, raising=False)
+    site.db.execute("INSERT INTO jobs(id) VALUES (1)")
+    snap = _snap(site, batch=batch)
+    with _worker_factory(site, snap, downloader_factory=lambda use_session: LocalDownloader()) as worker:
+        worker.run_blocking()
+        result = worker.result
+        assert result.is_complete and result.succeeded == 1, result
+    if mode == "retry":
+        assert attempts == ["seed_custom", "seed_custom"]
+        assert site.db.find("SELECT requeue_epoch FROM strider_task_dispatches") == [(1,)]
+    with console_engine.connect() as conn:
+        for restarted in (False, True):
+            if restarted:
+                site.redis.restart(save=True)
+            facts = settlement(site.route, snap)
+            receipts = facts["check"]["inputs"][MAIN]["receipts"]
+            assert len(receipts) == {"mixed": 2, "request": 1, "zero": 0, "retry": 2,
+                                     "same_id": 2, "same_id_empty": 1}[mode]
+            assert facts["inventory"]["queue"]["completed"] == 1
+            view, gaps = _assess(conn, snap, facts, result)
+            if collision:
+                from strider_console.services.commits import archived_watermarks
+
+                assert {rid for rid, _ in receipts} == set(attempts)
+                assert "queue_evidence_lost" in gaps and view["acceptance_status"] != "PASSED"
+                if not restarted:
+                    _assert_collision_keeps_claims(conn, snap, facts, result)
+                marks = archived_watermarks(conn, snap["crawl_run_id"])
+                recheck = settlement(site.route, snap, watermarks=marks)
+                assert recheck["check"]["inputs"][MAIN]["recheck_unchanged"]
+                assert "queue_evidence_lost" in recheck["check"]["gaps"]
+            elif mode == "zero":
+                # 真实请求仍须核对 ACK。无提交不能据此越过原有目标覆盖门槛。
+                assert gaps == [f"sink.{MAIN}.coverage"]
+            else:
+                assert not gaps and view["acceptance_status"] == "PASSED", (gaps, receipts, restarted)
+        if mode in ("mixed", "retry"):
+            from strider_console.services.commits import archived_watermarks
+
+            delivery.delivery_summaries(conn, snap, facts["check"], persist=True)
+            marks = archived_watermarks(conn, snap["crawl_run_id"])
+            assert marks.sink_states[MAIN]["receipt_distinct_requests"] == 2
+            recheck = settlement(site.route, snap, watermarks=marks)
+            source = recheck["check"]["inputs"][MAIN]
+            assert source["recheck_unchanged"] and source["queue_receipt_requests"] == 1
+            assert _assess(conn, snap, recheck, result)[0]["acceptance_status"] == "PASSED"
+            direct, = [rid for rid, token in receipts if token == 0]
+            _change(site, "UPDATE strider_task_tree_nodes SET request_id=%s WHERE run_id='Run'", direct)
+            ambiguous = settlement(site.route, snap, watermarks=marks)
+            assert "queue_evidence_lost" in ambiguous["check"]["gaps"]
+        with site.redis.client() as client:
+            client.delete(RedisLeaseQueue("orders:Run", redis_client=client).key_completed)
+        view, gaps = _assess(conn, snap, settlement(site.route, snap), result)
+        assert "queue_evidence_lost" in gaps and view["acceptance_status"] != "PASSED"
+
+
+@pytest.mark.parametrize("batch,change", [
+    (batch, change) for batch in (False, True)
+    for change in ("same", "source", "dispatch", "tree", "ttl", "capacity", "namespace", "outbox", "dataset")
+] + [(True, field) for field in ("coordinator", "batch_name", "runs_table")])
+def test_guard_compares_live_resources_before_claim(site, batch, change):
+    from strider_console.adapters.strider.preflight import queue_governance
+    from strider_console.adapters.strider.sink_guard import checked_factory
+    from strider_console.services.run_directives import frozen_sink_directive
+
+    snap = _snap(site, batch=batch)
+    snap["parameters"] = {"values": {"limit": 1}}
+    snap["resource_policy"] = {"sink_lock": "exclusive_table"}
+    dep = snap["deployment"]
+    dep["bindings"] = {"db": site.server}
+    site.db.execute("CREATE TABLE other LIKE jobs")
+    site.db.execute("INSERT INTO other (id) VALUES (1)")
+    with _worker_factory(site, snap) as worker:
+        queue = worker.context.queue
+        dep["queue_governance"] = queue_governance(queue)
+        directive = frozen_sink_directive(snap)
+        assert directive["verify_resources"]
+        if change == "source":
+            source = MysqlTaskSource("other", ["id"], mysqldb=site.db)
+            worker.runner.task_source = source
+            worker.runner.dispatch_store = source.create_default_dispatch_store()
+        elif change == "dispatch":
+            worker.runner.dispatch_store = site.source.create_default_dispatch_store()
+            worker.runner.dispatch_store._task_table = "other"
+        elif change == "tree":
+            worker.runner.dispatch_store = site.source.create_default_dispatch_store()
+            worker.runner.dispatch_store._tree_table = "other"
+        elif change == "coordinator":
+            worker.runner.batch_coordinator = MysqlBatchCoordinator("other", "daily", mysqldb=site.db)
+        elif change == "batch_name":
+            worker.runner.batch_coordinator.batch_name = "other"
+        elif change == "runs_table":
+            worker.runner.batch_coordinator.batch_runs_table = "other"
+        elif change == "outbox":
+            worker.context.event_outbox = RedisEventOutboxStore("other:Run", redis_client=site.client)
+        elif change in ("ttl", "capacity"):
+            from dataclasses import replace
+
+            field = "completed_tombstone_ttl_seconds" if change == "ttl" else "max_completed_tombstones"
+            queue.governance = replace(queue.governance, **{field: 77})
+        elif change == "namespace":
+            queue.queue_id = "wrong:Run"
+        elif change == "dataset":
+            from strider_console.adapters.strider.redis_identity import rotate_redis_generation
+
+            rotate_redis_generation(site.client, expected_dataset_id=site.identity.dataset_id)
+        closed = []
+
+        def factory(**kw):
+            assert kw["parameters"].pop("values").pop("limit") == 1
+            return worker
+
+        def close():
+            closed.append(True)
+            worker.context.close()
+
+        worker.close = close
+        build = checked_factory(factory, directive["sink_digest"], None, verify_resources=True)
+        args = dict(run_id="Run", parameters=deepcopy(snap["parameters"]))
+        if change == "same":
+            assert build(**args) is worker and not closed
+        else:
+            with pytest.raises((ValueError, TypeError)):
+                build(**args)
+            assert closed == [True]
+        assert site.db.find("SELECT state FROM other") == [(0,)]
+        assert not site.db.find("SELECT * FROM orders")
+        assert not site.client.exists(queue.key_fence)
+
+
+@pytest.mark.parametrize("stage", ["preflight", "guard"])
+def test_default_task_close_before_run(site, stage, monkeypatch, capsys):
+    import json
+    import platform
+    import sys
+    import threading
+    from functools import partial
+
+    from strider.core.runtime_config import MysqlConfig
+    from strider.db.mysqldb import MysqlDB
+    from strider.pipelines.mysql_pipeline import MysqlPipeline
+    from strider.pipelines.receipt import MysqlReceiptStore
+    from strider_console.adapters.strider.preflight import queue_governance
+    from strider_console.adapters.strider.sink_guard import checked_factory
+    from strider_console.services.run_directives import frozen_sink_directive
+
+    snap = _snap(site)
+    snap["resource_policy"] = {"sink_lock": "exclusive_table"}
+    snap["deployment"]["bindings"] = {"biz": site.server}
+    site.db.execute("CREATE TABLE other LIKE jobs")
+    site.db.execute("INSERT INTO other(id) VALUES(1)")
+    # 仅让管线自建的真实连接池走测试 socket，保留默认 Worker、队列和管线的关闭行为。
+    monkeypatch.setattr("strider.pipelines.mysql_pipeline.MysqlDB", partial(MysqlDB, unix_socket=SOCKET))
+    before = set(threading.enumerate())
+    cfg = MysqlConfig(host="localhost", username="root", password="", database=site.name)
+    pipeline = MysqlPipeline(mysql_config=cfg, target_table="orders", pipeline_id="main", insert_policy="strict")
+    db = pipeline.to_db
+    queue = RedisLeaseQueue("orders:Run", **site.redis.endpoint)
+    client_id = queue.get_shared_redis_client().client_id()
+    borrowed_id = site.client.client_id()
+    source = MysqlTaskSource("other", ["id"], mysqldb=db)
+    worker = Tasks(task_table="other", task_keys=["id"], task_source=source, run_id="Run",
+                   thread_count=1, queue=queue, pipelines=[pipeline], receipt_store=MysqlReceiptStore(db),
+                   event_outbox=RedisEventOutboxStore("orders:Run", redis_client=site.client))
+    worker.runner = worker._ensure_task_runner()
+    worker.context, worker.pipeline = worker.runner.context, pipeline
+    try:
+        if stage == "preflight":
+            from strider_console.adapters.strider.preflight import _MARKER, inspect_worker
+
+            monkeypatch.setattr("strider.control.worker_entry.load_target", lambda _: lambda **kw: worker)
+            inspect_worker(run_id="Run", stop_event=threading.Event(), parameters=dict(
+                name="orders", factory="fixture:tasks", kind="TaskSpider", bindings={
+                    "biz": dict(kind="mysql", instance=site.server, db=site.name),
+                    "events": dict(kind="redis", instance=site.identity.dataset_id, db=0),
+                },
+                python=sys.executable, python_version=platform.python_version(), parameters=snap["parameters"],
+            ))
+            report = json.loads(capsys.readouterr().out.split(_MARKER)[-1])
+            assert not report["errors"] and report["actual"]["task_table"] == "other", report
+        else:
+            snap["deployment"]["queue_governance"] = queue_governance(queue)
+            directive = frozen_sink_directive(snap)
+            build = checked_factory(lambda **kw: worker, directive["sink_digest"], None, verify_resources=True)
+            with pytest.raises(ValueError, match="worker_sink_binding_mismatch"):
+                build(run_id="Run", parameters=snap["parameters"])
+        assert db.connect_pool is None
+        assert client_id not in {int(row["id"]) for row in site.client.client_list()}
+        assert site.client.client_id() == borrowed_id
+        assert not set(threading.enumerate()) - before
+        assert site.db.find("SELECT state FROM other") == [(0,)]
+        assert not site.db.find("SELECT * FROM orders")
+        assert not site.client.exists(queue.key_fence)
+    finally:
+        worker.context.close()
+        db.close()
+        queue.close()
+
+
+def test_unstarted_batch_owns_source_and_coordinator(site, monkeypatch):
+    from strider.db.mysqldb import MysqlDB
+    from strider.runtime_bindings import close_unstarted_worker
+
+    def own_pool(**kwargs):
+        return MysqlDB(ip="localhost", db=site.name, user_name="root", user_pass="", unix_socket=SOCKET)
+
+    monkeypatch.setattr("strider.db.mysqldb.MysqlDB", own_pool)
+    worker = Batches(task_table="jobs", task_keys=["id"], batch_record_table="calendar", batch_name="daily",
+                     run_id="Run", max_batches=1, thread_count=1, queue=RedisLeaseQueue("orders:Run", redis_client=site.client),
+                     event_outbox=RedisEventOutboxStore("orders:Run", redis_client=site.client),
+                     pipelines=[_pipe(site, MAIN)], receipt_store=site.store)
+    runner = worker._ensure_task_runner()
+    pools = (runner.task_source.db, runner.batch_coordinator._db)
+    try:
+        assert all(db.connect_pool is not None for db in pools)
+        close_unstarted_worker(worker)
+        assert all(db.connect_pool is None for db in pools)
+        assert site.db.find("SELECT 1") == [(1,)] and site.client.ping()
+    finally:
+        for db in pools:
+            db.close()
+
+
+def test_air_guard_rejects_task_worker_with_same_sinks(site):
+    from strider_console.adapters.strider.sink_guard import checked_factory
+    from strider_console.services.run_directives import frozen_sink_directive
+
+    snap = _snap(site)
+    snap.update(spider_kind="AirSpider", resource_policy={"sink_lock": "exclusive_table"})
+    snap["deployment"]["bindings"] = {"biz": site.server}
+    snap["resource_keys"] = [resources.mysql_key(site.server, site.name, "orders")]
+    directive = frozen_sink_directive(snap)
+    with _worker_factory(site, snap) as worker:
+        closes = []
+        worker.close = lambda: closes.append(True)
+        build = checked_factory(lambda **kwargs: worker, directive["sink_digest"], None,
+                                verify_resources=directive["verify_resources"])
+        with pytest.raises(ValueError, match="worker_sink_binding_mismatch"):
+            build(parameters=snap["parameters"], run_id="Run")
+        assert closes == [True] and not site.client.exists(worker.context.queue.key_fence)
+        assert not site.db.find("SELECT * FROM strider_task_dispatches")

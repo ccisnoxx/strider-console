@@ -6,6 +6,7 @@ import {
   autoRecoveryStrategyLabels,
   create,
   dryRun,
+  exactRecoveryCondition,
   formatProfileLimits,
   listResourceProfiles,
   modes,
@@ -300,6 +301,7 @@ async function submit() {
           </option>
         </select>
       </label>
+      <p v-if="entry.kind === 'Spider' && mode !== 'none'" class="muted">{{ exactRecoveryCondition }}</p>
       <details class="thresholds">
         <summary>重叠冲突策略（当前：{{ overlapLabels[overlap] }}）</summary>
         <label>

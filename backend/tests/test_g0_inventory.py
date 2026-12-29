@@ -172,3 +172,50 @@ def test_g1_unsettled_obligation_blocks_fresh_send(console_engine, redis_factory
         assert "queue." + field in facts["gaps"]
         with pytest.raises(Blocked, match="settlement_unverified"):
             _validate_business_facts(conn, snap, facts, fresh=True)
+
+
+def test_aborted_group_rejects_new_claim_during_outbox_read(redis_factory, monkeypatch):
+    from strider import diagnostics
+
+    inst = redis_factory()
+    with inst.client(decode_responses=False) as client:
+        snapshot = {**_snapshot(client), "cooperation": {}}
+        queue = RedisLeaseQueue("sample:run_id", redis_client=client)
+        leases = []
+        events = diagnostics.event_inventory
+
+        def claim_then_read(box):
+            queue.enqueue("late", "{}")
+            leases.extend(queue.claim("worker", lease_seconds=30, count=1))
+            return events(box)
+
+        with monkeypatch.context() as change:
+            change.setattr(diagnostics, "event_inventory", claim_then_read)
+            assert _inventory(inst.endpoint, snapshot, aborted_group=True) == (None, ["queue_unavailable"])
+        busy, gaps = _inventory(inst.endpoint, snapshot, aborted_group=True)
+        assert "queue.processing" in gaps and busy["queue"]["processing"] == 1
+        lease, = leases
+        queue.ack(lease.request_id, lease.lease_token)
+        idle, gaps = _inventory(inst.endpoint, snapshot, aborted_group=True)
+        assert not gaps and idle["queue"]["processing"] == 0 and "cooperative_acks" not in idle["queue"]
+
+
+@pytest.mark.parametrize("change", [{"namespace": "other"}, {"db": 1}])
+def test_group_rejects_matching_inventories_from_wrong_source(redis_factory, monkeypatch, change):
+    from dataclasses import replace
+    from strider import diagnostics
+
+    inst = redis_factory()
+    with inst.client() as client:
+        snapshot = {**_snapshot(client), "cooperation": {}}
+
+    def wrong_source(original):
+        def read(*args, **kwargs):
+            stats = original(*args, **kwargs)
+            stats.scope = replace(stats.scope, sources=(replace(stats.scope.sources[0], **change),))
+            return stats
+        return read
+
+    for name in ("queue_inventory", "event_inventory"):
+        monkeypatch.setattr(diagnostics, name, wrong_source(getattr(diagnostics, name)))
+    assert _inventory(inst.endpoint, snapshot, aborted_group=True) == (None, ["cooperative_acks_unavailable"])

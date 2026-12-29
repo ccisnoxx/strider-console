@@ -593,6 +593,7 @@ def describe(conn, actor, deployment_id):
                 "strict",
                 "sink_targets",
                 "entry_sink_targets",
+                "queue_governance",
                 "entry_contracts",
                 "runtime_attestation",
                 "session_bindings",

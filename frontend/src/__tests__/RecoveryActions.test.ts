@@ -1,5 +1,6 @@
-import { describe, expect, it } from 'vitest'
-import { mount } from '@vue/test-utils'
+import { describe, expect, it, vi } from 'vitest'
+import { flushPromises, mount } from '@vue/test-utils'
+import * as api from '../api'
 import RecoveryActions from '../components/RecoveryActions.vue'
 import type { Detail } from '../api/runs'
 
@@ -223,4 +224,49 @@ describe('RecoveryActions.vue checkpoint timeline & labels', () => {
     expect(wrapper.text()).not.toContain('按检查点续跑')
     expect(wrapper.text()).toContain('忽略检查点重跑')
   })
+})
+
+it.each([
+  ['different_sink_requests', '各写入目标的请求集合不一致'],
+  ['incomplete_index', '队列索引引用的记录缺失'],
+  ['evicted_or_missing_baseline', '容量淘汰或缺少基线'],
+  ['missing_queue_governance', '缺少队列保留策略'],
+  ['queue_changed', '发送前队列或事件证据已变化'],
+])('shows the relevant START rejection for %s', (reason, message) => {
+  const run = makeRun({
+    spider_kind: 'Spider', recovery_mode: 'checkpoint', exit_status: 'NOT_STARTED', checkpoint: undefined,
+    events: ['missing_receipts', reason].map((evidence_reason, i) => ({
+      source: 'console', action: i ? '2:not_started' : 'not_started', reason: 'target_unverified',
+      evidence_reason, owner_epoch: null, occurred_at: null, observed_at: '2026-12-17T00:05:00Z',
+    })),
+  })
+  const wrapper = mount(RecoveryActions, { props: { run, operator: true } })
+  expect(wrapper.text()).toContain('需要完整的逐请求证明')
+  expect(wrapper.text()).toContain('旧运行要求各目标的请求集合一致')
+  expect(wrapper.text()).toContain(message)
+  expect(wrapper.text()).not.toContain('提交对应的收据缺失')
+})
+
+it('shows the specific evidence reason returned by a recovery operation', async () => {
+  const run = makeRun({
+    spider_kind: 'Spider', recovery_mode: 'checkpoint', checkpoint: undefined,
+    held: [{ kind: 'sink', generation: 2, reason: 'recovery' }], seeds: { cursor: 1, complete: true },
+  })
+  const request = vi.spyOn(api, 'request').mockResolvedValueOnce({
+    state: 'REJECTED', reason: 'unsupported_settlement', result: { evidence_reason: 'missing_queue_governance' },
+  })
+  const wrapper = mount(RecoveryActions, {
+    props: { run, operator: true }, global: { stubs: { ActionDialog: ActionDialogStub } },
+  })
+  try {
+    const click = (text: string) => wrapper.findAll('button').find(b => b.text() === text)!.trigger('click')
+    await click('恢复运行')
+    await click('确认恢复运行')
+    await flushPromises()
+    expect(request).toHaveBeenCalledOnce()
+    expect(wrapper.text()).toContain('缺少队列保留策略')
+  } finally {
+    wrapper.unmount()
+    request.mockRestore()
+  }
 })

@@ -40,6 +40,7 @@ from strider_console.services import access, alerts, details, resources, snapsho
 from strider_console.services.snapshots import effective, request_digest
 from strider_console.services.triggers import attach_claims
 from tests.fixtures_release import CURRENT_STRIDER_VERSION
+from tests.fixtures_settlement import observed_governance
 from tests._sqlite_compat import make_sqlite_engine
 
 MANIFEST_AR = f"""apiVersion: strider.console/v1
@@ -115,6 +116,7 @@ def _setup_env(tmp_path: Path, monkeypatch, *, environment: str = "prod"):
             "books": {"sink_books": "t_books"},
             "air": {"sink_air": "t_air"},
         },
+        "queue_governance": observed_governance("books"),
         "recovery": {
             "books": {
                 "modes": ["checkpoint", "consume_only"],

@@ -151,7 +151,7 @@ python3.12 scripts/replay-console --context "$ctx" \
   --output .delivery/replay-$(date +%Y%m%d-%H%M%S)
 ```
 
-入口校验 wheel 文件摘要并在新镜像内核验原生能力，生成驱动所需的冻结记录，无需历史验收目录。默认依次执行 [146 项必验集合](../backend/tests/replay_cases.txt)（`special`）、F11 三档规模（`scale`）、`g1`、`g2`、`faults` 和 `c10`。前两组逐项核对 JUnit，缺项、替换、重复、跳过或失败均不通过。其余组按场景核对驱动完成记录。仅无 Git 元数据的导出副本需显式传入 `--base-commit` 和 40 位基线提交，不能据此认定已正式提交。
+入口校验 wheel 文件摘要并在新镜像内核验原生能力，生成驱动所需的冻结记录，无需历史验收目录。默认依次执行 [149 项必验集合](../backend/tests/replay_cases.txt)（`special`）、F11 三档规模（`scale`）、`g1`、`g2`、`faults` 和 `c10`。前两组逐项核对 JUnit，缺项、替换、重复、跳过或失败均不通过。其余组按场景核对驱动完成记录。仅无 Git 元数据的导出副本需显式传入 `--base-commit` 和 40 位基线提交，不能据此认定已正式提交。
 
 输出目录必须尚不存在，保留本地日志和专项 XML。检查退出码、末行 `COMPLETE` 及引擎清理结果。结束后回收专用引擎。使用 `--suite` 选跑仅证明对应分组。常规 CI 不自动执行本入口，实机专项也不代替浏览器、升级回滚等完整联合验收。
 

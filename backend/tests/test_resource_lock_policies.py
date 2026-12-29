@@ -27,6 +27,7 @@ from strider_console.services import (
     triggers,
 )
 from strider_console.services.snapshots import request_digest
+from tests.fixtures_settlement import observed_governance
 from tests.fixtures_release import CURRENT_STRIDER_VERSION
 
 
@@ -129,6 +130,7 @@ def _register_project(
 
     checks = {
         "entries": {entry: "Spider"},
+        "queue_governance": observed_governance(entry),
         "image_id": digest,
         "python": "3.12.11",
         "strider": CURRENT_STRIDER_VERSION,

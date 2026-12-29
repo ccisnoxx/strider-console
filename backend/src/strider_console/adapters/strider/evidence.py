@@ -15,6 +15,7 @@ from strider_console.adapters.strider.commits import (
     default_evidence_time_budget_sec,
 )
 from strider_console.adapters.strider.redis_identity import (
+    REDIS_IDENTITY_KEY,
     RedisIdentityInvalid,
     RedisIdentityMissing,
     matches_redis_binding,
@@ -195,72 +196,69 @@ def execution_observation(record):
     return observation
 
 
-def _group_inventory(queue, box, snapshot, ident, expected_seal, *, aborted_group):
+def _group_inventory(queue, box, snapshot, ident, db, expected_seal, *, aborted_group, group_records=None):
+    from strider.diagnostics import RedisSource, queue_inventory_guard
+    from strider_console.adapters.strider.dispatch import frozen_cooperation
+
+    if not aborted_group and not expected_seal:
+        return None
+    source = RedisSource(queue.queue_id, db, ident.process_run_id)
+    client = queue.get_shared_redis_client()
+    with client.pipeline() as guard:
+        guard.watch(REDIS_IDENTITY_KEY, box.key_ready, box.key_leased, box.key_dead,
+                    box.key_succeeded, box.key_data, box.key_meta)
+        if group_records is None or aborted_group:
+            with queue_inventory_guard(queue):
+                result = _group_counts(queue, box, snapshot, source, expected_seal, aborted_group=aborted_group)
+        else:
+            group = control.RedisCooperation(
+                client, snapshot["entry"], frozen_cooperation(snapshot), snapshot["parameters"]
+            )
+            with group.settlement_view(group_records, expected_cooperation_seal=expected_seal) as decision:
+                if (decision is None or decision.cooperation_seal != expected_seal or not decision.dataset
+                        or decision.inventory is None
+                        or decision.inventory.counts["cooperative_acks"] != decision.succeeded):
+                    return None
+                result = _group_counts(queue, box, snapshot, source, expected_seal,
+                                       aborted_group=False, verified=decision.inventory)
+        guard.multi()
+        guard.info("server")
+        info, = guard.execute()
+        return result if info["run_id"] == ident.process_run_id else None
+
+
+def _group_counts(queue, box, snapshot, source, expected_seal, *, aborted_group, verified=None):
     # ACK 与普通墓碑独立。只接受框架同次核实过的全组读数，不用第二次 SCARD 补值。
     from strider.diagnostics import event_inventory as native_events
     from strider.diagnostics import queue_inventory as native_queue
 
-    if not aborted_group and not expected_seal:
-        return None
-    stats = native_queue(queue, expected_cooperation_seal=expected_seal)
-    scope = stats.scope
-    if (
-        scope.namespace != queue.queue_id or len(scope.sources) != 1
-        or scope.sources[0].process_run_id != ident.process_run_id
-    ):
+    inventory = verified if verified is not None else native_queue(queue, expected_cooperation_seal=expected_seal)
+    stats = dict(inventory.counts if verified is not None else inventory)
+    scope = inventory.scope
+    if scope.namespace != queue.queue_id or scope.sources != (source,):
         return None
     if aborted_group:
         # 仅用于人工核销的在途检查，不产生组成功事实。
-        stats = dict(stats)
         stats.pop("cooperative_acks", None)
     elif (
-        "cooperative_acks" in stats.missing
+        "cooperative_acks" in inventory.missing or "cooperative_acks" not in stats
         or scope.runtime_run_id != snapshot["runtime_run_id"]
         or not scope.index_generation or scope.cooperation_seal != expected_seal
     ):
         return None
-    else:
-        stats.require("cooperative_acks")
     # 该队列及事件共享按运行隔离的命名空间。保留整个命名空间内尚未排空的事实。
     outbox = native_events(box)
     if outbox.scope.sources != scope.sources:
         return None
-    return dict(stats), dict(outbox)
+    return stats, dict(outbox)
 
 
-def _check_prepared_group(client, queue, snapshot, plan, source):
-    """只验重跑 seeder 发送前的空屏障。调用时 F11 已 WATCH 组、投种、回执和结果索引。"""
-    group, seeds, header = queue.key_cooperation, queue.key_seed_proofs, queue.key_cooperative_ack_header
+def _check_prepared_group(client, snapshot, plan, source):
     if (plan.runtime_run_id != snapshot["runtime_run_id"] or plan.seeder_id != snapshot["control_run_id"]
             or plan.to_dict() != snapshot["cooperation"]):
         raise ValueError("协作准备身份不匹配")
-    # a4 在成员到齐前返回 ack_evidence_incomplete。只有三份原始头一致才认定处于准备阶段。
-    identity = plan.identity(snapshot["entry"], snapshot["parameters"])
-    size = len(plan.members)
-    with client.pipeline() as pipe:
-        pipe.hmget(group, "generation", "dataset", "identity", "state", "arrivals", "proposal", "member:1")
-        pipe.hlen(group)
-        pipe.hmget(seeds, "generation", "dataset", "count")
-        pipe.hlen(seeds)
-        pipe.hmget(header, "generation", "dataset", "identity", "runtime", "size", "total", "source",
-                   "count", "roots", "tail", "digest", "seal")
-        pipe.hlen(header)
-        pipe.exists(queue.key_cooperative_acks, queue.key_run_results, queue.key_fence)
-        for key in (group, seeds, header):
-            pipe.pttl(key)
-        info, fields, seed, seed_fields, ack, ack_fields, occupied, *ttls = pipe.execute()
-    gen, dataset, frozen, state, arrivals, proposal, seeder = info
-    if (
-        not gen or not dataset or frozen != identity or state != "open" or proposal != "" or seeder is not None
-        or not arrivals or not arrivals.isdecimal() or int(arrivals) >= size or fields != 6 + 3 * int(arrivals)
-        or seed_fields != 3 or seed != [gen, dataset, "0"]
-        or ack_fields != 12 or ack != [
-            gen, dataset, identity, plan.runtime_run_id, str(size), str(plan.seed_count), source,
-            "0", "0", "", "", "",
-        ]
-        or occupied or ttls != [-1, -1, -1]
-    ):
-        raise ValueError("协作组准备证据不完整")
+    group = control.RedisCooperation(client, snapshot["entry"], plan, snapshot["parameters"])
+    group.verify_prepared(source=source)
 
 
 def _native_inventory(queue, box, ident, db, *, preparing_group=False):
@@ -287,7 +285,7 @@ def _native_inventory(queue, box, ident, db, *, preparing_group=False):
 
 
 def _inventory(endpoint, snapshot, *, admission=False, expected_cooperation_seal=None, aborted_group=False,
-               prepared_plan=None):
+               prepared_plan=None, group_records=None):
     if not endpoint:
         return None, ["queue_unconfigured"]
     namespace = snapshot["entry"] + ":" + snapshot["runtime_run_id"]
@@ -311,7 +309,8 @@ def _inventory(endpoint, snapshot, *, admission=False, expected_cooperation_seal
             box = RedisEventOutboxStore(namespace, redis_client=client)
             if "cooperation" in snapshot and not admission:
                 group = _group_inventory(
-                    queue, box, snapshot, ident, expected_cooperation_seal, aborted_group=aborted_group
+                    queue, box, snapshot, ident, db, expected_cooperation_seal, aborted_group=aborted_group,
+                    group_records=group_records,
                 )
                 if group is None:
                     return None, ["cooperative_acks_unavailable"]
@@ -320,7 +319,7 @@ def _inventory(endpoint, snapshot, *, admission=False, expected_cooperation_seal
                     return None, ["queue_binding_mismatch"]
             elif native:
                 if prepared_plan is not None:
-                    _check_prepared_group(client, queue, snapshot, prepared_plan, ident.process_run_id)
+                    _check_prepared_group(client, snapshot, prepared_plan, ident.process_run_id)
                 stats, outbox = _native_inventory(queue, box, ident, db, preparing_group=prepared_plan is not None)
                 # 首次领取才创建基线。此处只记录没看见领取痕迹，结算仍默认缺证。
                 if "tombstone_evictions" not in stats:
@@ -556,10 +555,12 @@ def settlement(
     *,
     tasks_only=False,
     admission=False,
+    send_stack=None,
     seed_prefix=None,
     seed_intent=None,
     prepared_plan=None,
     expected_cooperation_seal=None,
+    group_records=None,
     aborted_group=False,
     watermarks=None,
     batch_limit: int | None = None,
@@ -615,7 +616,7 @@ def settlement(
 
         return read_admission(config, snapshot, adapter, batch_limit=batch_limit,
                               time_budget_sec=time_budget_sec, seed_prefix=seed_prefix,
-                              seed_intent=seed_intent, prepared_plan=prepared_plan)
+                              seed_intent=seed_intent, prepared_plan=prepared_plan, send_stack=send_stack)
     kind = snapshot.get("spider_kind", "Spider")
     if not adapter.requires_redis:
         # 退出后内存队列已不存在。只采信同代回执中的末次统计，不借用 Redis 或补零。
@@ -624,6 +625,7 @@ def settlement(
         inventory, gaps = _inventory(
             config.get("redis"), snapshot, admission=admission,
             expected_cooperation_seal=expected_cooperation_seal, aborted_group=aborted_group,
+            group_records=group_records,
         )
     check = None
     if config.get("mysql"):

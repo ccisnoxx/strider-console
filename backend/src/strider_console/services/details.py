@@ -172,6 +172,8 @@ def _format_event(event, task_tables: set[str]) -> dict:
         item["action"] = event.event_key
         if "reason" in payload:
             item["reason"] = payload["reason"]
+        if "evidence_reason" in payload:
+            item["evidence_reason"] = payload["evidence_reason"]
     if "released" in payload:
         item["released"] = [
             {"kind": _kind(key, task_tables), "generation": generation}

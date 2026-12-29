@@ -152,6 +152,9 @@ export type ParamRule =
       default: string
     }
 
+export const exactRecoveryCondition =
+  '接续前须核实队列历史、收据和提交。按请求分流、零输出和跳过校验需要完整的逐请求证明。旧运行要求各目标的请求集合一致，每个已完成请求都须有提交。'
+
 export type Creation = {
   default_revision: number
   deployment_id: string

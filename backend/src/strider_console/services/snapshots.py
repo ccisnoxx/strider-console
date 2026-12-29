@@ -255,6 +255,7 @@ def record_initial_run(
         entry_script_contract,
         entry_sink_targets,
         resolve_settlement,
+        uses_native_spider_inventory,
     )
 
     if entry.is_script:
@@ -313,6 +314,8 @@ def record_initial_run(
         None,
     )
     if redis_alias is not None and redis_alias in row.bindings:
+        if not entry.is_script:
+            snapshot["deployment"]["queue_governance"] = row.readiness["queue_governance"][row.entry]
         snapshot["deployment"]["redis_identity"] = {
             "dataset_id": row.bindings[redis_alias],
             "generation": resources_meta[redis_alias].get("generation", 1),
@@ -321,6 +324,10 @@ def record_initial_run(
     snapshot["settlement"] = resolve_settlement(
         entry, row.bindings, row.readiness, row.acceptance_rules
     )
+    # 仅新运行选择减写。旧快照即使为 none，重发 START 仍沿用原证明策略。
+    if (not dry_run and row.recovery_mode == "none" and uses_native_spider_inventory(snapshot)
+            and "queue_governance" in snapshot["deployment"] and snapshot["deployment"].get("sink_targets")):
+        snapshot["retain_output_proof"] = False
     snapshot["resource_policy"] = entry.resource_policy.as_frozen(parameters)
     if resource_profile is not None:
         snapshot["resource_profile"] = resource_profile

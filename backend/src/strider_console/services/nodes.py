@@ -328,13 +328,18 @@ def allocate_on_node(
 
 def may_send(conn, snapshot):
     """首发和进入 SENDING 前均锁定整组节点。各成员按相同顺序锁，单节点只读一次报告。"""
+    return lock_send_nodes(conn, snapshot)()
+
+
+def lock_send_nodes(conn, snapshot):
+    """按原锁序固定成员和容量，返回只重读外部报告的检查函数。"""
     dep = snapshot["deployment"]
     target = conn.execute(sa.select(deployment).where(deployment.c.id == dep["id"])).one()
     if "node_checks" in dep and (
         dep["node_checks"] != target.readiness.get("node_checks")
         or dep.get("identity") != target.readiness.get("identity")
     ):
-        return False
+        return lambda: False
     members = snapshot.get("members") or [{"node": dep["node"], "role": "worker"}]
     placements = {m["node"]["id"] for m in members}
     rows = conn.execute(
@@ -342,7 +347,11 @@ def may_send(conn, snapshot):
         .order_by(c.node_id).with_for_update()
     ).all()
     if len(rows) != len(placements) or any(not row.accepting for row in rows):
-        return False
+        return lambda: False
+    return lambda: _reports_ready(target, rows, members, snapshot)
+
+
+def _reports_ready(target, rows, members, snapshot):
     reports = {}
     for row in rows:
         report = _report(target, row.node_id)
@@ -357,7 +366,8 @@ def may_send(conn, snapshot):
             return False
         if member["role"] != "seeder" and required and not required.issubset(_safe_labels(report.get("labels"))):
             return False
-    return True
+    # 读取最后一个节点时，首个节点的报告可能已过期。整组按同一时刻裁决。
+    return len(reports) == 1 or publications.reports_current(reports.values())
 
 
 def manage(conn, actor, deployment_id, operation, node_id=None):

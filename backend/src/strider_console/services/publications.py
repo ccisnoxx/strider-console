@@ -26,6 +26,7 @@ from strider_console.services.settlement import (
     UnsupportedSettlement,
     expected_script_contract,
     resolve_settlement,
+    valid_queue_governance,
 )
 from strider_console.services.snapshots import request_digest
 
@@ -496,17 +497,21 @@ def identity(plan, version):
     return request_digest({"target": plan, "release": version})
 
 
+def reports_current(reports):
+    now = time.time()
+    return all(type(observed := report.get("observed_at")) is int and 0 <= now - observed < TTL
+               for report in reports)
+
+
 def _fresh(report, expected):
     if report.get("identity") != expected:
         raise Rejected("target_mismatch")
     error = report.get("error")
     if error in _EXPLICIT_NODE_ERRORS:
         raise Rejected(error)
-    observed = report.get("observed_at")
     if (
         error is not None
-        or type(observed) is not int
-        or not 0 <= time.time() - observed < TTL
+        or not reports_current((report,))
         or type(report.get("capacity")) is not int
         or report["capacity"] <= 0
     ):
@@ -706,6 +711,14 @@ def checked_deployment(target_id, version, environment):
             ):
                 raise Rejected("preflight_failed")
         capabilities["recovery"] = recovery
+
+    redis_entries = {name for name, entry in strider_entries.items() if entry.kind != "AirSpider"}
+    if redis_entries:
+        governance = checks.get("queue_governance")
+        if (not isinstance(governance, dict) or set(governance) != redis_entries
+                or not all(valid_queue_governance(value) for value in governance.values())):
+            raise Rejected("preflight_failed")
+        capabilities["queue_governance"] = governance
 
     targets = checks.get("sink_targets")
     if strider_entries:

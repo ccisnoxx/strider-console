@@ -87,8 +87,46 @@ def canonical_json_sha256(payload: Any) -> str:
     return "sha256:" + hashlib.sha256(canonical_json_bytes(payload)).hexdigest()
 
 
-def sink_digest(runtime_id, parameters, server, database, targets, write_policy):
-    return canonical_json_sha256([runtime_id, parameters, server, database, targets, write_policy])
+def sink_digest(runtime_id, parameters, server, database, targets, write_policy, binding=None, partition=None):
+    fields = [runtime_id, parameters, server, database, targets, write_policy]
+    if binding is not None:
+        fields.append(binding)
+    if partition is not None:
+        fields.append({"partition": partition})
+    return canonical_json_sha256(fields)
+
+
+def retain_output_proof(snapshot):
+    return snapshot.get("retain_output_proof") is not False or snapshot.get("recovery_mode") != "none"
+
+
+def frozen_resources(snapshot, server, database):
+    from strider_console.services import resources
+
+    dep = snapshot["deployment"]
+    keys = snapshot["resource_keys"]
+    if snapshot.get("spider_kind") == "AirSpider":
+        return {"kind": "AirSpider"}
+    if "queue_governance" not in dep:
+        return None
+    kind = snapshot["spider_kind"]
+    redis = sorted(key for key in keys if json.loads(key)[0] == "redis")
+    if len(redis) != 2:
+        raise ValueError("incomplete_redis_locks")
+    result = {"kind": kind, "redis": redis, "governance": dep["queue_governance"]}
+    if not retain_output_proof(snapshot):
+        result["retain_output_proof"] = False
+    if kind == "BatchSpider":
+        batch = dep["batch"]
+        if resources.batch_key(server, database, batch["table"], batch["name"]) not in keys:
+            raise ValueError("unbound_batch")
+        result["batch"] = {k: batch[k] for k in ("table", "name", "source", "runs_table")}
+        result["task_table"] = batch["source"]
+    elif kind == "TaskSpider":
+        result["task_table"] = dep["task_table"]
+    if "task_table" in result and resources.mysql_key(server, database, result["task_table"]) not in keys:
+        raise ValueError("unbound_task_table")
+    return result
 
 
 def frozen_sink_directive(snapshot):
@@ -125,9 +163,19 @@ def frozen_sink_directive(snapshot):
         if key not in keys:
             raise ValueError("incomplete_sink_locks")
     write_policy = policy["write_policy"] if mode == "concurrent_write" else None
+    binding = frozen_resources(snapshot, server, database)
+    partition = None
+    if mode == "partition_mutex":
+        partition = {"partition_column": policy["partition_column"], "partition_value": policy["partition_value"]}
     result = {"sink_digest": sink_digest(
-        snapshot["runtime_run_id"], snapshot["parameters"], server, database, targets, write_policy,
+        snapshot["runtime_run_id"], snapshot["parameters"], server, database, targets, write_policy, binding, partition,
     )}
+    if binding is not None:
+        result["verify_resources"] = True
+        if binding.get("retain_output_proof") is False:
+            result["retain_output_proof"] = False
+    if partition:
+        result["partition"] = partition
     if write_policy:
         result["write_policy"] = write_policy
     return result
@@ -211,6 +259,12 @@ def parse_and_verify_directives(
     out: dict[str, Any] = {}
     if "sink_digest" in data:
         out["sink_digest"] = data["sink_digest"]
+        if data.get("verify_resources") is True:
+            out["verify_resources"] = True
+            if data.get("retain_output_proof") is False:
+                out["retain_output_proof"] = False
+        if "partition" in data:
+            out["partition"] = data["partition"]
         if "write_policy" in data:
             out["write_policy"] = data["write_policy"]
     if data.get("dry_run") is True:

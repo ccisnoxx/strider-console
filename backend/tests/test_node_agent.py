@@ -28,6 +28,7 @@ from strider_console.node_agent import NodeAgent, NodeConfig, NodeConfigError
 from strider_console.services import access, logs, nodes, publications, releases
 from strider_console.services.snapshots import request_digest
 from strider_console.runners.bundler import write_script_entries_bundle
+from tests.fixtures_settlement import observed_governance
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
@@ -109,6 +110,7 @@ def _prepare_remote_publication(pub_root: Path, biz_redis, *, project_id: str, e
     (pub_root / "targets.json").write_text(json.dumps(targets), encoding="utf-8")
     checks = {
         "entries": {entry: "Spider"},
+        "queue_governance": observed_governance(entry),
         "image_id": digest,
         "python": "3.12.11",
         "strider": version("strider"),
