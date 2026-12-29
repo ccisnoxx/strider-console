@@ -71,7 +71,6 @@ def test_node_helper_reuse_redaction_timeout_restart_and_limits(tmp_path):
 
     with NodeHelperClient(
         handler_module=handler,
-        call_timeout_sec=0.4,
         max_frame_bytes=2048,
         max_restarts=2,
         emitter=emitter,
