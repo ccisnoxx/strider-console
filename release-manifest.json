@@ -8,15 +8,15 @@
   },
   "strider": {
     "repository": "https://github.com/ccisnoxx/strider.git",
-    "commit": "370748d7bdcbf93b4362dea9b888bc134a7c9899",
-    "tag": "v1.0.0a5",
+    "commit": "03ed5c7aa1a8572774477eb6a9ae0aeaf64a2649",
+    "tag": "candidate-03ed5c7aa1a8",
     "version": "1.0.0a5",
     "wheel_filename": "strider-1.0.0a5-py3-none-any.whl",
-    "wheel_sha256": "sha256:069678dbce238a796097a8b4f75fefb65bbae796680076e0a51b601d547cfd51",
-    "content_sha256": "sha256:373de31512ec6ac8ba2964cce8c1d28e4b43bd8fec1a49a77154016fbbfe111e",
-    "file_count": 186,
-    "wheel_url": "https://github.com/ccisnoxx/strider/releases/download/v1.0.0a5/strider-1.0.0a5-py3-none-any.whl",
-    "published": true
+    "wheel_sha256": "sha256:308767cfe2c65945b516a0c76a07dde5b73abcaf7cafeda54e13b491a40fd73a",
+    "content_sha256": "sha256:9547f49158af480bdd143d4bdfada5772bce5c098772f3c51fe277eb05bf6ec1",
+    "file_count": 188,
+    "wheel_url": "",
+    "published": false
   },
   "protocols": {
     "manifest_api_version": "strider.console/v1",
