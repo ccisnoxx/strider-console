@@ -1,5 +1,6 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
+import { computed, onMounted, ref, watch } from 'vue'
+import { useLatestRequest } from '../utils/useLatestRequest'
 import { ElButton, ElInput } from 'element-plus'
 import { Pause, Play, Plus, RefreshCw, Server } from 'lucide-vue-next'
 import { message, RequestError, roles, type Detail } from '../api'
@@ -25,18 +26,16 @@ const selectedDeploymentId = ref(
 
 const data = ref<NodeListResponse>()
 const localOnly = ref(false)
-const loading = ref(false)
-const busy = ref(false)
+const listing = useLatestRequest()
+const action = useLatestRequest()
+const { loading } = listing
+const { loading: busy } = action
 const error = ref('')
 const notice = ref('')
 
 const modal = ref<{ op: NodeOperation; node?: ExecutionNode }>()
 const registerNodeId = ref('')
 const modalError = ref('')
-
-let sequence = 0
-let timer: number
-let disposed = false
 
 const isOperator = computed(() => props.scope.role === 'operator')
 
@@ -50,11 +49,6 @@ const totals = computed(() => {
     available: list.reduce((sum, n) => sum + n.available, 0),
   }
 })
-
-function invalidate() {
-  sequence++
-  window.clearTimeout(timer)
-}
 
 function formatObserved(ts: number | null) {
   if (!ts) return '无有效心跳'
@@ -88,35 +82,27 @@ function groupOccupied(occupied: ExecutionNode['occupied']) {
   }))
 }
 
-async function load() {
-  if (disposed || !isOperator.value || !selectedDeploymentId.value) return
-  invalidate()
-  const current = sequence
-  loading.value = true
+function load() {
+  if (!isOperator.value || !selectedDeploymentId.value || modal.value) return
   error.value = ''
   localOnly.value = false
-  try {
-    const res = await listNodes(selectedDeploymentId.value)
-    if (disposed || current !== sequence) return
-    data.value = res
-    if (!modal.value) {
-      timer = window.setTimeout(load, 10000)
-    }
-  } catch (e) {
-    if (disposed || current !== sequence) return
-    data.value = undefined
-    if (e instanceof RequestError && e.code === 'not_remote_deployment') {
-      localOnly.value = true
-    } else {
-      error.value = message(e)
-    }
-  } finally {
-    if (!disposed && current === sequence) loading.value = false
-  }
+  return listing.run(
+    () => listNodes(selectedDeploymentId.value),
+    res => {
+      data.value = res
+      listing.schedule(load, 10000)
+    },
+    e => {
+      data.value = undefined
+      if (e instanceof RequestError && e.code === 'not_remote_deployment') localOnly.value = true
+      else error.value = message(e)
+    },
+  )
 }
 
 function openModal(op: NodeOperation, node?: ExecutionNode) {
-  invalidate()
+  if (busy.value || !isOperator.value) return
+  listing.invalidate()
   notice.value = ''
   modalError.value = ''
   registerNodeId.value = node?.node_id ?? ''
@@ -130,27 +116,25 @@ function closeModal() {
   load()
 }
 
-async function confirmAction() {
-  if (!modal.value || busy.value || !selectedDeploymentId.value) return
-  const targetId = modal.value.op === 'register' ? registerNodeId.value.trim() : modal.value.node?.node_id
+function confirmAction() {
+  const intent = modal.value
+  if (!intent || busy.value || !isOperator.value || !selectedDeploymentId.value) return
+  const targetId = intent.op === 'register' ? registerNodeId.value.trim() : intent.node?.node_id
   if (!targetId) {
     modalError.value = '请填写节点标识（node_id）。'
     return
   }
-  busy.value = true
   modalError.value = ''
-  try {
-    const updated = await operateNode(selectedDeploymentId.value, targetId, modal.value.op)
-    const opLabel =
-      modal.value.op === 'register' ? '已登记' : modal.value.op === 'drain' ? '已设为停收排空' : '已恢复接收'
-    notice.value = `节点 ${updated.node_id} ${opLabel}，当前状态：${nodeStateLabels[updated.state]}。`
-    modal.value = undefined
-    await load()
-  } catch (e) {
-    modalError.value = message(e)
-  } finally {
-    busy.value = false
-  }
+  return action.run(
+    () => operateNode(selectedDeploymentId.value, targetId, intent.op),
+    updated => {
+      const label = intent.op === 'register' ? '已登记' : intent.op === 'drain' ? '已设为停收排空' : '已恢复接收'
+      notice.value = `节点 ${updated.node_id} ${label}，当前状态：${nodeStateLabels[updated.state]}。`
+      modal.value = undefined
+      return load()
+    },
+    e => { modalError.value = message(e) },
+  )
 }
 
 watch(
@@ -159,20 +143,17 @@ watch(
     if (next) selectedDeploymentId.value = next
   },
 )
-watch(selectedDeploymentId, () => {
-  invalidate()
+watch([selectedDeploymentId, isOperator, () => props.scope.project_id, () => props.scope.environment], () => {
+  action.invalidate()
+  listing.invalidate()
+  modal.value = undefined
   data.value = undefined
   localOnly.value = false
-  error.value = ''
-  notice.value = ''
+  error.value = notice.value = modalError.value = ''
   load()
 })
 
 onMounted(load)
-onUnmounted(() => {
-  disposed = true
-  invalidate()
-})
 </script>
 
 <template>

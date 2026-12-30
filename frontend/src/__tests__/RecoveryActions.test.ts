@@ -270,3 +270,39 @@ it('shows the specific evidence reason returned by a recovery operation', async 
     request.mockRestore()
   }
 })
+
+it.each(['retry', 'owner-changed'])('重跑受理后按工单轮询，处理查询失败和代次变化 %s', async scenario => {
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+  const request = vi.spyOn(api, 'request')
+    .mockResolvedValueOnce({ id: 'op', state: 'PENDING' })
+    .mockRejectedValueOnce(new Error('查询中断'))
+    .mockResolvedValueOnce({ id: 'op', state: 'ACCEPTED', result: { crawl_run_id: 'child' } })
+  const wrapper = mount(RecoveryActions, {
+    props: { run: makeRun(), operator: true }, global: { stubs: { ActionDialog: ActionDialogStub } },
+  })
+  try {
+    const click = (text: string) => wrapper.findAll('button').find(b => b.text() === text)!.trigger('click')
+    await click('忽略检查点重跑')
+    await click('确认忽略检查点重跑')
+    await flushPromises()
+    if (scenario === 'owner-changed') {
+      await wrapper.setProps({ run: makeRun({ owner_epoch: 3 }) })
+      await vi.advanceTimersByTimeAsync(800)
+      expect(request).toHaveBeenCalledOnce()
+      expect(wrapper.find('.action-dialog-stub').exists()).toBe(false)
+      expect(wrapper.emitted('open')).toBeUndefined()
+    } else {
+      await vi.advanceTimersByTimeAsync(800)
+      await click('确认忽略检查点重跑')
+      await flushPromises()
+      expect(request.mock.calls.map(([path]) => path)).toEqual([
+        'runs/run_cp_1/rerun', 'runs/run_cp_1/operations/op', 'runs/run_cp_1/operations/op',
+      ])
+      expect(wrapper.emitted('open')).toEqual([['child']])
+    }
+  } finally {
+    wrapper.unmount()
+    request.mockRestore()
+    vi.useRealTimers()
+  }
+})

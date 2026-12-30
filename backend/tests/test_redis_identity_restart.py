@@ -32,7 +32,7 @@ from strider_console.adapters.strider.redis_identity import (
     rotate_redis_generation,
 )
 from strider_console.dispatcher.cooperation import _finalize, archived_cooperation_seal
-from strider_console.dispatcher.recovery import Blocked, _business, process_recovery
+from strider_console.dispatcher.recovery import Blocked, _validate_business_facts, process_recovery
 from strider_console.models import (
     account,
     crawl_run,
@@ -1062,13 +1062,10 @@ def test_old_backup_restore_conservatively_blocks_settlement_recovery_and_cooper
         assert all(reason == "queue_evidence_lost" for _, reason in held)
 
     # 2. 单实例恢复在旧备份缺失已提交/已投种记录时必须被 queue_unverified 阻断。
-    with (
-        patch("strider_console.dispatcher.recovery._fetch_business_facts",
-              side_effect=lambda route, snap, **kw: redis_only_facts(route, snap, fake_check)),
-        console_engine.connect() as conn,
-    ):
+    recovery_facts = redis_only_facts(route, snapshot, fake_check)
+    with console_engine.connect() as conn:
         with pytest.raises(Blocked) as exc_info:
-            _business(conn, route, snapshot, fresh=False, cursor=3)
+            _validate_business_facts(conn, snapshot, recovery_facts, fresh=False, cursor=3)
         assert str(exc_info.value) == "queue_unverified"
 
 

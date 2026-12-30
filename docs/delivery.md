@@ -1,6 +1,6 @@
 # 独立交付与复验手册
 
-本文档说明如何按联合发布清单完成 Strider Console 的独立构建、协议能力核验与回归复验。当前清单可直接下载 [Strider 1.0.0a6 预发布](https://github.com/ccisnoxx/strider/releases/tag/v1.0.0a6)的 wheel。
+本文档说明如何按联合发布清单完成 Strider Console 的独立构建、协议能力核验与回归复验。当前清单可直接下载 [Strider 1.0.0a7 预发布](https://github.com/ccisnoxx/strider/releases/tag/v1.0.0a7)的 wheel。
 
 ## 1. 联合发布清单（`release-manifest.json`）
 
@@ -34,7 +34,7 @@ unset CONSOLE_RELEASE_MANIFEST STRIDER_WHEEL STRIDER_REPO
 
 ```sh
 ./scripts/prepare-delivery \
-  --wheel /path/to/strider-1.0.0a6-py3-none-any.whl \
+  --wheel /path/to/strider-1.0.0a7-py3-none-any.whl \
   --strider-repo /path/to/strider \
   --write-evidence .delivery/verification.json
 ```
@@ -53,17 +53,17 @@ unset CONSOLE_RELEASE_MANIFEST STRIDER_WHEEL STRIDER_REPO
   --write-evidence .delivery/rebuild/verification.json
 ```
 
-脚本会验证指定仓库中存在 `strider.commit`（`98500c105f33f047bc06e9da619b39100723c2fa`），通过 `git archive` 导出纯净源码树并用 `uv --no-cache build --wheel` 构建，再以显式源码重建溯源模式（`--strider-repo ... --allow-source-rebuild`）与该提交的 `git archive` 逐文件比对、核验 `content_sha256` 并在核验证据中记录新制品的完整 `wheel_sha256`。复建件仅用于核对源码，不得替代方式 A 或 B 的交付原件。
+脚本会验证指定仓库中存在 `strider.commit`（`0b83ab0886beb4e0ab848f6a9e3923732a404e8b`），通过 `git archive` 导出纯净源码树并用 `uv --no-cache build --wheel` 构建，再以显式源码重建溯源模式（`--strider-repo ... --allow-source-rebuild`）与该提交的 `git archive` 逐文件比对、核验 `content_sha256` 并在核验证据中记录新制品的完整 `wheel_sha256`。复建件仅用于核对源码，不得替代方式 A 或 B 的交付原件。
 
 ## 3. 单独执行交付核验（`scripts/verify-delivery`）
 
 ```sh
 # 1. 核验预制 wheel（默认同时强校验整包 wheel_sha256 与确定性 content_sha256）
-python3 scripts/verify-delivery --wheel .delivery/strider-1.0.0a6-py3-none-any.whl
+python3 scripts/verify-delivery --wheel .delivery/strider-1.0.0a7-py3-none-any.whl
 
 # 1b. 若为本地从固定 Git 提交重建的 wheel，必须同时指定 --strider-repo 与 --allow-source-rebuild
 python3 scripts/verify-delivery \
-  --wheel .delivery/rebuild/strider-1.0.0a6-py3-none-any.whl \
+  --wheel .delivery/rebuild/strider-1.0.0a7-py3-none-any.whl \
   --strider-repo /path/to/strider \
   --allow-source-rebuild
 
@@ -75,23 +75,23 @@ python3 scripts/verify-delivery --check-remote
 
 # 4. 生成绑定当前 Console 提交与制品摘要的复验证据
 .venv/bin/python scripts/verify-delivery \
-  --wheel .delivery/strider-1.0.0a6-py3-none-any.whl \
+  --wheel .delivery/strider-1.0.0a7-py3-none-any.whl \
   --installed --require-exact-version \
   --write-evidence .delivery/verification.json
 ```
 
 ### C01 实装准入
 
-当前清单锁定签名标签 `v1.0.0a6`（`98500c1`），`published=true`。方式 A 下载的原件包含 188 个框架文件。可用下列命令额外核对冻结提交、整包及内容摘要和实装。旧版 [a5 预发布](https://github.com/ccisnoxx/strider/releases/tag/v1.0.0a5)（`370748d`，186 个文件）不可替代。
+当前清单锁定签名标签 `v1.0.0a7`（`0b83ab0`），`published=true`。方式 A 下载的原件包含 188 个框架文件。可用下列命令额外核对冻结提交、整包及内容摘要和实装。旧版 [a6 预发布](https://github.com/ccisnoxx/strider/releases/tag/v1.0.0a6)（`98500c1`，188 个文件）不可替代。
 
 ```sh
 .venv/bin/python scripts/verify-delivery \
-  --wheel .delivery/strider-1.0.0a6-py3-none-any.whl \
+  --wheel .delivery/strider-1.0.0a7-py3-none-any.whl \
   --strider-repo /path/to/strider --verify-file-sha256 --installed
 ```
 
 - CLI 的 `--installed`、Dispatcher 的 Control 初始化、Node Agent 加载部署共用只读检查。清单按显式 `--manifest`、环境变量 `CONSOLE_RELEASE_MANIFEST`、项目文件的顺序选取。没有清单或无法读取即拒绝。实装必须精确匹配包版本、导入目录、框架文件数与内容摘要。兼容保留 `--require-exact-version`。部署发布物也必须指定相同版本。
-- Console 支持的 API 为 `strider.console/v1`。控制、证据、存储、Redis 身份、Strider 事务结算适配器要求字符串 `"3"/"2"/"3"/"1"/"2"`。清单和 `strider.protocols.console_protocols()` 须各自匹配，完整列出九项能力且不重复。另核对原生接口、参数及控制记录的内存往返。即使九项能力齐全，a3 的控制与存储协议仍为 v2。a4、a5 与 a6 的协议一致，版本和内容摘要不同。当前清单拒绝 a2、a3、a4、a5 及缺证版本启动新执行。PythonScript 仍按 v1，历史事务结果须按原冻结版本读取。
+- Console 支持的 API 为 `strider.console/v1`。控制、证据、存储、Redis 身份、Strider 事务结算适配器要求字符串 `"3"/"2"/"3"/"1"/"2"`。清单和 `strider.protocols.console_protocols()` 须各自匹配，完整列出九项能力且不重复。另核对原生接口、参数及控制记录的内存往返。即使九项能力齐全，a3 的控制与存储协议仍为 v2。a4、a5、a6 与 a7 的协议一致，版本和内容摘要不同。当前清单拒绝 a2、a3、a4、a5、a6 及缺证版本启动新执行。PythonScript 仍按 v1，历史事务结果须按原冻结版本读取。
 - 原始 wheel 整包和 Git 对象在交付时校验。后台启动不依赖保留压缩包或 Git 目录，不发命令、不写业务表。探针不证明结算、独立退出、恢复或真实写入已完成。C01 不自动放行 G1，仍须验证新事务适配器、旧快照、协作证据、预检及完整业务链。
 
 ## 4. 验收矩阵与历史实测记录
@@ -153,7 +153,7 @@ for image in python:3.12.11-slim-bookworm redis:7.4.5-bookworm mysql:8.4.6; do
   docker --context "$ctx" pull "$image" || exit 1
 done
 python3.12 scripts/replay-console --context "$ctx" \
-  --wheel .delivery/strider-1.0.0a6-py3-none-any.whl \
+  --wheel .delivery/strider-1.0.0a7-py3-none-any.whl \
   --output .delivery/replay-$(date +%Y%m%d-%H%M%S)
 ```
 

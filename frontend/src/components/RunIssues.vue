@@ -1,15 +1,16 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
+import { computed, ref, watch } from 'vue'
 import { ElButton, ElInput } from 'element-plus'
 import { RefreshCw, ShieldAlert, ShieldCheck } from 'lucide-vue-next'
 import { message, type Detail as Project } from '../api'
 import {
   manualReviewTicket,
-  readRunOperation,
   submitManualReview,
   type Detail,
   type ManualReviewTicket,
 } from '../api/runs'
+import { useLatestRequest } from '../utils/useLatestRequest'
+import { useRunOperation } from '../utils/useRunOperation'
 import ActionDialog from './shared/ActionDialog.vue'
 import ResourceClaimList from './shared/ResourceClaimList.vue'
 import RunDiagnostics from './RunDiagnostics.vue'
@@ -156,6 +157,10 @@ const inventoryState = computed<'IDLE' | 'BUSY' | 'UNKNOWN'>(() => {
   if (!valid(processing) || !valid(pendingAcks) || !valid(leased)) {
     return 'UNKNOWN'
   }
+  if (props.run.cooperation || 'pending_root_acks' in inv.queue) {
+    if (!valid(inv.queue.pending_root_acks)) return 'UNKNOWN'
+    if (inv.queue.pending_root_acks > 0) return 'BUSY'
+  }
   if (processing > 0 || pendingAcks > 0 || leased > 0) return 'BUSY'
   if (props.run.spider_kind === 'TaskSpider' || props.run.spider_kind === 'BatchSpider') {
     const dispatch = inv.task_dispatch
@@ -184,14 +189,10 @@ const ticketNotice = ref('')
 const dialogMode = ref<'reverify' | 'release_verified_exit' | null>(null)
 const formReason = ref('')
 const formEvidenceRef = ref('')
-const submitting = ref(false)
-// 同一表单提交保留稳定幂等键与已创建工单 ID，防止弱网响应丢失后重试产生重复工单。
-let pendingKey: string | null = null
-let pendingDigest = ''
-let pendingOpId: string | null = null
-let disposed = false
-let operationTimer: number
-let ticketSeq = 0
+const tickets = useLatestRequest()
+const { loading: readingTicket } = tickets
+const operation = useRunOperation()
+const { busy: submitting } = operation
 
 const displayClaims = computed(() => {
   if (ticket.value?.held_claims.length) {
@@ -204,23 +205,36 @@ const displayClaims = computed(() => {
   }))
 })
 
-async function loadTicket() {
-  const seq = ++ticketSeq
-  const runId = props.run.crawl_run_id
+function loadTicket() {
   if (!props.run.manual_review && !props.run.manual_closed && !props.run.held.length) {
+    tickets.invalidate()
     ticket.value = undefined
+    dialogMode.value = null
     return
   }
-  try {
-    const data = await manualReviewTicket(runId)
-    if (!disposed && seq === ticketSeq && props.run.crawl_run_id === runId) {
+  return tickets.run(
+    () => manualReviewTicket(props.run.crawl_run_id),
+    data => {
+      const current = ticket.value
+      const mode = dialogMode.value
+      if (mode && current && (
+        current.execution_id !== data.execution_id ||
+        current.owner_epoch !== data.owner_epoch ||
+        !data.eligible_modes[mode].enabled ||
+        Object.keys(current.expected_generations).length !== Object.keys(data.expected_generations).length ||
+        Object.entries(current.expected_generations).some(([key, generation]) => data.expected_generations[key] !== generation)
+      )) {
+        dialogMode.value = null
+        ticketNotice.value = '工单状态或占用代次已变化，请重新核对。'
+      }
       ticket.value = data
-    }
-  } catch (e) {
-    if (!disposed && seq === ticketSeq && props.run.crawl_run_id === runId) {
+    },
+    e => {
+      dialogMode.value = null
+      ticket.value = undefined
       ticketNotice.value = message(e)
-    }
-  }
+    },
+  )
 }
 
 function openDialog(mode: 'reverify' | 'release_verified_exit') {
@@ -228,15 +242,12 @@ function openDialog(mode: 'reverify' | 'release_verified_exit') {
   formReason.value = mode === 'reverify' ? '重新核验控制退出与业务结算证据' : ''
   formEvidenceRef.value = ''
   ticketNotice.value = ''
-  pendingKey = null
-  pendingDigest = ''
-  pendingOpId = null
 }
 
-async function submitTicket() {
+function submitTicket() {
   const mode = dialogMode.value
   const current = ticket.value
-  if (!mode || !current || submitting.value) return
+  if (!mode || !current || readingTicket.value || submitting.value || props.role !== 'operator' || !current.eligible_modes[mode].enabled) return
   if (mode === 'release_verified_exit' && releaseBlockedByInventory.value) {
     ticketNotice.value = releaseBlockMessage.value
     return
@@ -249,64 +260,41 @@ async function submitTicket() {
     ticketNotice.value = '人工核销占用必须提供离线核查依据或工单编号。'
     return
   }
-  submitting.value = true
   ticketNotice.value = ''
-  try {
-    const body = {
-      execution_id: current.execution_id,
-      mode,
-      reason: formReason.value.trim(),
-      ...(formEvidenceRef.value.trim() ? { evidence_ref: formEvidenceRef.value.trim() } : {}),
-      ...(current.owner_epoch !== null ? { expected_owner_epoch: current.owner_epoch } : {}),
-      ...(mode === 'release_verified_exit' ? { expected_generations: current.expected_generations } : {}),
-    }
-    const digest = JSON.stringify(body)
-    if (!pendingKey || pendingDigest !== digest) {
-      pendingKey = crypto.randomUUID()
-      pendingDigest = digest
-      pendingOpId = null
-    }
-    let op = pendingOpId
-      ? await readRunOperation(props.run.crawl_run_id, pendingOpId)
-      : await submitManualReview(props.run.crawl_run_id, body, pendingKey)
-    pendingOpId = op.id
-    while (!disposed && op.state === 'PENDING') {
-      await new Promise<void>(resolve => { operationTimer = window.setTimeout(resolve, 800) })
-      if (disposed) return
-      op = await readRunOperation(props.run.crawl_run_id, op.id)
-    }
-    if (disposed) return
-    pendingKey = null
-    pendingDigest = ''
-    pendingOpId = null
-    dialogMode.value = null
-    if (op.state === 'ACCEPTED') {
-      ticketNotice.value =
-        op.reason === 'manual_verified_release'
+  const body = {
+    execution_id: current.execution_id,
+    mode,
+    reason: formReason.value.trim(),
+    ...(formEvidenceRef.value.trim() ? { evidence_ref: formEvidenceRef.value.trim() } : {}),
+    ...(current.owner_epoch !== null ? { expected_owner_epoch: current.owner_epoch } : {}),
+    ...(mode === 'release_verified_exit' ? { expected_generations: current.expected_generations } : {}),
+  }
+  return operation.submit(
+    current.crawl_run_id, body,
+    key => submitManualReview(current.crawl_run_id, body, key),
+    op => {
+      dialogMode.value = null
+      if (op.state === 'ACCEPTED') {
+        ticketNotice.value = op.reason === 'manual_verified_release'
           ? '已完成人工核销结案并释放原代占用（验收状态保持原值）。'
           : '重新核验通过，已自动结算释放并结案。'
-    } else {
-      ticketNotice.value =
-        (op.reason && rejectReasons[op.reason]) || '处置未通过：' + (op.reason ?? 'unknown')
-    }
-    emit('refresh')
-    await loadTicket()
-  } catch (e) {
-    ticketNotice.value = message(e) + '（重试将沿用同一幂等请求键，不会重复建单）'
-  } finally {
-    submitting.value = false
-  }
+      } else {
+        ticketNotice.value = (op.reason && rejectReasons[op.reason]) || '处置未通过：' + (op.reason ?? 'unknown')
+      }
+      emit('refresh')
+      loadTicket()
+    },
+    e => { ticketNotice.value = message(e) + '（重试会核对原请求或工单）' },
+  )
 }
 
-onMounted(loadTicket)
-watch(
-  () => [props.run.crawl_run_id, props.run.manual_review, props.run.manual_closed, props.run.held.length],
-  loadTicket,
-)
-onUnmounted(() => {
-  disposed = true
-  clearTimeout(operationTimer)
+watch([() => props.run.crawl_run_id, () => props.run.execution_id, () => props.run.owner_epoch, () => props.role], () => {
+  operation.reset()
+  dialogMode.value = null
+  ticket.value = undefined
+  ticketNotice.value = ''
 })
+watch([() => props.run, () => props.role], loadTicket, { immediate: true })
 </script>
 
 <template>
@@ -382,12 +370,12 @@ onUnmounted(() => {
     <p v-if="releaseBlockedByInventory && ticket.held_claims.length" class="warning" style="margin-top: 10px">
       {{ releaseBlockMessage }}
     </p>
-    <p v-if="ticketNotice && !dialogMode" role="status" class="info-banner" style="margin-top: 10px">{{ ticketNotice }}</p>
     <p v-for="op in ticket.operations.slice(0, 3)" :key="op.id" class="muted">
       工单 <code>{{ op.id.slice(0, 12) }}</code> · {{ op.state }} · {{ op.reason ?? '处理中' }} · 操作人 {{ op.account_id }}
     </p>
   </section>
 
+  <p v-if="ticketNotice && !dialogMode" role="status" class="info-banner" style="margin-top: 10px">{{ ticketNotice }}</p>
   <ActionDialog
     v-if="dialogMode && ticket"
     :title="dialogMode === 'reverify' ? '重新核验补证并条件结案' : '退出已核实后人工核销占用'"
@@ -438,7 +426,7 @@ onUnmounted(() => {
       <ElButton
         :type="dialogMode === 'reverify' ? 'primary' : 'warning'"
         :loading="submitting"
-        :disabled="submitting || (dialogMode === 'release_verified_exit' && releaseBlockedByInventory)"
+        :disabled="submitting || readingTicket || (dialogMode === 'release_verified_exit' && releaseBlockedByInventory)"
         data-test="manual-review-submit"
         @click="submitTicket"
       >
@@ -467,7 +455,7 @@ onUnmounted(() => {
 
   <h3>库存核对</h3>
   <div v-if="run.inventory" class="run-note">
-    <p>
+    <p v-if="run.inventory.queue">
       队列 · 就绪 <span class="mono">{{ run.inventory.queue.ready }}</span>
       · 处理中 <span class="mono">{{ run.inventory.queue.processing }}</span>
       · 延迟 <span class="mono">{{ run.inventory.queue.delayed }}</span>
@@ -477,13 +465,16 @@ onUnmounted(() => {
       <template v-if="run.inventory.queue.pending_acks != null">
         · 待确认 <span class="mono">{{ run.inventory.queue.pending_acks }}</span>
       </template>
+      <template v-if="run.inventory.queue.pending_root_acks != null">
+        · 根请求待确认 <span class="mono">{{ run.inventory.queue.pending_root_acks }}</span>
+      </template>
     </p>
     <p v-if="run.inventory.task_dispatch && run.inventory.task_dispatch !== 'NOT_APPLICABLE'">
       任务派发 · 活跃 <span class="mono">{{ run.inventory.task_dispatch.active }}</span>
       · 待结算 <span class="mono">{{ run.inventory.task_dispatch.unsettled }}</span>
       · 待处理节点 <span class="mono">{{ run.inventory.task_dispatch.pending_nodes }}</span>
     </p>
-    <p>
+    <p v-if="run.inventory.outbox">
       事件 · 待投 <span class="mono">{{ run.inventory.outbox.pending }}</span>
       · 已领取 <span class="mono">{{ run.inventory.outbox.leased }}</span>
       · 死信 <span class="mono">{{ run.inventory.outbox.dead }}</span>

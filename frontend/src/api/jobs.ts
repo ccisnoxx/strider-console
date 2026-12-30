@@ -379,7 +379,7 @@ export function create(
   })
 }
 
-const jobPath = (job: Job) => 'jobs/' + encodeURIComponent(job.job_id)
+const jobPath = (job: Pick<Job, 'job_id'>) => 'jobs/' + encodeURIComponent(job.job_id)
 export const preview = (job: Job, plan: ScheduleSpecInput) =>
   request<Preview>(jobPath(job) + '/schedule/preview', plan)
 export const save = (
@@ -470,7 +470,7 @@ export const batchToggleSchedules = (
         : {}),
     },
   )
-export const start = (job: Job, key: string, parameters?: Record<string, ParamValue>) =>
+export const start = (job: Pick<Job, 'job_id'>, key: string, parameters?: Record<string, ParamValue>) =>
   request<Decision>(jobPath(job) + '/runs', parameters ? { parameters } : {}, { key })
 export const dryRun = (
   job: Pick<Job, 'job_id'>,
@@ -478,7 +478,7 @@ export const dryRun = (
   options?: { parameters?: Record<string, ParamValue>; timeout_seconds?: number },
 ) =>
   request<Decision>(
-    'jobs/' + encodeURIComponent(job.job_id) + '/dry-run',
+    jobPath(job) + '/dry-run',
     {
       ...(options?.parameters ? { parameters: options.parameters } : {}),
       ...(options?.timeout_seconds !== undefined ? { timeout_seconds: options.timeout_seconds } : {}),

@@ -1,5 +1,6 @@
 <script setup lang="ts">
-import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
+import { computed, nextTick, onMounted, ref, watch } from 'vue'
+import { useLatestRequest } from '../utils/useLatestRequest'
 import { ElButton } from 'element-plus'
 import {
   Activity,
@@ -48,20 +49,18 @@ const jobId = ref('')
 const windowRange = ref<MonitoringWindow>('7d')
 const view = ref<ViewTab>('requests')
 const data = ref<MonitoringOverview>()
-const loading = ref(false)
+const overview = useLatestRequest()
+const { loading } = overview
 const error = ref('')
 
 const selectedRunId = ref<string>()
 const selectedOutputIdx = ref<number | null>(null)
 const selectedField = ref<FieldQualitySummaryItem>()
 const fieldTrend = ref<FieldTrendResponse>()
-const fieldLoading = ref(false)
+const field = useLatestRequest()
+const { loading: fieldLoading } = field
 const fieldError = ref('')
 const drilldownEl = ref<HTMLElement>()
-
-let overviewSeq = 0
-let fieldSeq = 0
-let disposed = false
 
 function shortLabel(iso: string): string {
   return iso.slice(5, 16).replace('T', ' ')
@@ -73,10 +72,9 @@ function controlLabel(status: string | null): string {
 }
 
 function clearSelectedField() {
-  fieldSeq++
+  field.invalidate()
   selectedField.value = undefined
   fieldTrend.value = undefined
-  fieldLoading.value = false
   fieldError.value = ''
 }
 
@@ -84,49 +82,35 @@ function verdictLabel(status: string): string {
   return verdicts[status as keyof typeof verdicts] ?? status
 }
 
-async function loadOverview() {
-  if (disposed) return
-  const cur = ++overviewSeq
-  loading.value = true
+function loadOverview() {
   error.value = ''
-  try {
-    const res = await getMonitoringOverview(
+  return overview.run(
+    () => getMonitoringOverview(
       { projectId: props.scope.project_id, environment: props.scope.environment },
       { jobId: jobId.value || undefined, window: windowRange.value },
-    )
-    if (disposed || cur !== overviewSeq) return
-    data.value = res
-    selectedOutputIdx.value = res.output_series.length ? res.output_series.length - 1 : null
-    if (selectedField.value) {
-      const still = res.field_quality_summary.find(
-        f =>
-          f.target_name === selectedField.value!.target_name &&
-          f.field_name === selectedField.value!.field_name &&
-          f.stage === selectedField.value!.stage &&
-          f.job_id === selectedField.value!.job_id,
+    ),
+    res => {
+      data.value = res
+      selectedOutputIdx.value = res.output_series.length ? res.output_series.length - 1 : null
+      const selected = selectedField.value
+      if (!selected) return
+      const still = res.field_quality_summary.find(f =>
+        f.target_name === selected.target_name && f.field_name === selected.field_name &&
+        f.stage === selected.stage && f.job_id === selected.job_id,
       )
-      if (still) {
-        selectedField.value = still
-        loadFieldTrend(still)
-      } else {
-        clearSelectedField()
-      }
-    }
-  } catch (e) {
-    if (disposed || cur !== overviewSeq) return
-    error.value = message(e)
-  } finally {
-    if (!disposed && cur === overviewSeq) loading.value = false
-  }
+      if (still) loadFieldTrend(still)
+      else clearSelectedField()
+    },
+    e => { error.value = message(e) },
+  )
 }
 
-async function loadFieldTrend(item: FieldQualitySummaryItem) {
+function loadFieldTrend(item: FieldQualitySummaryItem) {
   selectedField.value = item
-  const cur = ++fieldSeq
-  fieldLoading.value = true
+  fieldTrend.value = undefined
   fieldError.value = ''
-  try {
-    const res = await getFieldTrend(
+  return field.run(
+    () => getFieldTrend(
       { projectId: props.scope.project_id, environment: props.scope.environment },
       {
         target: item.target_name,
@@ -135,16 +119,10 @@ async function loadFieldTrend(item: FieldQualitySummaryItem) {
         stage: item.stage,
         window: windowRange.value,
       },
-    )
-    if (disposed || cur !== fieldSeq) return
-    fieldTrend.value = res
-  } catch (e) {
-    if (disposed || cur !== fieldSeq) return
-    fieldError.value = message(e)
-    fieldTrend.value = undefined
-  } finally {
-    if (!disposed && cur === fieldSeq) fieldLoading.value = false
-  }
+    ),
+    res => { fieldTrend.value = res },
+    e => { fieldError.value = message(e) },
+  )
 }
 
 async function openDrilldown(runId: string) {
@@ -341,11 +319,12 @@ function formatDelta(delta: number | null): string {
 }
 
 watch(
-  () => [props.scope.project_id, props.scope.environment, jobId.value, windowRange.value] as const,
+  [() => props.scope.project_id, () => props.scope.environment, jobId, windowRange],
   ([proj, env], prev) => {
+    selectedRunId.value = undefined
+    clearSelectedField()
     if (prev && (proj !== prev[0] || env !== prev[1])) {
-      selectedRunId.value = undefined
-      clearSelectedField()
+      data.value = undefined
       if (jobId.value !== '') {
         jobId.value = ''
         return
@@ -356,11 +335,6 @@ watch(
 )
 
 onMounted(loadOverview)
-onUnmounted(() => {
-  disposed = true
-  overviewSeq++
-  fieldSeq++
-})
 </script>
 
 <template>

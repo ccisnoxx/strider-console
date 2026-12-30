@@ -1,23 +1,17 @@
 <script setup lang="ts">
-import { computed, onUnmounted, ref } from 'vue'
+import { computed, ref, watch } from 'vue'
 import { ElButton } from 'element-plus'
 import { Play, RotateCcw } from 'lucide-vue-next'
 import { message, request } from '../api'
 import { autoRecoveryStrategyLabels, exactRecoveryCondition, modes } from '../api/jobs'
-import { utc, type AutoRecoveryAttempt, type Detail } from '../api/runs'
+import { utc, type AutoRecoveryAttempt, type Detail, type RunOperation } from '../api/runs'
+import { useRunOperation } from '../utils/useRunOperation'
 import ActionDialog from './shared/ActionDialog.vue'
 
 const props = defineProps<{ run: Detail; operator: boolean }>()
 const emit = defineEmits<{ refresh: []; open: [id: string] }>()
 
 type Kind = 'recover' | 'rerun'
-type Operation = {
-  id: string
-  state: 'PENDING' | 'REJECTED' | 'ACCEPTED'
-  result: { crawl_run_id: string; evidence_reason?: string }
-  reason: string
-}
-
 const blocks: Record<string, string> = {
   resource_changed: '原资源已释放或换代，不能接续。',
   resource_busy: '共享资源仍被占用，请先核对原运行的结算结果。',
@@ -220,53 +214,46 @@ const cpStateLabel: Record<string, string> = {
   MISSING: '未提交',
 }
 
-const prompt = ref<{ kind: Kind; execution: string; key: string }>()
-const busy = ref(false)
+const prompt = ref<{ kind: Kind; execution: string }>()
+const operation = useRunOperation()
+const { busy } = operation
 const notice = ref('')
-let disposed = false
-let operationTimer: number
-onUnmounted(() => {
-  disposed = true
-  clearTimeout(operationTimer)
+
+watch([() => props.run.crawl_run_id, () => props.run.execution_id, () => props.run.owner_epoch, () => props.operator], () => {
+  operation.reset()
+  prompt.value = undefined
+  notice.value = ''
 })
 
 function ask(kind: Kind) {
-  prompt.value = { kind, execution: props.run.execution_id, key: crypto.randomUUID() }
+  prompt.value = { kind, execution: props.run.execution_id }
   notice.value = ''
 }
 
-async function submit() {
+function submit() {
   const intent = prompt.value
-  if (!intent || busy.value) return
-  busy.value = true
-  const path = 'runs/' + props.run.crawl_run_id
-  try {
-    let op = await request<Operation>(
-      path + '/' + intent.kind,
-      { execution_id: intent.execution },
-      { key: intent.key },
-    )
-    while (!disposed && op.state === 'PENDING') {
-      await new Promise<void>(resolve => { operationTimer = window.setTimeout(resolve, 800) })
-      if (disposed) return
-      op = await request<Operation>(path + '/operations/' + op.id)
-    }
-    if (disposed) return
-    prompt.value = undefined
-    if (op.state === 'ACCEPTED' && intent.kind === 'rerun') {
-      emit('open', op.result.crawl_run_id)
-      return
-    }
-    notice.value =
-      op.state === 'REJECTED'
-        ? blocks[op.result?.evidence_reason ?? ''] ?? blocks[op.reason] ?? '未通过准入检查，请核对原运行。'
-        : ''
-    emit('refresh')
-  } catch (e) {
-    notice.value = message(e)
-  } finally {
-    busy.value = false
-  }
+  if (!intent || !props.operator || busy.value) return
+  const runId = props.run.crawl_run_id
+  const body = { execution_id: intent.execution }
+  notice.value = ''
+  return operation.submit(
+    runId, { ...body, kind: intent.kind },
+    key => request<RunOperation>(`runs/${encodeURIComponent(runId)}/${intent.kind}`, body, { key }),
+    op => {
+      prompt.value = undefined
+      const successor = op.result?.crawl_run_id
+      if (op.state === 'ACCEPTED' && intent.kind === 'rerun' && typeof successor === 'string') {
+        emit('open', successor)
+        return
+      }
+      if (op.state === 'REJECTED') {
+        const detail = op.result?.evidence_reason
+        notice.value = (typeof detail === 'string' && blocks[detail]) || blocks[op.reason ?? ''] || '未通过准入检查，请核对原运行。'
+      }
+      emit('refresh')
+    },
+    e => { notice.value = message(e) },
+  )
 }
 </script>
 

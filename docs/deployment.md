@@ -34,7 +34,7 @@
 
 ### 步骤 1：准备并校验 Strider 制品
 
-清单已固定 [Strider 1.0.0a6 预发布](https://github.com/ccisnoxx/strider/releases/tag/v1.0.0a6)。按[独立交付手册](delivery.md)准备同版原件。生产切换仍须核对最终镜像并另行授权。
+清单已固定 [Strider 1.0.0a7 预发布](https://github.com/ccisnoxx/strider/releases/tag/v1.0.0a7)。按[独立交付手册](delivery.md)准备同版原件。生产切换仍须核对最终镜像并另行授权。
 
 ```sh
 ./scripts/prepare-delivery --write-evidence .delivery/verification.json
@@ -113,7 +113,7 @@ curl -fsS http://127.0.0.1:8080/healthz
    - `concurrent_write`：仅允许幂等 `write_policy`（`upsert` 或 `ignore_duplicate`，禁止 `strict`）。自动探测要求 `MysqlPipeline.insert_policy` 与清单声明一致，且目标表除单列 `AUTO_INCREMENT PRIMARY KEY` 外至少存在一个业务唯一索引；结算期同时逐条核对实际提交的 `write_policy`，不符即以 `write_policy_mismatch` 拒绝结算。
    - 无论输出表采用何种策略，`TaskSpider` 的任务源表与 `BatchSpider` 的任务源表/批次协调器始终保持独占锁，不降级。
 
-清单锁定 `v1.0.0a6`（`98500c1`），沿用 a4、a5 的五项协议和平台库修订 `0021`。下文的同版要求也适用于 a6。切换时应将各进程、镜像和部署清单一起对齐，保留历史快照的原版本。业务库收据续读触发器须另行获准并停写安装，未安装时完整读取。
+清单锁定 `v1.0.0a7`（`0b83ab0`），沿用 a4、a5、a6 的五项协议和平台库修订 `0021`。下文的同版要求也适用于 a7。切换时应将各进程、镜像和部署清单一起对齐，保留历史快照的原版本。业务库收据续读触发器须另行获准并停写安装，未安装时完整读取。
 
 ### 从 a3 切换到 a4
 
@@ -256,6 +256,7 @@ Console 从原生 `RunRecord` 读取本代证明，核对 `AdminRunView`、控�
 
 - **等待退出**　Supervisor 先保存证明，再写终态并清空所有权租约。此间即使已有回执和证明，也保留占用。接管收尾沿用原执行身份。过期租约、停止命令成功、失联或容器查空均不足以释放。旧记录缺证明时不补签。
 - **创建与停止竞争**　未认领即停止，或 Docker 在创建前原子撤回启动计划且无相反证据时，才可按未启动处理。创建结果不明或终止未核实时保留 `UNVERIFIED`。同代迟到的旧计划不能重置计时。不能用计划名替代容器 ID。
+- **启动结果不明**　START 已记录 `invalid_record`、`missing_digest` 或 `creation_unconfirmed` 后，后续查无记录、控制端不可达或路由不可用都不能清除原有疑点。此时即使迟到的发送结果显示配额不足，也不会重新排队或按未启动释放占用。请按原控制 ID 和请求摘要核对创建结果。
 - **分开核销**　普通执行核实物理退出后按原占用代次释放作业槽及对应节点槽。非零退出可为 `VERIFIED`，业务判为失败。缺回执、交付或库存证据时保留未结业务占用。同代退出码或执行身份矛盾转 `CONFLICT`。协作组仍须全组核对。
 - **普通 Spider 的库存缺口**　普通运行结算缺淘汰基线时默认记 `queue_evidence_lost`，原生索引不一致或读取失败时记 `queue_unavailable`。保留缺失字段，不补零。未清的 `prior_failures` 或 `pending_root_acks` 分别记录原因并阻止业务核销。恢复读取后须重新核对库存和提交证据。只删除 processing 索引却保留原租约和正文时，人工核销也不能认定空闲。
 - **普通 Spider 零请求**　仅限本版 Console 受控事务启动、非试运行、无协作和无恢复计划的 v2 普通 Spider。需要同代成功退出证明、完整的零执行回执和原业务占用。冻结的 Redis 数据集、世代、进程须一致，队列和事件全空，且没有首次领取留下的 fence、淘汰计数或基线。MySQL 同一只读快照须查实所有冻结目标没有收据、提交、范围外写入或本运行的 fence。核验完整后，各目标显示零提交及 `coverage.empty_execution`。无最低量或最低量为零可通过，正门槛判失败，两者均可结算并按代次释放。
@@ -271,6 +272,8 @@ Console 从原生 `RunRecord` 读取本代证明，核对 `AdminRunView`、控�
 3. 若离线核实物理进程已退出且无可补齐的在线证据，由具备 `operator` 权限的操作人提交 `mode: "release_verified_exit"`，必须同时提供 `reason`、离线核查编号 `evidence_ref`、`expected_owner_epoch` 与 `expected_generations`。派发器会再次确认所有实例已退出、无在途队列/Outbox 租约且原代次未变化，然后释放原代占用并追加不可变 `manual_close` 事件；**该路径绝不将 `acceptance_status` 伪造为 `PASSED`**。
 
 ### a4 恢复和重跑的精确准入
+
+人工和自动恢复、独立重跑均在平台事务外读取现场证据。提交后继前会重新锁定执行并核对成员名单、各成员的 `owner_epoch`、启动认领代次及取证所用的前序执行身份。若出现 `stale_execution`，请刷新运行详情核对当前执行和已有后继，旧证据不能沿用到新代次。
 
 普通观察、事件、详情和监控只读库存摘要。新启动和独立重跑须核实新命名空间及目标未被占用。原地恢复在决定后继和发送 START 前分别通过 `strider.exact_view` 取证。仅接收同一次会话的完整终页及正常退出。专用连接、只读事务和 Redis WATCH 在外部采集阶段关闭，临时磁盘索引用于分页核对平台已归档提交，不持久化明细副本。
 
@@ -298,9 +301,9 @@ Console 从原生 `RunRecord` 读取本代证明，核对 `AdminRunView`、控�
 5. 上线前可运行 `./scripts/verify-e2e-live --mode local-smoke`（可按需追加 `--mysql-url <dsn> --redis-url <url>`）执行交付兼容、三类代表任务与实机往返一站式门禁核验。
 6. 若新部署与旧版本共享业务存储且发生协议切换，遵循平台 `cold_cutover_required` 保护：先排空并结算旧版本运行，再隔离存储完成冷切换。
 
-## 8. Strider 1.0.0a6 的切换限制
+## 8. Strider 1.0.0a7 的切换限制
 
-公开旧 a5 缺少 a6 所需入口。正式切换前停写，排空或隔离未决运行和工单，核实所有节点的配套制品，禁止新旧 Dispatcher 并行写入。回退时保留新证据，恢复匹配的 Console、清单、框架和镜像，旧端不得接管 a6 未决执行。
+a6 与 a7 的协议版本相同，制品摘要不同。使用 MySQL 初始化命令或驱动配置文件时，事务写入与收据须共用同一连接池。正式切换前停写，排空或隔离未决运行和工单，核实所有节点的配套制品，禁止新旧 Dispatcher 并行写入。回退时保留新证据，恢复匹配的 Console、清单、框架和镜像，旧端不得接管 a7 未决执行。
 
 ### START 与停止
 

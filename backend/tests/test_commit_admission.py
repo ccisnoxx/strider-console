@@ -9,7 +9,7 @@ import sqlalchemy as sa
 
 from strider_console.adapters.strider.commits import read_inputs
 from strider_console.dispatcher import auto_recovery, recovery
-from strider_console.models import auto_recovery_attempt, run_operation
+from strider_console.models import auto_recovery_attempt, crawl_run, execution, run_operation
 from tests.test_batch3_architecture import (
     _insert_biz_commits, _make_fake_biz_mysql_engine, _seed_console_run_for_sinks,
 )
@@ -46,6 +46,23 @@ def _states(engine):
 def _empty():
     return {"check": {"gaps": [], "inputs": {"sink_air": {"receipts": Counter(), "commits": []}}},
             "gaps": [], "inventory": None}
+
+
+def test_rerun_rejects_owner_change_during_external_read(pending_pair, monkeypatch):
+    engine, control = pending_pair
+
+    def read(route, snapshot):
+        with engine.begin() as conn:
+            conn.execute(execution.update().where(
+                execution.c.crawl_run_id == snapshot["parent_run_id"]
+            ).values(owner_epoch=execution.c.owner_epoch + 1))
+        return _empty()
+
+    monkeypatch.setattr(recovery, "_fetch_business_facts", read)
+    recovery.process_recovery(engine, control)
+    assert _states(engine) == [("REJECTED", "stale_execution"), ("PENDING", None)]
+    with engine.connect() as conn:
+        assert not conn.scalar(sa.select(crawl_run.c.id).where(crawl_run.c.parent_run_id.is_not(None)))
 
 
 def test_unreadable_target_does_not_block_next_operation(pending_pair, monkeypatch):
@@ -128,10 +145,10 @@ def test_auto_read_fault_ends_only_its_claim(tmp_path, monkeypatch, takeover):
                     ar.state == "EXECUTING").values(updated_at=claimed_by_peer))
         raise AttributeError("read fault")
 
-    monkeypatch.setattr(auto_recovery, "_fetch_business_facts", read_fault)
+    monkeypatch.setattr(recovery, "_fetch_business_facts", read_fault)
     with pytest.raises(AttributeError, match="read fault"):
         auto_recovery.execute_due_auto_recoveries(engine, ctrl, now=due)
-    monkeypatch.setattr(auto_recovery, "_fetch_business_facts", lambda route, snapshot: _empty())
+    monkeypatch.setattr(recovery, "_fetch_business_facts", lambda route, snapshot: _empty())
     auto_recovery.execute_due_auto_recoveries(engine, ctrl, now=due)
     with engine.connect() as conn:
         accepted, other = conn.execute(sa.select(ar.state, ar.detail, ar.updated_at).order_by(ar.state)).all()

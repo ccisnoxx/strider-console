@@ -15,7 +15,7 @@
 
 ## 快速准备与校验
 
-当前清单锁定 [Strider 1.0.0a6 预发布](https://github.com/ccisnoxx/strider/releases/tag/v1.0.0a6)（`98500c1`）。默认从该版本下载并校验 wheel，无需本地 Strider 仓库。此前的[公开 a5](https://github.com/ccisnoxx/strider/releases/tag/v1.0.0a5) 缺少当前必需的接口，不可替代。
+当前清单锁定 [Strider 1.0.0a7 预发布](https://github.com/ccisnoxx/strider/releases/tag/v1.0.0a7)（`0b83ab0`）。默认从该版本下载并校验 wheel，无需本地 Strider 仓库。此前的 a6 使用不同的内容摘要，不可替代。
 
 在全新克隆目录按 `release-manifest.json` 构建隔离虚拟环境、校验 Strider 协议能力、构建前端并运行回归测试：
 
@@ -27,7 +27,7 @@
 
 ```sh
 .venv/bin/python scripts/verify-delivery \
-  --wheel .delivery/strider-1.0.0a6-py3-none-any.whl \
+  --wheel .delivery/strider-1.0.0a7-py3-none-any.whl \
   --installed --require-exact-version
 ```
 

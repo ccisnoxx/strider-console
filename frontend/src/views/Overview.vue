@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref } from 'vue'
+import { useLatestRequest } from '../utils/useLatestRequest'
 import { ElButton } from 'element-plus'
 import { Activity, ArrowRight, CalendarDays, Layers, RefreshCw, Server } from 'lucide-vue-next'
 import { message, roles, type Detail } from '../api'
@@ -15,12 +16,9 @@ const emit = defineEmits<{
 
 const jobPage = ref<JobPage>()
 const runs = ref<Run[]>([])
-const loading = ref(false)
+const { loading, run, schedule, clearTimer } = useLatestRequest()
 const error = ref('')
 const lastUpdatedAt = ref<string | null>(null)
-let requestSeq = 0
-let disposed = false
-let pollTimer: number
 
 const OVERVIEW_POLL_MS = 15000
 
@@ -63,50 +61,34 @@ function formatNext(plan: Schedule) {
   })
 }
 
-function clearPoll() {
-  window.clearTimeout(pollTimer)
-}
-
 function schedulePoll() {
-  clearPoll()
-  if (disposed || document.visibilityState === 'hidden') return
-  pollTimer = window.setTimeout(() => {
-    if (!disposed && document.visibilityState !== 'hidden') load()
-  }, OVERVIEW_POLL_MS)
+  if (document.visibilityState !== 'hidden') schedule(load, OVERVIEW_POLL_MS)
 }
 
 function onVisibilityChange() {
-  if (document.visibilityState === 'hidden') {
-    clearPoll()
-  } else if (!disposed && !loading.value) {
-    load()
-  }
+  if (document.visibilityState === 'hidden') clearTimer()
+  else if (!loading.value) load()
 }
 
-async function load() {
-  if (disposed) return
-  clearPoll()
-  const seq = ++requestSeq
-  loading.value = true
+function load() {
   error.value = ''
   const target = { projectId: props.scope.project_id, environment: props.scope.environment }
-  try {
-    const [jobsRes, runsRes] = await Promise.all([
+  return run(
+    () => Promise.all([
       loadJobs(target),
       listRuns(target, { status: '', acceptance_status: '', from: '', to: '', limit: 12 }),
-    ])
-    if (disposed || seq !== requestSeq) return
-    jobPage.value = jobsRes
-    runs.value = runsRes.items
-    lastUpdatedAt.value = new Date().toISOString().slice(11, 19) + ' UTC'
-    schedulePoll()
-  } catch (e) {
-    if (disposed || seq !== requestSeq) return
-    error.value = message(e)
-    schedulePoll()
-  } finally {
-    if (!disposed && seq === requestSeq) loading.value = false
-  }
+    ]),
+    ([jobsRes, runsRes]) => {
+      jobPage.value = jobsRes
+      runs.value = runsRes.items
+      lastUpdatedAt.value = new Date().toISOString().slice(11, 19) + ' UTC'
+      schedulePoll()
+    },
+    e => {
+      error.value = message(e)
+      schedulePoll()
+    },
+  )
 }
 
 onMounted(() => {
@@ -114,9 +96,6 @@ onMounted(() => {
   load()
 })
 onUnmounted(() => {
-  disposed = true
-  requestSeq++
-  clearPoll()
   document.removeEventListener('visibilitychange', onVisibilityChange)
 })
 </script>

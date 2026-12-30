@@ -61,6 +61,8 @@ ex = execution.c
 now = sa.text("UTC_TIMESTAMP(6)")
 retry = sa.text("UTC_TIMESTAMP(6) + INTERVAL 10 SECOND")
 lease = sa.text("UTC_TIMESTAMP(6) + INTERVAL 30 SECOND")
+# 这些读数只说明暂时没有读到记录，不能抹去此前已发现的残缺记录或创建预留。
+EMPTY_LOOKUPS = ("not_found", "control_unavailable", "route_unavailable")
 TRANSPORT_REASONS = frozenset({"route_unavailable", "control_unavailable", "creation_unconfirmed"})
 
 
@@ -187,7 +189,8 @@ def send(engine: sa.Engine, control: Control, ticket: Claim, *, runtime_metrics=
     """执行 START 派发；返回显式路由三态 outcome，本地早退/未触及远端一律返回 OUTCOME_NOOP。"""
     send_stack = ExitStack()
     try:
-        return _send(engine, control, ticket, runtime_metrics, send_stack)
+        with ExitStack() as clients:
+            return _send(engine, control, ticket, runtime_metrics, send_stack, clients)
     finally:
         # 未进入控制调用的早退路径。已在发布边界释放时栈为空。
         _release_send_evidence(send_stack)
@@ -201,7 +204,32 @@ def _release_send_evidence(stack: ExitStack) -> None:
         log.exception("释放恢复发送证据失败，保留本次派发结果")
 
 
-def _send(engine, control, ticket, runtime_metrics, send_stack):
+def _bind_for_start(clients, control, row):
+    service = _bind(control, row, sending=True)
+    clients.callback(service.store.redis_client.close)
+    return service
+
+
+def _load_start_checkpoint(conn, worker):
+    from strider_console.services import checkpoints
+
+    return checkpoints.load_committed_checkpoint_by_id(
+        conn,
+        crawl_run_id=worker.crawl_run_id,
+        checkpoint_id=str(worker.recovery.get("checkpoint_id") or ""),
+        expected_sha256=str(worker.recovery.get("checkpoint_sha256") or ""),
+    )
+
+
+def _matches_start(worker, start, row):
+    return (
+        not worker.superseded and worker.desired_state == "RUN"
+        and start.claim_epoch == row.claim_epoch and start.request_digest == row.request_digest
+        and worker.control_run_id == row.control_run_id
+    )
+
+
+def _send(engine, control, ticket, runtime_metrics, send_stack, clients):
     from strider_console.dispatcher.recovery import (
         Blocked,
         _with_prefix,
@@ -223,12 +251,7 @@ def _send(engine, control, ticket, runtime_metrics, send_stack):
             if row is None:
                 return OUTCOME_NOOP
             worker, start = lock_attempt(conn, row.execution_id)
-            if (
-                worker.superseded
-                or worker.desired_state != "RUN"
-                or start.phase != "CLAIMED"
-                or start.claim_epoch != ticket.epoch
-            ):
+            if start.phase != "CLAIMED" or not _matches_start(worker, start, row):
                 return OUTCOME_NOOP
             if "node" in row.snapshot["deployment"]:
                 from strider_console.services.nodes import may_send
@@ -255,14 +278,7 @@ def _send(engine, control, ticket, runtime_metrics, send_stack):
                     cancel_unstarted(conn, worker, start, rejected=True, reason="resource_changed")
                     return OUTCOME_NOOP
                 if is_script_cp_recovery:
-                    from strider_console.services import checkpoints
-
-                    script_cp_in = checkpoints.load_committed_checkpoint_by_id(
-                        conn,
-                        crawl_run_id=worker.crawl_run_id,
-                        checkpoint_id=str(worker.recovery.get("checkpoint_id") or ""),
-                        expected_sha256=str(worker.recovery.get("checkpoint_sha256") or ""),
-                    )
+                    script_cp_in = _load_start_checkpoint(conn, worker)
                     if script_cp_in is None:
                         cancel_unstarted(
                             conn, worker, start, rejected=True, reason="checkpoint_invalid"
@@ -288,13 +304,12 @@ def _send(engine, control, ticket, runtime_metrics, send_stack):
                     )
 
     # 阶段 2：事务外完成控制端绑定、协作组准备与恢复/重跑只读核对（不持有平台行锁）。
-    service = None
     ext_error = None
     ext_payload = None
     verify_send = None
     remote_contacted = False
     try:
-        service = _bind(control, row, sending=True)
+        service = _bind_for_start(clients, control, row)
         # 在 prepare_group、模板及指令写入前识别本地协议错误。只允许 CLAIMED 的同代领取者拒绝。
         options, _ = start_inputs(row.snapshot, row.request_digest, script_cp_in)
         if "cooperation" in row.snapshot:
@@ -326,34 +341,15 @@ def _send(engine, control, ticket, runtime_metrics, send_stack):
                     facts = _fetch_business_facts(route, row.snapshot)
                 ext_payload = ("fresh", facts)
     except (Unavailable, IoDeadlineExceeded) as exc:
-        if service is not None:
-            service.store.redis_client.close()
-            service = None
         ext_error = ("unavailable", exc)
     except Conflict as exc:
-        if service is not None:
-            service.store.redis_client.close()
-            service = None
         ext_error = ("conflict", exc)
     except (Blocked, InvalidStart) as exc:
-        if service is not None:
-            service.store.redis_client.close()
-            service = None
         ext_error = ("blocked", exc)
-    except Exception:
-        if service is not None:
-            service.store.redis_client.close()
-        raise
 
     # 在远端调用前持久化尚未使用的发送权。最终准入与消费必须处于同一事务。
     if ext_error is None:
-        prepared = False
-        try:
-            prepared = _prepare_start_permit(engine, row)
-        finally:
-            if not prepared:
-                service.store.redis_client.close()
-        if not prepared:
+        if not _prepare_start_permit(engine, row):
             return OUTCOME_NOOP
     else:
         # 已确定不会创建，等待平台复锁写回错误时无需继续锁住业务账本。
@@ -363,16 +359,9 @@ def _send(engine, control, ticket, runtime_metrics, send_stack):
     with engine_db_lock(engine):
         with engine.begin() as conn:
             worker, start = lock_attempt(conn, row.execution_id)
-            if (
-                worker.superseded
-                or worker.desired_state != "RUN"
-                or start.request_digest != row.request_digest
-                or worker.control_run_id != row.control_run_id
-                or (start.phase != "CLAIMED" if ext_error else not unused_start_permit(start, worker.control_run_id))
-                or start.claim_epoch != ticket.epoch
-            ):
-                if service is not None:
-                    service.store.redis_client.close()
+            if not _matches_start(worker, start, row):
+                return OUTCOME_NOOP
+            if ext_error is not None and start.phase != "CLAIMED":
                 return OUTCOME_NOOP
             if ext_error is not None:
                 kind, exc = ext_error
@@ -387,13 +376,14 @@ def _send(engine, control, ticket, runtime_metrics, send_stack):
                     evidence_reason=exc.evidence_reason if isinstance(exc, Blocked) else None,
                 )
                 return OUTCOME_NOOP
+            if not unused_start_permit(start, worker.control_run_id):
+                return OUTCOME_NOOP
             check_nodes = None
             if "node" in row.snapshot["deployment"]:
                 from strider_console.services.nodes import lock_send_nodes
 
                 check_nodes = lock_send_nodes(conn, row.snapshot)
                 if not check_nodes():
-                    service.store.redis_client.close()
                     _node_not_ready(conn, row, worker, start)
                     return OUTCOME_NOOP
             if check_claims:
@@ -401,14 +391,7 @@ def _send(engine, control, ticket, runtime_metrics, send_stack):
                     if not resource_service.owns_claims(conn, worker, row.snapshot):
                         raise Blocked("resource_changed")
                     if is_script_cp_recovery:
-                        from strider_console.services import checkpoints
-
-                        script_cp_in = checkpoints.load_committed_checkpoint_by_id(
-                            conn,
-                            crawl_run_id=worker.crawl_run_id,
-                            checkpoint_id=str(worker.recovery.get("checkpoint_id") or ""),
-                            expected_sha256=str(worker.recovery.get("checkpoint_sha256") or ""),
-                        )
+                        script_cp_in = _load_start_checkpoint(conn, worker)
                         if script_cp_in is None:
                             raise Blocked("checkpoint_invalid")
                     elif ext_payload is not None and ext_payload[0] == "recovery":
@@ -432,14 +415,12 @@ def _send(engine, control, ticket, runtime_metrics, send_stack):
                     elif ext_payload is not None and ext_payload[0] == "fresh":
                         _validate_business_facts(conn, row.snapshot, ext_payload[1], fresh=True)
                 except Blocked as exc:
-                    service.store.redis_client.close()
                     cancel_unstarted(conn, worker, start, rejected=True, reason=str(exc))
                     return OUTCOME_NOOP
             if verify_send is not None:
                 try:
                     verify_send()
                 except InvalidStart as exc:
-                    service.store.redis_client.close()
                     cancel_unstarted(conn, worker, start, rejected=True, reason=str(exc),
                                      evidence_reason=exc.evidence_reason)
                     return OUTCOME_NOOP
@@ -449,13 +430,12 @@ def _send(engine, control, ticket, runtime_metrics, send_stack):
             if check_nodes is not None:
                 # 节点行锁不保护外部报告。资源等锁、检查点和归档复核后重验整组。
                 if not check_nodes():
-                    service.store.redis_client.close()
                     _node_not_ready(conn, row, worker, start)
                     return OUTCOME_NOOP
             elif "identity" in deployment:
-                service.store.redis_client.close()
+                clients.close()
                 try:
-                    service = _bind(control, row, sending=True)
+                    service = _bind_for_start(clients, control, row)
                 except (Unavailable, IoDeadlineExceeded):
                     _write(conn, row, "PENDING", {"reason": "route_not_ready"})
                     return OUTCOME_TRANSPORT_FAILURE
@@ -469,13 +449,14 @@ def _send(engine, control, ticket, runtime_metrics, send_stack):
                 .values(lease_until=None, retry_at=retry, confirmation=None)
             )
             if not changed.rowcount:
-                service.store.redis_client.close()
                 return OUTCOME_NOOP
     def before_publish():
         if check_nodes is not None and not check_nodes():
             raise InvalidStart("node_not_ready")
         verify_send()
 
+    # 事务提交成功后才把客户端交给 Control.observe，由适配器在调用结束时关闭。
+    clients.pop_all()
     return _observe(
         engine,
         control,
@@ -492,11 +473,7 @@ def _send(engine, control, ticket, runtime_metrics, send_stack):
 def _prepare_start_permit(engine, row):
     with engine_db_lock(engine), engine.begin() as conn:
         worker, start = lock_attempt(conn, row.execution_id)
-        if (
-            worker.superseded or worker.desired_state != "RUN" or start.phase != "CLAIMED"
-            or start.claim_epoch != row.claim_epoch or start.request_digest != row.request_digest
-            or worker.control_run_id != row.control_run_id
-        ):
+        if start.phase != "CLAIMED" or not _matches_start(worker, start, row):
             return False
         return bool(conn.execute(
             dispatch_outbox.update()
@@ -611,16 +588,17 @@ def _observe(
                 or _manual(current)
             ):
                 return _outcome()
-            # 并发查询可能先报告查无记录。只有本代实际发送者拿到明确的配额拒绝，
-            # 才能用“确未创建”覆盖空读；不能据此覆盖历史残缺或已确认的记录。
+            # 同代实际发送者可以用明确拒绝覆盖空读。曾观察到创建痕迹时，只接受
+            # 匹配的创建确认或更具体的异常，不能经由一次空读退回可重发、可撤销状态。
+            uncertain_creation = (
+                current.phase == "UNKNOWN"
+                and (current.confirmation or {}).get("reason") not in EMPTY_LOOKUPS
+            )
+            if uncertain_creation and phase == "UNKNOWN" and result["reason"] in EMPTY_LOOKUPS:
+                conn.execute(dispatch_outbox.update().where(out.id == row.id).values(retry_at=retry))
+                return _outcome()
             if phase in ("REJECTED", "PENDING"):
-                if current.phase == "CONFIRMED" or not sending:
-                    return _outcome()
-                if current.phase == "UNKNOWN" and current.confirmation["reason"] not in (
-                    "not_found",
-                    "control_unavailable",
-                    "route_unavailable",
-                ):
+                if not sending or current.phase == "CONFIRMED" or uncertain_creation:
                     return _outcome()
                 if phase == "REJECTED" or worker.desired_state == "STOP":
                     cancel_unstarted(conn, worker, current, rejected=True, reason=result["reason"],
