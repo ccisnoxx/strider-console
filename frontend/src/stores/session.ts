@@ -2,6 +2,7 @@ import { ref } from 'vue'
 
 export type PendingStart = {
   key: string
+  timeout_seconds?: number
   parameters?: Record<string, number | boolean | string>
 }
 
@@ -11,5 +12,6 @@ export const session = ref<{
   accountId?: string
   token: string
   starts: Map<string, PendingStart>
+  dryRuns: Map<string, PendingStart>
 }>()
 export const expired = ref(false)

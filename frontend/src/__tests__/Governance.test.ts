@@ -163,6 +163,25 @@ describe('Governance.vue alerts center and audit log', () => {
     expect(wrapper.find('[role="alert"]').text()).toContain('权限不足')
   })
 
+  it('新查询失败时翻页仍使用当前列表对应的条件和游标', async () => {
+    listAlertsMock.mockResolvedValue(makeAlertsPage())
+    listAuditsMock.mockResolvedValueOnce({ ...makeAuditsPage(), has_more: true, next_cursor: 500 })
+      .mockRejectedValueOnce(new RequestError('服务暂不可用', 'storage_error', 503))
+      .mockResolvedValueOnce(makeAuditsPage())
+    const wrapper = mount(Governance, { props: { scope: makeScope() } })
+    await wrapper.findAll('[role="tab"]')[1].trigger('click')
+    await flushPromises()
+    await wrapper.get('select[aria-label="按决策筛选"]').setValue('DENY')
+    await wrapper.get('.audit-filter-form').trigger('submit')
+    await flushPromises()
+    expect(wrapper.text()).toContain('服务暂不可用')
+    await wrapper.get('.audit-more button').trigger('click')
+    expect(listAuditsMock).toHaveBeenLastCalledWith(
+      expect.anything(), expect.objectContaining({ decision: undefined, cursor: 500 }),
+    )
+    wrapper.unmount()
+  })
+
   it('reuses applied audit filters on cursor pagination and drops stale in-flight audit response after role downgrade (P2 #7 & #8)', async () => {
     listAlertsMock.mockResolvedValue(makeAlertsPage())
     listAuditsMock

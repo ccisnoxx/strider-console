@@ -1,8 +1,9 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
+import { computed, onMounted, ref, watch } from 'vue'
+import { useLatestRequest } from '../utils/useLatestRequest'
 import { ElButton, ElInput } from 'element-plus'
 import { AlertTriangle, Bell, FileText, KeyRound, RefreshCw, ShieldAlert } from 'lucide-vue-next'
-import { message, RequestError, roles, type Detail as ProjectDetail } from '../api'
+import { message, scopeUnavailable, roles, type Detail as ProjectDetail } from '../api'
 import {
   listAlerts,
   listAudits,
@@ -22,7 +23,8 @@ const activeTab = ref<'alerts' | 'audits'>('alerts')
 
 // --- Alerts state ---
 const alertsPage = ref<AlertsPage>()
-const alertsLoading = ref(false)
+const alerts = useLatestRequest()
+const { loading: alertsLoading } = alerts
 const alertsError = ref('')
 const alertStateFilter = ref<'all' | 'active' | 'resolved'>('all')
 const alertReasonFilter = ref('')
@@ -31,7 +33,8 @@ const alertReasonFilter = ref('')
 const auditItems = ref<AuditItem[]>([])
 const auditHasMore = ref(false)
 const auditNextCursor = ref<number | null>(null)
-const auditsLoading = ref(false)
+const audits = useLatestRequest()
+const { loading: auditsLoading } = audits
 const auditsError = ref('')
 const auditActionFilter = ref('')
 const auditDecisionFilter = ref<'' | 'ALLOW' | 'DENY'>('')
@@ -46,11 +49,6 @@ type AppliedAuditFilters = {
   includeReads: boolean
 }
 const appliedAuditFilters = ref<AppliedAuditFilters | null>(null)
-
-let alertSeq = 0
-let auditSeq = 0
-let pollTimer: number
-let disposed = false
 
 const canReadAudits = computed(
   () => props.scope.role === 'operator' || props.scope.role === 'admin',
@@ -94,43 +92,35 @@ const deliveryBadge: Record<string, { label: string; cls: string }> = {
   pending: { label: '待投递', cls: 'info' },
 }
 
-async function loadAlerts() {
-  if (disposed) return
-  window.clearTimeout(pollTimer)
-  const cur = ++alertSeq
-  alertsLoading.value = true
+function loadAlerts() {
   alertsError.value = ''
-  try {
-    const res = await listAlerts(
+  return alerts.run(
+    () => listAlerts(
       { projectId: props.scope.project_id, environment: props.scope.environment },
-      {
-        state: alertStateFilter.value,
-        reason: alertReasonFilter.value || undefined,
-      },
-    )
-    if (cur !== alertSeq) return
-    alertsPage.value = res
-    if (activeTab.value === 'alerts') {
-      pollTimer = window.setTimeout(loadAlerts, 15000)
-    }
-  } catch (e) {
-    if (cur !== alertSeq) return
-    alertsError.value = message(e)
-    if (e instanceof RequestError && (e.status === 401 || e.status === 403 || e.status === 404)) {
-      alertsPage.value = undefined
-    } else if (alertsPage.value && activeTab.value === 'alerts') {
-      pollTimer = window.setTimeout(loadAlerts, 30000)
-    }
-  } finally {
-    if (cur === alertSeq) alertsLoading.value = false
-  }
+      { state: alertStateFilter.value, reason: alertReasonFilter.value || undefined },
+    ),
+    res => {
+      alertsPage.value = res
+      alerts.schedule(loadAlerts, 15000)
+    },
+    e => {
+      alertsError.value = message(e)
+      if (scopeUnavailable(e)) alertsPage.value = undefined
+      else if (alertsPage.value) alerts.schedule(loadAlerts, 30000)
+    },
+  )
 }
 
-async function loadAudits(append = false) {
-  if (disposed || !canReadAudits.value) return
+function clearAudits() {
+  auditItems.value = []
+  auditHasMore.value = false
+  auditNextCursor.value = null
+  appliedAuditFilters.value = null
+}
+
+function loadAudits(append = false) {
+  if (!canReadAudits.value) return
   if (append && (auditsLoading.value || auditNextCursor.value === null)) return
-  const cur = ++auditSeq
-  auditsLoading.value = true
   auditsError.value = ''
   const filters: AppliedAuditFilters =
     append && appliedAuditFilters.value
@@ -142,65 +132,44 @@ async function loadAudits(append = false) {
           objectId: auditObjectFilter.value.trim() || undefined,
           includeReads: auditIncludeReads.value,
         }
-  if (!append) {
-    appliedAuditFilters.value = filters
-  }
-  try {
-    const res = await listAudits(
+  return audits.run(
+    () => listAudits(
       { projectId: props.scope.project_id, environment: props.scope.environment },
-      {
-        ...filters,
-        cursor: append ? auditNextCursor.value : null,
-      },
-    )
-    if (cur !== auditSeq) return
-    auditItems.value = append ? [...auditItems.value, ...res.items] : res.items
-    auditHasMore.value = res.has_more
-    auditNextCursor.value = res.next_cursor
-  } catch (e) {
-    if (cur !== auditSeq) return
-    auditsError.value = message(e)
-    if (e instanceof RequestError && (e.status === 401 || e.status === 403 || e.status === 404)) {
-      auditItems.value = []
-      auditHasMore.value = false
-      auditNextCursor.value = null
-    }
-  } finally {
-    if (cur === auditSeq) auditsLoading.value = false
-  }
+      { ...filters, cursor: append ? auditNextCursor.value : null },
+    ),
+    res => {
+      // 筛选条件与成功返回的页、游标同时替换，失败时保留原页的查询条件。
+      appliedAuditFilters.value = filters
+      auditItems.value = append ? [...auditItems.value, ...res.items] : res.items
+      auditHasMore.value = res.has_more
+      auditNextCursor.value = res.next_cursor
+    },
+    e => {
+      auditsError.value = message(e)
+      if (scopeUnavailable(e)) clearAudits()
+    },
+  )
 }
 
 function switchTab(tab: 'alerts' | 'audits') {
   activeTab.value = tab
-  window.clearTimeout(pollTimer)
   if (tab === 'alerts') {
-    auditSeq++
-    auditsLoading.value = false
+    audits.invalidate()
     loadAlerts()
   } else {
-    alertSeq++
-    alertsLoading.value = false
-    if (canReadAudits.value) {
-      loadAudits(false)
-    }
+    alerts.invalidate()
+    loadAudits()
   }
 }
 
 watch(
   () => [props.scope.project_id, props.scope.environment, props.scope.role] as const,
   () => {
-    window.clearTimeout(pollTimer)
-    alertSeq++
-    auditSeq++
-    alertsLoading.value = false
-    auditsLoading.value = false
-    alertsError.value = ''
-    auditsError.value = ''
+    alerts.invalidate()
+    audits.invalidate()
+    alertsError.value = auditsError.value = ''
     alertsPage.value = undefined
-    auditItems.value = []
-    auditNextCursor.value = null
-    auditHasMore.value = false
-    appliedAuditFilters.value = null
+    clearAudits()
     if (activeTab.value === 'audits' && !canReadAudits.value) {
       activeTab.value = 'alerts'
     }
@@ -210,12 +179,6 @@ watch(
 )
 
 onMounted(() => loadAlerts())
-onUnmounted(() => {
-  disposed = true
-  alertSeq++
-  auditSeq++
-  window.clearTimeout(pollTimer)
-})
 </script>
 
 <template>

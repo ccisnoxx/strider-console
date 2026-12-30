@@ -24,6 +24,14 @@ def _exported_metric_names() -> set[str]:
     return names
 
 
+def test_replay_image_defaults_match_release_manifest():
+    manifest = json.loads((ROOT / "release-manifest.json").read_text(encoding="utf-8"))
+    dockerfile = (ROOT / "backend/tests/replay.Dockerfile").read_text(encoding="utf-8")
+    defaults = dict(re.findall(r"^ARG (\w+)=(\S+)$", dockerfile, re.MULTILINE))
+    assert defaults["PYTHON_IMAGE"] == manifest["console"]["base_image"]
+    assert defaults["REDIS_IMAGE"] == manifest["services"]["redis_image"]
+
+
 def test_github_actions_ci_matches_release_manifest_and_security_invariants():
     """校验 CI 工作流与复用 Action 严格对齐 release-manifest.json 版本、权限最小化且无非法 Docker 参数。"""
     manifest = json.loads((ROOT / "release-manifest.json").read_text(encoding="utf-8"))

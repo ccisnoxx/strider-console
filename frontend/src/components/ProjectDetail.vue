@@ -1,5 +1,6 @@
 <script setup lang="ts">
-import { computed, defineAsyncComponent, onMounted, onUnmounted, ref, watch } from 'vue'
+import { computed, defineAsyncComponent, onMounted, ref, watch } from 'vue'
+import { useLatestRequest } from '../utils/useLatestRequest'
 import { ElButton } from 'element-plus'
 import {
   BookMarked, Box, ChevronDown, GitBranch, Layers, Plus, RefreshCw, RotateCcw, Server,
@@ -50,48 +51,29 @@ const current = computed(() => scope.value?.deployments.find(
 const dialog = ref<{ id?: string; confirm?: boolean; rollback?: boolean }>()
 const errorText = ref('')
 const notice = ref('')
-const scopeLoading = ref(false)
-let pollTimer: number
-let scopeSequence = 0
+const scopeRequest = useLatestRequest()
+const { loading: scopeLoading } = scopeRequest
 
-function clearPollTimer() {
-  window.clearTimeout(pollTimer)
-}
-
-function scheduleVersionsPoll() {
-  clearPollTimer()
-  if (section.value === 'versions' && scope.value?.deployments.length && !dialog.value) {
-    pollTimer = window.setTimeout(() => {
-      loadScope()
-    }, 10000)
-  }
-}
-
-// 公共项目作用域加载与页面专属轮询分离：项目/环境未变时切页不会取消在途 scope 请求，
-// 弹窗期间暂停 versions 轮询，防止迟到响应重置弹窗或覆盖切换结果。
-async function loadScope() {
-  clearPollTimer()
-  const request = ++scopeSequence
-  const targetProject = props.project.project_id
-  const targetEnv = props.environment
-  scopeLoading.value = true
+// 切页保留公共作用域请求。打开版本弹窗时冻结当时的修订，关闭后再重新查询。
+function loadScope() {
   errorText.value = ''
-  try {
-    const result = await detail(targetProject, targetEnv)
-    if (request !== scopeSequence) return
-    scope.value = result
-    scheduleVersionsPoll()
-  } catch (error) {
-    if (request !== scopeSequence) return
-    scope.value = undefined
-    errorText.value = message(error)
-  } finally {
-    if (request === scopeSequence) scopeLoading.value = false
-  }
+  return scopeRequest.run(
+    () => detail(props.project.project_id, props.environment),
+    result => {
+      scope.value = result
+      if (section.value === 'versions' && result.deployments.length && !dialog.value) {
+        scopeRequest.schedule(loadScope, 10000)
+      }
+    },
+    error => {
+      scope.value = undefined
+      errorText.value = message(error)
+    },
+  )
 }
 
 function open(id?: string, confirm = false, rollback = false) {
-  clearPollTimer()
+  scopeRequest.invalidate()
   notice.value = ''
   dialog.value = { id, confirm, rollback }
 }
@@ -111,6 +93,7 @@ watch(
   () => [props.project.project_id, props.environment] as const,
   () => {
     scope.value = undefined
+    dialog.value = undefined
     loadScope()
   },
 )
@@ -126,7 +109,8 @@ watch(
 )
 
 watch(section, active => {
-  clearPollTimer()
+  scopeRequest.clearTimer()
+  if (active !== 'versions') dialog.value = undefined
   notice.value = ''
   if (active !== 'runs') {
     linkedRun.value = undefined
@@ -150,10 +134,6 @@ watch(section, active => {
 onMounted(() => {
   if (props.initialRun) emit('clear-initial-run')
   loadScope()
-})
-onUnmounted(() => {
-  scopeSequence++
-  clearPollTimer()
 })
 </script>
 

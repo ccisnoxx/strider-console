@@ -11,7 +11,7 @@ afterEach(() => {
 
 describe('run log SSE subscription', () => {
   it('parses event frames and resumes with the last cursor', async () => {
-    session.value = { name: 'operator', token: 'token-sse', starts: new Map() }
+    session.value = { name: 'operator', token: 'token-sse', starts: new Map(), dryRuns: new Map() }
     const fetchMock = vi.spyOn(globalThis, 'fetch').mockResolvedValue(
       new Response(
         ': heartbeat\n' +

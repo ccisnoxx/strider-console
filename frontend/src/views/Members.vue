@@ -1,8 +1,9 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
+import { useLatestRequest } from '../utils/useLatestRequest'
 import { ElButton, ElInput } from 'element-plus'
 import { Copy, KeyRound, Plus, RefreshCw, Search, Shield, Trash2, UserCog, Users } from 'lucide-vue-next'
-import { message, roles, type Detail } from '../api'
+import { message, scopeUnavailable, roles, type Detail } from '../api'
 import {
   createServiceToken,
   grantMember,
@@ -34,21 +35,24 @@ const scopeTarget = computed(() => ({
   projectId: props.scope.project_id,
   environment: props.scope.environment,
 }))
-const caps = computed(() => roleCapabilities(props.scope.role, props.scope.environment))
-
 const page = ref<MembersPage>()
-const loading = ref(false)
+const currentRole = computed(() => page.value?.role ?? props.scope.role)
+const caps = computed(() => roleCapabilities(currentRole.value, props.scope.environment))
+const memberRequest = useLatestRequest()
+const { loading } = memberRequest
 const error = ref('')
 const notice = ref('')
 
 const audits = ref<MemberAuditItem[]>([])
 const auditCursor = ref<string | null>(null)
 const auditHasMore = ref(false)
-const auditsLoading = ref(false)
+const auditRequest = useLatestRequest()
+const { loading: auditsLoading } = auditRequest
 const auditsError = ref('')
 
 const tokensPage = ref<ServiceTokensPage>()
-const tokensLoading = ref(false)
+const tokenRequest = useLatestRequest()
+const { loading: tokensLoading } = tokenRequest
 const tokensError = ref('')
 
 type ModalState =
@@ -60,26 +64,22 @@ type ModalState =
   | { kind: 'revoke_token'; token: ServiceTokenItem }
 
 const modal = ref<ModalState>()
-const busy = ref(false)
+const submission = useLatestRequest()
+const { loading: busy } = submission
 const modalError = ref('')
 
 const searchQuery = ref('')
-const searching = ref(false)
+const searchRequest = useLatestRequest()
+const { loading: searching } = searchRequest
 const candidates = ref<AccountCandidate[]>([])
 const selectedAccountId = ref('')
+const selectedAccount = computed(() => candidates.value.find(c => c.account_id === selectedAccountId.value))
 const selectedRole = ref<RoleKey>('viewer')
 
 const tokenName = ref('')
 const tokenProfile = ref<ServiceTokenProfileKey>('release_publisher')
 const tokenExpiresDays = ref(30)
 const tokenCopied = ref(false)
-
-let disposed = false
-let seq = 0
-let auditSeq = 0
-let tokenSeq = 0
-let searchSeq = 0
-let submitSeq = 0
 
 const adminCount = computed(() => (page.value?.members ?? []).filter(m => m.role === 'admin').length)
 const actionLabels: Record<string, string> = {
@@ -100,82 +100,85 @@ const selectedProfileDesc = computed(
   () => tokensPage.value?.profiles.find(p => p.profile === tokenProfile.value)?.description ?? '',
 )
 
-async function loadMembers() {
-  if (disposed) return
-  const current = ++seq
-  loading.value = true
-  error.value = ''
-  try {
-    const res = await listMembers(scopeTarget.value)
-    if (disposed || current !== seq) return
-    page.value = res
-    if (res.can_manage) {
-      await Promise.all([loadTokens(), loadAudits(true)])
-    } else {
-      tokenSeq++
-      auditSeq++
-      searchSeq++
-      submitSeq++
-      busy.value = false
-      modal.value = undefined
-      tokensPage.value = undefined
-      tokensError.value = ''
-      audits.value = []
-      auditCursor.value = null
-      auditHasMore.value = false
-    }
-  } catch (e) {
-    if (disposed || current !== seq) return
+function clearSearch() {
+  searchRequest.invalidate()
+  candidates.value = []
+  selectedAccountId.value = ''
+}
+
+function clearManagement() {
+  tokenRequest.invalidate()
+  auditRequest.invalidate()
+  clearSearch()
+  submission.invalidate()
+  modal.value = undefined
+  modalError.value = ''
+  tokensPage.value = undefined
+  tokensError.value = auditsError.value = ''
+  audits.value = []
+  auditCursor.value = null
+  auditHasMore.value = false
+  tokenCopied.value = false
+}
+
+function clearScope() {
+  memberRequest.invalidate()
+  clearManagement()
+  page.value = undefined
+  notice.value = ''
+}
+
+function showFailure(e: unknown, destination = error) {
+  if (scopeUnavailable(e)) {
+    clearScope()
     error.value = message(e)
-  } finally {
-    if (!disposed && current === seq) loading.value = false
+    emit('refresh')
+    return
   }
+  destination.value = message(e)
 }
 
-async function loadTokens() {
-  if (disposed) return
-  const current = ++tokenSeq
-  tokensLoading.value = true
+function loadMembers() {
+  error.value = ''
+  return memberRequest.run(
+    () => listMembers(scopeTarget.value),
+    async res => {
+      page.value = res
+      if (res.can_manage) await Promise.all([loadTokens(), loadAudits(true)])
+      else clearManagement()
+    },
+    e => showFailure(e),
+  )
+}
+
+function loadTokens() {
   tokensError.value = ''
-  try {
-    const res = await listServiceTokens(scopeTarget.value)
-    if (disposed || current !== tokenSeq) return
-    tokensPage.value = res
-  } catch (e) {
-    if (disposed || current !== tokenSeq) return
-    tokensError.value = message(e)
-  } finally {
-    if (!disposed && current === tokenSeq) tokensLoading.value = false
-  }
+  return tokenRequest.run(
+    () => listServiceTokens(scopeTarget.value),
+    res => { tokensPage.value = res },
+    e => showFailure(e, tokensError),
+  )
 }
 
-async function loadAudits(reset = false) {
-  if (disposed || (!reset && auditsLoading.value)) return
-  const current = ++auditSeq
-  auditsLoading.value = true
+function loadAudits(reset = false) {
+  if (!reset && auditsLoading.value) return
   auditsError.value = ''
-  try {
-    const res = await listMemberAudits(scopeTarget.value, reset ? undefined : (auditCursor.value ?? undefined), 30)
-    if (disposed || current !== auditSeq) return
-    audits.value = reset ? res.items : [...audits.value, ...res.items]
-    auditCursor.value = res.next_cursor
-    auditHasMore.value = res.has_more
-  } catch (e) {
-    if (disposed || current !== auditSeq) return
-    auditsError.value = message(e)
-  } finally {
-    if (!disposed && current === auditSeq) auditsLoading.value = false
-  }
+  return auditRequest.run(
+    () => listMemberAudits(scopeTarget.value, reset ? undefined : (auditCursor.value ?? undefined), 30),
+    res => {
+      audits.value = reset ? res.items : [...audits.value, ...res.items]
+      auditCursor.value = res.next_cursor
+      auditHasMore.value = res.has_more
+    },
+    e => showFailure(e, auditsError),
+  )
 }
 
 function openAdd() {
-  searchSeq++
-  searching.value = false
+  clearSearch()
   notice.value = ''
   modalError.value = ''
   searchQuery.value = ''
-  candidates.value = []
-  selectedAccountId.value = ''
   selectedRole.value = 'viewer'
   modal.value = { kind: 'add' }
 }
@@ -210,180 +213,158 @@ function openRevokeToken(token: ServiceTokenItem) {
 }
 
 async function copyCreatedToken(value: string) {
+  const source = modal.value
   try {
     await navigator.clipboard.writeText(value)
-    tokenCopied.value = true
+    if (source === modal.value) tokenCopied.value = true
   } catch {
-    modalError.value = '浏览器剪贴板受限，请手动选中复制。'
+    if (source === modal.value) modalError.value = '浏览器剪贴板受限，请手动选中复制。'
   }
 }
 
 function closeModal() {
   if (busy.value && modal.value?.kind !== 'reveal_token') return
-  searchSeq++
-  submitSeq++
-  searching.value = false
+  clearSearch()
   tokenCopied.value = false
   modal.value = undefined
   modalError.value = ''
 }
 
-async function runSearch() {
+watch(searchQuery, clearSearch)
+watch(selectedAccount, account => {
+  if (modal.value?.kind === 'add') selectedRole.value = account?.current_role ?? 'viewer'
+}, { flush: 'sync' })
+
+function runSearch() {
+  if (busy.value || modal.value?.kind !== 'add') return
+  clearSearch()
   const q = searchQuery.value.trim()
   if (q.length < 2) {
     modalError.value = '请输入至少 2 位用户名前缀进行检索。'
     return
   }
-  const current = ++searchSeq
-  searching.value = true
   modalError.value = ''
-  try {
-    const res = await searchAccounts(scopeTarget.value, q, 20)
-    if (disposed || current !== searchSeq || modal.value?.kind !== 'add') return
-    candidates.value = res.items
-    if (!res.items.length) {
-      selectedAccountId.value = ''
-      modalError.value = '未找到匹配前缀的账号；新账号需由平台维护者通过 flask create-account 开户。'
-    } else if (!res.items.some(c => c.account_id === selectedAccountId.value)) {
-      selectedAccountId.value = res.items[0].account_id
-      selectedRole.value = res.items[0].current_role ?? 'viewer'
-    }
-  } catch (e) {
-    if (disposed || current !== searchSeq || modal.value?.kind !== 'add') return
-    modalError.value = message(e)
-  } finally {
-    if (!disposed && current === searchSeq) searching.value = false
-  }
+  return searchRequest.run(
+    () => searchAccounts(scopeTarget.value, q, 20),
+    res => {
+      if (modal.value?.kind !== 'add') return
+      candidates.value = res.items
+      if (!res.items.length) {
+        modalError.value = '未找到匹配前缀的账号；新账号需由平台维护者通过 flask create-account 开户。'
+      } else {
+        selectedAccountId.value = res.items[0].account_id
+      }
+    },
+    e => showFailure(e, modalError),
+  )
 }
 
-async function submitModal() {
-  if (!modal.value || busy.value) return
-  const reqSeq = ++submitSeq
-  const reqScope = { ...scopeTarget.value }
-  const isStale = () =>
-    disposed ||
-    reqSeq !== submitSeq ||
-    reqScope.projectId !== props.scope.project_id ||
-    reqScope.environment !== props.scope.environment
-  busy.value = true
+function submitModal() {
+  const intent = modal.value
+  if (!intent || busy.value || searching.value) return
+  const scope = scopeTarget.value
+  const fail = (e: unknown) => showFailure(e, modalError)
   modalError.value = ''
-  try {
-    if (modal.value.kind === 'add') {
-      if (!selectedAccountId.value) {
-        modalError.value = '请先检索并选择目标账号。'
-        return
-      }
-      const selfMember = page.value?.members.find(m => m.account_id === selectedAccountId.value && m.is_self)
-      const changedSelf = Boolean(selfMember && selfMember.role !== selectedRole.value)
-      await grantMember(reqScope, selectedAccountId.value, selectedRole.value)
-      if (isStale()) return
-      const picked = candidates.value.find(c => c.account_id === selectedAccountId.value)
-      notice.value = `已将 ${picked?.username ?? selectedAccountId.value} 授权为「${roles[selectedRole.value]}」。`
-      modal.value = undefined
-      await loadMembers()
-      if (!isStale() && changedSelf) emit('refresh')
-    } else if (modal.value.kind === 'edit') {
-      const target = modal.value.member
-      await grantMember(reqScope, target.account_id, selectedRole.value)
-      if (isStale()) return
-      notice.value = `已将 ${target.username} 的角色调整为「${roles[selectedRole.value]}」。`
-      const changedSelf = target.is_self && selectedRole.value !== target.role
-      modal.value = undefined
-      await loadMembers()
-      if (!isStale() && changedSelf) emit('refresh')
-    } else if (modal.value.kind === 'revoke') {
-      const target = modal.value.member
-      await revokeMember(reqScope, target.account_id)
-      if (isStale()) return
-      notice.value = `已撤销 ${target.username} 在当前环境的访问权限。`
-      const revokedSelf = target.is_self
-      modal.value = undefined
-      if (revokedSelf) {
-        emit('refresh')
-      } else {
-        await loadMembers()
-      }
-    } else if (modal.value.kind === 'create_token') {
-      const name = tokenName.value.trim()
-      if (!name) {
-        modalError.value = '请填写服务令牌名称。'
-        return
-      }
-      const days = Math.trunc(Number(tokenExpiresDays.value))
-      if (!Number.isFinite(days) || days < 1 || days > 365) {
-        modalError.value = '有效期须为 1～365 天之间的整数。'
-        return
-      }
-      const created = await createServiceToken(reqScope, {
-        name,
-        profile: tokenProfile.value,
-        expires_in_days: days,
-      })
-      // 若请求在途期间组件卸载或作用域切换，立即丢弃明文响应，防止跨作用域泄露或卸载后滞留
-      if (isStale()) return
-      tokenCopied.value = false
-      modal.value = { kind: 'reveal_token', created }
-      notice.value = `已签发 CI 服务令牌「${created.name}」（前缀 ${created.token_prefix}…）。`
-      // 先释放 busy 再异步刷新令牌表，保证用户可随时关闭一次性明文弹窗
-      busy.value = false
-      void loadTokens()
+  if (intent.kind === 'add' || intent.kind === 'edit') {
+    const target = intent.kind === 'edit' ? intent.member : selectedAccount.value
+    if (!target) {
+      modalError.value = '请先检索并选择目标账号。'
       return
-    } else if (modal.value.kind === 'revoke_token') {
-      const target = modal.value.token
-      await revokeServiceToken(reqScope, target.token_id)
-      if (isStale()) return
-      notice.value = `已立即吊销 CI 服务令牌「${target.name}」（${target.token_prefix}…）。`
-      modal.value = undefined
-      await loadTokens()
     }
-  } catch (e) {
-    if (!isStale()) modalError.value = message(e)
-  } finally {
-    if (!isStale()) busy.value = false
+    const role = selectedRole.value
+    const self = page.value?.members.find(m => m.account_id === target.account_id && m.is_self)
+    return submission.run(
+      () => grantMember(scope, target.account_id, role),
+      () => {
+        modal.value = undefined
+        if (self && self.role !== role) {
+          clearScope()
+          emit('refresh')
+        }
+        notice.value = intent.kind === 'add'
+          ? `已将 ${target.username} 授权为「${roles[role]}」。`
+          : `已将 ${target.username} 的角色调整为「${roles[role]}」。`
+        return loadMembers()
+      },
+      fail,
+    )
+  }
+  if (intent.kind === 'revoke') {
+    const target = intent.member
+    return submission.run(
+      () => revokeMember(scope, target.account_id),
+      () => {
+        modal.value = undefined
+        if (target.is_self) {
+          clearScope()
+          emit('refresh')
+          return
+        }
+        notice.value = `已撤销 ${target.username} 在当前环境的访问权限。`
+        return loadMembers()
+      },
+      fail,
+    )
+  }
+  if (intent.kind === 'create_token') {
+    const name = tokenName.value.trim()
+    if (!name) {
+      modalError.value = '请填写服务令牌名称。'
+      return
+    }
+    const days = Number(tokenExpiresDays.value)
+    if (!Number.isInteger(days) || days < 1 || days > 365) {
+      modalError.value = '有效期须为 1～365 天之间的整数。'
+      return
+    }
+    return submission.run(
+      () => createServiceToken(scope, { name, profile: tokenProfile.value, expires_in_days: days }),
+      created => {
+        tokenCopied.value = false
+        modal.value = { kind: 'reveal_token', created }
+        notice.value = `已签发 CI 服务令牌「${created.name}」（前缀 ${created.token_prefix}…）。`
+        // 一次性明文弹窗可立即关闭，无需等待令牌列表刷新。
+        void loadTokens()
+      },
+      fail,
+    )
+  }
+  if (intent.kind === 'revoke_token') {
+    const target = intent.token
+    return submission.run(
+      () => revokeServiceToken(scope, target.token_id),
+      () => {
+        notice.value = `已立即吊销 CI 服务令牌「${target.name}」（${target.token_prefix}…）。`
+        modal.value = undefined
+        return loadTokens()
+      },
+      fail,
+    )
   }
 }
 
 watch(
-  () => [props.scope.project_id, props.scope.environment] as const,
+  [() => props.scope.project_id, () => props.scope.environment, () => props.scope.role],
   () => {
-    tokenSeq++
-    auditSeq++
-    searchSeq++
-    submitSeq++
-    busy.value = false
-    modal.value = undefined
-    modalError.value = ''
-    notice.value = ''
-    tokensPage.value = undefined
-    tokensError.value = ''
-    audits.value = []
-    auditCursor.value = null
-    auditHasMore.value = false
-    tokenCopied.value = false
+    clearScope()
     loadMembers()
   },
 )
 
 onMounted(loadMembers)
 onUnmounted(() => {
-  disposed = true
-  seq++
-  auditSeq++
-  tokenSeq++
-  searchSeq++
-  submitSeq++
   modal.value = undefined
 })
 </script>
 
 <template>
   <div class="members-root">
-    <section class="panel members-cap-card" aria-label="当前角色权限说明">
+    <section v-if="page" class="panel members-cap-card" aria-label="当前角色权限说明">
       <header class="members-head">
         <div class="members-title">
           <Shield :size="17" />
           <h2>当前权限边界</h2>
-          <span class="role-pill">{{ roles[scope.role] }}</span>
+          <span class="role-pill">{{ roles[currentRole] }}</span>
           <span class="badge info">{{ scope.environment }}</span>
         </div>
       </header>
@@ -460,7 +441,7 @@ onUnmounted(() => {
           </tr>
         </tbody>
       </table>
-      <p v-else class="empty">当前环境暂无成员</p>
+      <p v-else-if="page" class="empty">当前环境暂无成员</p>
     </section>
 
     <section v-if="page?.can_manage" class="panel versions" aria-label="CI/CD 服务令牌">
@@ -617,7 +598,7 @@ onUnmounted(() => {
 
       <template #footer>
         <ElButton :disabled="busy" @click="closeModal">取消</ElButton>
-        <ElButton type="primary" :disabled="!selectedAccountId" :loading="busy" @click="submitModal">
+        <ElButton type="primary" :disabled="searching || !selectedAccountId" :loading="busy" @click="submitModal">
           确认授权
         </ElButton>
       </template>

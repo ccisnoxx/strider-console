@@ -620,11 +620,11 @@ def test_oom_backoff_chain_and_exhausted_alert(tmp_path: Path, monkeypatch):
 
     with (
         patch(
-            "strider_console.dispatcher.auto_recovery._read_previous_control",
+            "strider_console.dispatcher.recovery._read_previous_control",
             return_value=(fake_record, fake_current),
         ),
         patch(
-            "strider_console.dispatcher.auto_recovery._fetch_business_facts",
+            "strider_console.dispatcher.recovery._fetch_business_facts",
             return_value=fake_facts,
         ),
     ):
@@ -668,11 +668,11 @@ def test_oom_backoff_chain_and_exhausted_alert(tmp_path: Path, monkeypatch):
 
     with (
         patch(
-            "strider_console.dispatcher.auto_recovery._read_previous_control",
+            "strider_console.dispatcher.recovery._read_previous_control",
             return_value=(fake_record, fake_current),
         ),
         patch(
-            "strider_console.dispatcher.auto_recovery._fetch_business_facts",
+            "strider_console.dispatcher.recovery._fetch_business_facts",
             return_value=fake_facts,
         ),
     ):
@@ -827,7 +827,7 @@ def test_rerun_chain_and_sliding_window_budget(tmp_path: Path, monkeypatch):
     t0 = datetime.now(UTC).replace(tzinfo=None)
 
     with patch(
-        "strider_console.dispatcher.auto_recovery._fetch_business_facts",
+        "strider_console.dispatcher.recovery._fetch_business_facts",
         return_value=fresh_facts,
     ):
         assert schedule_auto_recoveries(engine, now=t0) == 1
@@ -856,7 +856,7 @@ def test_rerun_chain_and_sliding_window_budget(tmp_path: Path, monkeypatch):
     _fail_execution(engine, cr2, exec2, job_id="job_win", exit_code=1, release_all=True)
     t1 = t0 + timedelta(seconds=60)
     with patch(
-        "strider_console.dispatcher.auto_recovery._fetch_business_facts",
+        "strider_console.dispatcher.recovery._fetch_business_facts",
         return_value=fresh_facts,
     ):
         assert schedule_auto_recoveries(engine, now=t1) == 1
@@ -978,7 +978,7 @@ def test_unverified_grace_pagination_and_stage3_fence(tmp_path: Path, monkeypatc
         raise RuntimeError("boom") if False else __import__("strider_console.dispatcher.recovery", fromlist=["Blocked"]).Blocked("simulated_stale_error")
 
     with patch(
-        "strider_console.dispatcher.auto_recovery._fetch_business_facts",
+        "strider_console.dispatcher.recovery._fetch_business_facts",
         side_effect=_simulate_takeover_and_fail,
     ):
         assert execute_due_auto_recoveries(eng_p, fake_ctrl, now=t_exec) == 0
@@ -1047,7 +1047,7 @@ def test_dual_thread_concurrent_process_auto_recovery_exact_once(tmp_path: Path,
             errors.append(exc)
 
     with patch(
-        "strider_console.dispatcher.auto_recovery._fetch_business_facts",
+        "strider_console.dispatcher.recovery._fetch_business_facts",
         return_value=fresh_facts,
     ):
         threads = [threading.Thread(target=_worker) for _ in range(2)]

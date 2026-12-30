@@ -287,6 +287,50 @@ def test_creation_error_after_send_preserves_ownership(console_engine, problem, 
     assert dispatcher.claim(console_engine) is None
 
 
+@pytest.mark.parametrize("first", ["invalid_record", "missing_digest", "creation_unconfirmed", "not_found"])
+def test_late_empty_lookup_cannot_erase_creation_uncertainty(console_engine, empty_business, first):
+    with console_engine.begin() as conn:
+        _prepare(conn, redis_dataset="ds_g0")
+    ticket = dispatcher.claim(console_engine)
+    lookups = iter((first, "not_found"))
+
+    def observe(service, snapshot, digest, *, sending):
+        if not sending:
+            raise dispatcher.Unconfirmed(next(lookups))
+        # 同一代发送没有返回时，两个对账者先后写回旧记录和空读。
+        for _ in range(2):
+            dispatcher._observe_ticket(console_engine, ctrl, (ticket.intent_id, ticket.epoch))
+        raise dispatcher.AtCapacity
+
+    ctrl = Mock(routes={"dep_ev": {}}, observe=observe, inspect_settlement=lambda *_: None)
+    dispatcher.send(console_engine, ctrl, ticket)
+    with console_engine.connect() as conn:
+        row = conn.execute(sa.select(dispatch_outbox)).one()
+        if first == "not_found":
+            assert (row.phase, row.confirmation) == ("PENDING", {"reason": "quota"})
+        else:
+            assert (row.phase, row.confirmation) == ("UNKNOWN", {"reason": first})
+        assert _held(conn) == 4
+
+
+def test_platform_failure_before_publish_closes_bound_client(console_engine, empty_business, monkeypatch):
+    with console_engine.begin() as conn:
+        _prepare(conn, redis_dataset="ds_g0")
+    ctrl = Mock(routes={"dep_ev": {}})
+
+    def fail_validation(*args, **kwargs):
+        raise RuntimeError("platform read failed")
+
+    monkeypatch.setattr("strider_console.dispatcher.recovery._validate_business_facts", fail_validation)
+    with pytest.raises(RuntimeError, match="platform read failed"):
+        dispatcher.send(console_engine, ctrl, dispatcher.claim(console_engine))
+    ctrl.observe.assert_not_called()
+    ctrl.bind.return_value.store.redis_client.close.assert_called_once()
+    with console_engine.connect() as conn:
+        assert _held(conn) == 4
+        assert conn.scalar(sa.select(dispatch_outbox.c.phase)) == "SENDING"
+
+
 def test_created_record_with_wrong_digest_stays_in_manual_review(console_engine, empty_business):
     with console_engine.begin() as conn:
         snap = _prepare(conn, redis_dataset="ds_g0")

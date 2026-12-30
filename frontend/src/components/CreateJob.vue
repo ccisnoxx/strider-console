@@ -5,7 +5,6 @@ import { message, roles, RequestError } from '../api'
 import {
   autoRecoveryStrategyLabels,
   create,
-  dryRun,
   exactRecoveryCondition,
   formatProfileLimits,
   listResourceProfiles,
@@ -16,6 +15,7 @@ import {
   type Creation,
   type MutexRules,
   type OverlapMode,
+  type ParamValue,
   type ResourceProfile,
   type Scope,
 } from '../api/jobs'
@@ -25,7 +25,7 @@ import ActionDialog from './shared/ActionDialog.vue'
 import ParameterFields, { type RawParamMap } from './shared/ParameterFields.vue'
 
 const props = defineProps<{ scope: Scope; options: Creation; canStart?: boolean }>()
-const emit = defineEmits<{ close: [jobId?: string, dryRunId?: string, dryRunNotice?: string] }>()
+const emit = defineEmits<{ close: [jobId?: string, dryRunParameters?: Record<string, ParamValue>] }>()
 
 const selected = ref(props.options.entries[0].name)
 const entry = computed(() => props.options.entries.find(e => e.name === selected.value)!)
@@ -238,21 +238,7 @@ async function submit() {
       autoPolicy,
       minRecords,
     )
-    let dryRunId: string | undefined
-    let dryRunNotice: string | undefined
-    if (startDryRunAfterCreate.value && props.canStart) {
-      try {
-        const dec = await dryRun({ job_id: result.job_id }, crypto.randomUUID(), { parameters })
-        if (dec.decision === 'ACCEPTED' && dec.crawl_run_id) {
-          dryRunId = dec.crawl_run_id
-        } else {
-          dryRunNotice = `作业已创建，但试运行未受理（${dec.decision}${dec.reason ? '：' + dec.reason : ''}）。`
-        }
-      } catch (dryErr) {
-        dryRunNotice = `作业已创建，但试运行触发失败：${message(dryErr)}`
-      }
-    }
-    emit('close', result.job_id, dryRunId, dryRunNotice)
+    emit('close', result.job_id, startDryRunAfterCreate.value && props.canStart ? parameters : undefined)
   } catch (e) {
     error.value = message(e)
   } finally {

@@ -1,5 +1,6 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, ref } from 'vue'
+import { computed, onMounted, ref } from 'vue'
+import { useLatestRequest } from '../utils/useLatestRequest'
 import { ElButton } from 'element-plus'
 import { ChevronLeft, ChevronRight, Search } from 'lucide-vue-next'
 import { message, type Detail } from '../api'
@@ -30,37 +31,25 @@ const visibleItems = computed(() => {
 })
 const cursors = ref<string[]>([])
 const next = ref<string | null>(null)
-const busy = ref(false)
+const { loading: busy, invalidate, run, schedule } = useLatestRequest()
 const error = ref('')
-let sequence = 0
-let timer: number
 
-function invalidate() {
-  sequence++
-  clearTimeout(timer)
-}
-
-async function load(stack = cursors.value) {
-  invalidate()
-  const request = sequence
-  busy.value = true
+function load(stack = cursors.value) {
   error.value = ''
-  try {
-    const response = await listRuns(props, applied.value, stack.at(-1))
-    if (request !== sequence) return
-    items.value = response.items
-    next.value = response.next_cursor
-    cursors.value = stack
-    timer = window.setTimeout(() => load(), 10000)
-  } catch (e) {
-    if (request === sequence) {
+  return run(
+    () => listRuns(props, applied.value, stack.at(-1)),
+    response => {
+      items.value = response.items
+      next.value = response.next_cursor
+      cursors.value = stack
+      schedule(() => load(), 10000)
+    },
+    e => {
       items.value = []
       next.value = null
       error.value = message(e)
-    }
-  } finally {
-    if (request === sequence) busy.value = false
-  }
+    },
+  )
 }
 
 const sourceFilter = computed({
@@ -121,7 +110,6 @@ onMounted(() => {
   if (selected.value) syncUrl(selected.value)
   else load()
 })
-onUnmounted(invalidate)
 </script>
 
 <template>

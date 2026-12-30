@@ -1,6 +1,6 @@
 import { flushPromises, mount } from '@vue/test-utils'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { manualReviewTicket, submitManualReview, runDetail, type AutoRecoveryAttempt, type AutoRecoveryStatus, type Detail } from '../api/runs'
+import { manualReviewTicket, submitManualReview, runDetail, type AutoRecoveryAttempt, type AutoRecoveryStatus, type Detail, type ManualReviewTicket } from '../api/runs'
 import RunDetail from '../views/RunDetail.vue'
 import RunIssues from '../components/RunIssues.vue'
 import RecoveryActions from '../components/RecoveryActions.vue'
@@ -57,7 +57,7 @@ describe('运行详情刷新', () => {
 
   it('取消组补证后按工单代次提交，缺库存或派发在途时禁止核销', async () => {
     const generations = { sink: 3 }
-    vi.mocked(manualReviewTicket).mockResolvedValue({
+    const ticket: ManualReviewTicket = {
       crawl_run_id: 'first', execution_id: 'seeder', control_run_id: 'ctrl', owner_epoch: 0,
       control_status: null, exit_status: 'NOT_STARTED', evidence_status: 'CONFIRMED',
       acceptance_status: 'UNKNOWN', settled: false, open: true, closed: false,
@@ -68,7 +68,8 @@ describe('运行详情刷新', () => {
         reverify: { enabled: true, disabled_reason: null },
         release_verified_exit: { enabled: true, disabled_reason: null },
       },
-    })
+    }
+    vi.mocked(manualReviewTicket).mockResolvedValue(ticket)
     vi.mocked(submitManualReview).mockResolvedValue({
       id: 'op', kind: 'manual_review', state: 'ACCEPTED', reason: 'manual_verified_release', result: null,
     })
@@ -84,14 +85,35 @@ describe('运行详情刷新', () => {
     await flushPromises()
     expect(wrapper.text()).toContain('协作组已中止')
     await wrapper.findAll('button').find(b => b.text().includes('退出已核实后核销'))!.trigger('click')
+    vi.mocked(manualReviewTicket).mockResolvedValueOnce({ ...ticket, expected_generations: { sink: 4 } })
+    await wrapper.setProps({ run: { ...run } })
+    await flushPromises()
+    expect(wrapper.find('[data-test="manual-review-submit"]').exists()).toBe(false)
+    expect(wrapper.text()).toContain('占用代次已变化')
+    await wrapper.setProps({ run })
+    await flushPromises()
+    await wrapper.findAll('button').find(b => b.text().includes('退出已核实后核销'))!.trigger('click')
     const submit = () => wrapper.get('[data-test="manual-review-submit"]')
     expect(submit().attributes('disabled')).toBeDefined()
-    const inventory = { queue: { processing: 0, pending_acks: 0 }, outbox: { leased: 0 } }
-    for (const dispatch of [null, { active: 0, unsettled: 1, pending_nodes: 0 }]) {
-      await wrapper.setProps({ run: { ...run, spider_kind: 'TaskSpider', inventory: { ...inventory, task_dispatch: dispatch } } })
+    const queue = { processing: 0, pending_acks: 0 }
+    const inventory = { queue: { ...queue, pending_root_acks: 0 }, outbox: { leased: 0 } }
+    const cooperation = {
+      expected_size: 2, seeder_execution_id: 'seeder', consumer_count: 1, active_count: 0,
+      succeeded_count: 0, failed_count: 1, stopped_count: 0, not_started_count: 1,
+      unverified_count: 0, unobserved_count: 0, outcome: 'aborted' as const,
+    }
+    for (const counts of [queue, { ...queue, pending_root_acks: 1 }]) {
+      await wrapper.setProps({ run: { ...run, cooperation, inventory: { ...inventory, queue: counts } } })
+      await flushPromises()
       expect(submit().attributes('disabled')).toBeDefined()
     }
-    await wrapper.setProps({ run: { ...run, inventory } })
+    for (const dispatch of [null, { active: 0, unsettled: 1, pending_nodes: 0 }]) {
+      await wrapper.setProps({ run: { ...run, spider_kind: 'TaskSpider', inventory: { ...inventory, task_dispatch: dispatch } } })
+      await flushPromises()
+      expect(submit().attributes('disabled')).toBeDefined()
+    }
+    await wrapper.setProps({ run: { ...run, cooperation, inventory } })
+    await flushPromises()
     expect(submit().attributes('disabled')).toBeUndefined()
     const inputs = wrapper.findAll('input')
     await inputs[0]!.setValue('核销')
@@ -216,6 +238,24 @@ describe('运行详情刷新', () => {
     expect(wrapper.get('[data-state="UNKNOWN"]').text()).toBe('待核对')
     expect(wrapper.text()).not.toContain('已结算')
     expect(vi.getTimerCount()).toBe(0)
+    wrapper.unmount()
+  })
+
+  it('角色变化使旧停止确认失效，并按当前权限重读运行', async () => {
+    read.mockResolvedValueOnce(failed(undefined, { actions: { stop: { enabled: true, disabled_reason: null } } }))
+      .mockResolvedValueOnce(failed(undefined, { actions: { stop: { enabled: false, disabled_reason: 'forbidden' } } }))
+    const wrapper = mount(RunDetail, {
+      props: { id: 'first', role: 'operator' },
+      global: { stubs: { DeliveryEvidence: true, ActionDialog: { template: '<div><slot name="footer" /></div>' } } },
+    })
+    await flushPromises()
+    await wrapper.findAll('button').find(b => b.text() === '停止运行')!.trigger('click')
+    expect(wrapper.text()).toContain('确认停止')
+    await wrapper.setProps({ role: 'viewer' })
+    await flushPromises()
+    expect(wrapper.text()).not.toContain('确认停止')
+    expect(wrapper.text()).toContain('无停止权限')
+    expect(read).toHaveBeenCalledTimes(2)
     wrapper.unmount()
   })
 

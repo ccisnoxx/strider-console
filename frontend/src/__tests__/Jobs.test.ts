@@ -1,10 +1,13 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { flushPromises, mount } from '@vue/test-utils'
 import { session } from '../stores/session'
+import { RequestError } from '../api'
 import type { JobPage } from '../api/jobs'
 
 const jobsMock = vi.fn()
 const startMock = vi.fn()
+const dryRunMock = vi.fn()
+const createMock = vi.fn()
 const batchToggleMock = vi.fn()
 
 vi.mock('../api/jobs', async importOriginal => {
@@ -13,6 +16,8 @@ vi.mock('../api/jobs', async importOriginal => {
     ...actual,
     listResourceProfiles: async () => ({ profiles: [] }),
     jobs: (...args: unknown[]) => jobsMock(...args),
+    create: (...args: unknown[]) => createMock(...args),
+    dryRun: (...args: unknown[]) => dryRunMock(...args),
     start: (...args: unknown[]) => startMock(...args),
     batchToggleSchedules: (...args: unknown[]) => batchToggleMock(...args),
   }
@@ -103,12 +108,15 @@ describe('Jobs.vue dry-run promote, drift guard, idempotency, and initialJobId',
   beforeEach(() => {
     jobsMock.mockReset()
     startMock.mockReset()
+    dryRunMock.mockReset()
+    createMock.mockReset()
     batchToggleMock.mockReset()
     session.value = {
       name: 'op_user',
       accountId: 'acc_1',
       token: 'tok_test',
       starts: new Map(),
+      dryRuns: new Map(),
     }
   })
 
@@ -148,6 +156,97 @@ describe('Jobs.vue dry-run promote, drift guard, idempotency, and initialJobId',
 
     expect(startMock).toHaveBeenCalledTimes(1)
     expect(startMock.mock.calls[0][2]).toEqual({ limit: 15, dry_flag: false })
+  })
+
+  it.each([true, false])('创建并试运行只在原页面仍有效时触发，离开页面 %s', async leave => {
+    const page = makeJobPage()
+    page.creation = {
+      default_revision: 2, deployment_id: 'dep_prod', sink_ids: [],
+      entries: [{ name: 'books', kind: 'Spider', parameters: {}, recovery_modes: [] }],
+    }
+    jobsMock.mockResolvedValue(page)
+    let created!: () => void
+    createMock.mockImplementationOnce(() => new Promise(resolve => {
+      created = () => resolve({ job_id: 'job_created' })
+    }))
+    dryRunMock.mockResolvedValueOnce({ decision: 'ACCEPTED', trigger_id: 'tr_dry', crawl_run_id: 'dry_new' })
+    const wrapper = mount(Jobs, {
+      props: { projectId: 'proj_d2', environment: 'prod' },
+      global: { stubs: { ActionDialog: ActionDialogStub } },
+    })
+    await flushPromises()
+    await wrapper.findAll('button').find(b => b.text() === '创建作业')!.trigger('click')
+    await flushPromises()
+    const option = wrapper.findAll('#job-form label').find(label => label.text().includes('创建后立即'))!
+    await option.get('input').setValue(true)
+    await wrapper.get('#job-form').trigger('submit')
+    if (leave) wrapper.unmount()
+    created()
+    await flushPromises()
+    if (leave) {
+      expect(dryRunMock).not.toHaveBeenCalled()
+    } else {
+      expect(dryRunMock).toHaveBeenCalledWith({ job_id: 'job_created' }, expect.any(String), expect.objectContaining({ parameters: {} }))
+      expect(wrapper.emitted('run')).toEqual([['dry_new']])
+      expect(session.value!.dryRuns.size).toBe(0)
+      wrapper.unmount()
+    }
+  })
+
+  it('试运行丢失应答后重进作业页，以原参数、超时和幂等键核对原决定', async () => {
+    jobsMock.mockResolvedValue(makeJobPage())
+    dryRunMock.mockRejectedValueOnce(new Error('连接中断'))
+      .mockResolvedValueOnce({ decision: 'ACCEPTED', trigger_id: 'tr_dry', crawl_run_id: 'dry_1' })
+    const open = () => mount(Jobs, {
+      props: { projectId: 'proj_d2', environment: 'prod' },
+      global: { stubs: { ActionDialog: ActionDialogStub } },
+    })
+    let wrapper = open()
+    await flushPromises()
+    const click = (label: string) => wrapper.findAll('button').find(b => b.text() === label)!.trigger('click')
+    await click('样本试运行')
+    await wrapper.get('#dry-run-form input[placeholder^="留空按默认"]').setValue('90')
+    await wrapper.get('#dry-run-form').trigger('submit')
+    await flushPromises()
+    expect(dryRunMock.mock.calls[0][2]).toMatchObject({ timeout_seconds: 90, parameters: { limit: 50 } })
+    wrapper.unmount()
+    wrapper = open()
+    await flushPromises()
+    await click('核对上次试运行')
+    await flushPromises()
+    expect(dryRunMock.mock.calls[1].slice(1)).toEqual(dryRunMock.mock.calls[0].slice(1))
+    expect(wrapper.text()).not.toContain('核对上次试运行')
+    expect(startMock).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+
+  it.each(['success', 'rejected'])('切换环境后忽略原启动的迟到响应并保留待核对键 %s', async state => {
+    jobsMock.mockResolvedValue(makeJobPage())
+    let finish!: () => void
+    startMock.mockImplementation(() => new Promise((resolve, reject) => {
+      finish = () => state === 'success'
+        ? resolve({ decision: 'ACCEPTED', trigger_id: 'tr_1', crawl_run_id: 'old_run' })
+        : reject(new RequestError('旧作业不可用', 'forbidden', 403))
+    }))
+    const wrapper = mount(Jobs, {
+      props: { projectId: 'proj_d2', environment: 'prod' },
+      global: { stubs: { ActionDialog: ActionDialogStub } },
+    })
+    await flushPromises()
+    await wrapper.get('.dry-run-compare-table button.el-button').trigger('click')
+    await wrapper.get('#manual-start-form').trigger('submit')
+    const id = 'job_mall_a'
+    const starts = session.value!.starts
+    expect(starts.get(id)?.key).toEqual(startMock.mock.calls[0][1])
+    await wrapper.setProps({ environment: 'test' })
+    await flushPromises()
+    if (state === 'rejected') starts.set(id, { key: 'later-decision' })
+    finish()
+    await flushPromises()
+    expect(starts.get(id)?.key).toBe(state === 'success' ? startMock.mock.calls[0][1] : 'later-decision')
+    expect(jobsMock).toHaveBeenCalledTimes(2)
+    expect(wrapper.text()).not.toContain('旧作业不可用')
+    wrapper.unmount()
   })
 
   it('disables dry-run promote button while a manual start idempotency key is pending', async () => {

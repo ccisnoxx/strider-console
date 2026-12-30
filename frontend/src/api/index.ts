@@ -238,6 +238,11 @@ export class RequestError extends Error {
   }
 }
 
+// 作用域不可用时，页面不能继续显示上一次授权读到的数据。
+export function scopeUnavailable(e: unknown) {
+  return e instanceof RequestError && (e.status === 401 || e.status === 403 || e.status === 404)
+}
+
 export async function request<T>(
   path: string,
   body?: object,
@@ -311,7 +316,7 @@ export function message(error: unknown) {
 export async function login(username: string, password: string) {
   const result = await request<{ access_token: string; account_id?: string }>('auth/login', { username, password })
   expired.value = false
-  session.value = { name: username, accountId: result.account_id, token: result.access_token, starts: new Map() }
+  session.value = { name: username, accountId: result.account_id, token: result.access_token, starts: new Map(), dryRuns: new Map() }
 }
 
 export async function logout() {

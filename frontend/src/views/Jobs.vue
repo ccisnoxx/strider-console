@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
+import { computed, ref, watch } from 'vue'
 import { ElButton, ElInput } from 'element-plus'
 import {
   Box,
@@ -18,6 +18,7 @@ import {
   XCircle,
 } from 'lucide-vue-next'
 import { message, RequestError } from '../api'
+import { useLatestRequest } from '../utils/useLatestRequest'
 import { session } from '../stores/session'
 import {
   autoRecoveryStrategyLabels,
@@ -34,7 +35,7 @@ import {
   save,
   start,
 } from '../api/jobs'
-import type { ActiveRunSummary, AutoRecoveryPolicy, DryRunHistoryItem, Job, JobPage, MutexRules, ParamValue, Schedule, Scope } from '../api/jobs'
+import type { ActiveRunSummary, AutoRecoveryPolicy, Decision, DryRunHistoryItem, Job, JobPage, MutexRules, ParamValue, Schedule, Scope } from '../api/jobs'
 import { states, stopRun, verdicts } from '../api/runs'
 import { dryRunParamDiffs, initialRawParams, prefillFromDryRun, validateRawParams } from '../utils/params'
 import { reasonLabel } from '../utils/reasonCodes'
@@ -50,7 +51,7 @@ const props = defineProps<Scope & { initialJobId?: string }>()
 const emit = defineEmits<{ role: [role: JobPage['role']]; run: [id: string] }>()
 const data = ref<JobPage>()
 const current = computed(() => data.value?.jobs.find(item => item.job_id === data.value?.selected_job_id))
-const modal = ref<
+type JobModal =
   | 'create'
   | 'schedule'
   | 'metadata'
@@ -62,7 +63,7 @@ const modal = ref<
   | 'cancel_pending'
   | 'batch_pause'
   | 'batch_resume'
->()
+const modal = ref<JobModal>()
 const pauseReasonInput = ref('')
 const batchPauseReason = ref('')
 const selectedJobIds = ref<string[]>([])
@@ -71,7 +72,10 @@ const manualParamError = ref('')
 const manualStartSourceRun = ref<string | null>(null)
 const manualStartDriftNotes = ref<string[]>([])
 const dryRunTimeout = ref('')
-const pending = ref(false)
+const listing = useLatestRequest()
+const mutation = useLatestRequest()
+const background = ref(false)
+const pending = computed(() => mutation.loading.value || (listing.loading.value && !background.value))
 const error = ref('')
 const notice = ref('')
 
@@ -81,10 +85,7 @@ const tagFilter = ref('')
 const searchText = ref('')
 
 // 切换项目、环境或版本页后仍可核对；退出登录时随原会话一起丢弃。
-const retry = session.value!.starts
-let timer: number
-let sequence = 0
-let disposed = false
+const { starts: retry, dryRuns } = session.value!
 
 const allTags = computed(() => {
   const set = new Set<string>()
@@ -169,41 +170,36 @@ function clearSelection() {
   selectedJobIds.value = []
 }
 
-async function submitBatchSchedule(enabled: boolean) {
+function submitBatchSchedule(enabled: boolean) {
   if (pending.value || !selectedJobs.value.length) return
-  invalidate()
-  pending.value = true
+  listing.invalidate()
   notice.value = error.value = ''
-  try {
-    const expectedRevs: Record<string, number> = {}
-    for (const j of selectedJobs.value) {
-      if (j.schedule) expectedRevs[j.job_id] = j.schedule.revision
-    }
-    const reasonText = batchPauseReason.value.trim()
-    const res = await batchToggleSchedules(props, {
+  const expectedRevs: Record<string, number> = {}
+  for (const job of selectedJobs.value) {
+    if (job.schedule) expectedRevs[job.job_id] = job.schedule.revision
+  }
+  const reason = batchPauseReason.value.trim()
+  return mutation.run(
+    () => batchToggleSchedules(props, {
       enabled,
       job_ids: selectedJobs.value.map(j => j.job_id),
-      ...(!enabled && reasonText ? { pause_reason: reasonText } : {}),
+      ...(!enabled && reason ? { pause_reason: reason } : {}),
       expected_revisions: expectedRevs,
-    })
-    modal.value = undefined
-    selectedJobIds.value = []
-    batchPauseReason.value = ''
-    const { updated, unchanged, skipped, conflict } = res.summary
-    const label = enabled ? '批量恢复计划' : '批量暂停计划'
-    const parts = [`更新 ${updated} 个`]
-    if (unchanged) parts.push(`无变化 ${unchanged} 个`)
-    if (skipped) parts.push(`跳过 ${skipped} 个`)
-    if (conflict) parts.push(`修订冲突 ${conflict} 个`)
-    notice.value = `${label}完成：${parts.join('，')}。`
-  } catch (e) {
-    error.value = message(e)
-    modal.value = undefined
-  } finally {
-    await load(current.value?.job_id)
-    pending.value = false
-  }
+    }),
+    ({ summary: { updated, unchanged, skipped, conflict } }) => {
+      clearSelection()
+      batchPauseReason.value = ''
+      const label = enabled ? '批量恢复计划' : '批量暂停计划'
+      const parts = [`更新 ${updated} 个`]
+      if (unchanged) parts.push(`无变化 ${unchanged} 个`)
+      if (skipped) parts.push(`跳过 ${skipped} 个`)
+      if (conflict) parts.push(`修订冲突 ${conflict} 个`)
+      return refresh(`${label}完成：${parts.join('，')}。`)
+    },
+    e => refresh('', undefined, message(e)),
+  )
 }
+
 function next(plan: Schedule) {
   return new Date(plan.next_at!).toLocaleString('sv-SE', {
     timeZone: plan.timezone, year: 'numeric', month: '2-digit', day: '2-digit',
@@ -220,35 +216,30 @@ function activeRunLabel(run: ActiveRunSummary) {
   return base
 }
 
-function invalidate() {
-  sequence++
-  clearTimeout(timer)
+function retainVisibleSelection() {
+  const visibleIds = new Set(filteredJobs.value.map(j => j.job_id))
+  selectedJobIds.value = selectedJobIds.value.filter(id => visibleIds.has(id))
 }
 
-async function load(id = current.value?.job_id) {
-  if (disposed) return
-  invalidate()
-  const request = sequence
-  try {
-    const page = await jobs(props, id)
-    if (request !== sequence) return
-    data.value = page
-    if (!page.can_schedule) {
-      selectedJobIds.value = []
-    } else {
-      const visibleIds = new Set(filteredJobs.value.map(j => j.job_id))
-      selectedJobIds.value = selectedJobIds.value.filter(jid => visibleIds.has(jid))
-    }
-    emit('role', page.role)
-    timer = window.setTimeout(() => {
-      notice.value = ''
-      load()
-    }, 10000)
-  } catch (e) {
-    if (request !== sequence) return
-    error.value = message(e)
-    data.value = undefined
-  }
+function load(id = current.value?.job_id, poll = false) {
+  background.value = poll
+  return listing.run(
+    () => jobs(props, id),
+    page => {
+      data.value = page
+      if (page.can_schedule) retainVisibleSelection()
+      else clearSelection()
+      emit('role', page.role)
+      listing.schedule(() => {
+        notice.value = ''
+        load(undefined, true)
+      }, 10000)
+    },
+    e => {
+      error.value = message(e)
+      data.value = undefined
+    },
+  )
 }
 
 function formatMutexSummary(rules?: MutexRules) {
@@ -289,21 +280,8 @@ const dryRunDiffsById = computed(() => {
   return map
 })
 
-function open(
-  type:
-    | 'create'
-    | 'schedule'
-    | 'metadata'
-    | 'policy'
-    | 'pause'
-    | 'stop'
-    | 'manual_start'
-    | 'dry_run'
-    | 'cancel_pending'
-    | 'batch_pause'
-    | 'batch_resume',
-) {
-  invalidate()
+function open(type: JobModal) {
+  listing.invalidate()
   notice.value = error.value = ''
   manualStartSourceRun.value = null
   manualStartDriftNotes.value = []
@@ -323,7 +301,7 @@ function open(
 
 function startFromDryRun(job: Job, item: DryRunHistoryItem) {
   if (pending.value || retry.has(job.job_id) || job.parameters === null) return
-  invalidate()
+  listing.invalidate()
   notice.value = error.value = ''
   manualParamError.value = ''
   manualStartSourceRun.value = item.crawl_run_id
@@ -342,13 +320,8 @@ function startFromDryRun(job: Job, item: DryRunHistoryItem) {
 }
 
 function handleStartClick(job: Job) {
-  const saved = retry.get(job.job_id)
-  if (saved) {
-    dispatch(job, 'start', saved.parameters)
-    return
-  }
-  if (!job.parameter_schema || !Object.keys(job.parameter_schema).length) {
-    dispatch(job, 'start')
+  if (retry.has(job.job_id) || !job.parameter_schema || !Object.keys(job.parameter_schema).length) {
+    triggerJob(job, 'start')
     return
   }
   open('manual_start')
@@ -361,7 +334,7 @@ function confirmManualStart(job: Job) {
       job.parameter_schema && Object.keys(job.parameter_schema).length
         ? validateRawParams(job.parameter_schema, manualParamFields.value)
         : undefined
-    dispatch(job, 'start', parsed)
+    triggerJob(job, 'start', parsed)
   } catch (e) {
     manualParamError.value = message(e)
   }
@@ -385,158 +358,145 @@ function confirmDryRun(job: Job) {
       }
       timeoutSeconds = n
     }
-    dispatch(job, 'dry_run', parsed, timeoutSeconds)
+    triggerJob(job, 'dry_run', parsed, timeoutSeconds)
   } catch (e) {
     manualParamError.value = message(e)
   }
 }
 
-async function handleCreateClosed(jobId?: string, dryRunId?: string, dryRunNotice?: string) {
-  if (dryRunId) {
-    modal.value = undefined
-    emit('run', dryRunId)
-    return
+function handleCreateClosed(jobId?: string, dryRunParameters?: Record<string, ParamValue>) {
+  if (jobId && dryRunParameters) {
+    clearModal()
+    return triggerJob({ job_id: jobId }, 'create_and_test', dryRunParameters)
   }
-  await refresh(dryRunNotice || (jobId ? '作业已创建。' : ''), jobId)
+  return refresh(jobId ? '作业已创建。' : '', jobId)
+}
+
+function clearModal() {
+  modal.value = undefined
+  manualStartSourceRun.value = null
+  manualStartDriftNotes.value = []
 }
 
 function cancelModal() {
   if (pending.value) return
-  modal.value = undefined
-  manualStartSourceRun.value = null
-  manualStartDriftNotes.value = []
+  clearModal()
   load()
 }
 
-async function refresh(info = '', id?: string) {
-  modal.value = undefined
-  manualStartSourceRun.value = null
-  manualStartDriftNotes.value = []
-  pending.value = true
-  error.value = ''
+function refresh(info = '', id?: string, failure = '') {
+  clearModal()
+  error.value = failure
   notice.value = info
-  await load(id)
-  pending.value = false
+  return load(id)
 }
 
-// 丢失 HTTP 响应时按原调用键核对，不再产生新的手动决定。
-async function dispatch(
-  job: Job,
-  action: 'start' | 'dry_run' | 'resume' | 'pause' | 'stop' | 'cancel_pending',
-  suppliedParams?: Record<string, ParamValue>,
-  dryRunTimeoutSec?: number,
+function triggerFeedback(action: 'start' | 'dry_run', result: Decision) {
+  const feedback = `${action === 'start' ? '手动触发' : '样本试运行'}${labels[result.decision]} · ${explanation(result)}`
+  const accepted = result.decision === 'ACCEPTED' || (action === 'start' && result.decision === 'QUEUED')
+  return accepted ? { notice: feedback } : { error: feedback }
+}
+
+function triggerJob(
+  job: Pick<Job, 'job_id'>,
+  action: 'start' | 'dry_run' | 'create_and_test',
+  parameters?: Record<string, ParamValue>,
+  timeout?: number,
 ) {
   if (pending.value) return
-  invalidate()
-  pending.value = true
+  listing.invalidate()
   notice.value = error.value = ''
-  try {
-    if (action === 'start') {
-      const saved = retry.get(job.job_id)
-      const key = saved?.key ?? crypto.randomUUID()
-      const payloadParams = saved ? saved.parameters : suppliedParams
-      retry.set(job.job_id, { key, parameters: payloadParams })
-      const result = await start(job, key, payloadParams)
-      if (!disposed && retry.get(job.job_id)?.key === key) retry.delete(job.job_id)
-      modal.value = undefined
-      manualStartSourceRun.value = null
-      manualStartDriftNotes.value = []
-      const feedback = `手动触发${labels[result.decision]} · ${explanation(result)}`
-      if (result.decision === 'ACCEPTED' || result.decision === 'QUEUED') notice.value = feedback
-      else error.value = feedback
-    } else if (action === 'dry_run') {
-      const result = await dryRun(job, crypto.randomUUID(), {
-        ...(suppliedParams ? { parameters: suppliedParams } : {}),
-        ...(dryRunTimeoutSec !== undefined ? { timeout_seconds: dryRunTimeoutSec } : {}),
-      })
-      modal.value = undefined
-      const feedback = `样本试运行${labels[result.decision]} · ${explanation(result)}`
-      if (result.decision === 'ACCEPTED') notice.value = feedback
-      else error.value = feedback
-    } else if (action === 'cancel_pending') {
+  const id = job.job_id
+  const intents = action === 'start' ? retry : dryRuns
+  const intent = intents.get(id) ?? { key: crypto.randomUUID(), parameters, timeout_seconds: timeout }
+  intents.set(id, intent)
+  // 只有仍在当前页面并收到确定答复时，才可清除该次启动的核对键。
+  function confirmed() {
+    if (intents.get(id)?.key === intent.key) intents.delete(id)
+  }
+  const created = action === 'create_and_test'
+  return mutation.run(
+    () => action === 'start'
+      ? start(job, intent.key, intent.parameters)
+      : dryRun(job, intent.key, { parameters: intent.parameters, timeout_seconds: intent.timeout_seconds }),
+    result => {
+      confirmed()
+      if (created && result.decision === 'ACCEPTED' && result.crawl_run_id) {
+        emit('run', result.crawl_run_id)
+        return
+      }
+      const feedback = triggerFeedback(action === 'start' ? 'start' : 'dry_run', result)
+      return refresh(created ? '作业已创建。' : feedback.notice, id, feedback.error)
+    },
+    e => {
+      if (e instanceof RequestError && e.status !== undefined && e.status >= 400 && e.status < 500) confirmed()
+      return refresh(created ? '作业已创建。' : '', id, message(e))
+    },
+  )
+}
+
+type JobAction = 'resume' | 'pause' | 'stop' | 'cancel_pending'
+
+async function perform(job: Job, action: JobAction): Promise<{ notice?: string; error?: string }> {
+  switch (action) {
+    case 'cancel_pending': {
       const res = await cancelPending(job)
-      modal.value = undefined
-      if (!res.cancelled) {
-        notice.value = '当前已无等待中的触发槽。'
-      } else if (res.previous_state === 'STOPPING_OLD') {
-        notice.value = '已取消待启动触发；已向旧运行发出的停止请求不会被撤回。'
-      } else {
-        notice.value = '已取消当前等待中的触发槽。'
-      }
-    } else if (action === 'resume') {
+      if (!res.cancelled) return { notice: '当前已无等待中的触发槽。' }
+      return { notice: res.previous_state === 'STOPPING_OLD'
+        ? '已取消待启动触发；已向旧运行发出的停止请求不会被撤回。'
+        : '已取消当前等待中的触发槽。' }
+    }
+    case 'resume':
       await save(job, { enabled: true })
-      notice.value = '定时计划已恢复（暂停期间的时刻不补跑）。'
-    } else if (action === 'pause') {
-      await save(job, {
-        enabled: false,
-        pause_reason: pauseReasonInput.value.trim() || null,
-      })
-      modal.value = undefined
-      notice.value = job.active_run
+      return { notice: '定时计划已恢复（暂停期间的时刻不补跑）。' }
+    case 'pause':
+      await save(job, { enabled: false, pause_reason: pauseReasonInput.value.trim() || null })
+      return { notice: job.active_run
         ? '定时计划已暂停；当前运行中的实例不受影响，如需中止请单独点击「停止当前运行」。'
-        : '定时计划已暂停。'
-    } else if (action === 'stop' && job.active_run) {
+        : '定时计划已暂停。' }
+    case 'stop': {
+      if (!job.active_run) return {}
       const response = await stopRun(job.active_run.crawl_run_id)
-      modal.value = undefined
-      if (response.exit_status === 'NOT_STARTED') notice.value = '已确认本次运行未启动。'
-      else if (['succeeded', 'failed', 'stopped'].includes(response.control_status ?? '')) {
-        notice.value = '当前运行已结束，停止请求未改变终态。'
-      } else {
-        notice.value = '已受理停止当前运行请求（未暂停定时计划），请核对退出证明。'
+      if (response.exit_status === 'NOT_STARTED') return { notice: '已确认本次运行未启动。' }
+      if (['succeeded', 'failed', 'stopped'].includes(response.control_status ?? '')) {
+        return { notice: '当前运行已结束，停止请求未改变终态。' }
       }
+      return { notice: '已受理停止当前运行请求（未暂停定时计划），请核对退出证明。' }
     }
-  } catch (e) {
-    if (
-      action === 'start' &&
-      e instanceof RequestError &&
-      e.status !== undefined &&
-      e.status >= 400 &&
-      e.status < 500
-    ) {
-      // 确定性 4xx 业务拒绝未形成待核对的模糊状态，清理重试键避免按钮死锁或误用旧参数。
-      retry.delete(job.job_id)
-    }
-    error.value = message(e)
-    modal.value = undefined
-    manualStartSourceRun.value = null
-    manualStartDriftNotes.value = []
-  } finally {
-    await load(job.job_id)
-    pending.value = false
   }
 }
-watch([preset, tagFilter, searchText], () => {
-  const visibleIds = new Set(filteredJobs.value.map(j => j.job_id))
-  selectedJobIds.value = selectedJobIds.value.filter(jid => visibleIds.has(jid))
-})
+
+function dispatch(job: Job, action: JobAction) {
+  if (pending.value) return
+  listing.invalidate()
+  notice.value = error.value = ''
+  return mutation.run(
+    () => perform(job, action),
+    result => refresh(result.notice, job.job_id, result.error),
+    e => refresh('', job.job_id, message(e)),
+  )
+}
+
+watch([preset, tagFilter, searchText], retainVisibleSelection)
 watch(
-  () => [props.projectId, props.environment] as const,
-  () => {
-    selectedJobIds.value = []
-    modal.value = undefined
+  [() => props.projectId, () => props.environment, () => props.initialJobId],
+  ([project, environment, id], previous) => {
+    if (previous && previous[0] === project && previous[1] === environment) {
+      if (id && id !== current.value?.job_id && !pending.value && !modal.value) load(id)
+      return
+    }
+    mutation.invalidate()
+    clearSelection()
+    clearModal()
     batchPauseReason.value = ''
-    manualStartSourceRun.value = null
-    manualStartDriftNotes.value = []
     preset.value = 'all'
-    tagFilter.value = ''
-    searchText.value = ''
+    tagFilter.value = searchText.value = ''
     data.value = undefined
-    error.value = ''
-    notice.value = ''
-    load(props.initialJobId)
+    error.value = notice.value = ''
+    load(id)
   },
+  { immediate: true },
 )
-watch(
-  () => props.initialJobId,
-  id => {
-    if (id && id !== current.value?.job_id && !pending.value) load(id)
-  },
-)
-onMounted(() => load(props.initialJobId))
-onUnmounted(() => {
-  disposed = true
-  invalidate()
-})
 </script>
 
 <template>
@@ -764,8 +724,9 @@ onUnmounted(() => {
           >
             <Square :size="14" />停止当前运行
           </ElButton>
-          <ElButton v-if="data.can_start" :disabled="pending" @click="open('dry_run')">
-            <FlaskConical :size="15" />样本试运行
+          <ElButton v-if="data.can_start" :disabled="pending"
+            @click="dryRuns.has(current.job_id) ? triggerJob(current, 'dry_run') : open('dry_run')">
+            <FlaskConical :size="15" />{{ dryRuns.has(current.job_id) ? '核对上次试运行' : '样本试运行' }}
           </ElButton>
           <ElButton v-if="data.can_start" :disabled="pending" type="primary" @click="handleStartClick(current)">
             <Play :size="16" />{{ retry.has(current.job_id) ? '核对上次启动' : '立即执行' }}

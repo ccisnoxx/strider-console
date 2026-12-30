@@ -1,5 +1,6 @@
 <script setup lang="ts">
-import { computed, nextTick, onUnmounted, ref, watch } from 'vue'
+import { computed, nextTick, ref, watch } from 'vue'
+import { useLatestRequest } from '../utils/useLatestRequest'
 import { ElButton } from 'element-plus'
 import { BarChart3, Layers, ScrollText, ShieldCheck, SquareTerminal } from 'lucide-vue-next'
 import { message, type Detail as ProjectDetail } from '../api'
@@ -31,22 +32,14 @@ const run = ref<Detail>()
 const selectedExecutionId = ref<string>()
 const stop = computed(() => run.value?.actions.stop)
 const confirm = ref(false)
-const busy = ref(false)
-const reading = ref(false)
+const stopRequest = useLatestRequest()
+const { loading: busy } = stopRequest
+const details = useLatestRequest()
+const { loading: reading } = details
 const error = ref('')
 const notice = ref('')
 const panel = ref<HTMLElement>()
-let sequence = 0
-let timer: number
-let disposed = false
 let refreshAfterRead = false
-
-function invalidate() {
-  clearTimeout(timer)
-  reading.value = false
-  refreshAfterRead = false
-  sequence++
-}
 
 function refreshDelay(detail: Detail) {
   if (detail.manual_review) return
@@ -60,37 +53,31 @@ function refreshDelay(detail: Detail) {
   if (!detail.settled && !detail.manual_closed && detail.exit_status !== 'NOT_STARTED') return 3000
 }
 
-async function load() {
-  if (disposed || confirm.value) return
-  if (reading.value) {
-    // 操作提交时可能还有提交前发出的读请求，待其结束后重读一次。
-    refreshAfterRead = true
-    return
-  }
-  clearTimeout(timer)
-  reading.value = true
-  const current = sequence
+function load() {
+  if (confirm.value) return
+  // 操作完成时，已有读请求可能还在返回提交前的状态。丢弃该响应并合并为一次重读。
+  if (reading.value) refreshAfterRead = true
+  else readDetail()
+}
+
+function readDetail(): Promise<void> {
+  refreshAfterRead = false
   error.value = ''
-  try {
-    const detail = await runDetail(props.id)
-    if (current !== sequence || refreshAfterRead) return
-    run.value = detail
-    if (detail.control_status === 'stopped' && detail.exit_status === 'VERIFIED') notice.value = ''
-    const delay = refreshDelay(detail)
-    if (delay !== undefined) timer = window.setTimeout(load, delay)
-  } catch (e) {
-    if (current !== sequence || refreshAfterRead) return
-    run.value = undefined
-    error.value = message(e)
-  } finally {
-    if (current === sequence) {
-      reading.value = false
-      if (refreshAfterRead) {
-        refreshAfterRead = false
-        void load()
-      }
-    }
-  }
+  return details.run(
+    () => runDetail(props.id),
+    detail => {
+      if (refreshAfterRead) return readDetail()
+      run.value = detail
+      if (detail.control_status === 'stopped' && detail.exit_status === 'VERIFIED') notice.value = ''
+      const delay = refreshDelay(detail)
+      if (delay !== undefined) details.schedule(load, delay)
+    },
+    e => {
+      if (refreshAfterRead) return readDetail()
+      run.value = undefined
+      error.value = message(e)
+    },
+  )
 }
 
 async function locate(target: Tab) {
@@ -110,18 +97,20 @@ function inspectMemberEvents(executionId: string) {
   locate('execution')
 }
 
-watch(() => props.id, () => {
-  invalidate()
+watch([() => props.id, () => props.role], () => {
+  details.invalidate()
+  stopRequest.invalidate()
   run.value = undefined
   selectedExecutionId.value = undefined
   tab.value = 'delivery'
-  confirm.value = busy.value = false
+  confirm.value = false
   notice.value = ''
-  void load()
+  load()
 }, { immediate: true })
 
 function askStop() {
-  invalidate()
+  if (!stop.value?.enabled || busy.value) return
+  details.invalidate()
   confirm.value = true
 }
 
@@ -131,34 +120,26 @@ function cancel() {
   load()
 }
 
-async function submit() {
-  if (busy.value || !stop.value?.enabled) return
-  const current = sequence
-  busy.value = true
+function submit() {
+  if (!confirm.value || busy.value || !stop.value?.enabled) return
   notice.value = ''
-  try {
-    const response = await stopRun(props.id)
-    if (current !== sequence) return
-    if (response.exit_status === 'NOT_STARTED') notice.value = '已确认未启动。'
-    else if (['succeeded', 'failed', 'stopped'].includes(response.control_status ?? '')) {
-      notice.value = '运行已结束，停止请求未改变终态。'
-    } else notice.value = '停止请求已受理，请核对控制状态与退出证明。'
-  } catch (e) {
-    // 未确认时也重读原运行，不能把超时当成已停止或另建实例。
-    if (current === sequence) notice.value = message(e)
-  } finally {
-    if (current === sequence) {
-      confirm.value = false
-      busy.value = false
-      void load()
-    }
+  function finish(text: string) {
+    notice.value = text
+    confirm.value = false
+    // 未确认时也重读原运行，不能把超时当成已停止。
+    load()
   }
+  return stopRequest.run(
+    () => stopRun(props.id),
+    response => {
+      if (response.exit_status === 'NOT_STARTED') finish('已确认未启动。')
+      else if (['succeeded', 'failed', 'stopped'].includes(response.control_status ?? '')) {
+        finish('运行已结束，停止请求未改变终态。')
+      } else finish('停止请求已受理，请核对控制状态与退出证明。')
+    },
+    e => finish(message(e)),
+  )
 }
-
-onUnmounted(() => {
-  disposed = true
-  invalidate()
-})
 </script>
 
 <template>

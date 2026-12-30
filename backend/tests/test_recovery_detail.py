@@ -8,7 +8,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 import sqlalchemy as sa
 
-from strider_console.dispatcher import auto_recovery as ar
+from strider_console.dispatcher import auto_recovery as ar, recovery
 from strider_console.models import auto_recovery_attempt, crawl_run, execution, run_event
 from strider_console.services.triggers import _holder_blocks_replace
 from tests.test_p1_cooperative_view import _seed_cooperative_run
@@ -68,7 +68,7 @@ def test_settled_failure_from_pending_to_successor(platform):
     control = MagicMock()
     control.routes = {"dep_ar1": {"control": "redis://fake"}}
     control.bind.return_value = SimpleNamespace(store=SimpleNamespace(redis_client=MagicMock()))
-    with patch.object(ar, "_fetch_business_facts", side_effect=inspect_while_executing):
+    with patch.object(recovery, "_fetch_business_facts", side_effect=inspect_while_executing):
         assert ar.execute_due_auto_recoveries(engine, control, now=now + timedelta(seconds=11)) == 1
     assert observed == ["EXECUTING"]
     accepted = current()
@@ -263,7 +263,7 @@ def test_replaced_owner_invalidates_unspent_recovery(platform, monkeypatch, scen
             raise AttributeError("source changed")
         return _empty()
 
-    monkeypatch.setattr(ar, "_fetch_business_facts", inspect)
+    monkeypatch.setattr(recovery, "_fetch_business_facts", inspect)
     control = MagicMock(routes={"dep_ar1": {}})
     if scenario in ("grace", "late_proof"):
         observe(9, None)

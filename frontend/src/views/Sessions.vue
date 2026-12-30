@@ -1,8 +1,9 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
+import { computed, onMounted, ref, watch } from 'vue'
+import { useLatestRequest } from '../utils/useLatestRequest'
 import { ElButton } from 'element-plus'
 import { AlertTriangle, KeyRound, Lock, RefreshCw, ShieldCheck } from 'lucide-vue-next'
-import { message, RequestError, type Detail as ProjectDetail } from '../api'
+import { message, scopeUnavailable, type Detail as ProjectDetail } from '../api'
 import { listSessions, type SessionPoolItem, type SessionStatusPage } from '../api/sessions'
 import { states, utc, verdicts } from '../api/runs'
 
@@ -10,13 +11,9 @@ const props = defineProps<{ scope: ProjectDetail }>()
 const emit = defineEmits<{ 'open-run': [id: string]; 'open-job': [jobId: string] }>()
 
 const page = ref<SessionStatusPage>()
-const loading = ref(false)
+const { loading, run, schedule } = useLatestRequest()
 const errorText = ref('')
 const filter = ref<'all' | 'manual' | 'locked' | 'degraded'>('all')
-let seq = 0
-let pollTimer: number
-let disposed = false
-
 const statusMeta: Record<SessionPoolItem['status'], { label: string; cls: string }> = {
   manual_intervention_required: { label: '待人工介入', cls: 'danger' },
   locked_exclusive: { label: '独占锁定中', cls: 'warn' },
@@ -47,31 +44,20 @@ function formatDuration(sec: number): string {
   return `${Math.floor(sec / 3600)}h ${Math.floor((sec % 3600) / 60)}m`
 }
 
-async function load() {
-  if (disposed) return
-  window.clearTimeout(pollTimer)
-  const cur = ++seq
-  loading.value = true
+function load() {
   errorText.value = ''
-  try {
-    const res = await listSessions({
-      projectId: props.scope.project_id,
-      environment: props.scope.environment,
-    })
-    if (cur !== seq) return
-    page.value = res
-    pollTimer = window.setTimeout(load, 15000)
-  } catch (e) {
-    if (cur !== seq) return
-    errorText.value = message(e)
-    if (e instanceof RequestError && (e.status === 401 || e.status === 403 || e.status === 404)) {
-      page.value = undefined
-    } else if (page.value) {
-      pollTimer = window.setTimeout(load, 30000)
-    }
-  } finally {
-    if (cur === seq) loading.value = false
-  }
+  return run(
+    () => listSessions({ projectId: props.scope.project_id, environment: props.scope.environment }),
+    res => {
+      page.value = res
+      schedule(load, 15000)
+    },
+    e => {
+      errorText.value = message(e)
+      if (scopeUnavailable(e)) page.value = undefined
+      else if (page.value) schedule(load, 30000)
+    },
+  )
 }
 
 watch(
@@ -83,11 +69,6 @@ watch(
 )
 
 onMounted(load)
-onUnmounted(() => {
-  disposed = true
-  seq++
-  window.clearTimeout(pollTimer)
-})
 </script>
 
 <template>
