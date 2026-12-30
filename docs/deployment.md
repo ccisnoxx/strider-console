@@ -34,7 +34,7 @@
 
 ### 步骤 1：准备并校验 Strider 制品
 
-清单已固定 [Strider 1.0.0a6 预发布](https://github.com/ccisnoxx/strider/releases/tag/v1.0.0a6)。按[独立交付手册](delivery.md)准备同版原件。生产切换仍须核对最终镜像并另行授权。
+清单已固定 [Strider 1.0.0a7 预发布](https://github.com/ccisnoxx/strider/releases/tag/v1.0.0a7)。按[独立交付手册](delivery.md)准备同版原件。生产切换仍须核对最终镜像并另行授权。
 
 ```sh
 ./scripts/prepare-delivery --write-evidence .delivery/verification.json
@@ -113,7 +113,7 @@ curl -fsS http://127.0.0.1:8080/healthz
    - `concurrent_write`：仅允许幂等 `write_policy`（`upsert` 或 `ignore_duplicate`，禁止 `strict`）。自动探测要求 `MysqlPipeline.insert_policy` 与清单声明一致，且目标表除单列 `AUTO_INCREMENT PRIMARY KEY` 外至少存在一个业务唯一索引；结算期同时逐条核对实际提交的 `write_policy`，不符即以 `write_policy_mismatch` 拒绝结算。
    - 无论输出表采用何种策略，`TaskSpider` 的任务源表与 `BatchSpider` 的任务源表/批次协调器始终保持独占锁，不降级。
 
-清单锁定 `v1.0.0a6`（`98500c1`），沿用 a4、a5 的五项协议和平台库修订 `0021`。下文的同版要求也适用于 a6。切换时应将各进程、镜像和部署清单一起对齐，保留历史快照的原版本。业务库收据续读触发器须另行获准并停写安装，未安装时完整读取。
+清单锁定 `v1.0.0a7`（`0b83ab0`），沿用 a4、a5、a6 的五项协议和平台库修订 `0021`。下文的同版要求也适用于 a7。切换时应将各进程、镜像和部署清单一起对齐，保留历史快照的原版本。业务库收据续读触发器须另行获准并停写安装，未安装时完整读取。
 
 ### 从 a3 切换到 a4
 
@@ -301,9 +301,9 @@ Console 从原生 `RunRecord` 读取本代证明，核对 `AdminRunView`、控�
 5. 上线前可运行 `./scripts/verify-e2e-live --mode local-smoke`（可按需追加 `--mysql-url <dsn> --redis-url <url>`）执行交付兼容、三类代表任务与实机往返一站式门禁核验。
 6. 若新部署与旧版本共享业务存储且发生协议切换，遵循平台 `cold_cutover_required` 保护：先排空并结算旧版本运行，再隔离存储完成冷切换。
 
-## 8. Strider 1.0.0a6 的切换限制
+## 8. Strider 1.0.0a7 的切换限制
 
-公开旧 a5 缺少 a6 所需入口。正式切换前停写，排空或隔离未决运行和工单，核实所有节点的配套制品，禁止新旧 Dispatcher 并行写入。回退时保留新证据，恢复匹配的 Console、清单、框架和镜像，旧端不得接管 a6 未决执行。
+a6 与 a7 的协议版本相同，制品摘要不同。使用 MySQL 初始化命令或驱动配置文件时，事务写入与收据须共用同一连接池。正式切换前停写，排空或隔离未决运行和工单，核实所有节点的配套制品，禁止新旧 Dispatcher 并行写入。回退时保留新证据，恢复匹配的 Console、清单、框架和镜像，旧端不得接管 a7 未决执行。
 
 ### START 与停止
 
