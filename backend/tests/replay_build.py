@@ -24,7 +24,10 @@ if __name__ == "__main__":
     probe = g1.probe_installed_strider()
     assert probe["compatible"] and len(probe["capabilities"]) == 9
     entry = g1.REGISTRY["orders"]
-    Path("g1_build.json").write_text(json.dumps(build(entry, g1.MANIFEST)))
+    orders = build(entry, g1.MANIFEST)
+    Path("g1_build.json").write_text(json.dumps(orders))
+    # 冷切换中旧版已占用 build，新版需在镜像内冻结为独立发布记录。
+    Path("upgrade_build.json").write_text(json.dumps(dict(orders, id="upgrade")))
     recovery = {
         key: build(g2.REGISTRY["orders"], g2.declaration(key == "coop"))
         for key in ("coop", "recovery")
