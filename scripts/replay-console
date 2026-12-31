@@ -188,6 +188,11 @@ def replay(suite, expected, current, services, output):
                 exact_seconds = verify_log(suite, case, log_path)
             if not is_pytest:
                 completed.append(case)
+        if suite in ("ci", "extended") and not docker_only:
+            counters = docker("exec", name, "cat", "/sys/fs/cgroup/cpu.stat")
+            for line in counters.splitlines():
+                if line.startswith("usage_usec "):
+                    print("CPU_MYSQL", output.name, int(line.split()[1]) / 1e6, flush=True)
     return completed, exact_seconds
 
 
