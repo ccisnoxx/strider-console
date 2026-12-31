@@ -26,8 +26,7 @@ def docker_worker_case(name):
 
 def replay_parts(names, scale_seconds=None):
     """按同一运行器容量验收计时分配任务，始终只用两套独立 MySQL。"""
-    # 基线十万条精确读取 8.6 秒时两路已可在 160 秒内完成，11.9–17.2 秒时需 187–242 秒。
-    # 后一档把 Docker 生命周期用例另交给独立控制器，不再创建第三套数据库。
+    # 十万条精确读取较慢时，把 Docker 生命周期用例另交给独立控制器，不创建第三套数据库。
     separate = scale_seconds is not None and scale_seconds >= 11
     workers = [n for n in names if docker_worker_case(n)] if separate else []
     database = [n for n in names if not docker_worker_case(n)] if separate else names
@@ -45,7 +44,8 @@ def replay_parts(names, scale_seconds=None):
         if module != "backend/tests/test_c03_execution.py":
             return 0.25
         if case == "test_real_worker_large_settlement[100-local]":
-            return 85 if separate else 70
+            # 慢档中该组两次落后约 14 秒，按逐项计时回放后让出部分短任务。
+            return 106 if separate else 70
         if case == "test_real_worker_large_settlement[1000-local]":
             return 40
         if case.startswith("test_ambiguous_creation_needs_actual_container["):
