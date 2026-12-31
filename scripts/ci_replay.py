@@ -22,14 +22,14 @@ def replay_cases():
 def replay_parts(names):
     """按实测相对代价分两份，不改变清单、参数或任何测试预算。"""
     def cost(name):
-        # 280 项首轮逐项计时的近似秒数。500,001 行的两种提交密度相差约 28 秒。
+        # 四轮逐项计时的近似秒数。两种 500,001 行结算的批量不同，耗时相差约 30 秒。
         module, case = name.split("::", 1)
         if module != "backend/tests/test_c03_execution.py":
             return 0.25
         if case == "test_real_worker_large_settlement[100-local]":
-            return 60
+            return 70
         if case == "test_real_worker_large_settlement[1000-local]":
-            return 35
+            return 40
         if case.startswith("test_ambiguous_creation_needs_actual_container["):
             return 12
         return 4 if case.endswith("docker]") else 2.25
