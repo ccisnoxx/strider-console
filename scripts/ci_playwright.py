@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import subprocess
 from pathlib import Path
 
@@ -118,7 +119,7 @@ def install(root):
             if not verified(ready / name, digest):
                 raise ValueError(f"系统包校验失败 {name}")
     for name in files:
-        (cache / name).hardlink_to(ready / name)
+        shutil.copyfile(ready / name, cache / name)
     subprocess.run([*command, "--no-download"], check=True)
 
 

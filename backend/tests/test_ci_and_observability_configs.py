@@ -271,23 +271,42 @@ def test_playwright_cache_only_reuses_matching_debs_and_installs_offline(tmp_pat
     assert len(calls) == 1 and "--no-download" in calls[0]
 
 
-def test_playwright_partial_download_requires_verified_apt_recovery(tmp_path, monkeypatch):
+@pytest.mark.parametrize("valid", [False, True])
+def test_playwright_partial_download_requires_verified_apt_recovery(tmp_path, monkeypatch, valid):
     ci = runpy.run_path(str(ROOT / "scripts/ci_playwright.py"))
     digest = hashlib.sha256(b"package").hexdigest()
     plan = [["fonts"], {"fonts.deb": (digest, "main/fonts.deb")}]
     (tmp_path / "pw-plan.json").write_text(json.dumps(plan))
     path = tmp_path / "pw-archives/fonts.deb"
 
+    installed = []
+
     def run(command, **kwargs):
         if command[0] == "curl":
             path.write_bytes(b"partial")
             return subprocess.CompletedProcess(command, 28)
-        assert "--download-only" in command and kwargs["check"] and not path.exists()
-        path.write_bytes(b"invalid")
+        assert kwargs["check"]
+        if "--download-only" in command:
+            assert not path.exists()
+            path.write_bytes(b"package" if valid else b"invalid")
+            path.chmod(0o444)
+        else:
+            assert "--no-download" in command
+            installed.append(path.read_bytes())
+
+    def protected_link(*args, **kwargs):
+        raise PermissionError("APT 归档只允许读取")
 
     monkeypatch.setattr(subprocess, "run", run)
-    with pytest.raises(ValueError, match="校验失败"):
+    monkeypatch.setattr("os.link", protected_link)
+    if valid:
         ci["install"](tmp_path)
+        assert installed == [b"package"]
+        assert (tmp_path / "pw-debs/fonts.deb").read_bytes() == b"package"
+    else:
+        with pytest.raises(ValueError, match="校验失败"):
+            ci["install"](tmp_path)
+        assert not installed
 
 
 def test_playwright_rejects_incomplete_or_retried_runs():
