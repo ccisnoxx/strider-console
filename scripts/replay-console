@@ -154,18 +154,23 @@ def replay(suite, expected, current, services, output):
         for alias in aliases:
             name = network + "-" + alias
             mysql = alias == "g1db"
-            # 半百万行的表空间、二进制日志与 redo 随写入增长。匿名卷由下方 rm -fv 一并释放。
-            data = ["-v", "/var/lib/mysql"] if hosted and suite in ("ci", "extended") else ["--tmpfs", "/var/lib/mysql:rw"]
-            args = [*data, *options] if mysql else []
+            args = []
+            if mysql:
+                # 业务场景的小库使用独占匿名卷，rm -fv 一并回收。大批量限时核账仍在内存中执行。
+                data = ["-v", "/var/lib/mysql"] if hosted and suite in DRIVERS else ["--tmpfs", "/var/lib/mysql:rw"]
+                args.extend([*data, *options])
             args.append(services["mysql_image" if mysql else "redis_image"])
             if mysql and hosted and (suite in DRIVERS or suite in ("ci", "extended")):
                 # 每套独立库只服务一个控制器。让提交线程直接写 redo，保留刷盘和锁监测。
                 args.extend(["--innodb-log-writer-threads=OFF", "--innodb-log-buffer-size=8M"])
                 if suite in DRIVERS:
-                    args.extend(["--innodb-buffer-pool-size=32M", "--innodb-redo-log-capacity=32M"])
+                    args.extend(["--innodb-buffer-pool-size=32M", "--innodb-redo-log-capacity=32M",
+                                 "--innodb-flush-method=fsync"])
                 else:
                     # 限制两组实机与扩展库同时运行时的缓存总量。
                     args.append("--innodb-buffer-pool-size=48M")
+                    if suite == "ci":
+                        args.append("--innodb-redo-log-capacity=32M")
             if is_pytest:
                 args.extend(["--collation-server=utf8mb4_0900_bin", "--default-time-zone=+00:00",
                              "--log-bin-trust-function-creators=1"])
