@@ -137,13 +137,33 @@ jobs:
         run: python scripts/verify-e2e-live --mode local-smoke --json
 
   backend-replay:
-    name: Isolated MySQL, Docker and Worker Regression
+    name: ${{ matrix.name }}
+    strategy:
+      fail-fast: false
+      max-parallel: 3
+      matrix:
+        include:
+          - name: Isolated MySQL, Docker and Worker Regression
+            suites: ci g1
+          - name: Recovery and Task Chains
+            suites: g2 c10
+          - name: Faults, Capacity and Upgrade Rollback
+            suites: faults scale upgrade
+            previous: 73b46ab2655dfa3a69c17ff579a9fe007e871351
     runs-on: ubuntu-latest
     timeout-minutes: 35
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          persist-credentials: false
+
+      - name: Checkout the last Console release paired with Strider 1.0.0a6
+        if: matrix.previous
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ matrix.previous }}
+          path: .delivery/previous
           persist-credentials: false
 
       - name: Setup pinned Strider environment
@@ -156,12 +176,15 @@ jobs:
           strider-repo-token: ${{ secrets.STRIDER_REPO_TOKEN || github.token }}
 
       - name: Run every case assigned to the isolated runner
+        env:
+          REPLAY_SUITES: ${{ matrix.suites }}
         run: |
           test "$RUNNER_ENVIRONMENT" = github-hosted
           docker context create ci-replay --docker host=unix:///var/run/docker.sock
           trap 'docker context rm ci-replay' EXIT
           wheel=$(jq -er '.strider.wheel_filename' release-manifest.json)
-          python scripts/replay-console --context ci-replay --suite ci \
+          read -r -a suites <<< "$REPLAY_SUITES"
+          python scripts/replay-console --context ci-replay --suite "${suites[@]}" \
             --wheel ".delivery/$wheel" --output "$RUNNER_TEMP/replay"
 
   live-mysql8-and-redis7-e2e:

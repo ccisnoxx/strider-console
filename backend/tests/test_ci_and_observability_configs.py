@@ -48,11 +48,6 @@ def test_github_actions_ci_matches_release_manifest_and_security_invariants():
     jobs = ci["jobs"]
     assert {"frontend-build", "frontend-e2e", "backend-unit-and-offline-gates", "live-mysql8-and-redis7-e2e"} <= set(jobs)
 
-    replay = jobs["backend-replay"]
-    assert replay["runs-on"] == "ubuntu-latest" and "if" not in replay
-    assert any("scripts/replay-console --context ci-replay --suite ci" in step.get("run", "")
-               and "if" not in step for step in replay["steps"])
-
     # 校验实机双库镜像版本与 release-manifest.json 精确一致
     live_job = jobs["live-mysql8-and-redis7-e2e"]
     assert live_job["services"]["mysql"]["image"] == manifest["services"]["mysql_image"]
@@ -96,6 +91,59 @@ def test_github_actions_ci_matches_release_manifest_and_security_invariants():
     assert e2e_build_run.index("npm --prefix frontend run build") < e2e_build_run.index(
         "python scripts/verify-migration-references --root frontend/dist"
     )
+
+
+def test_ci_replay_covers_each_suite_once_on_dedicated_runners(monkeypatch):
+    monkeypatch.syspath_prepend(str(ROOT / "scripts"))
+    from replay_upgrade import PREVIOUS_COMMIT
+
+    drivers = runpy.run_path(str(ROOT / "scripts/replay-console"))["DRIVERS"]
+    sizes = {"g1": 11, "g2": 8, "faults": 16, "c10": 21}
+    assert drivers.keys() == sizes.keys()
+    for suite, (_, _, names) in drivers.items():
+        assert len(names.split()) == len(set(names.split())) == sizes[suite]
+
+    ci = yaml.safe_load((ROOT / ".github/workflows/ci.yml").read_text())
+    replay = ci["jobs"]["backend-replay"]
+    assert replay["runs-on"] == "ubuntu-latest" and "if" not in replay
+    strategy = replay["strategy"]
+    lanes = strategy["matrix"]["include"]
+    assert 1 <= strategy["max-parallel"] <= 3 and len(lanes) == 3
+    assert sorted(name for lane in lanes for name in lane["suites"].split()) == sorted(
+        [*drivers, "ci", "scale", "upgrade"]
+    )
+    for lane in lanes:
+        if "upgrade" in lane["suites"].split():
+            assert lane["previous"] == PREVIOUS_COMMIT
+        else:
+            assert "previous" not in lane
+    step = next(s for s in replay["steps"] if "scripts/replay-console" in s.get("run", ""))
+    assert "if" not in step and "github-hosted" in step["run"]
+    assert step["env"]["REPLAY_SUITES"] == "${{ matrix.suites }}"
+    assert '--context ci-replay --suite "${suites[@]}"' in step["run"]
+
+
+def test_cutover_requires_complete_evidence_and_stopped_sources(monkeypatch, tmp_path):
+    monkeypatch.syspath_prepend(str(ROOT / "scripts"))
+    from replay_upgrade import Switch, verify_stage
+
+    path = tmp_path / "pending.log"
+    results = [f'RESULT {json.dumps({"stage": "pending", "check": k})}\n'
+               for k in ("schema", "old_admission", "blocked_cutover")]
+    path.write_text("".join(results) + "OK pending\n")
+    verify_stage("pending", path)
+    for partial in (results[:-1], results + results[-1:], results[::-1]):
+        path.write_text("".join(partial) + "OK pending\n")
+        with pytest.raises(ValueError):
+            verify_stage("pending", path)
+    path.write_text("".join(results))
+    with pytest.raises(ValueError):
+        verify_stage("pending", path)
+
+    from types import SimpleNamespace
+
+    with pytest.raises(RuntimeError, match="停写"):
+        Switch.copy(SimpleNamespace(running={"g1db": "active"}), "main", "pre", ("db",))
 
 
 def test_ci_backend_requires_all_redis_and_schema_checks_and_rejects_any_skip(tmp_path):

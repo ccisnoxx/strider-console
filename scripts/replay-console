@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""在空的专用 Docker 引擎重放 Console 实机用例。只使用当前源码和清单指定的 wheel。"""
+"""在空的专用 Docker 引擎重放 Console 实机用例。升级回退另从独立旧检出构建配套镜像。"""
 
 import argparse
 import hashlib
@@ -7,17 +7,23 @@ import json
 import os
 import re
 import secrets
-import shutil
 import subprocess
-import sys
-import tempfile
 import time
 import xml.etree.ElementTree as ET
 from contextlib import ExitStack
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[1]
-TESTS = ROOT / "backend/tests"
+from replay_docker import (
+    DOCKER_MOUNTS,
+    ROOT,
+    TESTS,
+    controller,
+    docker,
+    replay_image,
+    require_empty,
+    run_controller,
+)
+
 DRIVERS = {
     "g1": ("g1_acceptance", "g1_worker", "success nonzero dead stop missing unavailable baseline proof mysql prior_failures pending_root_acks"),
     "g2": ("g2_acceptance", "g2_worker", "none retry checkpoint consume_only deterministic_reseed conflict drain_before drain_after"),
@@ -25,15 +31,6 @@ DRIVERS = {
     "c10": ("c10_chain", "c10_worker", "task batch taskrerun taskdrift tasktakeover batchtakeover batchpeer tasknodes taskunsettled batchunsettled taskpending batchpending taskpartial batchpartial taskempty batchdue taskexpired batchexpired tasklost taskack batchprior"),
 }
 SUITES = ("special", "scale", *DRIVERS)
-
-
-def docker(*args, timeout=90):
-    return subprocess.check_output(["docker", *args], text=True, timeout=timeout).strip()
-
-
-def require_empty():
-    if docker("ps", "-aq") or docker("volume", "ls", "-q") or docker("network", "ls", "-q", "--filter", "type=custom"):
-        raise SystemExit("需要无容器、无卷、无自建网络的独占 Docker 引擎")
 
 
 def verify_results(expected, xml):
@@ -51,25 +48,6 @@ def verify_results(expected, xml):
         raise ValueError(f"专项结果与清单不一致 {sorted(seen.symmetric_difference(expected))}")
 
 
-def build_image(wheel, base, spec, tag):
-    subprocess.run([sys.executable, ROOT / "scripts/verify-delivery", "--wheel", wheel, "--verify-file-sha256"],
-                   check=True, stdout=subprocess.DEVNULL)
-    with tempfile.TemporaryDirectory() as tmp:
-        root = Path(tmp)
-        shutil.copyfile(wheel, root / spec["strider"]["wheel_filename"])
-        shutil.copyfile(ROOT / "release-manifest.json", root / "release-manifest.json")
-        for name in ("tests", "src", "migrations"):
-            shutil.copytree(ROOT / "backend" / name, root / "backend" / name,
-                            ignore=shutil.ignore_patterns("__pycache__", "*.pyc", ".pytest_cache", ".codex"))
-        for name in ("alembic.ini", "requirements.txt"):
-            shutil.copyfile(ROOT / "backend" / name, root / "backend" / name)
-        subprocess.run(["docker", "build", "--pull=false", "--force-rm", "-t", tag,
-                        "--build-arg", "PYTHON_IMAGE=" + spec["console"]["base_image"],
-                        "--build-arg", "REDIS_IMAGE=" + spec["services"]["redis_image"],
-                        "--build-arg", "BASE_COMMIT=" + base, "-f", "backend/tests/replay.Dockerfile", "."],
-                       cwd=root, check=True)
-
-
 def verify_log(suite, case, path):
     lines = path.read_text().splitlines()
     if suite == "scale":
@@ -78,6 +56,8 @@ def verify_log(suite, case, path):
             (n, mode) for n in (0, 10000, 100000) for mode in ("exact", "summary")
         ]:
             raise ValueError("F11 三档摘要与精确读取记录不完整")
+        for row in results:
+            print("F11", json.dumps({k: row[k] for k in ("size", "mode", "seconds", "rss_kib")}), flush=True)
     elif suite == "g1":
         rows = [json.loads(line[3:]) for line in lines if line.startswith("G1 ")]
         if [(r["scenario"], r["repeat"]) for r in rows] != [(case, False), (case, True)]:
@@ -101,7 +81,7 @@ def replay(suite, image, digest, services, base, output):
         stack.callback(docker, "network", "rm", network)
         mounts = []
         if suite != "g1" and suite != "scale":
-            mounts += ["-v", "/usr/bin/docker:/usr/bin/docker:ro", "-v", "/var/run/docker.sock:/var/run/docker.sock"]
+            mounts += DOCKER_MOUNTS
         if is_pytest:
             volume = docker("volume", "create", network + "-socket")
             stack.callback(docker, "volume", "rm", volume)
@@ -162,36 +142,14 @@ def replay(suite, image, digest, services, base, output):
                            "-q", *options, "--junitxml=/tmp/result.xml", *expected]
             else:
                 command = [f"backend/tests/{driver}.py", case]
-            args = [part for key in env for part in ("-e", key)]
-            ident = subprocess.check_output(["docker", "create", "--name", client, "--network", network,
-                                             *mounts, *args, image, "python", "-B", *command],
-                                            env={**os.environ, **env}, text=True).strip()
-            try:
-                log_path = output / f"{suite}-{case}.log"
-                with log_path.open("xb") as log:
-                    result = subprocess.run(["docker", "start", "-a", ident], stdout=log,
-                                            stderr=subprocess.STDOUT, timeout=1200 if is_pytest else 210)
-                if suite == "ci":
-                    print(log_path.read_text(), flush=True)
+            log_path = output / f"{suite}-{case}.log"
+            with controller(image, network, client, mounts, env, command) as ident:
+                run_controller(ident, log_path, 1200 if is_pytest else 210, show_log=suite == "ci")
                 if is_pytest:
                     xml = output / (suite + ".xml")
                     docker("cp", ident + ":/tmp/result.xml", str(xml))
                     verify_results(expected, xml)
-                result.check_returncode()
-                if docker("inspect", "-f", "{{.State.ExitCode}}", ident) != "0":
-                    raise RuntimeError(f"容器执行失败 {suite} {case}")
                 verify_log(suite, case, log_path)
-            finally:
-                docker("rm", "-fv", ident)
-                # 仅清理本轮控制器创建、共享其网络的 Worker，发现残留也要判失败。
-                leftovers = []
-                for worker in docker("ps", "-aq", "--filter", "ancestor=" + image).splitlines():
-                    mode = docker("inspect", "-f", "{{.HostConfig.NetworkMode}}", worker)
-                    if mode in ("container:" + client, "container:" + ident):
-                        docker("rm", "-fv", worker)
-                        leftovers.append(worker)
-                if leftovers:
-                    raise RuntimeError(f"实机用例遗留 Worker {leftovers}")
             if suite == "ci":
                 for name in expected:
                     print("PASS", name)
@@ -203,11 +161,17 @@ def main():
     parser.add_argument("--context", required=True, help="专用 Linux Docker context，禁止默认引擎")
     parser.add_argument("--wheel", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
-    parser.add_argument("--suite", choices=("all", "ci", *SUITES), default="all")
+    parser.add_argument("--suite", nargs="+", choices=("all", "ci", "upgrade", *SUITES), default=["all"])
     parser.add_argument("--base-commit", help="仅无 .git 的隔离副本指定其来源基线")
     args = parser.parse_args()
     if not __debug__ or args.context in ("", "default", "desktop-linux"):
         parser.error("必须开启断言并指定一次性独占引擎")
+    selected = set(args.suite)
+    if len(selected) != len(args.suite) or ("all" in selected and len(selected) > 1):
+        parser.error("不能重复分组，all 需单独运行")
+    if {"ci", "special"} <= selected:
+        parser.error("ci 已包含 special 的全部专项")
+    suites = SUITES if args.suite == ["all"] else args.suite
     os.environ.pop("DOCKER_HOST", None)
     os.environ.pop("CONSOLE_RELEASE_MANIFEST", None)
     os.environ["DOCKER_CONTEXT"] = args.context
@@ -222,22 +186,17 @@ def main():
     require_empty()
     spec = json.loads((ROOT / "release-manifest.json").read_bytes())
     args.output.mkdir(parents=True, mode=0o700)
-    tag = "console-replay:" + secrets.token_hex(6)
-    build_image(args.wheel, base, spec, tag)
-    suites = SUITES if args.suite == "all" else (args.suite,)
-    try:
-        # CI 的 C03 按本地镜像 ID 启动。仅仓库发布链驱动需要 RepoDigest。
-        image = docker("image", "inspect", tag, "--format", "{{.Id}}")
-        digest = None
-        if args.suite != "ci":
-            repo = docker("image", "inspect", image, "--format", "{{index .RepoDigests 0}}")
-            digest = repo.split("@")[1]
-        print("IMAGE", image, "DIGEST", digest, "BASE", base, flush=True)
+    with replay_image(ROOT, args.wheel, base, spec, require_digest=suites != ["ci"]) as current:
         for suite in suites:
-            replay(suite, image, digest, spec["services"], base, args.output)
+            started = time.monotonic()
+            if suite == "upgrade":
+                from replay_upgrade import check_upgrade
+
+                check_upgrade(current, spec, args.output)
+            else:
+                replay(suite, current.id, current.digest, spec["services"], base, args.output)
             require_empty()
-    finally:
-        docker("image", "rm", tag)
+            print("ACCEPTED", suite, f"{time.monotonic() - started:.1f}s", flush=True)
     print("COMPLETE", *suites, flush=True)
 
 
