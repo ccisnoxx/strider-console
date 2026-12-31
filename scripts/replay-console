@@ -62,7 +62,7 @@ def verify_log(suite, case, path):
         rows = [json.loads(line[3:]) for line in lines if line.startswith("G1 ")]
         if [(r["scenario"], r["repeat"]) for r in rows] != [(case, False), (case, True)]:
             raise ValueError(f"G1 缺少首次或重复结算 {case}")
-    elif suite not in ("special", "ci"):
+    elif suite not in ("special", "ci", "extended"):
         if [line.split()[1] for line in lines if line.startswith("PASS ")] != [case]:
             raise ValueError(f"缺少或重复完成记录 {suite} {case}")
 
@@ -71,7 +71,7 @@ def replay(suite, image, digest, services, base, output):
     network = "isolated-c04-" + secrets.token_hex(6)
     client = network + "-client"
     password = secrets.token_urlsafe(24)
-    is_pytest = suite in ("special", "scale", "ci")
+    is_pytest = suite in ("special", "scale", "ci", "extended")
     env = {}
     if not is_pytest:
         env.update(G1_BASE=base, G1_PASSWORD=password, G1_ID=image, G1_DIGEST=digest,
@@ -80,7 +80,7 @@ def replay(suite, image, digest, services, base, output):
         docker("network", "create", "--internal", network)
         stack.callback(docker, "network", "rm", network)
         mounts = []
-        if suite != "g1" and suite != "scale":
+        if suite not in ("g1", "scale", "extended"):
             mounts += DOCKER_MOUNTS
         if is_pytest:
             volume = docker("volume", "create", network + "-socket")
@@ -117,11 +117,10 @@ def replay(suite, image, digest, services, base, output):
                 time.sleep(1)
             else:
                 raise TimeoutError("独占 MySQL 未就绪")
-            if suite == "ci":
-                from ci_replay import replay_cases
+            if suite in ("ci", "extended"):
+                from ci_replay import extended_cases, replay_cases
 
-                expected = replay_cases()
-                # 仅按完整用例名运行，启用两个大批次 Worker，不额外收集独立容量基准。
+                expected = replay_cases() if suite == "ci" else extended_cases()
                 env.update(CONSOLE_A09_SCALE="1", PYTHONWARNINGS="error::DeprecationWarning")
             elif suite == "special":
                 expected = (TESTS / "replay_cases.txt").read_text().splitlines()
@@ -137,20 +136,23 @@ def replay(suite, image, digest, services, base, output):
         for case in cases:
             print("CASE", suite, case, flush=True)
             if is_pytest:
-                options = ["-W", "error::DeprecationWarning"] if suite == "ci" else ["-s"]
+                options = ["-W", "error::DeprecationWarning", "--durations=12"] if suite in ("ci", "extended") else ["-s"]
                 command = ["-m", "pytest", "-p", "no:cacheprovider", "--tb=short", "--show-capture=no",
                            "-q", *options, "--junitxml=/tmp/result.xml", *expected]
             else:
                 command = [f"backend/tests/{driver}.py", case]
             log_path = output / f"{suite}-{case}.log"
             with controller(image, network, client, mounts, env, command) as ident:
-                run_controller(ident, log_path, 1200 if is_pytest else 210, show_log=suite == "ci")
+                if suite == "extended":
+                    docker("cp", str(ROOT / "examples/python-checkpoint-script"), ident + ":/app/examples/python-checkpoint-script")
+                    docker("cp", str(ROOT / "frontend/dist"), ident + ":/app/frontend/dist")
+                run_controller(ident, log_path, 1200 if is_pytest else 210, show_log=suite in ("ci", "extended"))
                 if is_pytest:
                     xml = output / (suite + ".xml")
                     docker("cp", ident + ":/tmp/result.xml", str(xml))
                     verify_results(expected, xml)
                 verify_log(suite, case, log_path)
-            if suite == "ci":
+            if suite in ("ci", "extended"):
                 for name in expected:
                     print("PASS", name)
             print("PASS", suite, case, flush=True)
@@ -161,7 +163,7 @@ def main():
     parser.add_argument("--context", required=True, help="专用 Linux Docker context，禁止默认引擎")
     parser.add_argument("--wheel", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
-    parser.add_argument("--suite", nargs="+", choices=("all", "ci", "upgrade", *SUITES), default=["all"])
+    parser.add_argument("--suite", nargs="+", choices=("all", "ci", "extended", "upgrade", *SUITES), default=["all"])
     parser.add_argument("--base-commit", help="仅无 .git 的隔离副本指定其来源基线")
     args = parser.parse_args()
     if not __debug__ or args.context in ("", "default", "desktop-linux"):
@@ -186,7 +188,7 @@ def main():
     require_empty()
     spec = json.loads((ROOT / "release-manifest.json").read_bytes())
     args.output.mkdir(parents=True, mode=0o700)
-    with replay_image(ROOT, args.wheel, base, spec, require_digest=suites != ["ci"]) as current:
+    with replay_image(ROOT, args.wheel, base, spec, require_digest=not set(suites) <= {"ci", "extended"}) as current:
         for suite in suites:
             started = time.monotonic()
             if suite == "upgrade":

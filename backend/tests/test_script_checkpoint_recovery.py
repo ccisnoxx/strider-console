@@ -14,7 +14,6 @@ from unittest.mock import patch
 
 import pytest
 import sqlalchemy as sa
-import yaml
 from strider.core.exceptions import SpiderRuntimeError
 
 from strider_console.adapters.strider.evidence import settlement as read_settlement
@@ -51,13 +50,12 @@ from strider_console.services import (
     triggers,
 )
 from strider_console.services.run_directives import (
-    build_run_directives,
     canonical_json_bytes,
     canonical_json_sha256,
     run_directive_redis_key,
 )
 from strider_console.services.settlement import expected_script_contract
-from strider_console.services.snapshots import effective, request_digest, supports_operation
+from strider_console.services.snapshots import supports_operation
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 CHECKPOINT_EXAMPLE_DIR = REPO_ROOT / "examples" / "python-checkpoint-script"
@@ -572,9 +570,12 @@ def _during_claim_wait(engine, after_prepare, dispatch, change):
             print("A06", change, reads)
 
 
-@pytest.mark.parametrize("drift", [None, "node", "checkpoint", "late_node",
-                                   *(["wait_ttl", "wait_identity", "wait_error", "wait_peer", "wait_first", "wait_group_ttl"]
-                                     if os.getenv("CONSOLE_C06_MYSQL_SOCKET") else [])])
+@pytest.mark.parametrize("drift", [
+    None, "node", "checkpoint", "late_node",
+    *(pytest.param(change, marks=pytest.mark.skipif(
+        not os.getenv("CONSOLE_C06_MYSQL_SOCKET"), reason="需独占 MySQL 复现行锁等待"
+    )) for change in ("wait_ttl", "wait_identity", "wait_error", "wait_peer", "wait_first", "wait_group_ttl")),
+])
 def test_end_to_end_script_checkpoint_manual_recovery_cross_node_drift_and_fail_closed(
     checkpoint_engine, tmp_path: Path, drift
 ):

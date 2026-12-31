@@ -14,7 +14,8 @@ export default defineConfig({
   testDir: './e2e',
   timeout: 30_000,
   expect: { timeout: 10_000 },
-  retries: process.env.CI ? 1 : 0,
+  retries: 0,
+  forbidOnly: !!process.env.CI,
   workers: 1,
   reporter: 'list',
   use: {
@@ -27,6 +28,7 @@ export default defineConfig({
     command: `"${pythonBin}" e2e/serve_e2e_app.py`,
     url: `http://127.0.0.1:${port}/healthz`,
     reuseExistingServer: false,
+    gracefulShutdown: { signal: 'SIGTERM', timeout: 5000 },
     timeout: 25_000,
     env: {
       ...process.env,

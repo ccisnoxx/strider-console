@@ -14,4 +14,4 @@ COPY backend/tests/g1_worker.py backend/tests/g2_worker.py backend/tests/c10_wor
 COPY backend/tests/c03_worker.py c03/workers.py
 ENV PYTHONPATH=/app/backend/src:/app/backend:/app:/app/backend/tests
 ARG BASE_COMMIT
-RUN python backend/tests/replay_build.py "$BASE_COMMIT"
+RUN mkdir -p examples frontend && python -m compileall -q backend/src && python backend/tests/replay_build.py "$BASE_COMMIT"

@@ -189,10 +189,10 @@ async function openRecovery(page: Page, state: string) {
 
 test('C12 已结算失败后自动跟进恢复，退避降频，终态停止并打开正确后继', async ({ page }) => {
   await page.clock.install()
-  const reads: string[] = []
-  page.on('response', async response => {
+  const reads: Promise<string>[] = []
+  page.on('response', response => {
     if (new URL(response.url()).pathname === recoveryPath) {
-      reads.push((await response.json()).auto_recovery_status.state)
+      reads.push(response.json().then(body => body.auto_recovery_status.state))
     }
   })
   await openRecovery(page, 'PENDING')
@@ -205,7 +205,7 @@ test('C12 已结算失败后自动跟进恢复，退避降频，终态停止并�
   await expect(overview).toContainText('退避等待')
   await setRecovery(page, 'EXECUTING')
   await page.clock.fastForward(10000)
-  expect(reads).toEqual(['PENDING', 'SCHEDULED'])
+  expect(await Promise.all(reads)).toEqual(['PENDING', 'SCHEDULED'])
   await page.clock.fastForward(21000)
   await expect(overview).toContainText('核验执行中')
   await setRecovery(page, 'ACCEPTED')
@@ -217,7 +217,7 @@ test('C12 已结算失败后自动跟进恢复，退避降频，终态停止并�
   await link.click()
   await expect(page).toHaveURL(/\/runs\/run_successor$/)
   await expect(overview.locator('[data-state="PASSED"]')).toHaveText('已通过')
-  expect(reads).toEqual(['PENDING', 'SCHEDULED', 'EXECUTING', 'ACCEPTED'])
+  expect(await Promise.all(reads)).toEqual(['PENDING', 'SCHEDULED', 'EXECUTING', 'ACCEPTED'])
 })
 
 test('C12 无需恢复、人工介入、取消、耗尽和阻断只在手动刷新后改变', async ({ page }) => {

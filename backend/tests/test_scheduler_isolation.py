@@ -15,13 +15,10 @@ from unittest.mock import patch
 from uuid import uuid4
 
 import sqlalchemy as sa
-from strider import control
-from strider.control import LocalExitProof
-from strider.control.models import RunStatus
 
-from strider_console.adapters.strider.dispatch import AtCapacity, Control, Unconfirmed
+from strider_console.adapters.strider.dispatch import Unconfirmed
 from strider_console.adapters.strider.redis_identity import ensure_redis_identity
-from strider_console.dispatcher import cycle, dispatch_starts, reconcile, reconcile_stops
+from strider_console.dispatcher import cycle, reconcile, reconcile_stops
 from strider_console.dispatcher.__main__ import _scheduler_loop
 from strider_console.dispatcher.isolation import DispatchPolicy, RouteTracker, engine_db_lock
 from strider_console.models import (
@@ -151,7 +148,7 @@ def _setup_route_project(engine, pub_root, biz_redis, *, project_id: str, entry:
 
     with engine.begin() as conn:
         conn.execute(project.insert().values(id=project_id, repository=artifacts[build_id]["repository"]))
-        admin_uid = access.create_account(conn, f"adm_{project_id}", "AdminPass_12345678!", [(project_id, "prod")])
+        access.create_account(conn, f"adm_{project_id}", "AdminPass_12345678!", [(project_id, "prod")])
         op_uid = access.create_account(conn, f"op_{project_id}", "OperPass_123456789!")
         admin_tok = access.login(conn, f"adm_{project_id}", "AdminPass_12345678!")["access_token"]
         admin_sess = access.authenticate(conn, f"Bearer {admin_tok}", "member.grant")
@@ -1110,3 +1107,62 @@ def test_operation_io_deadline_clamps_timeouts_and_preserves_claims_on_expiry(
         assert held == 1
     finally:
         tracker.close(wait=True)
+
+
+def test_cancel_queued_work_releases_route_probe_and_dedup_slots():
+    """固定占满执行线程，让取消发生在入队后、执行前，覆盖三条通道。"""
+    clock = [0.0]
+    policy = DispatchPolicy(max_workers=2, stop_workers=1, maintenance_workers=1, route_failure_threshold=1)
+    tracker = RouteTracker(policy, clock=lambda: clock[0])
+    unblock = threading.Event()
+    try:
+        for lane in ("normal", "stop", "maintenance"):
+            executor = tracker.executor_for(lane)
+            blockers = [executor.submit(unblock.wait) for _ in range(tracker.pool_snapshot()[lane]["max_workers"])]
+            key = "queued:" + lane
+            route = ("test", lane)
+            if lane == "maintenance":
+                future, reason = tracker.submit_maintenance(key, lambda: None)
+            else:
+                assert tracker.try_acquire(route)
+                tracker.release(route, transport_failed=True)
+                clock[0] += policy.route_backoff_base_sec
+                future, reason = tracker.submit(lane, route, item_id=key, fn=lambda: None)
+                assert tracker.snapshot()[route]["probing"]
+            assert reason is None and tracker.pool_snapshot()[lane]["queued"] == 1
+            assert future.cancel() and future.cancelled()
+            assert not tracker.is_item_active(key)
+            assert tracker.total_in_flight(lane) == 0
+            if lane != "maintenance":
+                assert tracker.snapshot()[route]["consecutive_failures"] == 1
+                assert tracker.try_acquire(route, item_id=key)
+                tracker.release(route, item_id=key)
+            unblock.set()
+            for blocker in blockers:
+                blocker.result(timeout=5)
+            unblock.clear()
+    finally:
+        unblock.set()
+        tracker.close()
+
+
+def test_rejected_submission_cannot_run_later_or_release_a_reused_key():
+    """线程池可能在入队后才发现无法创建线程，后续同键重试不能连带执行旧任务。"""
+    import pytest
+
+    tracker = RouteTracker(DispatchPolicy(max_workers=2))
+    calls = []
+    route = ("test", "start")
+    try:
+        with patch.object(threading.Thread, "start", side_effect=RuntimeError("thread unavailable")):
+            with pytest.raises(RuntimeError, match="thread unavailable"):
+                tracker.submit("normal", route, item_id="same", fn=lambda: calls.append("rejected"))
+        assert tracker.total_in_flight() == 0
+        future, reason = tracker.submit("normal", route, item_id="same", fn=lambda: calls.append("accepted"))
+        assert reason is None
+        future.result(timeout=5)
+    finally:
+        tracker.close(wait=True)
+    assert calls == ["accepted"]
+    assert not tracker.is_item_active("same")
+    assert tracker.total_in_flight() == 0

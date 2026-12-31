@@ -8,6 +8,9 @@ from pathlib import Path
 
 import pytest
 from redis import Redis
+from redis.backoff import NoBackoff
+from redis.exceptions import ConnectionError as RedisConnectionError, TimeoutError as RedisTimeoutError
+from redis.retry import Retry
 
 from tests._sqlite_compat import make_sqlite_engine
 
@@ -52,20 +55,25 @@ class LocalRedisInstance:
                 "--loglevel",
                 "warning",
             ],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.PIPE,
         )
-        deadline = time.monotonic() + 5.0
-        while time.monotonic() < deadline:
-            try:
-                with self.client() as client:
-                    if client.ping():
-                        return
-            except Exception:
-                time.sleep(0.05)
-        err = self.proc.stderr.read().decode("utf-8", "replace") if self.proc.stderr else ""
-        self.stop(save=False)
-        raise RuntimeError(f"redis-server 启动失败: {err}")
+        try:
+            # 端口从探测到绑定有窗口，必须确认响应来自本次子进程。启动只用外层截止控制重试。
+            deadline = time.monotonic() + 5.0
+            with Redis(**self.endpoint, socket_connect_timeout=0.2, socket_timeout=0.2,
+                       retry=Retry(NoBackoff(), 0)) as probe:
+                while self.proc.poll() is None and time.monotonic() < deadline:
+                    try:
+                        info = probe.info("server")
+                    except (RedisConnectionError, RedisTimeoutError):
+                        time.sleep(0.02)
+                        continue
+                    if info.get("process_id") != self.proc.pid:
+                        raise RuntimeError("redis-server 测试端口已被其他进程占用")
+                    return
+            raise RuntimeError(f"redis-server 未就绪，退出码 {self.proc.poll()}")
+        except BaseException:
+            self.stop(save=False)
+            raise
 
     def client(self, *, decode_responses: bool = True) -> Redis:
         return Redis(
@@ -83,20 +91,19 @@ class LocalRedisInstance:
     def stop(self, *, save: bool = True) -> None:
         if self.proc is None:
             return
-        if self.proc.poll() is None:
-            if save:
+        proc = self.proc
+        try:
+            if save and proc.poll() is None:
+                self.save_rdb()
+        finally:
+            if proc.poll() is None:
+                proc.terminate()
                 try:
-                    with self.client() as client:
-                        client.save()
-                except Exception:
-                    pass
-            self.proc.terminate()
-            try:
-                self.proc.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                self.proc.kill()
-                self.proc.wait(timeout=5)
-        self.proc = None
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait(timeout=5)
+            self.proc = None
 
     def restart(self, *, save: bool = True) -> str:
         self.stop(save=save)

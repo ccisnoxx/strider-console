@@ -737,15 +737,21 @@ def main() -> int:
         ):
             app = create_app()
             _recovery_fixture(app, engine)
-            server = make_server("127.0.0.1", port, app, threaded=True)
+            stopping = False
 
             def _stop(_sig, _frame):
-                server.shutdown()
+                nonlocal stopping
+                stopping = True
 
+            # shutdown() 必须由服务循环以外的线程调用。信号只置位，主线程自行结束并释放端口。
             signal.signal(signal.SIGTERM, _stop)
             signal.signal(signal.SIGINT, _stop)
-            print(f"Strider Console E2E server listening on http://127.0.0.1:{port}", flush=True)
-            server.serve_forever()
+            with make_server("127.0.0.1", port, app, threaded=True) as server:
+                server.timeout = 0.2
+                print(f"Strider Console E2E server listening on http://127.0.0.1:{server.server_port}", flush=True)
+                while not stopping:
+                    server.handle_request()
+            engine.dispose()
     return 0
 
 

@@ -39,7 +39,8 @@ jobs:
       - name: Install dependencies, test, and build
         run: |
           npm --prefix frontend ci --no-audit --no-fund
-          npm --prefix frontend run test
+          npm --prefix frontend run test -- --reporter=default --reporter=json --outputFile.json="$RUNNER_TEMP/vitest.json"
+          python3 scripts/ci_replay.py --frontend vitest "$RUNNER_TEMP/vitest.json"
           npm --prefix frontend run build
           python scripts/verify-migration-references --root frontend/dist
 
@@ -70,17 +71,20 @@ jobs:
       - name: Install frontend dependencies, Chromium, and build UI
         run: |
           npm --prefix frontend ci --no-audit --no-fund
-          npx --prefix frontend playwright install --with-deps chromium
+          npx --prefix frontend playwright install --with-deps --only-shell chromium
           npm --prefix frontend run build
           python scripts/verify-migration-references --root frontend/dist
 
       - name: Run Playwright browser E2E & mobile layout smoke tests
-        run: npm --prefix frontend run test:e2e
+        run: |
+          export PLAYWRIGHT_JSON_OUTPUT_FILE="$RUNNER_TEMP/playwright.json"
+          npm --prefix frontend run test:e2e -- --reporter=list,json
+          python scripts/ci_replay.py --frontend playwright "$PLAYWRIGHT_JSON_OUTPUT_FILE"
 
   backend-unit-and-offline-gates:
     name: Backend Unit Tests & Offline Gates
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 35
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -103,17 +107,26 @@ jobs:
       - name: Verify historical migration reference policy
         run: python scripts/verify-migration-references
 
-      - name: Setup Node.js
+      - name: Setup Node.js for script runner tests
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "22"
-          cache: "npm"
-          cache-dependency-path: "frontend/package-lock.json"
 
-      - name: Build the UI served by the Flask acceptance tests
+      - name: Build the Console image and test its packaged UI
         run: |
-          npm --prefix frontend ci --no-audit --no-fund
-          npm --prefix frontend run build
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          docker compose --env-file deploy/production/.env.example -f deploy/production/compose.yaml config --quiet
+          docker build -f deploy/compose/console.Dockerfile -t console-ci:"$GITHUB_RUN_ID" .
+          image=$(docker image inspect --format '{{.Id}}' console-ci:"$GITHUB_RUN_ID")
+          echo "CONSOLE_IMAGE $image"
+          docker run --rm --network none "$image" python -m strider_console.dispatcher --help
+          docker run --rm --network none "$image" alembic -c /console/alembic.ini heads | grep -Fx "$(jq -er '.console.schema_revision' release-manifest.json) (head)"
+          container=$(docker create --network none "$image")
+          trap 'docker rm -v "$container"' EXIT
+          docker cp "$container:/console/ui" frontend/dist
+          test -s frontend/dist/index.html
+          python scripts/verify-migration-references --root frontend/dist
+          find frontend/dist -type f -print0 | sort -z | xargs -0 sha256sum | sha256sum
 
       - name: Provide redis-server for isolated restart tests
         run: |
@@ -128,13 +141,28 @@ jobs:
       - name: Run backend tests outside the dedicated Docker suite
         env:
           PYTHONPATH: backend/src:backend:scripts
-        run: pytest backend/tests --rootdir=. -p ci_replay -q --junitxml="$RUNNER_TEMP/backend-tests.xml"
+        run: pytest backend/tests --rootdir=. -p ci_replay -q --durations=12 --junitxml="$RUNNER_TEMP/backend-tests.xml"
 
-      - name: Require zero skips and both schema checks in the backend suite
+      - name: Compare backend passes and isolated cases with full collection
+        env:
+          PYTHONPATH: backend/src:backend:scripts
+          CONSOLE_A09_SCALE: "1"
+          CONSOLE_TEST_USE_MYSQL: "1"
+          CONSOLE_C06_MYSQL_SOCKET: ${{ runner.temp }}/collect-only.sock
+          CONSOLE_C03_DOCKER_IMAGE: collect-only
         run: python scripts/ci_replay.py "$RUNNER_TEMP/backend-tests.xml"
 
       - name: Run local-smoke E2E acceptance gate
         run: python scripts/verify-e2e-live --mode local-smoke --json
+
+      - name: Check MySQL lock waits, real histograms and four receipt budgets
+        run: |
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          docker context create ci-extended --docker host=unix:///var/run/docker.sock
+          trap 'docker context rm ci-extended' EXIT
+          wheel=$(jq -er '.strider.wheel_filename' release-manifest.json)
+          python scripts/replay-console --context ci-extended --suite extended \
+            --wheel ".delivery/$wheel" --output "$RUNNER_TEMP/extended"
 
   backend-replay:
     name: ${{ matrix.name }}
@@ -144,11 +172,11 @@ jobs:
       matrix:
         include:
           - name: Isolated MySQL, Docker and Worker Regression
-            suites: ci g1
+            suites: ci g1 scale
           - name: Recovery and Task Chains
             suites: g2 c10
-          - name: Faults, Capacity and Upgrade Rollback
-            suites: faults scale upgrade
+          - name: Faults and Upgrade Rollback
+            suites: faults upgrade
             previous: 73b46ab2655dfa3a69c17ff579a9fe007e871351
     runs-on: ubuntu-latest
     timeout-minutes: 35
@@ -220,6 +248,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Setup pinned Strider environment
         uses: ./.github/actions/setup-strider-env
@@ -254,12 +284,20 @@ jobs:
           PY
 
       - name: Run live MySQL 8 migration roundtrip and live Redis 7 Lua CAS E2E gate
-        run: >-
-          python scripts/verify-e2e-live
-          --mode local-smoke
-          --mysql-url "mysql+pymysql://strider_ci:ci_user_password_ephemeral@127.0.0.1:3306/strider_console_ci"
-          --redis-url "redis://127.0.0.1:6379/0"
-          --json
+        env:
+          GIT_TERMINAL_PROMPT: "0"
+        run: |
+          wheel=$(jq -er '.strider.wheel_filename' release-manifest.json)
+          revision=$(jq -er '.strider.commit | select(test("^[0-9a-f]{40}$"))' release-manifest.json)
+          upstream="$RUNNER_TEMP/strider-source"
+          git init --quiet "$upstream"
+          git -C "$upstream" fetch --no-tags --depth=1 https://github.com/ccisnoxx/strider.git "$revision"
+          python scripts/verify-e2e-live --mode local-smoke \
+            --require-published --check-remote --wheel ".delivery/$wheel" --strider-repo "$upstream" \
+            --mysql-url "mysql+pymysql://strider_ci:ci_user_password_ephemeral@127.0.0.1:3306/strider_console_ci" \
+            --redis-url "redis://127.0.0.1:6379/0" \
+            --write-evidence "$RUNNER_TEMP/live.json" --json
+          sha256sum "$RUNNER_TEMP/live.json"
 
       - name: Verify retention pruner dry-run against live MySQL 8 schema
         env:
@@ -272,3 +310,13 @@ jobs:
         run: |
           alembic -c backend/alembic.ini upgrade head
           python -m strider_console.services.retention --dry-run --json
+
+      - name: Build and smoke-test the isolated Node Agent image
+        run: |
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          docker compose --env-file deploy/production/.env.example -f deploy/production/node-agent.compose.yaml config --quiet
+          docker build -f deploy/compose/node-agent.Dockerfile -t agent-ci:"$GITHUB_RUN_ID" .
+          image=$(docker image inspect --format '{{.Id}}' agent-ci:"$GITHUB_RUN_ID")
+          echo "NODE_AGENT_IMAGE $image"
+          docker run --rm --network none "$image" python -m strider_console.node_agent --help
+          docker run --rm --network none "$image" docker --version

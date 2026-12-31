@@ -78,6 +78,11 @@ def test_github_actions_ci_matches_release_manifest_and_security_invariants():
         "pytest backend/tests --rootdir=. -p ci_replay",
         'python scripts/ci_replay.py "$RUNNER_TEMP/backend-tests.xml"',
         "scripts/verify-e2e-live",
+        "--require-published --check-remote --wheel",
+        "--frontend vitest",
+        "--frontend playwright",
+        "docker build -f deploy/compose/console.Dockerfile",
+        "docker build -f deploy/compose/node-agent.Dockerfile",
         "strider_console.services.retention --dry-run",
         "scripts/sync-reason-codes.py --check",
         "scripts/verify-migration-references",
@@ -106,6 +111,12 @@ def test_ci_replay_covers_each_suite_once_on_dedicated_runners(monkeypatch):
     ci = yaml.safe_load((ROOT / ".github/workflows/ci.yml").read_text())
     replay = ci["jobs"]["backend-replay"]
     assert replay["runs-on"] == "ubuntu-latest" and "if" not in replay
+    regular = ci["jobs"]["backend-unit-and-offline-gates"]
+    assert "if" not in regular and regular["runs-on"] == "ubuntu-latest"
+    extended = next(s for s in regular["steps"] if "--suite extended" in s.get("run", ""))
+    assert "if" not in extended and "github-hosted" in extended["run"]
+    collection = next(s for s in regular["steps"] if "python scripts/ci_replay.py" in s.get("run", ""))
+    assert collection["env"]["CONSOLE_A09_SCALE"] == "1" and collection["env"]["CONSOLE_C06_MYSQL_SOCKET"]
     strategy = replay["strategy"]
     lanes = strategy["matrix"]["include"]
     assert 1 <= strategy["max-parallel"] <= 3 and len(lanes) == 3
@@ -180,6 +191,39 @@ def test_ci_backend_requires_all_redis_and_schema_checks_and_rejects_any_skip(tm
     tree.write(xml)
     with pytest.raises(ValueError, match="跳过"):
         verify(xml)
+
+
+def test_ci_rejects_unassigned_parameter_and_overlapping_suites():
+    ci = runpy.run_path(str(ROOT / "scripts/ci_replay.py"))
+    verify = ci["verify_coverage"]
+    isolated = ci["replay_cases"]() + ci["extended_cases"]()
+    ordinary = "backend/tests/test_cron.py::CalendarTests::test_every_minute_across_gap[::1]"
+    passed = {"backend.tests.test_cron.CalendarTests::test_every_minute_across_gap[::1]"}
+    verify(passed, isolated + [ordinary])
+    with pytest.raises(ValueError, match="覆盖不一致"):
+        verify(passed, isolated + [ordinary, "backend/tests/test_hidden.py::test_case[mysql]"])
+    with pytest.raises(ValueError, match="重叠"):
+        verify(passed | {ci["junit_id"](isolated[-1])}, isolated + [ordinary])
+
+
+def test_frontend_reports_reject_incomplete_or_retried_runs():
+    verify = runpy.run_path(str(ROOT / "scripts/ci_replay.py"))["verify_frontend"]
+    unit = dict(success=True, numTotalTests=1, numPassedTests=1, numPendingTests=0, numTodoTests=0,
+                numFailedTests=0, testResults=[{"assertionResults": [{"status": "passed"}]}])
+    verify("vitest", unit)
+    for key in ("numPendingTests", "numTodoTests", "numFailedTests"):
+        with pytest.raises(ValueError):
+            verify("vitest", {**unit, key: 1})
+    case = {"expectedStatus": "passed", "results": [{"status": "passed"}]}
+    browser = dict(errors=[], stats=dict(expected=1, unexpected=0, skipped=0, flaky=0),
+                   suites=[{"suites": [{"specs": [{"tests": [case]}]}]}])
+    verify("playwright", browser)
+    for key in ("skipped", "flaky", "unexpected"):
+        with pytest.raises(ValueError):
+            verify("playwright", dict(browser, stats={**browser["stats"], key: 1}))
+    case["results"].insert(0, {"status": "failed"})
+    with pytest.raises(ValueError):
+        verify("playwright", browser)
 
 
 def test_grafana_dashboards_and_prometheus_alerts_reference_only_real_metrics():

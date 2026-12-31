@@ -22,7 +22,7 @@ import sqlalchemy as sa
 from strider_console.io_deadline import (
     IoDeadlineExceeded,
     operation_deadline,
-    remaining_io_timeout,
+    remaining_io_timeout as remaining_io_timeout,
 )
 
 log = logging.getLogger(__name__)
@@ -191,9 +191,12 @@ class _PoolState:
     max_workers: int
     max_queued: int
     running: int = 0
-    queued: int = 0
     rejected_queue_full: int = 0
     queued_since: dict[str, float] = field(default_factory=dict)
+
+    @property
+    def queued(self) -> int:
+        return len(self.queued_since)
 
 
 class RouteTracker:
@@ -477,13 +480,11 @@ class RouteTracker:
                 state.probing = True
             state.in_flight += 1
             self._active_items.add(item_id)
-            acct.queued += 1
             acct.queued_since[item_id] = t
 
         def _run_wrapped() -> None:
             with self._lock:
-                acct.queued = max(0, acct.queued - 1)
-                acct.queued_since.pop(item_id, None)
+                del acct.queued_since[item_id]
                 acct.running += 1
             outcome = OUTCOME_NOOP
             try:
@@ -501,18 +502,42 @@ class RouteTracker:
                     acct.running = max(0, acct.running - 1)
                     self._release_locked(route, outcome=outcome, item_id=item_id)
 
-        try:
-            return executor.submit(_run_wrapped), None
-        except Exception:
+        return self._submit_queued(executor, acct, item_id, _run_wrapped, route), None
+
+    def _submit_queued(self, executor, acct: _PoolState, item_id: str, run, route: RouteKey | None = None) -> Future:
+        # Future 在执行前被取消时不会进入 run 的 finally，预留的队列和路由名额仍需归还。
+        def rollback():
             with self._lock:
-                acct.queued = max(0, acct.queued - 1)
-                acct.queued_since.pop(item_id, None)
-                self._active_items.discard(item_id)
-                state = self._state(route)
-                state.in_flight = max(0, state.in_flight - 1)
-                if probed:
-                    state.probing = False
-            raise
+                del acct.queued_since[item_id]
+                if route is None:
+                    self._active_items.remove(item_id)
+                else:
+                    self._release_locked(route, item_id=item_id, outcome=OUTCOME_NOOP)
+
+        def on_done(future):
+            if future.cancelled():
+                rollback()
+
+        # ThreadPoolExecutor 先入队再启动线程。若启动失败，队列内的旧任务可能被
+        # 其他线程领取。只等待本次提交的结果，不在持有 tracker 锁时进入执行器。
+        submitted = threading.Lock()
+        accepted = False
+
+        def run_if_accepted():
+            with submitted:
+                if not accepted:
+                    return
+            run()
+
+        with submitted:
+            try:
+                future = executor.submit(run_if_accepted)
+            except BaseException:
+                rollback()
+                raise
+            accepted = True
+        future.add_done_callback(on_done)
+        return future
 
     def submit_maintenance(
         self,
@@ -533,13 +558,11 @@ class RouteTracker:
                 acct.rejected_queue_full += 1
                 return None, "queue_full"
             self._active_items.add(item_id)
-            acct.queued += 1
             acct.queued_since[item_id] = self._clock()
 
         def _run_maint() -> None:
             with self._lock:
-                acct.queued = max(0, acct.queued - 1)
-                acct.queued_since.pop(item_id, None)
+                del acct.queued_since[item_id]
                 acct.running += 1
             try:
                 with operation_deadline(
@@ -557,14 +580,7 @@ class RouteTracker:
                     acct.running = max(0, acct.running - 1)
                     self._active_items.discard(item_id)
 
-        try:
-            return executor.submit(_run_maint), None
-        except Exception:
-            with self._lock:
-                acct.queued = max(0, acct.queued - 1)
-                acct.queued_since.pop(item_id, None)
-                self._active_items.discard(item_id)
-            raise
+        return self._submit_queued(executor, acct, item_id, _run_maint), None
 
     def pool_snapshot(self) -> dict[str, dict]:
         """返回各隔离执行池的跨周期实时运行与排队总量，供监控与压测验收使用。"""
