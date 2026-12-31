@@ -19,6 +19,33 @@ def replay_cases():
     return cases
 
 
+def replay_parts(names):
+    """按实测相对代价分两份，不改变清单、参数或任何测试预算。"""
+    def cost(name):
+        # 280 项首轮逐项计时的近似秒数。500,001 行的两种提交密度相差约 28 秒。
+        module, case = name.split("::", 1)
+        if module != "backend/tests/test_c03_execution.py":
+            return 0.25
+        if case == "test_real_worker_large_settlement[100-local]":
+            return 60
+        if case == "test_real_worker_large_settlement[1000-local]":
+            return 35
+        if case.startswith("test_ambiguous_creation_needs_actual_container["):
+            return 12
+        return 4 if case.endswith("docker]") else 2.25
+
+    parts = [[], []]
+    loads = [0, 0]
+    limit = (len(names) + 1) // 2
+    for name in sorted(names, key=cost, reverse=True):
+        index = min(range(2), key=lambda i: (len(parts[i]) >= limit, loads[i]))
+        parts[index].append(name)
+        loads[index] += cost(name)
+    # 两个数据库分别先、后执行最重的写入，避免一起写入 100 万行。
+    parts[1].reverse()
+    return parts
+
+
 def extended_cases():
     cases = (TESTS / "replay_extended.txt").read_text().splitlines()
     if len(cases) != 11 or len(set(cases)) != 11 or set(cases).intersection(replay_cases()):

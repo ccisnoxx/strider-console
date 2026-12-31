@@ -28,7 +28,7 @@ from replay_docker import (
 DRIVERS = {
     "g1": ("g1_acceptance", "g1_worker", "success nonzero dead stop missing unavailable baseline proof mysql prior_failures pending_root_acks"),
     "g2": ("g2_acceptance", "g2_worker", "none retry checkpoint consume_only deterministic_reseed conflict drain_before drain_after"),
-    "faults": ("g2_faults", "g2_worker", "stop race manual_stop rerun_stop rerun fresh live revoked wire restart backup group_backup threshold auto limit window"),
+    "faults": ("g2_faults", "g2_worker", "stop race manual_stop rerun_stop rerun fresh revoked live wire restart backup group_backup threshold auto limit window"),
     "c10": ("c10_chain", "c10_worker", "task batch taskrerun taskdrift tasktakeover batchtakeover batchpeer tasknodes taskunsettled batchunsettled taskpending batchpending taskpartial batchpartial taskempty batchdue taskexpired batchexpired tasklost taskack batchprior"),
 }
 SUITES = ("special", "scale", *DRIVERS)
@@ -176,12 +176,15 @@ def run_suite(suite, current, services, output, parallel):
         raise ValueError(f"{suite} 清单为空或重复")
 
     if parallel and (suite == "ci" or suite in DRIVERS):
-        # 按原清单交错分配，分散相邻的同类参数。每份独占网络、数据库和证据目录。
+        from ci_replay import replay_parts
+
+        parts = replay_parts(names) if suite == "ci" else (names[::2], names[1::2])
+
         def run_part(index):
             directory = output / f"{suite}-{index}"
             directory.mkdir()
             start = time.monotonic()
-            done = replay(suite, names[index::2], current, services, directory)
+            done = replay(suite, parts[index], current, services, directory)
             print(f"SHARD {directory.name} {len(done)} {time.monotonic() - start:.1f}s", flush=True)
             return done
 

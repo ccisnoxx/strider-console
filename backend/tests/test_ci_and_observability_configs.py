@@ -581,3 +581,43 @@ def test_ci_usage_covers_each_hosted_job():
         assert start["id"] == "usage" and "ci_resources.py ready" in start["run"]
         assert "ci_resources.py finish" in report["run"] and "always()" in report["if"]
         assert work
+
+
+def test_ci_replay_staggers_large_workers_without_changing_manifest(monkeypatch):
+    monkeypatch.syspath_prepend(str(ROOT / "scripts"))
+    from ci_replay import replay_cases, replay_parts
+
+    names = replay_cases()
+    left, right = replay_parts(names)
+    assert len(left) == len(right) == 140
+    assert sorted(left + right) == sorted(names)
+    assert left[0].endswith("::test_real_worker_large_settlement[100-local]")
+    assert right[-1].endswith("::test_real_worker_large_settlement[1000-local]")
+    assert set(left).isdisjoint(right)
+
+
+def test_ci_usage_separates_replay_from_job_and_aligns_samples(monkeypatch, tmp_path, capsys):
+    monkeypatch.syspath_prepend(str(ROOT / "scripts"))
+    import ci_resources
+
+    # 构建时的峰值不能算到 280 项中。空缺的整秒不能被下一秒的读数填补。
+    readings = iter([(1, 0, 9216), (1.5, 80, 4096), (3.1, 180, 3072), (3.2, 190, 3072)])
+    (tmp_path / "ci.json").write_text(json.dumps([[1.2, 50, 2048], [1.8, 110, 1024]]))
+
+    def tick():
+        value = next(readings)
+        if value[0] == 3.1:
+            (tmp_path / "stop").touch()
+        return value
+
+    monkeypatch.setattr(ci_resources, "snapshot", tick)
+    monkeypatch.setattr(ci_resources.time, "time", lambda: 10.0)
+    monkeypatch.setattr(ci_resources.time, "sleep", lambda _: None)
+    monkeypatch.setattr(ci_resources.os, "sysconf", lambda _: 100)
+    ci_resources.sample(tmp_path)
+    report, memory = capsys.readouterr().out.splitlines()
+    results = json.loads(report.removeprefix("CI_USAGE "))
+    assert results["job"]["cpu_seconds"] == 1.9 and results["job"]["peak_mib"] == 9
+    assert results["ci"]["cpu_seconds"] == 0.6 and results["ci"]["peak_mib"] == 4
+    assert memory == "CI_MEMORY_MIB 10 [9,null,3]"
+    assert (tmp_path / "done").exists()
