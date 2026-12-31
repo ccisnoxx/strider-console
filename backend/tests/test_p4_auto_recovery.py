@@ -32,12 +32,10 @@ from strider_console.models import (
     member,
     project,
     release,
-    resource_claim,
     run_event,
     trigger_record,
 )
 from strider_console.services import access, alerts, details, resources, snapshots
-from strider_console.services.snapshots import effective, request_digest
 from strider_console.services.triggers import attach_claims
 from tests.fixtures_release import CURRENT_STRIDER_VERSION
 from tests.fixtures_settlement import observed_governance

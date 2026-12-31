@@ -826,7 +826,7 @@ def test_review_regressions_no_queue_jump_stable_deadline_and_pending_check(tmp_
                 sa.select(crawl_run.c.snapshot).where(crawl_run.c.id == promoted[0]["crawl_run_id"])
             )
             assert snap["parameters"]["threads"] == 7
-            tr_id = conn.scalar(sa.select(trigger_record.c.id).limit(1))
+            assert conn.scalar(sa.select(trigger_record.c.id).limit(1)) is not None
 
         # 3. SQL 三值逻辑防护：用 models.pending_trigger 真实 CHECK 约束建表验证，确保 NULL 不绕过
         ck_expr = next(

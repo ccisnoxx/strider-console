@@ -148,31 +148,3 @@ def redis_factory(tmp_path):
     finally:
         for inst in instances:
             inst.stop(save=False)
-
-
-# 仅用于托管实测分解，记录进程时间，不记录运行参数或业务数据。
-_cpu_by_group = {}
-
-
-@pytest.hookimpl(wrapper=True)
-def pytest_runtest_protocol(item, nextitem):
-    import os
-
-    start = os.times()
-    result = yield
-    end = os.times()
-    group = item.path.name
-    if item.name.startswith(("test_real_worker_large_settlement", "test_receipt_rounds_through_release")):
-        group = item.name
-    totals = _cpu_by_group.setdefault(group, [0, 0, 0])
-    totals[0] += end.user + end.system - start.user - start.system
-    totals[1] += end.children_user + end.children_system - start.children_user - start.children_system
-    totals[2] += end.elapsed - start.elapsed
-    return result
-
-
-def pytest_terminal_summary(terminalreporter):
-    import json
-
-    for group, values in sorted(_cpu_by_group.items()):
-        terminalreporter.write_line("CPU_CASE " + json.dumps([group, *map(lambda x: round(x, 2), values)]))

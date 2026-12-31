@@ -10,7 +10,6 @@ from collections import Counter
 from datetime import UTC, datetime, timedelta
 from importlib.metadata import version
 from unittest.mock import patch
-from uuid import uuid4
 
 import sqlalchemy as sa
 from strider import Request, control
@@ -28,15 +27,13 @@ from strider_console.api import create_app
 from strider_console.dispatcher import cycle
 from strider_console.dispatcher.manual_review import _inventory_work_state, process_manual_review
 from strider_console.models import (
-    crawl_run,
-    dispatch_outbox,
     execution,
     project,
     resource_claim,
     run_event,
     run_operation,
 )
-from strider_console.services import access, details, publications, releases, schedules
+from strider_console.services import access, publications, releases, schedules
 from strider_console.services.evidence import needs_review
 from strider_console.services.snapshots import request_digest
 from tests.fixtures_settlement import observed_governance
@@ -165,7 +162,7 @@ def _setup_env(engine, pub_root, ctrl_redis, biz_redis, *, project_id="books", e
 
     with engine.begin() as conn:
         conn.execute(project.insert().values(id=project_id, repository=artifacts[build_id]["repository"]))
-        admin_uid = access.create_account(conn, f"admin_{project_id}", "AdminPass_12345678!", [(project_id, "prod")])
+        access.create_account(conn, f"admin_{project_id}", "AdminPass_12345678!", [(project_id, "prod")])
         op_uid = access.create_account(conn, f"op_{project_id}", "OperPass_123456789!")
         admin_login = access.login(conn, f"admin_{project_id}", "AdminPass_12345678!")
         admin_sess = access.authenticate(conn, f"Bearer {admin_login['access_token']}", "member.grant")
