@@ -202,7 +202,10 @@ def test_persistent_progress_and_new_arrivals(engine, prefix, arrivals, counts):
     expected = [f"z{prefix:05d}"]
     for tick, count in enumerate(counts):
         engine.dispose()
-        assert ar.schedule_auto_recoveries(engine) == count
+        # NullPool 每笔事务用独立连接。仅在本轮保持 WAL 打开，避免每条候选都触发末连接检查点。
+        # 不开外层事务，轮末关闭全部连接，再重新打开文件核对已提交的进度。
+        with engine.connect():
+            assert ar.schedule_auto_recoveries(engine) == count
         with engine.connect() as conn:
             assert conn.scalar(sa.select(sa.func.count()).select_from(crawl_run).where(
                 crawl_run.c.recovery_evaluation == "policy_mismatch"
