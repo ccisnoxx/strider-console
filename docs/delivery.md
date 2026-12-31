@@ -144,7 +144,7 @@ print('Web isolation OK')
 
 PR 和 main 的 [CI](../.github/workflows/ci.yml) 在 GitHub 托管运行器上执行。Action 使用原生 Node.js 24 运行时，前端项目仍用 Node.js 22。
 
-- Vitest 和 Playwright 都核对 JSON 报告。空报告、跳过、待实现、预期失败和重试后通过均不予接受。浏览器只安装项目使用的 Chromium headless shell。
+- [Vitest 报告器](../frontend/ci-reporter.ts)核对原始状态、预期失败标志和重试次数，Playwright 逐条核对 JSON 报告。空报告、跳过、待实现、预期失败和重试后通过均不予接受。浏览器只安装项目使用的 Chromium headless shell。
 - 常规后端作业从刚构建的 Console 镜像提取前端，检查派发入口、Alembic 版本和静态文件，再运行 Flask 验收。Redis 服务端来自清单固定的镜像。测试夹具核对回环端口上的 Redis 进程身份，使用临时目录。
 - 仅 CI 通过 `-p ci_replay` 加载[分组插件](../scripts/ci_replay.py)。常规 JUnit 不允许重复、跳过或失败，[129 项 Redis 用例](../backend/tests/ci_redis_cases.txt)和两个 schema 检查必须各通过一次。再次开启 MySQL、Docker 和大规模开关收集完整参数名，逐名比对常规通过项及两份实机分组的并集。实机结果各自按清单验证，任何一组遗漏都不通过。
 - 常规作业随后在同一运行器的空引擎执行 [extended](../backend/tests/replay_extended.txt)。包括 6 项真实锁等待与超时、真实业务库直方图与深链接，以及 4 项 500,001 行回执核销，交叉验证两种提交密度与默认、指定时间预算。分容器时报告 MySQL 表空间大小，不能据此推算磁盘峰值。
@@ -155,7 +155,7 @@ PR 和 main 的 [CI](../.github/workflows/ci.yml) 在 GitHub 托管运行器上�
 
 #### 业务链、容量与升级回退
 
-PR、main 推送和手动 CI 均执行下表三组实机回归。矩阵最多并发三个托管运行器，每组限时 35 分钟。组内串行，共用一次当前镜像构建，每个分组结束后检查容器、卷和自建网络均已清空。同一引用的新运行取消旧运行。任一组失败不会中止其他组，也不能通过整轮 CI。
+PR、main 推送和手动 CI 均执行下表三组实机回归。矩阵最多并发三个托管运行器，每组限时 35 分钟。宿主机只准备并验证 wheel，依赖安装、`pip check` 和实装兼容性探测均在重放镜像中执行。组内串行，共用一次当前镜像构建，每个分组结束后检查容器、卷和自建网络均已清空。同一引用的新运行取消旧运行。任一组失败不会中止其他组，也不能通过整轮 CI。
 
 | 重放分组 | 验收内容 |
 | --- | --- |

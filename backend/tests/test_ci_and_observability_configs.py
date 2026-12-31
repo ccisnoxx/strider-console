@@ -45,6 +45,11 @@ def test_github_actions_ci_matches_release_manifest_and_security_invariants():
 
     assert ci["permissions"] == {"contents": "read"}
     assert "concurrency" in ci
+    assert action["inputs"]["wheel-only"]["default"] == "false"
+    assert [
+        name for name, job in ci["jobs"].items()
+        for step in job["steps"] if step.get("with", {}).get("wheel-only") == "true"
+    ] == ["backend-replay"]
     jobs = ci["jobs"]
     assert {"frontend-build", "frontend-e2e", "backend-unit-and-offline-gates", "live-mysql8-and-redis7-e2e"} <= set(jobs)
 
@@ -79,8 +84,8 @@ def test_github_actions_ci_matches_release_manifest_and_security_invariants():
         'python scripts/ci_replay.py "$RUNNER_TEMP/backend-tests.xml"',
         "scripts/verify-e2e-live",
         "--require-published --check-remote --wheel",
-        "--frontend vitest",
-        "--frontend playwright",
+        "--reporter=./ci-reporter.ts",
+        "--playwright",
         "docker build -f deploy/compose/console.Dockerfile",
         "docker build -f deploy/compose/node-agent.Dockerfile",
         "strider_console.services.retention --dry-run",
@@ -206,24 +211,18 @@ def test_ci_rejects_unassigned_parameter_and_overlapping_suites():
         verify(passed | {ci["junit_id"](isolated[-1])}, isolated + [ordinary])
 
 
-def test_frontend_reports_reject_incomplete_or_retried_runs():
-    verify = runpy.run_path(str(ROOT / "scripts/ci_replay.py"))["verify_frontend"]
-    unit = dict(success=True, numTotalTests=1, numPassedTests=1, numPendingTests=0, numTodoTests=0,
-                numFailedTests=0, testResults=[{"assertionResults": [{"status": "passed"}]}])
-    verify("vitest", unit)
-    for key in ("numPendingTests", "numTodoTests", "numFailedTests"):
-        with pytest.raises(ValueError):
-            verify("vitest", {**unit, key: 1})
+def test_playwright_rejects_incomplete_or_retried_runs():
+    verify = runpy.run_path(str(ROOT / "scripts/ci_replay.py"))["verify_playwright"]
     case = {"expectedStatus": "passed", "results": [{"status": "passed"}]}
     browser = dict(errors=[], stats=dict(expected=1, unexpected=0, skipped=0, flaky=0),
                    suites=[{"suites": [{"specs": [{"tests": [case]}]}]}])
-    verify("playwright", browser)
+    verify(browser)
     for key in ("skipped", "flaky", "unexpected"):
         with pytest.raises(ValueError):
-            verify("playwright", dict(browser, stats={**browser["stats"], key: 1}))
+            verify(dict(browser, stats={**browser["stats"], key: 1}))
     case["results"].insert(0, {"status": "failed"})
     with pytest.raises(ValueError):
-        verify("playwright", browser)
+        verify(browser)
 
 
 def test_grafana_dashboards_and_prometheus_alerts_reference_only_real_metrics():

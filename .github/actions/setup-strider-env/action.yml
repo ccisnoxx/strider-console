@@ -6,6 +6,10 @@ inputs:
     description: "Python 版本（须与 release-manifest.json 一致）"
     required: false
     default: "3.12"
+  wheel-only:
+    description: "仅准备并校验 wheel，供在独占镜像中安装和验证依赖的重放作业使用"
+    required: false
+    default: "false"
   wheel-url:
     description: "可选：私有/内网 Strider wheel 下载地址（https://）"
     required: false
@@ -30,12 +34,13 @@ runs:
       uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
       with:
         python-version: ${{ inputs.python-version }}
-        cache: "pip"
+        cache: ${{ inputs.wheel-only != 'true' && 'pip' || '' }}
         cache-dependency-path: "backend/requirements.txt"
 
     - name: Provision and verify pinned Strider wheel
       shell: bash
       env:
+        INPUT_WHEEL_ONLY: ${{ inputs.wheel-only }}
         INPUT_WHEEL_URL: ${{ inputs.wheel-url }}
         INPUT_WHEEL_AUTH_HEADER: ${{ inputs.wheel-auth-header }}
         INPUT_STRIDER_REPO_URL: ${{ inputs.strider-repo-url }}
@@ -135,6 +140,8 @@ runs:
         fi
 
         python scripts/verify-delivery "${VERIFY_ARGS[@]}" --wheel "$TARGET_WHEEL" >/dev/null
-        python -m pip install --disable-pip-version-check -r backend/requirements.txt "$TARGET_WHEEL" pytest
-        python -m pip check
-        python scripts/verify-delivery --manifest release-manifest.json --installed --require-exact-version
+        if [ "$INPUT_WHEEL_ONLY" != "true" ]; then
+          python -m pip install --disable-pip-version-check -r backend/requirements.txt "$TARGET_WHEEL" pytest
+          python -m pip check
+          python scripts/verify-delivery --manifest release-manifest.json --installed --require-exact-version
+        fi

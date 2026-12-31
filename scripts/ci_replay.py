@@ -99,31 +99,28 @@ def browser_outcomes(suite):
             yield test["expectedStatus"] == "passed" and [r["status"] for r in test["results"]] == ["passed"]
 
 
-def verify_frontend(kind, report):
-    """前端命令即使退出成功也不能接受跳过、待实现、预期失败或重试后才通过。"""
-    if kind == "vitest":
-        statuses = [case["status"] for file in report["testResults"] for case in file["assertionResults"]]
-        valid = (report["success"] and len(statuses) == report["numTotalTests"] == report["numPassedTests"]
-                 and all(status == "passed" for status in statuses)
-                 and not any(report[k] for k in ("numPendingTests", "numTodoTests", "numFailedTests")))
-        count = len(statuses)
-    else:
-        stats = report["stats"]
-        count = stats["expected"]
-        outcomes = list(browser_outcomes(report))
-        valid = (not report["errors"] and not any(stats[k] for k in ("unexpected", "skipped", "flaky"))
-                 and len(outcomes) == count and all(outcomes))
-    if not valid or count < 1:
-        raise ValueError(f"{kind} 必须有测试且全部直接通过")
-    print(f"PASS {kind} {count}")
+def verify_playwright(report):
+    """浏览器测试须全部首次通过，包括嵌套套件内的每个项目。"""
+    stats = report["stats"]
+    count = stats["expected"]
+    outcomes = list(browser_outcomes(report))
+    if (
+        report["errors"]
+        or any(stats[k] for k in ("unexpected", "skipped", "flaky"))
+        or count < 1
+        or len(outcomes) != count
+        or not all(outcomes)
+    ):
+        raise ValueError("Playwright 必须有测试且全部直接通过")
+    print(f"PASS playwright {count}")
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("report", type=Path)
-    parser.add_argument("--frontend", choices=("vitest", "playwright"))
+    parser.add_argument("--playwright", action="store_true")
     args = parser.parse_args()
-    if args.frontend:
-        verify_frontend(args.frontend, json.loads(args.report.read_text()))
+    if args.playwright:
+        verify_playwright(json.loads(args.report.read_text()))
     else:
         verify_coverage(verify_backend(args.report), expanded_collection())

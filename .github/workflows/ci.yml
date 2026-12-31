@@ -39,8 +39,7 @@ jobs:
       - name: Install dependencies, test, and build
         run: |
           npm --prefix frontend ci --no-audit --no-fund
-          npm --prefix frontend run test -- --reporter=default --reporter=json --outputFile.json="$RUNNER_TEMP/vitest.json"
-          python3 scripts/ci_replay.py --frontend vitest "$RUNNER_TEMP/vitest.json"
+          npm --prefix frontend run test -- --reporter=default --reporter=./ci-reporter.ts
           npm --prefix frontend run build
           python scripts/verify-migration-references --root frontend/dist
 
@@ -79,7 +78,7 @@ jobs:
         run: |
           export PLAYWRIGHT_JSON_OUTPUT_FILE="$RUNNER_TEMP/playwright.json"
           npm --prefix frontend run test:e2e -- --reporter=list,json
-          python scripts/ci_replay.py --frontend playwright "$PLAYWRIGHT_JSON_OUTPUT_FILE"
+          python scripts/ci_replay.py --playwright "$PLAYWRIGHT_JSON_OUTPUT_FILE"
 
   backend-unit-and-offline-gates:
     name: Backend Unit Tests & Offline Gates
@@ -194,10 +193,11 @@ jobs:
           path: .delivery/previous
           persist-credentials: false
 
-      - name: Setup pinned Strider environment
+      - name: Verify pinned wheel for the isolated test image
         uses: ./.github/actions/setup-strider-env
         with:
           python-version: "3.12"
+          wheel-only: "true"
           wheel-url: ${{ secrets.STRIDER_WHEEL_URL }}
           wheel-auth-header: ${{ secrets.STRIDER_WHEEL_AUTH_HEADER }}
           strider-repo-url: ${{ vars.STRIDER_REPO_URL }}
