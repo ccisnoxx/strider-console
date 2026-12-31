@@ -144,9 +144,9 @@ jobs:
       matrix:
         include:
           - name: Isolated MySQL, Docker and Worker Regression
-            suites: ci
-          - name: Settlement, Recovery and Task Chains
-            suites: g1 g2 c10
+            suites: ci g1
+          - name: Recovery and Task Chains
+            suites: g2 c10
           - name: Faults, Capacity and Upgrade Rollback
             suites: faults scale upgrade
             previous: 73b46ab2655dfa3a69c17ff579a9fe007e871351

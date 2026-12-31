@@ -166,8 +166,11 @@ def main():
     args = parser.parse_args()
     if not __debug__ or args.context in ("", "default", "desktop-linux"):
         parser.error("必须开启断言并指定一次性独占引擎")
-    if len(set(args.suite)) != len(args.suite) or (len(args.suite) > 1 and {"all", "ci"} & set(args.suite)):
-        parser.error("不能重复分组，all 与 ci 需单独运行")
+    selected = set(args.suite)
+    if len(selected) != len(args.suite) or ("all" in selected and len(selected) > 1):
+        parser.error("不能重复分组，all 需单独运行")
+    if {"ci", "special"} <= selected:
+        parser.error("ci 已包含 special 的全部专项")
     suites = SUITES if args.suite == ["all"] else args.suite
     os.environ.pop("DOCKER_HOST", None)
     os.environ.pop("CONSOLE_RELEASE_MANIFEST", None)
