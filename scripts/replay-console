@@ -185,7 +185,7 @@ def replay(suite, expected, current, services, output):
             print(f"CASE {suite} {case}", flush=True)
             if is_pytest:
                 options = ["-W", "error::DeprecationWarning", "--durations=12"] if suite in ("ci", "extended") else ["-s"]
-                command = ["-m", "pytest", "-p", "no:cacheprovider", "--tb=short", "--show-capture=no",
+                command = ["-m", "pytest", "-o", "junit_logging=out-err", "-p", "no:cacheprovider", "--tb=short", "--show-capture=no",
                            "-q", *options, "--junitxml=/tmp/result.xml", *expected]
             else:
                 command = [f"backend/tests/{driver}.py", case]
@@ -198,6 +198,10 @@ def replay(suite, expected, current, services, output):
                 if is_pytest:
                     xml = output / (suite + ".xml")
                     docker("cp", ident + ":/tmp/result.xml", str(xml))
+                    for case in ET.parse(xml).iter("testcase"):
+                        for line in (case.findtext("system-out") or "").splitlines():
+                            if line.startswith("WORKER_CPU "):
+                                print(line, flush=True)
                     timings = verify_results(expected, xml)
                     completed.extend(timings)
                     if suite == "ci":
