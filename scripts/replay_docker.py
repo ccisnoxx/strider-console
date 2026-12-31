@@ -2,11 +2,13 @@
 
 import hashlib
 import os
+import re
 import secrets
 import shutil
 import subprocess
 import sys
 import tempfile
+import time
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -18,6 +20,26 @@ DOCKER_MOUNTS = ["-v", "/usr/bin/docker:/usr/bin/docker:ro", "-v", "/var/run/doc
 
 def docker(*args, timeout=90, env=None):
     return subprocess.check_output(["docker", *args], text=True, timeout=timeout, env=env).strip()
+
+
+def ensure_service_image(image):
+    """构建缓存不保证提供可供 docker create 使用的本地标签。"""
+    if docker("image", "ls", "--quiet", "--", image):
+        print("SERVICE_IMAGE local", image, flush=True)
+        return
+    for delay in (0, 2, 5):
+        if delay:
+            time.sleep(delay)
+        result = subprocess.run(["docker", "pull", "--quiet", "--", image],
+                                text=True, stderr=subprocess.PIPE, timeout=180)
+        if result.stderr:
+            print(result.stderr, file=sys.stderr, end="")
+        if result.returncode == 0:
+            print("SERVICE_IMAGE pulled", image, flush=True)
+            return
+        if not re.search(r"\b(?:502 Bad Gateway|503 Service Unavailable|504 Gateway Timeout)\b", result.stderr):
+            break
+    result.check_returncode()
 
 
 def require_empty():
@@ -34,10 +56,12 @@ class ReplayImage:
 
 
 @contextmanager
-def replay_image(source, wheel, base, spec, *, require_digest=True):
+def replay_image(source, wheel, base, spec, *, require_digest=True, service_images=()):
     manifest = source / "release-manifest.json"
     subprocess.run([sys.executable, ROOT / "scripts/verify-delivery", "--manifest", manifest,
                     "--wheel", wheel, "--verify-file-sha256"], check=True, stdout=subprocess.DEVNULL)
+    for image in service_images:
+        ensure_service_image(image)
     tag = "console-replay:" + secrets.token_hex(6)
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)

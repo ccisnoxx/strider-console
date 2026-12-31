@@ -110,7 +110,7 @@ class Switch:
         opts = ["-e", "MYSQL_ROOT_PASSWORD", "-e", "MYSQL_ROOT_HOST=%"] if db else []
         path = "/var/lib/mysql" if db else "/data"
         image = self.services["mysql_image" if db else "redis_image"]
-        ident = docker("create", "--network", self.network, "--network-alias", alias,
+        ident = docker("create", "--pull=never", "--network", self.network, "--network-alias", alias,
                        "-v", self.volume(key) + ":" + path, *opts, image,
                        env={**os.environ, "MYSQL_ROOT_PASSWORD": self.password})
         self.stack.callback(docker, "rm", "-fv", ident)
