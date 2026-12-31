@@ -163,7 +163,7 @@ def test_ci_replay_covers_each_suite_once_on_dedicated_runners(monkeypatch):
 
     ci = yaml.safe_load((ROOT / ".github/workflows/ci.yml").read_text())
     replay = ci["jobs"]["backend-replay"]
-    assert replay["runs-on"] == "ubuntu-latest" and "if" not in replay
+    assert replay["runs-on"] == "${{ matrix.runner }}" and "if" not in replay
     regular = ci["jobs"]["backend-unit-and-offline-gates"]
     assert "if" not in regular and regular["runs-on"] == "ubuntu-latest"
     extended = next(s for s in regular["steps"] if "--suite extended" in s.get("run", ""))
@@ -181,6 +181,7 @@ def test_ci_replay_covers_each_suite_once_on_dedicated_runners(monkeypatch):
     deferred = recovery["strategy"]["matrix"]["include"]
     assert [lane["suites"] for lane in deferred] == ["g2 c10"]
     lanes = lanes + deferred
+    assert [lane["runner"] for lane in lanes] == ["ubuntu-24.04-arm", "ubuntu-latest", "ubuntu-latest"]
     assert sorted(name for lane in lanes for name in lane["suites"].split()) == sorted(
         [*drivers, "ci", "scale", "upgrade"]
     )
