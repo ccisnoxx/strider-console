@@ -41,7 +41,8 @@ def verify_results(expected, xml):
     if not expected or len(expected) != len(set(expected)):
         raise ValueError("必验清单为空或重复")
     seen = {}
-    for case in ET.parse(xml).iter("testcase"):
+    results = ET.parse(xml)
+    for case in results.iter("testcase"):
         module = case.attrib["classname"].split(".")[-1]
         key = f"backend/tests/{module}.py::{case.attrib['name']}"
         if key in seen or any(case.find(tag) is not None for tag in ("skipped", "error", "failure")):
@@ -49,6 +50,8 @@ def verify_results(expected, xml):
         seen[key] = float(case.attrib["time"])
     if seen.keys() != set(expected):
         raise ValueError(f"专项结果与清单不一致 {sorted(seen.keys() ^ set(expected))}")
+    for metric in results.findall("./testsuite/properties/property[@name='WORKER_CPU']"):
+        print("WORKER_CPU", metric.attrib["value"], flush=True)
     return seen
 
 
@@ -148,19 +151,24 @@ def replay(suite, expected, current, services, output):
         else:
             aliases = ["g1db", "g1ctrl", "g1biz"]
             options = ["-e", "MYSQL_ROOT_PASSWORD", "-e", "MYSQL_ROOT_HOST=%"]
+        buffered_volume = hosted and (suite == "ci" or suite in DRIVERS)
         for alias in aliases:
             name = network + "-" + alias
             mysql = alias == "g1db"
-            args = ["--tmpfs", "/var/lib/mysql:rw", *options] if mysql else []
+            args = []
+            if mysql:
+                # 匿名卷由 rm -fv 回收。保留扩展组限时核账的内存目录。
+                args.extend(["-v", "/var/lib/mysql"] if buffered_volume else ["--tmpfs", "/var/lib/mysql:rw"])
+                args.extend(options)
             args.append(services["mysql_image" if mysql else "redis_image"])
             if mysql and hosted and (suite in DRIVERS or suite in ("ci", "extended")):
                 # 每套独立库只服务一个控制器。让提交线程直接写 redo，保留刷盘和锁监测。
                 args.extend(["--innodb-log-writer-threads=OFF", "--innodb-log-buffer-size=8M"])
-                if suite in DRIVERS:
-                    args.extend(["--innodb-buffer-pool-size=32M", "--innodb-redo-log-capacity=32M"])
-                else:
-                    # 两组实机与扩展库同时运行，数据目录本身也在内存中。
-                    args.append("--innodb-buffer-pool-size=48M")
+                pool = "32M" if suite in DRIVERS else "48M"
+                args.append("--innodb-buffer-pool-size=" + pool)
+                if buffered_volume:
+                    # 通过可回收的文件缓存重复读取已写入的收据，提交仍同步刷盘。
+                    args.extend(["--innodb-redo-log-capacity=32M", "--innodb-flush-method=fsync"])
             if is_pytest:
                 args.extend(["--collation-server=utf8mb4_0900_bin", "--default-time-zone=+00:00",
                              "--log-bin-trust-function-creators=1"])
@@ -171,6 +179,11 @@ def replay(suite, expected, current, services, output):
             docker("start", ident)
         if is_pytest and not docker_only:
             wait_for_mysql(name, runtime_label=output.name if hosted and suite in ("ci", "extended") else None)
+            if hosted and suite == "ci":
+                # 只共享该独占实例的公开 CA 证书，随 socket 卷一起销毁。
+                ca = "/var/run/mysqld/c06-ca.pem"
+                docker("exec", name, "cp", "/var/lib/mysql/ca.pem", ca)
+                env["CONSOLE_C06_MYSQL_CA"] = ca
         if is_pytest:
             if suite in ("ci", "extended"):
                 env.update(CONSOLE_A09_SCALE="1", PYTHONWARNINGS="error::DeprecationWarning")

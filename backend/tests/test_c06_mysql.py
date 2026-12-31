@@ -30,13 +30,16 @@ from tests.test_batch3_architecture import _seed_console_run_for_sinks
 MAIN, AUX = "default:main", "default:aux"
 TARGETS = {MAIN: "orders", AUX: "audit_log"}
 SOCKET = os.getenv("CONSOLE_C06_MYSQL_SOCKET")
+# 独占夹具只信任本次实例的 CA，避免每次建连解析全部系统根证书。业务读端仍使用原配置。
+_CA = os.getenv("CONSOLE_C06_MYSQL_CA")
+_FIXTURE_TLS = {"ssl_ca": _CA, "ssl_verify_cert": True} if _CA else {}
 pytestmark = pytest.mark.skipif(not SOCKET, reason="需提供 C06 独占 MySQL socket")
 
 
 @contextmanager
 def private_database():
     name = "c06_" + uuid4().hex
-    with closing(pymysql.connect(unix_socket=SOCKET, user="root")) as admin, admin.cursor() as cur:
+    with closing(pymysql.connect(**_FIXTURE_TLS, unix_socket=SOCKET, user="root")) as admin, admin.cursor() as cur:
         cur.execute(f"CREATE DATABASE {name}")
         try:
             yield name
@@ -47,7 +50,7 @@ def private_database():
 @contextmanager
 def transaction_store():
     with private_database() as name:
-        args = dict(ip="localhost", user_name="root", user_pass="", db=name, unix_socket=SOCKET)
+        args = dict(ip="localhost", user_name="root", user_pass="", db=name, unix_socket=SOCKET, **_FIXTURE_TLS)
         with closing(MysqlDB(**args)) as db, closing(MysqlDB(**args)) as reader:
             store = MysqlReceiptStore(db)
             store.ensure_schema()
@@ -146,7 +149,7 @@ def test_preflight_depends_only_on_public_route_description(ledger, monkeypatch)
 
 
 def _change(ledger, sql, *params):
-    with closing(pymysql.connect(unix_socket=SOCKET, user="root", database=ledger.name,
+    with closing(pymysql.connect(**_FIXTURE_TLS, unix_socket=SOCKET, user="root", database=ledger.name,
                                  autocommit=True)) as conn, conn.cursor() as cursor:
         assert cursor.execute(sql, params) == 1
 
@@ -157,6 +160,9 @@ def _counts(ledger):
 
 
 def test_preflight_empty_and_missing_schema(ledger, console_engine):
+    if _CA:
+        assert ledger.db.find("SHOW SESSION STATUS LIKE 'Ssl_cipher'")[0][1]
+        assert ledger.reader.find("SHOW SESSION STATUS LIKE 'Ssl_cipher'")[0][1]
     assert resolve_commit_evidence(_pipe(ledger, MAIN), ledger.store)
     ledger.db.execute("ALTER TABLE strider_sink_receipts ADD KEY by_request(request_id)")
     observed = _observe_air(ledger)
@@ -413,19 +419,23 @@ def test_late_writes_do_not_mix_frozen_sink_scan_with_new_batches(ledger, monkey
     ledger.snap["deployment"]["sink_targets"] = {MAIN: "orders"}
     freeze_transaction(ledger.snap)
     assert _write(ledger, 1).ok
-    check = reader._outside_frozen_sinks
+    check = reader._snapshot_receipt_counts
 
     def write_after_scan(cursor, run, sinks):
-        assert not check(cursor, run, sinks)
+        counts = check(cursor, run, sinks)
+        assert counts == {MAIN: 1}
         assert _write(ledger, 2).ok and _write(ledger, 3, sink=AUX).ok
-        return False
+        return counts
 
     with monkeypatch.context() as scope:
-        scope.setattr(reader, "_outside_frozen_sinks", write_after_scan)
+        scope.setattr(reader, "_snapshot_receipt_counts", write_after_scan)
         old = _inputs(ledger, batch_limit=4)
         assert len(old[MAIN]["commits"]) == 1 and old[MAIN]["receipts"] == {("order", 3): 1}
     assert _inputs(ledger, batch_limit=4)[MAIN]["error"] == "unexpected_sink"
     assert len(ledger.native.read_commits("Run", MAIN)) == 2
+    _change(ledger, "DELETE FROM strider_sink_commits WHERE sink_id=%s", AUX)
+    assert _inputs(ledger)[MAIN]["error"] == "unexpected_sink"
+    assert _inputs(ledger, batch_limit=4)[MAIN]["error"] == "unexpected_sink"
 
 
 @pytest.mark.parametrize("damage", ["commit", "receipt", "both"])
@@ -707,7 +717,7 @@ def test_scoped_dml_is_checked_inside_receipt_transaction(ledger, fault, monkeyp
             ledger.db.execute(f"CREATE TRIGGER reroute BEFORE {event} ON orders FOR EACH ROW SET {change}")
             with pytest.raises(ValueError, match="worker_sink_isolation_mismatch: partition_trigger_unverified"):
                 factory(run_id="Run", parameters=snap["parameters"])
-            with pymysql.connect(unix_socket=SOCKET, user="root", database=ledger.name) as conn, conn.cursor() as cur:
+            with pymysql.connect(**_FIXTURE_TLS, unix_socket=SOCKET, user="root", database=ledger.name) as conn, conn.cursor() as cur:
                 assert probe_mysql_sink_isolation(cur, ledger.name, "orders", policy=snap["resource_policy"])[
                     "error"] == "partition_trigger_unverified"
                 cur.execute("SELECT id,v,shard FROM orders")
@@ -770,7 +780,7 @@ def test_partition_keys_must_not_collapse_in_mysql(ledger, definition, value):
 def _install_epoch(ledger):
     from strider.pipelines.receipt_progress import install_receipt_epoch, receipt_epoch
 
-    with closing(pymysql.connect(unix_socket=SOCKET, user="root", database=ledger.name,
+    with closing(pymysql.connect(**_FIXTURE_TLS, unix_socket=SOCKET, user="root", database=ledger.name,
                                  autocommit=True)) as conn, conn.cursor() as cursor:
         assert receipt_epoch(cursor) is None
         install_receipt_epoch(cursor)
@@ -782,6 +792,12 @@ def _install_epoch(ledger):
     "after_stats", "commit_recheck", "replace_after_stats",
 ])
 def test_durable_receipt_progress(ledger, console_engine, monkeypatch, change):
+    from strider_console.adapters.strider import commits as reader
+
+    def redundant_scan(*args):
+        pytest.fail("同一快照已核对全部目标，不应逐目标重扫收据总数")
+
+    monkeypatch.setattr(reader, "_read_receipt_count", redundant_scan)
     _install_epoch(ledger)
     assert _write(ledger, 1, sink=AUX).ok
     assert _write(ledger, *range(1, 152)).ok
@@ -808,7 +824,6 @@ def test_durable_receipt_progress(ledger, console_engine, monkeypatch, change):
         expired, partial = step(time_budget_sec=0)
         assert expired["seal"]["budget_exhausted"] and not partial[MAIN]["complete"]
     elif change in ("after_stats", "commit_recheck", "replace_after_stats"):
-        from strider_console.adapters.strider import commits as reader
         from time import monotonic
 
         now = monotonic()
@@ -864,7 +879,7 @@ def _compare_full_ledger(ledger, console_engine, sink):
     counts = Counter()
 
     def rows():
-        with pymysql.connect(unix_socket=SOCKET, user="root", database=ledger.name) as db:
+        with pymysql.connect(**_FIXTURE_TLS, unix_socket=SOCKET, user="root", database=ledger.name) as db:
             with db.cursor(pymysql.cursors.SSCursor) as cur:
                 cur.execute("SELECT id,request_id,fencing_token,item_key FROM strider_sink_receipts "
                             "WHERE run_id='Run' AND pipeline_name=%s ORDER BY id", (sink,))
