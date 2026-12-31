@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import json
 import re
+import runpy
 from pathlib import Path
 
+import pytest
 import yaml
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -45,6 +47,11 @@ def test_github_actions_ci_matches_release_manifest_and_security_invariants():
     jobs = ci["jobs"]
     assert {"frontend-build", "frontend-e2e", "backend-unit-and-offline-gates", "live-mysql8-and-redis7-e2e"} <= set(jobs)
 
+    replay = jobs["backend-replay"]
+    assert replay["runs-on"] == "ubuntu-latest" and "if" not in replay
+    assert any("scripts/replay-console --context ci-replay --suite ci" in step.get("run", "")
+               and "if" not in step for step in replay["steps"])
+
     # 校验实机双库镜像版本与 release-manifest.json 精确一致
     live_job = jobs["live-mysql8-and-redis7-e2e"]
     assert live_job["services"]["mysql"]["image"] == manifest["services"]["mysql_image"]
@@ -72,7 +79,8 @@ def test_github_actions_ci_matches_release_manifest_and_security_invariants():
         "npm --prefix frontend run build",
         "npm --prefix frontend run test:e2e",
         "scripts/verify-mysql-migrations --check-sql-offline",
-        "pytest backend/tests",
+        "pytest backend/tests --rootdir=. -p ci_replay",
+        'python scripts/ci_replay.py "$RUNNER_TEMP/backend-tests.xml"',
         "scripts/verify-e2e-live",
         "strider_console.services.retention --dry-run",
         "scripts/sync-reason-codes.py --check",
@@ -87,6 +95,23 @@ def test_github_actions_ci_matches_release_manifest_and_security_invariants():
     assert e2e_build_run.index("npm --prefix frontend run build") < e2e_build_run.index(
         "python scripts/verify-migration-references --root frontend/dist"
     )
+
+
+def test_ci_backend_rejects_skips_and_missing_or_duplicate_schema_checks(tmp_path):
+    verify = runpy.run_path(str(ROOT / "scripts/ci_replay.py"))["verify_backend"]
+    xml = tmp_path / "results.xml"
+    schema = (
+        '<testcase classname="backend.tests.test_frontend_e2e_fixture" '
+        'name="test_frontend_e2e_fixture_seeds_current_platform_schema_revision"/>'
+        '<testcase classname="backend.tests.test_delivery_pipeline" '
+        'name="test_release_manifest_schema_revision_matches_alembic_head"/>'
+    )
+    xml.write_text(f"<testsuite>{schema}</testsuite>")
+    verify(xml)
+    for cases in ("", schema * 2, schema + '<testcase classname="redis" name="restart"><skipped/></testcase>'):
+        xml.write_text(f"<testsuite>{cases}</testsuite>")
+        with pytest.raises(ValueError):
+            verify(xml)
 
 
 def test_grafana_dashboards_and_prometheus_alerts_reference_only_real_metrics():

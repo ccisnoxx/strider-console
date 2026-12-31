@@ -27,10 +27,10 @@ jobs:
     timeout-minutes: 10
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Setup Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "22"
           cache: "npm"
@@ -49,7 +49,7 @@ jobs:
     timeout-minutes: 15
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Setup pinned Strider environment
         uses: ./.github/actions/setup-strider-env
@@ -61,7 +61,7 @@ jobs:
           strider-repo-token: ${{ secrets.STRIDER_REPO_TOKEN || github.token }}
 
       - name: Setup Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "22"
           cache: "npm"
@@ -83,7 +83,7 @@ jobs:
     timeout-minutes: 20
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Setup pinned Strider environment
         uses: ./.github/actions/setup-strider-env
@@ -103,29 +103,66 @@ jobs:
       - name: Verify historical migration reference policy
         run: python scripts/verify-migration-references
 
-      - name: Run full backend pytest regression suite
-        env:
-          PYTHONPATH: backend/src:backend
-        run: pytest backend/tests -q --junitxml="$RUNNER_TEMP/backend-tests.xml"
+      - name: Setup Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: "frontend/package-lock.json"
 
-      - name: Verify both schema checks passed in the backend suite
+      - name: Build the UI served by the Flask acceptance tests
         run: |
-          python - "$RUNNER_TEMP/backend-tests.xml" <<'PY'
-          import sys
-          import xml.etree.ElementTree as ET
+          npm --prefix frontend ci --no-audit --no-fund
+          npm --prefix frontend run build
 
-          cases = ET.parse(sys.argv[1]).findall(".//testcase")
-          for module, test in (
-              ("test_frontend_e2e_fixture", "test_frontend_e2e_fixture_seeds_current_platform_schema_revision"),
-              ("test_delivery_pipeline", "test_release_manifest_schema_revision_matches_alembic_head"),
-          ):
-              matches = [c for c in cases if c.get("classname", "").split(".")[-1] == module and c.get("name") == test]
-              if len(matches) != 1 or any(matches[0].find(tag) is not None for tag in ("skipped", "failure", "error")):
-                  sys.exit(f"Required schema check did not pass exactly once: {module}::{test}")
-          PY
+      - name: Provide redis-server for isolated restart tests
+        run: |
+          image=$(jq -er '.services.redis_image' release-manifest.json)
+          container=$(docker create --network none "$image")
+          trap 'docker rm -v "$container"' EXIT
+          mkdir "$RUNNER_TEMP/redis-bin"
+          docker cp "$container:/usr/local/bin/redis-server" "$RUNNER_TEMP/redis-bin/redis-server"
+          "$RUNNER_TEMP/redis-bin/redis-server" --version
+          echo "$RUNNER_TEMP/redis-bin" >> "$GITHUB_PATH"
+
+      - name: Run backend tests outside the dedicated Docker suite
+        env:
+          PYTHONPATH: backend/src:backend:scripts
+        run: pytest backend/tests --rootdir=. -p ci_replay -q --junitxml="$RUNNER_TEMP/backend-tests.xml"
+
+      - name: Require zero skips and both schema checks in the backend suite
+        run: python scripts/ci_replay.py "$RUNNER_TEMP/backend-tests.xml"
 
       - name: Run local-smoke E2E acceptance gate
         run: python scripts/verify-e2e-live --mode local-smoke --json
+
+  backend-replay:
+    name: Isolated MySQL, Docker and Worker Regression
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup pinned Strider environment
+        uses: ./.github/actions/setup-strider-env
+        with:
+          python-version: "3.12"
+          wheel-url: ${{ secrets.STRIDER_WHEEL_URL }}
+          wheel-auth-header: ${{ secrets.STRIDER_WHEEL_AUTH_HEADER }}
+          strider-repo-url: ${{ vars.STRIDER_REPO_URL }}
+          strider-repo-token: ${{ secrets.STRIDER_REPO_TOKEN || github.token }}
+
+      - name: Run every case assigned to the isolated runner
+        run: |
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          docker context create ci-replay --docker host=unix:///var/run/docker.sock
+          trap 'docker context rm ci-replay' EXIT
+          wheel=$(jq -er '.strider.wheel_filename' release-manifest.json)
+          python scripts/replay-console --context ci-replay --suite ci \
+            --wheel ".delivery/$wheel" --output "$RUNNER_TEMP/replay"
 
   live-mysql8-and-redis7-e2e:
     name: Live MySQL 8.4.6 & Redis 7.4.5 E2E Gate
@@ -159,7 +196,7 @@ jobs:
           --health-retries=15
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Setup pinned Strider environment
         uses: ./.github/actions/setup-strider-env

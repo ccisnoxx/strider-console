@@ -116,12 +116,13 @@ python3 scripts/verify-delivery --check-remote
 ### 常规回归与核验命令
 
 ```sh
-# 1. 后端全量测试（含 cron 时区夏令时、真实本地 redis-server 重启、自动索引探测、分页边界、跨模式锁、告警审计、WP45/WP46 回归）
+# 1. Flask 托管测试需要 frontend/dist，Redis 重启测试需要 PATH 中有 redis-server。
+npm --prefix frontend ci --no-audit --no-fund
+npm --prefix frontend run build
 PYTHONPATH=backend/src:backend .venv/bin/pytest backend/tests -q
 
-# 2. 前端 Vitest 单测、生产构建与 Playwright 浏览器 E2E
+# 2. 前端 Vitest 单测与 Playwright 浏览器 E2E
 npm --prefix frontend run test
-npm --prefix frontend run build
 PLAYWRIGHT_CHANNEL=chrome npm --prefix frontend run test:e2e
 
 # 3. Web 进程隔离检查（确保 API 进程不加载控制派发与执行端模块）
@@ -139,13 +140,21 @@ print('Web isolation OK')
   --write-evidence .delivery/e2e-acceptance.json
 ```
 
+### GitHub Actions 后端全量回归
+
+PR 和 main 的 [CI](../.github/workflows/ci.yml) 将后端 pytest 分给两个独立的 GitHub 托管运行器。两个作业均须通过。Action 使用原生 Node.js 24 运行时，前端项目仍用 Node.js 22。
+
+- 常规作业构建前端，从清单固定的 Redis 镜像提取服务端程序。测试夹具在回环地址和临时目录内启停实例。仅 CI 通过 `-p ci_replay` 加载[分组插件](../scripts/ci_replay.py)，核对实机清单与实际收集的完整用例名后，将这部分交给专用作业。常规 JUnit 不允许重复、跳过或失败，两个 schema 检查必须各通过一次。
+- 专用作业在空的 Docker 引擎内运行 `scripts/replay-console --suite ci`。它合并 [149 项交付专项](../backend/tests/replay_cases.txt)和 [131 项补充用例](../backend/tests/replay_ci_extra.txt)，使用正式 wheel、内部网络、临时 MySQL 和真实 Worker。280 项均须逐名通过，包括两项 500,001 行的 Worker 结算。该组直接按本地镜像 ID 运行。
+- 新测试默认在常规作业执行。若需独占环境，请同步调整清单和分组数量，保留完整参数 ID。新增跳过、清单过期、重名或缺少结果都会使 CI 失败。
+
 ### 当前已知交付边界
 
 - **上游制品**　`strider.published=true` 表示 GitHub 标签与 wheel 已公开可用。用 `--check-remote` 检查远端可达性，按第 3 节核验制品和实装。生产切换另行验收。
 
 #### 在专用引擎重放实机专项
 
-在干净检出的仓库根目录运行 [replay-console](../scripts/replay-console)。使用 Python 3.12 和一次性、独占的 Linux Docker 引擎。引擎须支持本地镜像 RepoDigests，提供容器可用的 `/usr/bin/docker` 和 `/var/run/docker.sock`，允许在构建时安装 Python 依赖。须预先创建指向该引擎的独立 context，禁止指向共享环境。容器、卷和自建网络必须为空。以下镜像标签取自当前联合清单。
+在干净检出的仓库根目录运行 [replay-console](../scripts/replay-console)。使用 Python 3.12 和一次性、独占的 Linux Docker 引擎。默认交付重放要求本地镜像具备 RepoDigests。引擎须提供容器可用的 `/usr/bin/docker` 和 `/var/run/docker.sock`，允许在构建时安装 Python 依赖。须预先创建指向该引擎的独立 context，禁止指向共享环境。容器、卷和自建网络必须为空。以下镜像标签取自当前联合清单。
 
 ```bash
 ctx=console-replay
@@ -159,7 +168,7 @@ python3.12 scripts/replay-console --context "$ctx" \
 
 入口校验 wheel 文件摘要并在新镜像内核验原生能力，生成驱动所需的冻结记录，无需历史验收目录。默认依次执行 [149 项必验集合](../backend/tests/replay_cases.txt)（`special`）、F11 三档规模（`scale`）、`g1`、`g2`、`faults` 和 `c10`。前两组逐项核对 JUnit，缺项、替换、重复、跳过或失败均不通过。其余组按场景核对驱动完成记录。仅无 Git 元数据的导出副本需显式传入 `--base-commit` 和 40 位基线提交，不能据此认定已正式提交。
 
-输出目录必须尚不存在，保留本地日志和专项 XML。检查退出码、末行 `COMPLETE` 及引擎清理结果。结束后回收专用引擎。使用 `--suite` 选跑仅证明对应分组。常规 CI 不自动执行本入口，实机专项也不代替浏览器、升级回滚等完整联合验收。
+输出目录必须尚不存在，保留本地日志和专项 XML。检查退出码、末行 `COMPLETE` 及引擎清理结果。结束后回收专用引擎。使用 `--suite` 选跑仅证明对应分组。CI 自动运行的 `ci` 分组与默认交付重放有重叠。三档容量、业务链和升级回滚仍须按交付要求另行验收。
 
 ### 平台库从 0020 切换到 0021
 
