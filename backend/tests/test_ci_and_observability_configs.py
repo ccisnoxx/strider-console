@@ -95,6 +95,8 @@ def test_github_actions_ci_matches_release_manifest_and_security_invariants():
 
 def test_ci_replay_covers_each_suite_once_on_dedicated_runners(monkeypatch):
     monkeypatch.syspath_prepend(str(ROOT / "scripts"))
+    from replay_upgrade import PREVIOUS_COMMIT
+
     drivers = runpy.run_path(str(ROOT / "scripts/replay-console"))["DRIVERS"]
     sizes = {"g1": 11, "g2": 8, "faults": 16, "c10": 21}
     assert drivers.keys() == sizes.keys()
@@ -112,7 +114,7 @@ def test_ci_replay_covers_each_suite_once_on_dedicated_runners(monkeypatch):
     )
     for lane in lanes:
         if "upgrade" in lane["suites"].split():
-            assert re.fullmatch("[0-9a-f]{40}", lane["previous"])
+            assert lane["previous"] == PREVIOUS_COMMIT
         else:
             assert "previous" not in lane
     step = next(s for s in replay["steps"] if "scripts/replay-console" in s.get("run", ""))

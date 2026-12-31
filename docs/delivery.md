@@ -182,7 +182,7 @@ python3.12 scripts/replay-console --context "$ctx" \
 
 输出目录必须尚不存在，保留本地日志和专项 XML。检查退出码、末行 `COMPLETE` 及引擎清理结果。结束后回收专用引擎。使用 `--suite` 选跑仅证明对应分组，可传入表中同一行的多个分组名。默认的 `all` 保留原有交付范围，`ci` 和 `all` 均须单独运行。
 
-单独复现 `--suite upgrade` 前，在 `.delivery/previous` 独立检出工作流锁定的 Console 提交 `73b46ab2655dfa3a69c17ff579a9fe007e871351`。脚本从该检出的 HEAD 导出旧源码和清单，下载并核对 a6 wheel 整包与内容摘要，单独构建旧镜像。升级组还要求两个版本的 MySQL、Redis 镜像一致。检查 `probe`、`roundtrip` 两轮的阶段记录与 `CLEAN`。下次变更版本配对时需同步复核切换断言及降级边界。
+单独复现 `--suite upgrade` 前，在 `.delivery/previous` 独立检出工作流锁定的 Console 提交 `73b46ab2655dfa3a69c17ff579a9fe007e871351`。脚本核对 HEAD 后导出旧源码和清单，下载并核对 a6 wheel 整包与内容摘要，单独构建旧镜像。升级组还要求两个版本的 MySQL、Redis 镜像一致。检查 `probe`、`roundtrip` 两轮的阶段记录与 `CLEAN`。下次变更版本配对时需同步复核切换断言及降级边界。
 
 ### 平台库从 0020 切换到 0021
 

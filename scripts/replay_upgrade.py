@@ -20,6 +20,8 @@ from replay_docker import (
     run_controller,
 )
 
+PREVIOUS_COMMIT = "73b46ab2655dfa3a69c17ff579a9fe007e871351"
+
 # 由容器内实际完成的检查产生，不能仅凭容器退出码接受空跑或提前返回。
 CHECKS = {
     "seed": "schema accepted",
@@ -53,6 +55,8 @@ def previous_image(spec):
     if not (checkout / ".git").exists():
         raise ValueError("需要在 .delivery/previous 检出与 Strider 1.0.0a6 配套的 Console")
     commit = subprocess.check_output(["git", "-C", checkout, "rev-parse", "HEAD"], text=True).strip()
+    if commit != PREVIOUS_COMMIT:
+        raise ValueError(f"升级回退要求旧版 Console 提交 {PREVIOUS_COMMIT}，实际为 {commit}")
     with tempfile.TemporaryDirectory() as tmp:
         source = Path(tmp)
         archive = source / "console.tar"
