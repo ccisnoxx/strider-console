@@ -34,6 +34,7 @@ jobs:
         id: usage
         run: |
           test "$RUNNER_ENVIRONMENT" = github-hosted
+          LC_ALL=C lscpu | grep -E '^(Architecture|CPU\(s\)|Model name):'
           mkdir -m 700 "$RUNNER_TEMP/ci-usage"
           python3 -I scripts/ci_resources.py sample </dev/null >"$RUNNER_TEMP/ci-usage.log" 2>&1 &
           python3 -I scripts/ci_resources.py ready || { cat "$RUNNER_TEMP/ci-usage.log"; exit 1; }
@@ -221,19 +222,17 @@ jobs:
     name: ${{ matrix.name }}
     strategy:
       fail-fast: false
-      max-parallel: 3
+      max-parallel: 2
       matrix:
         include:
           - name: Isolated MySQL, Docker and Worker Regression
-            suites: ci g1 scale
-          - name: Recovery and Task Chains
-            suites: g2 c10
+            suites: scale ci g1
           - name: Faults and Upgrade Rollback
             suites: faults upgrade
             previous: 73b46ab2655dfa3a69c17ff579a9fe007e871351
     runs-on: ubuntu-latest
     timeout-minutes: 35
-    steps:
+    steps: &replay_steps
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -272,6 +271,21 @@ jobs:
             --wheel ".delivery/$wheel" --output "$RUNNER_TEMP/replay"
 
       - *usage_end
+
+  backend-recovery:
+    # 前端释放运行器后再创建两套业务库。浏览器验收失败仍须独立执行恢复验收。
+    needs: frontend-e2e
+    if: ${{ !cancelled() }}
+    name: ${{ matrix.name }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Recovery and Task Chains
+            suites: g2 c10
+    steps: *replay_steps
 
   live-mysql8-and-redis7-e2e:
     name: Live MySQL 8.4.6 & Redis 7.4.5 E2E Gate

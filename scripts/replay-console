@@ -4,6 +4,7 @@
 import argparse
 import hashlib
 import json
+import math
 import os
 import re
 import secrets
@@ -14,6 +15,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, nullcontext
 from pathlib import Path
 
+from ci_replay import docker_worker_case, replay_parts
 from replay_docker import (
     DOCKER_MOUNTS,
     ROOT,
@@ -60,6 +62,10 @@ def verify_log(suite, case, path):
             raise ValueError("F11 三档摘要与精确读取记录不完整")
         for row in results:
             print("F11", json.dumps({k: row[k] for k in ("size", "mode", "seconds", "rss_kib")}), flush=True)
+        exact = next(r["seconds"] for r in results if r["size"] == 100000 and r["mode"] == "exact")
+        if type(exact) not in (float, int) or not math.isfinite(exact) or exact <= 0:
+            raise ValueError("F11 十万条精确读取缺少有效计时")
+        return exact
     elif suite == "g1":
         rows = [json.loads(line[3:]) for line in lines if line.startswith("G1 ")]
         if [(r["scenario"], r["repeat"]) for r in rows] != [(case, False), (case, True)]:
@@ -90,8 +96,11 @@ def replay(suite, expected, current, services, output):
     client = network + "-client"
     password = secrets.token_urlsafe(24)
     is_pytest = suite not in DRIVERS
+    docker_only = suite == "ci" and all(map(docker_worker_case, expected))
     env = {}
-    if not is_pytest:
+    if is_pytest:
+        env.update(CONSOLE_C03_DOCKER_IMAGE=image, CONSOLE_C03_CONTROLLER=client)
+    else:
         env.update(G1_BASE=current.commit, G1_PASSWORD=password, G1_ID=image, G1_DIGEST=current.digest,
                    G2_NETWORK="container:" + client, G2_BIZ=network + "-g1biz", G2_CTRL=network + "-g1ctrl")
     with ExitStack() as stack:
@@ -100,7 +109,10 @@ def replay(suite, expected, current, services, output):
         mounts = []
         if suite not in ("g1", "scale", "extended"):
             mounts += DOCKER_MOUNTS
-        if is_pytest:
+        if docker_only:
+            aliases = []
+        elif is_pytest:
+            aliases = ["g1db"]
             volume = docker("volume", "create", network + "-socket")
             stack.callback(docker, "volume", "rm", volume)
             mounts += ["-v", volume + ":/var/run/mysqld"]
@@ -110,15 +122,22 @@ def replay(suite, expected, current, services, output):
                        "-e", "MYSQL_USER=console", "-e", "MYSQL_PASSWORD"]
             env.update(CONSOLE_C06_MYSQL_SOCKET="/var/run/mysqld/mysqld.sock",
                        CONSOLE_MYSQL_HOST="g1db", CONSOLE_MYSQL_USER="console", CONSOLE_MYSQL_PASSWORD=password,
-                       CONSOLE_MYSQL_DATABASE="g3check", CONSOLE_TEST_USE_MYSQL="1",
-                       CONSOLE_C03_DOCKER_IMAGE=image, CONSOLE_C03_CONTROLLER=client)
+                       CONSOLE_MYSQL_DATABASE="g3check", CONSOLE_TEST_USE_MYSQL="1")
         else:
+            aliases = ["g1db", "g1ctrl", "g1biz"]
             options = ["-e", "MYSQL_ROOT_PASSWORD", "-e", "MYSQL_ROOT_HOST=%"]
-        for alias in (["g1db"] if is_pytest else ["g1db", "g1ctrl", "g1biz"]):
+        for alias in aliases:
             name = network + "-" + alias
             mysql = alias == "g1db"
             args = ["--tmpfs", "/var/lib/mysql:rw", *options] if mysql else []
             args.append(services["mysql_image" if mysql else "redis_image"])
+            if mysql and os.environ.get("RUNNER_ENVIRONMENT") == "github-hosted":
+                # 仅限制临时实例的缓存与日志容量，保留事务、刷盘和性能监测。
+                if suite in DRIVERS:
+                    args.extend(["--innodb-buffer-pool-size=32M", "--innodb-log-buffer-size=8M",
+                                 "--innodb-redo-log-capacity=32M"])
+                elif suite == "ci":
+                    args.append("--innodb-log-buffer-size=16M")
             if is_pytest:
                 args.extend(["--collation-server=utf8mb4_0900_bin", "--default-time-zone=+00:00",
                              "--log-bin-trust-function-creators=1"])
@@ -127,7 +146,7 @@ def replay(suite, expected, current, services, output):
                                             env=dict(os.environ, MYSQL_ROOT_PASSWORD=password, MYSQL_PASSWORD=password)).strip()
             stack.callback(docker, "rm", "-fv", ident)
             docker("start", ident)
-        if is_pytest:
+        if is_pytest and not docker_only:
             for _ in range(90):
                 if not subprocess.call(["docker", "exec", name, "mysqladmin", "-h127.0.0.1", "ping", "--silent"],
                                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL):
@@ -135,6 +154,7 @@ def replay(suite, expected, current, services, output):
                 time.sleep(1)
             else:
                 raise TimeoutError("独占 MySQL 未就绪")
+        if is_pytest:
             if suite in ("ci", "extended"):
                 env.update(CONSOLE_A09_SCALE="1", PYTHONWARNINGS="error::DeprecationWarning")
             cases = [suite]
@@ -143,6 +163,7 @@ def replay(suite, expected, current, services, output):
             env["G1_SOURCE"] = "sha256:" + hashlib.sha256((TESTS / (worker + ".py")).read_bytes()).hexdigest()
             cases = expected
         completed = []
+        exact_seconds = None
         for case in cases:
             print(f"CASE {suite} {case}", flush=True)
             if is_pytest:
@@ -164,34 +185,33 @@ def replay(suite, expected, current, services, output):
                     completed.extend(timings)
                     if suite == "ci":
                         print(f"CI_TIMINGS {output.name} {json.dumps(timings)}", flush=True)
-                verify_log(suite, case, log_path)
+                exact_seconds = verify_log(suite, case, log_path)
             if not is_pytest:
                 completed.append(case)
-    return completed
+    return completed, exact_seconds
 
 
-def run_suite(suite, current, services, output, parallel):
+def run_suite(suite, current, services, output, parallel, *, scale_seconds=None):
     names = suite_cases(suite)
     if not names or len(names) != len(set(names)):
         raise ValueError(f"{suite} 清单为空或重复")
 
+    exact_seconds = None
     if parallel and (suite == "ci" or suite in DRIVERS):
-        from ci_replay import replay_parts
-
-        parts = replay_parts(names) if suite == "ci" else (names[::2], names[1::2])
+        parts = replay_parts(names, scale_seconds) if suite == "ci" else (names[::2], names[1::2])
 
         def run_part(index):
             directory = output / f"{suite}-{index}"
             directory.mkdir()
             start = time.monotonic()
-            done = replay(suite, parts[index], current, services, directory)
+            done, _ = replay(suite, parts[index], current, services, directory)
             print(f"SHARD {directory.name} {len(done)} {time.monotonic() - start:.1f}s", flush=True)
             return done
 
-        with ThreadPoolExecutor(max_workers=2) as pool:
-            completed = [name for part in pool.map(run_part, range(2)) for name in part]
+        with ThreadPoolExecutor(max_workers=len(parts)) as pool:
+            completed = [name for part in pool.map(run_part, range(len(parts))) for name in part]
     else:
-        completed = replay(suite, names, current, services, output)
+        completed, exact_seconds = replay(suite, names, current, services, output)
 
     if sorted(completed) != sorted(names):
         raise ValueError(f"{suite} 完成记录与清单不一致")
@@ -203,6 +223,7 @@ def run_suite(suite, current, services, output, parallel):
             for name in completed:
                 print("PASS", name)
         print("PASS", suite, suite, flush=True)
+    return exact_seconds
 
 
 def main():
@@ -211,7 +232,7 @@ def main():
     parser.add_argument("--wheel", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--suite", nargs="+", choices=("all", "ci", "extended", "upgrade", *SUITES), default=["all"])
-    parser.add_argument("--parallel", action="store_true", help="将 ci 和各业务分组分别拆为两个独立环境并行执行")
+    parser.add_argument("--parallel", action="store_true", help="ci 默认两路，先执行 scale 时按实测选两路或三路。业务组两路，容量和升级回退独占")
     parser.add_argument("--base-commit", help="仅无 .git 的隔离副本指定其来源基线")
     args = parser.parse_args()
     if not __debug__ or args.context in ("", "default", "desktop-linux"):
@@ -241,6 +262,7 @@ def main():
         service_images.append(spec["services"]["redis_image"])
     with replay_image(ROOT, args.wheel, base, spec, service_images=service_images,
                       require_digest=not set(suites) <= {"ci", "extended"}) as current:
+        scale_seconds = None
         for suite in suites:
             measurement = nullcontext()
             if suite == "ci" and os.environ.get("CI_USAGE_DIR"):
@@ -255,7 +277,10 @@ def main():
 
                         check_upgrade(current, spec, args.output)
                     else:
-                        run_suite(suite, current, spec["services"], args.output, args.parallel)
+                        duration = run_suite(suite, current, spec["services"], args.output,
+                                             args.parallel, scale_seconds=scale_seconds)
+                        if suite == "scale":
+                            scale_seconds = duration
                 finally:
                     require_empty()
             print("ACCEPTED", suite, f"{time.monotonic() - started:.1f}s", flush=True)

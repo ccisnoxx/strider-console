@@ -19,30 +19,51 @@ def replay_cases():
     return cases
 
 
-def replay_parts(names):
-    """按实测相对代价分两份，不改变清单、参数或任何测试预算。"""
+def docker_worker_case(name):
+    """C03 的 docker 参数使用真实节点、Worker 和私有 Redis，不请求 MySQL 夹具。"""
+    return name.startswith("backend/tests/test_c03_execution.py::") and name.endswith("docker]")
+
+
+def replay_parts(names, scale_seconds=None):
+    """按同一运行器容量验收计时分配任务，始终只用两套独立 MySQL。"""
+    # 基线十万条精确读取 8.6 秒时两路已可在 160 秒内完成，11.9–17.2 秒时需 187–242 秒。
+    # 后一档把 Docker 生命周期用例另交给独立控制器，不再创建第三套数据库。
+    separate = scale_seconds is not None and scale_seconds >= 11
+    workers = [n for n in names if docker_worker_case(n)] if separate else []
+    database = [n for n in names if not docker_worker_case(n)] if separate else names
+
     def cost(name):
-        # 四轮逐项计时的近似秒数。两种 500,001 行结算的批量不同，耗时相差约 30 秒。
+        # 实测相对权重只影响排程，不改变任何验收预算。
         module, case = name.split("::", 1)
+        if separate:
+            if module == "backend/tests/test_stage5_acceptance.py":
+                return 4.5
+            if case.startswith("test_background_pages_receipts_across_default_limit["):
+                return 3
+            if module == "backend/tests/test_c10_mysql.py":
+                return 0.5
         if module != "backend/tests/test_c03_execution.py":
             return 0.25
         if case == "test_real_worker_large_settlement[100-local]":
-            return 70
+            return 85 if separate else 70
         if case == "test_real_worker_large_settlement[1000-local]":
             return 40
         if case.startswith("test_ambiguous_creation_needs_actual_container["):
             return 12
-        return 4 if case.endswith("docker]") else 2.25
+        return 4 if docker_worker_case(name) else (2.5 if separate else 2.25)
 
     parts = [[], []]
-    loads = [0, 0]
-    limit = (len(names) + 1) // 2
-    for name in sorted(names, key=cost, reverse=True):
-        index = min(range(2), key=lambda i: (len(parts[i]) >= limit, loads[i]))
+    loads = [0.0, 0.0]
+    limits = [len(database) // 2, (len(database) + 1) // 2]
+    for name in sorted(database, key=cost, reverse=True):
+        available = (i for i, part in enumerate(parts) if len(part) < limits[i])
+        index = min(available, key=loads.__getitem__)
         parts[index].append(name)
         loads[index] += cost(name)
-    # 两个数据库分别先、后执行最重的写入，避免一起写入 100 万行。
+    # 两项 500,001 行结算仍在不同组的首尾执行。
     parts[1].reverse()
+    if workers:
+        parts.append(workers)
     return parts
 
 

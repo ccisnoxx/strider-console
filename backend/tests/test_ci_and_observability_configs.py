@@ -91,7 +91,7 @@ def test_github_actions_ci_matches_release_manifest_and_security_invariants():
     assert [
         name for name, job in ci["jobs"].items()
         for step in job["steps"] if step.get("with", {}).get("wheel-only") == "true"
-    ] == ["backend-replay"]
+    ] == ["backend-replay", "backend-recovery"]
     jobs = ci["jobs"]
     assert {"frontend-build", "frontend-e2e", "backend-unit-and-offline-gates", "live-mysql8-and-redis7-e2e"} <= set(jobs)
 
@@ -173,7 +173,14 @@ def test_ci_replay_covers_each_suite_once_on_dedicated_runners(monkeypatch):
     assert collection["env"]["CONSOLE_A09_SCALE"] == "1" and collection["env"]["CONSOLE_C06_MYSQL_SOCKET"]
     strategy = replay["strategy"]
     lanes = strategy["matrix"]["include"]
-    assert 1 <= strategy["max-parallel"] <= 3 and len(lanes) == 3
+    assert strategy["max-parallel"] == len(lanes) == 2 and strategy["fail-fast"] is False
+    assert [lane["suites"] for lane in lanes] == ["scale ci g1", "faults upgrade"]
+    recovery = ci["jobs"]["backend-recovery"]
+    assert recovery["needs"] == "frontend-e2e" and recovery["if"] == "${{ !cancelled() }}"
+    assert recovery["runs-on"] == replay["runs-on"] and recovery["steps"] == replay["steps"]
+    deferred = recovery["strategy"]["matrix"]["include"]
+    assert [lane["suites"] for lane in deferred] == ["g2 c10"]
+    lanes = lanes + deferred
     assert sorted(name for lane in lanes for name in lane["suites"].split()) == sorted(
         [*drivers, "ci", "scale", "upgrade"]
     )
@@ -194,46 +201,65 @@ def test_parallel_replay_keeps_independent_results_and_exclusive_suites(monkeypa
     monkeypatch.syspath_prepend(str(ROOT / "scripts"))
     replay = runpy.run_path(str(ROOT / "scripts/replay-console"))
     run = replay["run_suite"]
-    barrier = Barrier(2, timeout=5)
-    calls = {}
 
-    def execute(suite, names, current, services, output):
-        if output != tmp_path:
+    def check(suite, sizes, *, seconds=None, parallel=True):
+        root = tmp_path / f"{suite}-{seconds}-{parallel}"
+        root.mkdir()
+        barrier = Barrier(len(sizes), timeout=5)
+        calls = []
+
+        def execute(name, names, current, services, output):
+            assert name == suite
             barrier.wait()
-        calls.setdefault(suite, []).append((output, names))
-        return names
+            calls.append((output, names))
+            return names, None
 
-    monkeypatch.setitem(run.__globals__, "replay", execute)
-    for suite in ("ci", *replay["DRIVERS"], "scale", "special", "extended"):
-        run(suite, None, None, tmp_path, True)
-        parts = calls[suite]
+        monkeypatch.setitem(run.__globals__, "replay", execute)
+        run(suite, None, None, root, parallel, scale_seconds=seconds)
         expected = replay["suite_cases"](suite)
-        if suite in ("scale", "special", "extended"):
-            assert parts == [(tmp_path, expected)]
+        if len(sizes) == 1:
+            assert sizes == [len(expected)] and calls == [(root, expected)]
         else:
-            assert len(parts) == len({output for output, _ in parts}) == 2
-            assert all(output.is_dir() and output.parent == tmp_path for output, _ in parts)
-            assert sorted(name for _, names in parts for name in names) == sorted(expected)
-            assert abs(len(parts[0][1]) - len(parts[1][1])) <= 1
-    assert capsys.readouterr().out.splitlines().count("PASS ci ci") == 1
-    run("ci", None, None, tmp_path, False)
-    assert calls["ci"][-1] == (tmp_path, replay["suite_cases"]("ci"))
+            assert sorted((output, len(names)) for output, names in calls) == [
+                (root / f"{suite}-{i}", size) for i, size in enumerate(sizes)
+            ]
+            assert all(output.is_dir() for output, _ in calls)
+            assert sorted(name for _, names in calls for name in names) == sorted(expected)
+        if suite == "ci":
+            assert capsys.readouterr().out.splitlines().count("PASS ci ci") == 1
+
+    check("ci", [140, 140])
+    check("ci", [140, 140], seconds=8.6)
+    check("ci", [132, 133, 15], seconds=17.2)
+    check("ci", [280], parallel=False)
+    for suite in replay["DRIVERS"]:
+        count = len(replay["suite_cases"](suite))
+        check(suite, [(count + 1) // 2, count // 2])
+    for suite in ("scale", "special", "extended"):
+        check(suite, [len(replay["suite_cases"](suite))])
 
 
 def test_parallel_replay_rejects_incomplete_results_and_waits_for_cleanup(monkeypatch, tmp_path, capsys):
-    from threading import Barrier
+    from threading import Barrier, Event
 
     monkeypatch.syspath_prepend(str(ROOT / "scripts"))
     run = runpy.run_path(str(ROOT / "scripts/replay-console"))["run_suite"]
     barrier = Barrier(2, timeout=5)
     closed = []
+    failed = Event()
 
     def execute(suite, names, current, services, output):
         try:
             barrier.wait()
             if suite == "g1" and "success" in names:
                 raise RuntimeError("worker failed")
-            return names[:-1] + [names[0]]
+            if output.parent == tmp_path / "error":
+                if output.name == "ci-0":
+                    failed.set()
+                    raise RuntimeError("controller failed")
+                assert failed.wait(timeout=5)
+                return names, None
+            return names[:-1] + [names[0]], None
         finally:
             closed.append(output)
 
@@ -241,8 +267,21 @@ def test_parallel_replay_rejects_incomplete_results_and_waits_for_cleanup(monkey
     with pytest.raises(RuntimeError, match="worker failed"):
         run("g1", None, None, tmp_path, True)
     assert len(closed) == 2
-    with pytest.raises(ValueError, match="完成记录"):
-        run("ci", None, None, tmp_path, True)
+    for seconds, count in ((None, 2), (17.2, 3)):
+        root = tmp_path / str(seconds)
+        root.mkdir()
+        barrier = Barrier(count, timeout=5)
+        closed.clear()
+        with pytest.raises(ValueError, match="完成记录"):
+            run("ci", None, None, root, True, scale_seconds=seconds)
+        assert sorted(closed) == [root / f"ci-{i}" for i in range(count)]
+    root = tmp_path / "error"
+    root.mkdir()
+    barrier = Barrier(3, timeout=5)
+    closed.clear()
+    with pytest.raises(RuntimeError, match="controller failed"):
+        run("ci", None, None, root, True, scale_seconds=17.2)
+    assert sorted(closed) == [root / f"ci-{i}" for i in range(3)]
     assert "PASS " not in capsys.readouterr().out
 
 
@@ -589,11 +628,66 @@ def test_ci_replay_staggers_large_workers_without_changing_manifest(monkeypatch)
 
     names = replay_cases()
     left, right = replay_parts(names)
-    assert len(left) == len(right) == 140
-    assert sorted(left + right) == sorted(names)
+    assert replay_parts(names, 8.6) == [left, right]
+    assert len(left) == len(right) == 140 and sorted(left + right) == sorted(names)
+    assert left[0].endswith("::test_real_worker_large_settlement[100-local]")
+    assert right[-1].endswith("::test_real_worker_large_settlement[1000-local]")
+
+    left, right, rest = replay_parts(names, 11)
+    assert [len(left), len(right), len(rest)] == [132, 133, 15]
+    assert rest == [n for n in names if n.endswith("docker]")]
+    assert sorted(left + right + rest) == sorted(names)
     assert left[0].endswith("::test_real_worker_large_settlement[100-local]")
     assert right[-1].endswith("::test_real_worker_large_settlement[1000-local]")
     assert set(left).isdisjoint(right)
+
+
+def test_ci_docker_workers_require_no_third_mysql_and_clean_up_on_failure(monkeypatch, tmp_path):
+    from types import SimpleNamespace
+
+    monkeypatch.syspath_prepend(str(ROOT / "scripts"))
+    replay = runpy.run_path(str(ROOT / "scripts/replay-console"))["replay"]
+    from ci_replay import replay_cases, replay_parts
+
+    workers = replay_parts(replay_cases(), 17)[2]
+    commands = []
+
+    def controller(image, network, client, mounts, env, command):
+        assert env["CONSOLE_C03_DOCKER_IMAGE"] == image
+        assert env["CONSOLE_C03_CONTROLLER"] == client
+        assert "/var/run/docker.sock:/var/run/docker.sock" in mounts
+        assert not any("MYSQL" in key for key in env)
+        assert command[-len(workers):] == workers
+        raise RuntimeError("controller failed")
+
+    monkeypatch.setitem(replay.__globals__, "controller", controller)
+    monkeypatch.setitem(replay.__globals__, "docker", lambda *args: commands.append(args))
+    with pytest.raises(RuntimeError, match="controller failed"):
+        replay("ci", workers, SimpleNamespace(id="test-image"), {}, tmp_path)
+    network = commands[0][-1]
+    assert commands == [("network", "create", "--internal", network), ("network", "rm", network)]
+
+
+def test_ci_capacity_uses_only_full_exact_read_and_rejects_incomplete_results(monkeypatch, tmp_path):
+    monkeypatch.syspath_prepend(str(ROOT / "scripts"))
+    verify = runpy.run_path(str(ROOT / "scripts/replay-console"))["verify_log"]
+    path = tmp_path / "scale.log"
+    rows = [
+        dict(size=size, mode=mode, seconds=12.5 if (size, mode) == (100000, "exact") else 0.1, rss_kib=42)
+        for size in (100000, 10000, 0) for mode in ("exact", "summary")
+    ]
+
+    def read():
+        path.write_text("".join(".F11 " + json.dumps(row) + "\n" for row in rows))
+        return verify("scale", "scale", path)
+
+    assert read() == 12.5
+    rows[0]["seconds"] = 0
+    with pytest.raises(ValueError, match="有效计时"):
+        read()
+    rows.pop()
+    with pytest.raises(ValueError, match="不完整"):
+        read()
 
 
 def test_ci_usage_separates_replay_from_job_and_aligns_samples(monkeypatch, tmp_path, capsys):
