@@ -201,49 +201,64 @@ def test_parallel_replay_keeps_independent_results_and_exclusive_suites(monkeypa
     monkeypatch.syspath_prepend(str(ROOT / "scripts"))
     replay = runpy.run_path(str(ROOT / "scripts/replay-console"))
     run = replay["run_suite"]
-    barriers = {n: Barrier(n, timeout=5) for n in (2, 3)}
-    calls = {}
 
-    def execute(suite, names, current, services, output):
-        if output != tmp_path:
-            barriers[3 if suite == "ci" else 2].wait()
-        calls.setdefault(suite, []).append((output, names))
-        return names, None
+    def check(suite, sizes, *, seconds=None, parallel=True):
+        root = tmp_path / f"{suite}-{seconds}-{parallel}"
+        root.mkdir()
+        barrier = Barrier(len(sizes), timeout=5)
+        calls = []
 
-    monkeypatch.setitem(run.__globals__, "replay", execute)
-    for suite in ("ci", *replay["DRIVERS"], "scale", "special", "extended"):
-        run(suite, None, None, tmp_path, True, scale_seconds=17.2)
-        parts = calls[suite]
+        def execute(name, names, current, services, output):
+            assert name == suite
+            barrier.wait()
+            calls.append((output, names))
+            return names, None
+
+        monkeypatch.setitem(run.__globals__, "replay", execute)
+        run(suite, None, None, root, parallel, scale_seconds=seconds)
         expected = replay["suite_cases"](suite)
-        if suite in ("scale", "special", "extended"):
-            assert parts == [(tmp_path, expected)]
+        if len(sizes) == 1:
+            assert sizes == [len(expected)] and calls == [(root, expected)]
         else:
-            assert len(parts) == len({output for output, _ in parts}) == (3 if suite == "ci" else 2)
-            assert all(output.is_dir() and output.parent == tmp_path for output, _ in parts)
-            assert sorted(name for _, names in parts for name in names) == sorted(expected)
-            sizes = sorted(len(names) for _, names in parts)
-            if suite == "ci":
-                assert sizes == [15, 132, 133]
-            else:
-                assert sizes[-1] - sizes[0] <= 1
-    assert capsys.readouterr().out.splitlines().count("PASS ci ci") == 1
-    run("ci", None, None, tmp_path, False)
-    assert calls["ci"][-1] == (tmp_path, replay["suite_cases"]("ci"))
+            assert sorted((output, len(names)) for output, names in calls) == [
+                (root / f"{suite}-{i}", size) for i, size in enumerate(sizes)
+            ]
+            assert all(output.is_dir() for output, _ in calls)
+            assert sorted(name for _, names in calls for name in names) == sorted(expected)
+        if suite == "ci":
+            assert capsys.readouterr().out.splitlines().count("PASS ci ci") == 1
+
+    check("ci", [140, 140])
+    check("ci", [140, 140], seconds=8.6)
+    check("ci", [132, 133, 15], seconds=17.2)
+    check("ci", [280], parallel=False)
+    for suite in replay["DRIVERS"]:
+        count = len(replay["suite_cases"](suite))
+        check(suite, [(count + 1) // 2, count // 2])
+    for suite in ("scale", "special", "extended"):
+        check(suite, [len(replay["suite_cases"](suite))])
 
 
 def test_parallel_replay_rejects_incomplete_results_and_waits_for_cleanup(monkeypatch, tmp_path, capsys):
-    from threading import Barrier
+    from threading import Barrier, Event
 
     monkeypatch.syspath_prepend(str(ROOT / "scripts"))
     run = runpy.run_path(str(ROOT / "scripts/replay-console"))["run_suite"]
-    barriers = {n: Barrier(n, timeout=5) for n in (2, 3)}
+    barrier = Barrier(2, timeout=5)
     closed = []
+    failed = Event()
 
     def execute(suite, names, current, services, output):
         try:
-            barriers[3 if suite == "ci" else 2].wait()
+            barrier.wait()
             if suite == "g1" and "success" in names:
                 raise RuntimeError("worker failed")
+            if output.parent == tmp_path / "error":
+                if output.name == "ci-0":
+                    failed.set()
+                    raise RuntimeError("controller failed")
+                assert failed.wait(timeout=5)
+                return names, None
             return names[:-1] + [names[0]], None
         finally:
             closed.append(output)
@@ -252,10 +267,21 @@ def test_parallel_replay_rejects_incomplete_results_and_waits_for_cleanup(monkey
     with pytest.raises(RuntimeError, match="worker failed"):
         run("g1", None, None, tmp_path, True)
     assert len(closed) == 2
+    for seconds, count in ((None, 2), (17.2, 3)):
+        root = tmp_path / str(seconds)
+        root.mkdir()
+        barrier = Barrier(count, timeout=5)
+        closed.clear()
+        with pytest.raises(ValueError, match="完成记录"):
+            run("ci", None, None, root, True, scale_seconds=seconds)
+        assert sorted(closed) == [root / f"ci-{i}" for i in range(count)]
+    root = tmp_path / "error"
+    root.mkdir()
+    barrier = Barrier(3, timeout=5)
     closed.clear()
-    with pytest.raises(ValueError, match="完成记录"):
-        run("ci", None, None, tmp_path, True, scale_seconds=17.2)
-    assert {d.name for d in closed} == {"ci-0", "ci-1", "ci-2"}
+    with pytest.raises(RuntimeError, match="controller failed"):
+        run("ci", None, None, root, True, scale_seconds=17.2)
+    assert sorted(closed) == [root / f"ci-{i}" for i in range(3)]
     assert "PASS " not in capsys.readouterr().out
 
 
