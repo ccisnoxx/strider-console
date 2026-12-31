@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import runpy
+import subprocess
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
@@ -96,7 +98,13 @@ def test_github_actions_ci_matches_release_manifest_and_security_invariants():
         assert required_cmd in ci_text
 
     frontend_e2e_steps = jobs["frontend-e2e"]["steps"]
-    e2e_build_step = next(step for step in frontend_e2e_steps if step.get("name") == "Install frontend dependencies, Chromium, and build UI")
+    setup = next(s for s in frontend_e2e_steps if "ci_playwright.py install" in s.get("run", ""))
+    assert "if" not in setup
+    assert "playwright install-deps --dry-run chromium" in setup["run"]
+    assert "playwright install --only-shell chromium" in setup["run"]
+    save = next(s for s in frontend_e2e_steps if s.get("uses", "").startswith("actions/cache/save@"))
+    assert "github.event_name == 'push'" in save["if"] and "github.ref == 'refs/heads/main'" in save["if"]
+    e2e_build_step = next(step for step in frontend_e2e_steps if step.get("name") == "Build UI for Playwright")
     e2e_build_run = e2e_build_step["run"]
     assert e2e_build_run.index("npm --prefix frontend run build") < e2e_build_run.index(
         "python scripts/verify-migration-references --root frontend/dist"
@@ -209,6 +217,77 @@ def test_ci_rejects_unassigned_parameter_and_overlapping_suites():
         verify(passed, isolated + [ordinary, "backend/tests/test_hidden.py::test_case[mysql]"])
     with pytest.raises(ValueError, match="重叠"):
         verify(passed | {ci["junit_id"](isolated[-1])}, isolated + [ordinary])
+
+
+def test_playwright_plan_requires_recognized_probe_and_sha256():
+    ci = runpy.run_path(str(ROOT / "scripts/ci_playwright.py"))
+    missing = ci["missing_packages"]
+    assert missing(0, "All system dependencies are installed.\n") == []
+    assert missing(1, "Missing system dependencies (1):\n  fonts-wqy-zenhei\n") == ["fonts-wqy-zenhei"]
+    for error in ("", "Missing system dependencies (2):\n  fonts-wqy-zenhei", "Missing system dependencies (1):\n  --help"):
+        with pytest.raises(RuntimeError):
+            missing(1, error)
+
+    parse = ci["archives"]
+    name = "fonts-wqy-zenhei_0.9.45-8build1_all.deb"
+    digest = "a" * 64
+    line = f"'mirror+file:/etc/apt/apt-mirrors.txt/pool/universe/f/{name}' {name} 7863000 SHA256:{digest}"
+    assert parse(line) == {name: (digest, f"universe/f/{name}")}
+    for invalid in ("", line.replace("SHA256:", "MD5Sum:"), line.replace(name, "../bad.deb"), line + "\n" + line):
+        with pytest.raises(ValueError):
+            parse(invalid)
+
+
+def test_playwright_cache_only_reuses_matching_debs_and_installs_offline(tmp_path, monkeypatch):
+    ci = runpy.run_path(str(ROOT / "scripts/ci_playwright.py"))
+    files = {f"{k}.deb": (hashlib.sha256(k.encode()).hexdigest(), f"main/{k}.deb") for k in ("fonts", "lib")}
+    plan = json.dumps([["fonts", "lib"], files])
+    cache = tmp_path / "pw-debs"
+    cache.mkdir()
+    (cache / "fonts.deb").write_bytes(b"fonts")
+    (cache / "lib.deb").write_bytes(b"bad")  # 长度相同但内容不符
+    (cache / "extra.deb").write_bytes(b"unused")
+    calls = []
+
+    def run(command, **kwargs):
+        calls.append(command)
+        if command[0] == "curl":
+            assert command[-1] == "https://archive.ubuntu.com/ubuntu/pool/main/lib.deb"
+            Path(command[command.index("--output") + 1]).write_bytes(b"lib")
+        return subprocess.CompletedProcess(command, 0)
+
+    monkeypatch.setattr(subprocess, "run", run)
+    (tmp_path / "pw-plan.json").write_text(plan)
+    ci["install"](tmp_path)
+    assert len(calls) == 2 and calls[0][0] == "curl" and "--no-download" in calls[1]
+    assert {p.name: p.read_bytes() for p in cache.iterdir()} == {"fonts.deb": b"fonts", "lib.deb": b"lib"}
+
+    warm = tmp_path / "warm"
+    warm.mkdir()
+    cache.rename(warm / "pw-debs")
+    (warm / "pw-plan.json").write_text(plan)
+    calls.clear()
+    ci["install"](warm)
+    assert len(calls) == 1 and "--no-download" in calls[0]
+
+
+def test_playwright_partial_download_requires_verified_apt_recovery(tmp_path, monkeypatch):
+    ci = runpy.run_path(str(ROOT / "scripts/ci_playwright.py"))
+    digest = hashlib.sha256(b"package").hexdigest()
+    plan = [["fonts"], {"fonts.deb": (digest, "main/fonts.deb")}]
+    (tmp_path / "pw-plan.json").write_text(json.dumps(plan))
+    path = tmp_path / "pw-archives/fonts.deb"
+
+    def run(command, **kwargs):
+        if command[0] == "curl":
+            path.write_bytes(b"partial")
+            return subprocess.CompletedProcess(command, 28)
+        assert "--download-only" in command and kwargs["check"] and not path.exists()
+        path.write_bytes(b"invalid")
+
+    monkeypatch.setattr(subprocess, "run", run)
+    with pytest.raises(ValueError, match="校验失败"):
+        ci["install"](tmp_path)
 
 
 def test_playwright_rejects_incomplete_or_retried_runs():

@@ -145,6 +145,7 @@ print('Web isolation OK')
 PR 和 main 的 [CI](../.github/workflows/ci.yml) 在 GitHub 托管运行器上执行。Action 使用原生 Node.js 24 运行时，前端项目仍用 Node.js 22。
 
 - [Vitest 报告器](../frontend/ci-reporter.ts)核对原始状态、预期失败标志和重试次数，Playwright 逐条核对 JSON 报告。空报告、跳过、待实现、预期失败和重试后通过均不予接受。浏览器只安装项目使用的 Chromium headless shell。
+- [浏览器系统依赖](../scripts/ci_playwright.py)在托管 Ubuntu 上每轮刷新 APT 签名索引，用锁定的 Playwright 查询 Chromium 所缺的库、字体及升级项。只缓存 `.deb`，缓存键包含运行器架构与包清单摘要。PR 只读，只有 main 推送的浏览器作业通过后才保存。即使命中缓存也逐包按本轮索引验证 SHA-256。未命中时从 Ubuntu 官方主站最多并发预取 3 个包，缺项交给原 APT 源补齐。禁止安装阶段联网取包，安装后再次执行 `playwright install-deps --dry-run chromium`。日志 `PLAYWRIGHT_APT` 列出总包数、命中数及 APT 补取数。
 - 常规后端作业从刚构建的 Console 镜像提取前端，检查派发入口、Alembic 版本和静态文件，再运行 Flask 验收。Redis 服务端来自清单固定的镜像。测试夹具核对回环端口上的 Redis 进程身份，使用临时目录。
 - 仅 CI 通过 `-p ci_replay` 加载[分组插件](../scripts/ci_replay.py)。常规 JUnit 不允许重复、跳过或失败，[129 项 Redis 用例](../backend/tests/ci_redis_cases.txt)和两个 schema 检查必须各通过一次。再次开启 MySQL、Docker 和大规模开关收集完整参数名，逐名比对常规通过项及两份实机分组的并集。实机结果各自按清单验证，任何一组遗漏都不通过。
 - 常规作业随后在同一运行器的空引擎执行 [extended](../backend/tests/replay_extended.txt)。包括 6 项真实锁等待与超时、真实业务库直方图与深链接，以及 4 项 500,001 行回执核销，交叉验证两种提交密度与默认、指定时间预算。分容器时报告 MySQL 表空间大小，不能据此推算磁盘峰值。
