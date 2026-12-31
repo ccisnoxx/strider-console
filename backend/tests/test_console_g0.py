@@ -706,6 +706,7 @@ def _interrupt_sender(path, routes, point):
 @pytest.mark.parametrize("point", ["before", "after"])
 def test_dispatcher_restart_uses_durable_permit(tmp_path, redis_factory, point, stop):
     import json
+    import os
     import subprocess
     import sys
     from concurrent.futures import ThreadPoolExecutor
@@ -724,12 +725,13 @@ def test_dispatcher_restart_uses_durable_permit(tmp_path, redis_factory, point, 
     routes = {dep["id"]: {"control_ref": dep["control_ref"], "namespace": dep["namespace"],
                           "release_id": snap["release"]["id"], "registry": _REGISTRY,
                           "ready": True, "redis": redis.endpoint}}
+    backend = Path(__file__).resolve().parents[1]
     result = subprocess.run(
         [sys.executable, "-B", "-c",
          "import sys,json; from tests.test_console_g0 import _interrupt_sender; "
          "_interrupt_sender(sys.argv[1],json.loads(sys.argv[2]),sys.argv[3])",
          str(path), json.dumps(routes), point],
-        cwd=Path(__file__).resolve().parents[1], timeout=15,
+        cwd=backend, env={**os.environ, "PYTHONPATH": str(backend / "src")}, timeout=15,
     )
     assert result.returncode == (43 if point == "before" else 44)
     engine = make_sqlite_engine(path)
