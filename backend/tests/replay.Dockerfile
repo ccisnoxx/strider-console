@@ -14,4 +14,6 @@ COPY backend/tests/g1_worker.py backend/tests/g2_worker.py backend/tests/c10_wor
 COPY backend/tests/c03_worker.py c03/workers.py
 ENV PYTHONPATH=/app/backend/src:/app/backend:/app:/app/backend/tests
 ARG BASE_COMMIT
-RUN mkdir -p examples frontend && python -m compileall -q backend/src && python backend/tests/replay_build.py "$BASE_COMMIT"
+# slim 镜像清除了标准库字节码。仅构建阶段缓存驱动实际导入的模块，运行时仍禁止写入。
+RUN mkdir -p examples frontend && python -m compileall -q backend/src \
+    && env -u PYTHONDONTWRITEBYTECODE python backend/tests/replay_build.py "$BASE_COMMIT"

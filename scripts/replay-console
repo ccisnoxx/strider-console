@@ -11,7 +11,7 @@ import subprocess
 import time
 import xml.etree.ElementTree as ET
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import ExitStack
+from contextlib import ExitStack, nullcontext
 from pathlib import Path
 
 from replay_docker import (
@@ -28,7 +28,7 @@ from replay_docker import (
 DRIVERS = {
     "g1": ("g1_acceptance", "g1_worker", "success nonzero dead stop missing unavailable baseline proof mysql prior_failures pending_root_acks"),
     "g2": ("g2_acceptance", "g2_worker", "none retry checkpoint consume_only deterministic_reseed conflict drain_before drain_after"),
-    "faults": ("g2_faults", "g2_worker", "stop race manual_stop rerun_stop rerun fresh live revoked wire restart backup group_backup threshold auto limit window"),
+    "faults": ("g2_faults", "g2_worker", "stop race manual_stop rerun_stop rerun fresh revoked live wire restart backup group_backup threshold auto limit window"),
     "c10": ("c10_chain", "c10_worker", "task batch taskrerun taskdrift tasktakeover batchtakeover batchpeer tasknodes taskunsettled batchunsettled taskpending batchpending taskpartial batchpartial taskempty batchdue taskexpired batchexpired tasklost taskack batchprior"),
 }
 SUITES = ("special", "scale", *DRIVERS)
@@ -38,16 +38,16 @@ def verify_results(expected, xml):
     """逐个核对完整名称。缺失、替换、重复或跳过均不能用总数抵消。"""
     if not expected or len(expected) != len(set(expected)):
         raise ValueError("必验清单为空或重复")
-    seen = set()
+    seen = {}
     for case in ET.parse(xml).iter("testcase"):
         module = case.attrib["classname"].split(".")[-1]
         key = f"backend/tests/{module}.py::{case.attrib['name']}"
         if key in seen or any(case.find(tag) is not None for tag in ("skipped", "error", "failure")):
             raise ValueError(f"专项重复、跳过或失败 {key}")
-        seen.add(key)
-    if seen != set(expected):
-        raise ValueError(f"专项结果与清单不一致 {sorted(seen.symmetric_difference(expected))}")
-    return sorted(seen)
+        seen[key] = float(case.attrib["time"])
+    if seen.keys() != set(expected):
+        raise ValueError(f"专项结果与清单不一致 {sorted(seen.keys() ^ set(expected))}")
+    return seen
 
 
 def verify_log(suite, case, path):
@@ -160,7 +160,10 @@ def replay(suite, expected, current, services, output):
                 if is_pytest:
                     xml = output / (suite + ".xml")
                     docker("cp", ident + ":/tmp/result.xml", str(xml))
-                    completed.extend(verify_results(expected, xml))
+                    timings = verify_results(expected, xml)
+                    completed.extend(timings)
+                    if suite == "ci":
+                        print(f"CI_TIMINGS {output.name} {json.dumps(timings)}", flush=True)
                 verify_log(suite, case, log_path)
             if not is_pytest:
                 completed.append(case)
@@ -173,12 +176,15 @@ def run_suite(suite, current, services, output, parallel):
         raise ValueError(f"{suite} 清单为空或重复")
 
     if parallel and (suite == "ci" or suite in DRIVERS):
-        # 按原清单交错分配，分散相邻的同类参数。每份独占网络、数据库和证据目录。
+        from ci_replay import replay_parts
+
+        parts = replay_parts(names) if suite == "ci" else (names[::2], names[1::2])
+
         def run_part(index):
             directory = output / f"{suite}-{index}"
             directory.mkdir()
             start = time.monotonic()
-            done = replay(suite, names[index::2], current, services, directory)
+            done = replay(suite, parts[index], current, services, directory)
             print(f"SHARD {directory.name} {len(done)} {time.monotonic() - start:.1f}s", flush=True)
             return done
 
@@ -236,16 +242,22 @@ def main():
     with replay_image(ROOT, args.wheel, base, spec, service_images=service_images,
                       require_digest=not set(suites) <= {"ci", "extended"}) as current:
         for suite in suites:
-            started = time.monotonic()
-            try:
-                if suite == "upgrade":
-                    from replay_upgrade import check_upgrade
+            measurement = nullcontext()
+            if suite == "ci" and os.environ.get("CI_USAGE_DIR"):
+                from ci_resources import measure_ci
 
-                    check_upgrade(current, spec, args.output)
-                else:
-                    run_suite(suite, current, spec["services"], args.output, args.parallel)
-            finally:
-                require_empty()
+                measurement = measure_ci(Path(os.environ["CI_USAGE_DIR"]))
+            started = time.monotonic()
+            with measurement:
+                try:
+                    if suite == "upgrade":
+                        from replay_upgrade import check_upgrade
+
+                        check_upgrade(current, spec, args.output)
+                    else:
+                        run_suite(suite, current, spec["services"], args.output, args.parallel)
+                finally:
+                    require_empty()
             print("ACCEPTED", suite, f"{time.monotonic() - started:.1f}s", flush=True)
     print("COMPLETE", *suites, flush=True)
 

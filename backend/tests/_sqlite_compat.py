@@ -2,6 +2,7 @@
 
 import json
 import re
+from functools import cache
 from pathlib import Path
 from datetime import UTC, datetime, timedelta
 
@@ -186,6 +187,23 @@ def make_sqlite_engine(db_path: Path | None = None) -> sa.Engine:
     def _before_exec(conn, cursor, statement, parameters, context, executemany):
         return _rewrite_sql(statement), parameters
 
+    # 每次都有全新的内存库，文件库可能已经存在。
+    _sqlite_metadata().create_all(engine, checkfirst=db_path is not None)
+
+    # SQLite 不支持 READ COMMITTED 隔离级别参数，在测试连接层透传忽略。
+    orig_exec_options = engine.execution_options
+
+    def _safe_exec_options(**opt):
+        opt.pop("isolation_level", None)
+        return orig_exec_options(**opt)
+
+    engine.execution_options = _safe_exec_options
+    return engine
+
+
+@cache
+def _sqlite_metadata() -> sa.MetaData:
+    """只复用当前进程固定的模型定义，连接、表和数据仍按测试独立创建。"""
     # 仅在测试副本上移除 MySQL 特有表选项与虚拟列语法差异，原 models.metadata 不被修改。
     test_meta = sa.MetaData()
     for tbl in metadata.sorted_tables:
@@ -229,15 +247,4 @@ def make_sqlite_engine(db_path: Path | None = None) -> sa.Engine:
                     sa.UniqueConstraint(*[c.name for c in cons.columns], name=cons.name)
                 )
         sa.Table(tbl.name, test_meta, *cols, *constraints)
-
-    test_meta.create_all(engine)
-
-    # SQLite 不支持 READ COMMITTED 隔离级别参数，在测试连接层透传忽略。
-    orig_exec_options = engine.execution_options
-
-    def _safe_exec_options(**opt):
-        opt.pop("isolation_level", None)
-        return orig_exec_options(**opt)
-
-    engine.execution_options = _safe_exec_options
-    return engine
+    return test_meta

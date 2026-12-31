@@ -1,4 +1,4 @@
-"""SQLite 测试兼容层的导入路径回归测试。"""
+"""SQLite 测试兼容层的导入路径与建库回归测试。"""
 
 import ast
 from pathlib import Path
@@ -1016,6 +1016,34 @@ def _uses_noncanonical_sqlite_compat_import(tree: ast.AST) -> bool:
         ):
             return True
     return False
+
+
+def test_sqlite_schema_reuse_keeps_memory_databases_private_and_reopens_files(tmp_path):
+    from contextlib import contextmanager
+
+    import sqlalchemy as sa
+
+    from tests._sqlite_compat import make_sqlite_engine
+
+    @contextmanager
+    def database(path=None):
+        engine = make_sqlite_engine(path)
+        try:
+            with engine.begin() as conn:
+                yield conn
+        finally:
+            engine.dispose()
+
+    with database() as first, database() as second:
+        first.exec_driver_sql("CREATE TABLE isolated_marker(value INTEGER)")
+        assert not sa.inspect(second).has_table("isolated_marker")
+
+    path = tmp_path / "existing.db"
+    with database(path) as conn:
+        conn.exec_driver_sql("CREATE TABLE persisted_marker(value INTEGER)")
+        conn.exec_driver_sql("INSERT INTO persisted_marker VALUES(42)")
+    with database(path) as conn:
+        assert conn.exec_driver_sql("SELECT value FROM persisted_marker").scalar_one() == 42
 
 
 def test_sqlite_compat_uses_one_canonical_package_import():

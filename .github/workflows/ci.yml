@@ -29,6 +29,15 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
+      - &usage_start
+        name: Start runner resource sampling
+        id: usage
+        run: |
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          mkdir -m 700 "$RUNNER_TEMP/ci-usage"
+          python3 -I scripts/ci_resources.py sample </dev/null >"$RUNNER_TEMP/ci-usage.log" 2>&1 &
+          python3 -I scripts/ci_resources.py ready || { cat "$RUNNER_TEMP/ci-usage.log"; exit 1; }
+
       - name: Setup Node.js
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
@@ -43,6 +52,13 @@ jobs:
           npm --prefix frontend run build
           python scripts/verify-migration-references --root frontend/dist
 
+      - &usage_end
+        name: Report runner CPU time and memory peak
+        if: always() && steps.usage.outcome == 'success'
+        run: |
+          trap 'cat "$RUNNER_TEMP/ci-usage.log"' EXIT
+          python3 -I scripts/ci_resources.py finish
+
   frontend-e2e:
     name: Frontend Playwright E2E Smoke
     runs-on: ubuntu-latest
@@ -50,6 +66,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - *usage_start
 
       - name: Setup pinned Strider environment
         uses: ./.github/actions/setup-strider-env
@@ -108,6 +126,8 @@ jobs:
           path: ${{ runner.temp }}/pw-debs
           key: ${{ steps.debs.outputs.cache-primary-key }}
 
+      - *usage_end
+
   backend-unit-and-offline-gates:
     name: Backend Unit Tests & Offline Gates
     runs-on: ubuntu-latest
@@ -115,6 +135,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - *usage_start
 
       - name: Setup pinned Strider environment
         uses: ./.github/actions/setup-strider-env
@@ -193,6 +215,8 @@ jobs:
       - name: Run local-smoke E2E acceptance gate
         run: python scripts/verify-e2e-live --mode local-smoke --json
 
+      - *usage_end
+
   backend-replay:
     name: ${{ matrix.name }}
     strategy:
@@ -214,6 +238,8 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+
+      - *usage_start
 
       - name: Checkout the last Console release paired with Strider 1.0.0a6
         if: matrix.previous
@@ -242,8 +268,10 @@ jobs:
           trap 'docker context rm ci-replay' EXIT
           wheel=$(jq -er '.strider.wheel_filename' release-manifest.json)
           read -r -a suites <<< "$REPLAY_SUITES"
-          python scripts/replay-console --parallel --context ci-replay --suite "${suites[@]}" \
+          CI_USAGE_DIR="$RUNNER_TEMP/ci-usage" python scripts/replay-console --parallel --context ci-replay --suite "${suites[@]}" \
             --wheel ".delivery/$wheel" --output "$RUNNER_TEMP/replay"
+
+      - *usage_end
 
   live-mysql8-and-redis7-e2e:
     name: Live MySQL 8.4.6 & Redis 7.4.5 E2E Gate
@@ -280,6 +308,8 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+
+      - *usage_start
 
       - name: Setup pinned Strider environment
         uses: ./.github/actions/setup-strider-env
@@ -350,3 +380,5 @@ jobs:
           echo "NODE_AGENT_IMAGE $image"
           docker run --rm --network none "$image" python -m strider_console.node_agent --help
           docker run --rm --network none "$image" docker --version
+
+      - *usage_end
