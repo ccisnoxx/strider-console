@@ -82,7 +82,7 @@ def verify_log(suite, case, path):
         rows = [json.loads(line[3:]) for line in lines if line.startswith("G1 ")]
         if [(r["scenario"], r["repeat"]) for r in rows] != [(case, False), (case, True)]:
             raise ValueError(f"G1 缺少首次或重复结算 {case}")
-    elif suite != "special":
+    elif suite not in ("special", "ci"):
         if [line.split()[1] for line in lines if line.startswith("PASS ")] != [case]:
             raise ValueError(f"缺少或重复完成记录 {suite} {case}")
 
@@ -91,16 +91,18 @@ def replay(suite, image, digest, services, base, output):
     network = "isolated-c04-" + secrets.token_hex(6)
     client = network + "-client"
     password = secrets.token_urlsafe(24)
-    special = suite in ("special", "scale")
-    env = {"G1_BASE": base, "G1_PASSWORD": password, "G1_ID": image, "G1_DIGEST": digest,
-           "G2_NETWORK": "container:" + client, "G2_BIZ": network + "-g1biz", "G2_CTRL": network + "-g1ctrl"}
+    is_pytest = suite in ("special", "scale", "ci")
+    env = {}
+    if not is_pytest:
+        env.update(G1_BASE=base, G1_PASSWORD=password, G1_ID=image, G1_DIGEST=digest,
+                   G2_NETWORK="container:" + client, G2_BIZ=network + "-g1biz", G2_CTRL=network + "-g1ctrl")
     with ExitStack() as stack:
         docker("network", "create", "--internal", network)
         stack.callback(docker, "network", "rm", network)
         mounts = []
         if suite != "g1" and suite != "scale":
             mounts += ["-v", "/usr/bin/docker:/usr/bin/docker:ro", "-v", "/var/run/docker.sock:/var/run/docker.sock"]
-        if special:
+        if is_pytest:
             volume = docker("volume", "create", network + "-socket")
             stack.callback(docker, "volume", "rm", volume)
             mounts += ["-v", volume + ":/var/run/mysqld"]
@@ -114,12 +116,12 @@ def replay(suite, image, digest, services, base, output):
                        CONSOLE_C03_DOCKER_IMAGE=image, CONSOLE_C03_CONTROLLER=client)
         else:
             options = ["-e", "MYSQL_ROOT_PASSWORD", "-e", "MYSQL_ROOT_HOST=%"]
-        for alias in (["g1db"] if special else ["g1db", "g1ctrl", "g1biz"]):
+        for alias in (["g1db"] if is_pytest else ["g1db", "g1ctrl", "g1biz"]):
             name = network + "-" + alias
             mysql = alias == "g1db"
             args = ["--tmpfs", "/var/lib/mysql:rw", *options] if mysql else []
             args.append(services["mysql_image" if mysql else "redis_image"])
-            if special:
+            if is_pytest:
                 args.extend(["--collation-server=utf8mb4_0900_bin", "--default-time-zone=+00:00",
                              "--log-bin-trust-function-creators=1"])
             ident = subprocess.check_output(["docker", "create", "--name", name, "--network", network,
@@ -127,7 +129,7 @@ def replay(suite, image, digest, services, base, output):
                                             env=dict(os.environ, MYSQL_ROOT_PASSWORD=password, MYSQL_PASSWORD=password)).strip()
             stack.callback(docker, "rm", "-fv", ident)
             docker("start", ident)
-        if special:
+        if is_pytest:
             for _ in range(90):
                 if not subprocess.call(["docker", "exec", name, "mysqladmin", "-h127.0.0.1", "ping", "--silent"],
                                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL):
@@ -135,10 +137,18 @@ def replay(suite, image, digest, services, base, output):
                 time.sleep(1)
             else:
                 raise TimeoutError("独占 MySQL 未就绪")
-            expected = ((TESTS / "replay_cases.txt").read_text().splitlines() if suite == "special" else
-                        [f"backend/tests/replay_scale.py::test_scale[{n}]" for n in (0, 10000, 100000)])
-            if len(expected) != (149 if suite == "special" else 3):
-                raise ValueError("必验清单数量异常")
+            if suite == "ci":
+                from ci_replay import replay_cases
+
+                expected = replay_cases()
+                # 仅按完整用例名运行，启用两个大批次 Worker，不额外收集独立容量基准。
+                env.update(CONSOLE_A09_SCALE="1", PYTHONWARNINGS="error::DeprecationWarning")
+            elif suite == "special":
+                expected = (TESTS / "replay_cases.txt").read_text().splitlines()
+                if len(expected) != 149:
+                    raise ValueError("必验清单数量异常")
+            else:
+                expected = [f"backend/tests/replay_scale.py::test_scale[{n}]" for n in (0, 10000, 100000)]
             cases = [suite]
         else:
             driver, worker, names = DRIVERS[suite]
@@ -146,25 +156,31 @@ def replay(suite, image, digest, services, base, output):
             cases = names.split()
         for case in cases:
             print("CASE", suite, case, flush=True)
-            command = (["-m", "pytest", "-p", "no:cacheprovider", "--tb=short", "--show-capture=no",
-                        "-q", "-s", "--junitxml=/tmp/result.xml", *expected] if special else
-                       [f"backend/tests/{driver}.py", case])
+            if is_pytest:
+                options = ["-W", "error::DeprecationWarning"] if suite == "ci" else ["-s"]
+                command = ["-m", "pytest", "-p", "no:cacheprovider", "--tb=short", "--show-capture=no",
+                           "-q", *options, "--junitxml=/tmp/result.xml", *expected]
+            else:
+                command = [f"backend/tests/{driver}.py", case]
             args = [part for key in env for part in ("-e", key)]
             ident = subprocess.check_output(["docker", "create", "--name", client, "--network", network,
                                              *mounts, *args, image, "python", "-B", *command],
                                             env={**os.environ, **env}, text=True).strip()
             try:
-                with (output / f"{suite}-{case}.log").open("xb") as log:
+                log_path = output / f"{suite}-{case}.log"
+                with log_path.open("xb") as log:
                     result = subprocess.run(["docker", "start", "-a", ident], stdout=log,
-                                            stderr=subprocess.STDOUT, timeout=1200 if special else 210)
-                if special:
+                                            stderr=subprocess.STDOUT, timeout=1200 if is_pytest else 210)
+                if suite == "ci":
+                    print(log_path.read_text(), flush=True)
+                if is_pytest:
                     xml = output / (suite + ".xml")
                     docker("cp", ident + ":/tmp/result.xml", str(xml))
                     verify_results(expected, xml)
                 result.check_returncode()
                 if docker("inspect", "-f", "{{.State.ExitCode}}", ident) != "0":
                     raise RuntimeError(f"容器执行失败 {suite} {case}")
-                verify_log(suite, case, output / f"{suite}-{case}.log")
+                verify_log(suite, case, log_path)
             finally:
                 docker("rm", "-fv", ident)
                 # 仅清理本轮控制器创建、共享其网络的 Worker，发现残留也要判失败。
@@ -176,6 +192,9 @@ def replay(suite, image, digest, services, base, output):
                         leftovers.append(worker)
                 if leftovers:
                     raise RuntimeError(f"实机用例遗留 Worker {leftovers}")
+            if suite == "ci":
+                for name in expected:
+                    print("PASS", name)
             print("PASS", suite, case, flush=True)
 
 
@@ -184,7 +203,7 @@ def main():
     parser.add_argument("--context", required=True, help="专用 Linux Docker context，禁止默认引擎")
     parser.add_argument("--wheel", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
-    parser.add_argument("--suite", choices=("all", *SUITES), default="all")
+    parser.add_argument("--suite", choices=("all", "ci", *SUITES), default="all")
     parser.add_argument("--base-commit", help="仅无 .git 的隔离副本指定其来源基线")
     args = parser.parse_args()
     if not __debug__ or args.context in ("", "default", "desktop-linux"):
@@ -207,8 +226,12 @@ def main():
     build_image(args.wheel, base, spec, tag)
     suites = SUITES if args.suite == "all" else (args.suite,)
     try:
-        image, repo = docker("image", "inspect", tag, "--format", "{{.Id}} {{index .RepoDigests 0}}").split()
-        digest = repo.split("@")[1]
+        # CI 的 C03 按本地镜像 ID 启动。仅仓库发布链驱动需要 RepoDigest。
+        image = docker("image", "inspect", tag, "--format", "{{.Id}}")
+        digest = None
+        if args.suite != "ci":
+            repo = docker("image", "inspect", image, "--format", "{{index .RepoDigests 0}}")
+            digest = repo.split("@")[1]
         print("IMAGE", image, "DIGEST", digest, "BASE", base, flush=True)
         for suite in suites:
             replay(suite, image, digest, spec["services"], base, args.output)

@@ -4,8 +4,11 @@ from __future__ import annotations
 
 import json
 import re
+import runpy
+import xml.etree.ElementTree as ET
 from pathlib import Path
 
+import pytest
 import yaml
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -45,6 +48,11 @@ def test_github_actions_ci_matches_release_manifest_and_security_invariants():
     jobs = ci["jobs"]
     assert {"frontend-build", "frontend-e2e", "backend-unit-and-offline-gates", "live-mysql8-and-redis7-e2e"} <= set(jobs)
 
+    replay = jobs["backend-replay"]
+    assert replay["runs-on"] == "ubuntu-latest" and "if" not in replay
+    assert any("scripts/replay-console --context ci-replay --suite ci" in step.get("run", "")
+               and "if" not in step for step in replay["steps"])
+
     # 校验实机双库镜像版本与 release-manifest.json 精确一致
     live_job = jobs["live-mysql8-and-redis7-e2e"]
     assert live_job["services"]["mysql"]["image"] == manifest["services"]["mysql_image"]
@@ -72,7 +80,8 @@ def test_github_actions_ci_matches_release_manifest_and_security_invariants():
         "npm --prefix frontend run build",
         "npm --prefix frontend run test:e2e",
         "scripts/verify-mysql-migrations --check-sql-offline",
-        "pytest backend/tests",
+        "pytest backend/tests --rootdir=. -p ci_replay",
+        'python scripts/ci_replay.py "$RUNNER_TEMP/backend-tests.xml"',
         "scripts/verify-e2e-live",
         "strider_console.services.retention --dry-run",
         "scripts/sync-reason-codes.py --check",
@@ -87,6 +96,42 @@ def test_github_actions_ci_matches_release_manifest_and_security_invariants():
     assert e2e_build_run.index("npm --prefix frontend run build") < e2e_build_run.index(
         "python scripts/verify-migration-references --root frontend/dist"
     )
+
+
+def test_ci_backend_requires_all_redis_and_schema_checks_and_rejects_any_skip(tmp_path):
+    verify = runpy.run_path(str(ROOT / "scripts/ci_replay.py"))["verify_backend"]
+    xml = tmp_path / "results.xml"
+    suite = ET.Element("testsuite")
+    for module, test in (
+        ("test_frontend_e2e_fixture", "test_frontend_e2e_fixture_seeds_current_platform_schema_revision"),
+        ("test_delivery_pipeline", "test_release_manifest_schema_revision_matches_alembic_head"),
+    ):
+        ET.SubElement(suite, "testcase", classname=f"backend.tests.{module}", name=test)
+    for nodeid in (ROOT / "backend/tests/ci_redis_cases.txt").read_text().splitlines():
+        path, test = nodeid.split("::", 1)
+        ET.SubElement(suite, "testcase", classname=f"backend.tests.{Path(path).stem}", name=test)
+    tree = ET.ElementTree(suite)
+    tree.write(xml)
+    verify(xml)
+
+    for missing in (suite[0], suite[-1]):
+        suite.remove(missing)
+        tree.write(xml)
+        with pytest.raises(ValueError, match="缺少必验用例"):
+            verify(xml)
+        suite.append(missing)
+
+    duplicate = ET.SubElement(suite, "testcase", **suite[0].attrib)
+    tree.write(xml)
+    with pytest.raises(ValueError, match="重复"):
+        verify(xml)
+    suite.remove(duplicate)
+
+    extra = ET.SubElement(suite, "testcase", classname="other", name="unrelated")
+    ET.SubElement(extra, "skipped")
+    tree.write(xml)
+    with pytest.raises(ValueError, match="跳过"):
+        verify(xml)
 
 
 def test_grafana_dashboards_and_prometheus_alerts_reference_only_real_metrics():
