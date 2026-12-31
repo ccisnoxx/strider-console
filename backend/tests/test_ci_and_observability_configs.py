@@ -221,8 +221,11 @@ def test_parallel_replay_keeps_independent_results_and_exclusive_suites(monkeypa
             assert len(parts) == len({output for output, _ in parts}) == (3 if suite == "ci" else 2)
             assert all(output.is_dir() and output.parent == tmp_path for output, _ in parts)
             assert sorted(name for _, names in parts for name in names) == sorted(expected)
-            sizes = [len(names) for _, names in parts]
-            assert max(sizes) - min(sizes) <= 1
+            sizes = sorted(len(names) for _, names in parts)
+            if suite == "ci":
+                assert sizes == [15, 132, 133]
+            else:
+                assert sizes[-1] - sizes[0] <= 1
     assert capsys.readouterr().out.splitlines().count("PASS ci ci") == 1
     run("ci", None, None, tmp_path, False)
     assert calls["ci"][-1] == (tmp_path, replay["suite_cases"]("ci"))
@@ -605,11 +608,38 @@ def test_ci_replay_staggers_large_workers_without_changing_manifest(monkeypatch)
     assert right[-1].endswith("::test_real_worker_large_settlement[1000-local]")
 
     left, right, rest = replay_parts(names, 11)
-    assert [len(left), len(right), len(rest)] == [93, 93, 94]
+    assert [len(left), len(right), len(rest)] == [132, 133, 15]
+    assert rest == [n for n in names if n.endswith("docker]")]
     assert sorted(left + right + rest) == sorted(names)
     assert left[0].endswith("::test_real_worker_large_settlement[100-local]")
     assert right[-1].endswith("::test_real_worker_large_settlement[1000-local]")
     assert set(left).isdisjoint(right)
+
+
+def test_ci_docker_workers_require_no_third_mysql_and_clean_up_on_failure(monkeypatch, tmp_path):
+    from types import SimpleNamespace
+
+    monkeypatch.syspath_prepend(str(ROOT / "scripts"))
+    replay = runpy.run_path(str(ROOT / "scripts/replay-console"))["replay"]
+    from ci_replay import replay_cases, replay_parts
+
+    workers = replay_parts(replay_cases(), 17)[2]
+    commands = []
+
+    def controller(image, network, client, mounts, env, command):
+        assert env["CONSOLE_C03_DOCKER_IMAGE"] == image
+        assert env["CONSOLE_C03_CONTROLLER"] == client
+        assert "/var/run/docker.sock:/var/run/docker.sock" in mounts
+        assert not any("MYSQL" in key for key in env)
+        assert command[-len(workers):] == workers
+        raise RuntimeError("controller failed")
+
+    monkeypatch.setitem(replay.__globals__, "controller", controller)
+    monkeypatch.setitem(replay.__globals__, "docker", lambda *args: commands.append(args))
+    with pytest.raises(RuntimeError, match="controller failed"):
+        replay("ci", workers, SimpleNamespace(id="test-image"), {}, tmp_path)
+    network = commands[0][-1]
+    assert commands == [("network", "create", "--internal", network), ("network", "rm", network)]
 
 
 def test_ci_capacity_uses_only_full_exact_read_and_rejects_incomplete_results(monkeypatch, tmp_path):

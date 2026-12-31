@@ -15,6 +15,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, nullcontext
 from pathlib import Path
 
+from ci_replay import docker_worker_case, replay_parts
 from replay_docker import (
     DOCKER_MOUNTS,
     ROOT,
@@ -95,8 +96,11 @@ def replay(suite, expected, current, services, output):
     client = network + "-client"
     password = secrets.token_urlsafe(24)
     is_pytest = suite not in DRIVERS
+    docker_only = suite == "ci" and all(map(docker_worker_case, expected))
     env = {}
-    if not is_pytest:
+    if is_pytest:
+        env.update(CONSOLE_C03_DOCKER_IMAGE=image, CONSOLE_C03_CONTROLLER=client)
+    else:
         env.update(G1_BASE=current.commit, G1_PASSWORD=password, G1_ID=image, G1_DIGEST=current.digest,
                    G2_NETWORK="container:" + client, G2_BIZ=network + "-g1biz", G2_CTRL=network + "-g1ctrl")
     with ExitStack() as stack:
@@ -105,7 +109,10 @@ def replay(suite, expected, current, services, output):
         mounts = []
         if suite not in ("g1", "scale", "extended"):
             mounts += DOCKER_MOUNTS
-        if is_pytest:
+        if docker_only:
+            aliases = []
+        elif is_pytest:
+            aliases = ["g1db"]
             volume = docker("volume", "create", network + "-socket")
             stack.callback(docker, "volume", "rm", volume)
             mounts += ["-v", volume + ":/var/run/mysqld"]
@@ -115,11 +122,11 @@ def replay(suite, expected, current, services, output):
                        "-e", "MYSQL_USER=console", "-e", "MYSQL_PASSWORD"]
             env.update(CONSOLE_C06_MYSQL_SOCKET="/var/run/mysqld/mysqld.sock",
                        CONSOLE_MYSQL_HOST="g1db", CONSOLE_MYSQL_USER="console", CONSOLE_MYSQL_PASSWORD=password,
-                       CONSOLE_MYSQL_DATABASE="g3check", CONSOLE_TEST_USE_MYSQL="1",
-                       CONSOLE_C03_DOCKER_IMAGE=image, CONSOLE_C03_CONTROLLER=client)
+                       CONSOLE_MYSQL_DATABASE="g3check", CONSOLE_TEST_USE_MYSQL="1")
         else:
+            aliases = ["g1db", "g1ctrl", "g1biz"]
             options = ["-e", "MYSQL_ROOT_PASSWORD", "-e", "MYSQL_ROOT_HOST=%"]
-        for alias in (["g1db"] if is_pytest else ["g1db", "g1ctrl", "g1biz"]):
+        for alias in aliases:
             name = network + "-" + alias
             mysql = alias == "g1db"
             args = ["--tmpfs", "/var/lib/mysql:rw", *options] if mysql else []
@@ -139,7 +146,7 @@ def replay(suite, expected, current, services, output):
                                             env=dict(os.environ, MYSQL_ROOT_PASSWORD=password, MYSQL_PASSWORD=password)).strip()
             stack.callback(docker, "rm", "-fv", ident)
             docker("start", ident)
-        if is_pytest:
+        if is_pytest and not docker_only:
             for _ in range(90):
                 if not subprocess.call(["docker", "exec", name, "mysqladmin", "-h127.0.0.1", "ping", "--silent"],
                                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL):
@@ -147,6 +154,7 @@ def replay(suite, expected, current, services, output):
                 time.sleep(1)
             else:
                 raise TimeoutError("独占 MySQL 未就绪")
+        if is_pytest:
             if suite in ("ci", "extended"):
                 env.update(CONSOLE_A09_SCALE="1", PYTHONWARNINGS="error::DeprecationWarning")
             cases = [suite]
@@ -155,6 +163,7 @@ def replay(suite, expected, current, services, output):
             env["G1_SOURCE"] = "sha256:" + hashlib.sha256((TESTS / (worker + ".py")).read_bytes()).hexdigest()
             cases = expected
         completed = []
+        exact_seconds = None
         for case in cases:
             print(f"CASE {suite} {case}", flush=True)
             if is_pytest:
@@ -189,8 +198,6 @@ def run_suite(suite, current, services, output, parallel, *, scale_seconds=None)
 
     exact_seconds = None
     if parallel and (suite == "ci" or suite in DRIVERS):
-        from ci_replay import replay_parts
-
         parts = replay_parts(names, scale_seconds) if suite == "ci" else (names[::2], names[1::2])
 
         def run_part(index):
