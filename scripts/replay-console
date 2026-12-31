@@ -119,6 +119,13 @@ def replay(suite, expected, current, services, output):
             mysql = alias == "g1db"
             args = ["--tmpfs", "/var/lib/mysql:rw", *options] if mysql else []
             args.append(services["mysql_image" if mysql else "redis_image"])
+            if mysql and os.environ.get("RUNNER_ENVIRONMENT") == "github-hosted":
+                # 仅限制临时实例的缓存与日志容量，保留事务、刷盘和性能监测。
+                if suite in DRIVERS:
+                    args.extend(["--innodb-buffer-pool-size=32M", "--innodb-log-buffer-size=8M",
+                                 "--innodb-redo-log-capacity=32M"])
+                elif suite == "ci":
+                    args.extend(["--innodb-buffer-pool-size=64M", "--innodb-log-buffer-size=16M"])
             if is_pytest:
                 args.extend(["--collation-server=utf8mb4_0900_bin", "--default-time-zone=+00:00",
                              "--log-bin-trust-function-creators=1"])
@@ -188,8 +195,8 @@ def run_suite(suite, current, services, output, parallel):
             print(f"SHARD {directory.name} {len(done)} {time.monotonic() - start:.1f}s", flush=True)
             return done
 
-        with ThreadPoolExecutor(max_workers=2) as pool:
-            completed = [name for part in pool.map(run_part, range(2)) for name in part]
+        with ThreadPoolExecutor(max_workers=len(parts)) as pool:
+            completed = [name for part in pool.map(run_part, range(len(parts))) for name in part]
     else:
         completed = replay(suite, names, current, services, output)
 

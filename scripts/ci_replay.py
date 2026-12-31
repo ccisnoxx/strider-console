@@ -20,28 +20,34 @@ def replay_cases():
 
 
 def replay_parts(names):
-    """按实测相对代价分两份，不改变清单、参数或任何测试预算。"""
+    """在四核托管运行器上保留 MySQL 和 Docker 的执行余量，三个控制器各自独占一套服务。"""
     def cost(name):
-        # 四轮逐项计时的近似秒数。两种 500,001 行结算的批量不同，耗时相差约 30 秒。
+        # 以实测慢机的大批结算耗时作为权重。只影响排程，不改变任何验收预算。
         module, case = name.split("::", 1)
+        if module == "backend/tests/test_stage5_acceptance.py":
+            return 4.5
+        if case.startswith("test_background_pages_receipts_across_default_limit["):
+            return 3
         if module != "backend/tests/test_c03_execution.py":
             return 0.25
         if case == "test_real_worker_large_settlement[100-local]":
-            return 70
+            return 100
         if case == "test_real_worker_large_settlement[1000-local]":
-            return 40
+            return 50
         if case.startswith("test_ambiguous_creation_needs_actual_container["):
             return 12
-        return 4 if case.endswith("docker]") else 2.25
+        return 4 if case.endswith("docker]") else 2.5
 
-    parts = [[], []]
-    loads = [0, 0]
-    limit = (len(names) + 1) // 2
+    parts = [[], [], []]
+    loads = [0.0] * len(parts)
+    # 多出来的用例交给没有大批结算的最后一组。
+    limits = [(len(names) + i) // len(parts) for i in range(len(parts))]
     for name in sorted(names, key=cost, reverse=True):
-        index = min(range(2), key=lambda i: (len(parts[i]) >= limit, loads[i]))
+        available = (i for i, part in enumerate(parts) if len(part) < limits[i])
+        index = min(available, key=loads.__getitem__)
         parts[index].append(name)
         loads[index] += cost(name)
-    # 两个数据库分别先、后执行最重的写入，避免一起写入 100 万行。
+    # 两项 500,001 行结算仍在不同组的首尾执行。
     parts[1].reverse()
     return parts
 

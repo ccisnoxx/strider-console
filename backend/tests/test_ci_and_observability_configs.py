@@ -91,7 +91,7 @@ def test_github_actions_ci_matches_release_manifest_and_security_invariants():
     assert [
         name for name, job in ci["jobs"].items()
         for step in job["steps"] if step.get("with", {}).get("wheel-only") == "true"
-    ] == ["backend-replay"]
+    ] == ["backend-replay", "backend-recovery"]
     jobs = ci["jobs"]
     assert {"frontend-build", "frontend-e2e", "backend-unit-and-offline-gates", "live-mysql8-and-redis7-e2e"} <= set(jobs)
 
@@ -173,7 +173,13 @@ def test_ci_replay_covers_each_suite_once_on_dedicated_runners(monkeypatch):
     assert collection["env"]["CONSOLE_A09_SCALE"] == "1" and collection["env"]["CONSOLE_C06_MYSQL_SOCKET"]
     strategy = replay["strategy"]
     lanes = strategy["matrix"]["include"]
-    assert 1 <= strategy["max-parallel"] <= 3 and len(lanes) == 3
+    assert strategy["max-parallel"] == len(lanes) == 2 and strategy["fail-fast"] is False
+    recovery = ci["jobs"]["backend-recovery"]
+    assert recovery["needs"] == "frontend-e2e" and recovery["if"] == "${{ !cancelled() }}"
+    assert recovery["runs-on"] == replay["runs-on"] and recovery["steps"] == replay["steps"]
+    deferred = recovery["strategy"]["matrix"]["include"]
+    assert [lane["suites"] for lane in deferred] == ["g2 c10"]
+    lanes = lanes + deferred
     assert sorted(name for lane in lanes for name in lane["suites"].split()) == sorted(
         [*drivers, "ci", "scale", "upgrade"]
     )
@@ -194,12 +200,12 @@ def test_parallel_replay_keeps_independent_results_and_exclusive_suites(monkeypa
     monkeypatch.syspath_prepend(str(ROOT / "scripts"))
     replay = runpy.run_path(str(ROOT / "scripts/replay-console"))
     run = replay["run_suite"]
-    barrier = Barrier(2, timeout=5)
+    barriers = {n: Barrier(n, timeout=5) for n in (2, 3)}
     calls = {}
 
     def execute(suite, names, current, services, output):
         if output != tmp_path:
-            barrier.wait()
+            barriers[3 if suite == "ci" else 2].wait()
         calls.setdefault(suite, []).append((output, names))
         return names
 
@@ -211,10 +217,11 @@ def test_parallel_replay_keeps_independent_results_and_exclusive_suites(monkeypa
         if suite in ("scale", "special", "extended"):
             assert parts == [(tmp_path, expected)]
         else:
-            assert len(parts) == len({output for output, _ in parts}) == 2
+            assert len(parts) == len({output for output, _ in parts}) == (3 if suite == "ci" else 2)
             assert all(output.is_dir() and output.parent == tmp_path for output, _ in parts)
             assert sorted(name for _, names in parts for name in names) == sorted(expected)
-            assert abs(len(parts[0][1]) - len(parts[1][1])) <= 1
+            sizes = [len(names) for _, names in parts]
+            assert max(sizes) - min(sizes) <= 1
     assert capsys.readouterr().out.splitlines().count("PASS ci ci") == 1
     run("ci", None, None, tmp_path, False)
     assert calls["ci"][-1] == (tmp_path, replay["suite_cases"]("ci"))
@@ -225,12 +232,12 @@ def test_parallel_replay_rejects_incomplete_results_and_waits_for_cleanup(monkey
 
     monkeypatch.syspath_prepend(str(ROOT / "scripts"))
     run = runpy.run_path(str(ROOT / "scripts/replay-console"))["run_suite"]
-    barrier = Barrier(2, timeout=5)
+    barriers = {n: Barrier(n, timeout=5) for n in (2, 3)}
     closed = []
 
     def execute(suite, names, current, services, output):
         try:
-            barrier.wait()
+            barriers[3 if suite == "ci" else 2].wait()
             if suite == "g1" and "success" in names:
                 raise RuntimeError("worker failed")
             return names[:-1] + [names[0]]
@@ -241,8 +248,10 @@ def test_parallel_replay_rejects_incomplete_results_and_waits_for_cleanup(monkey
     with pytest.raises(RuntimeError, match="worker failed"):
         run("g1", None, None, tmp_path, True)
     assert len(closed) == 2
+    closed.clear()
     with pytest.raises(ValueError, match="完成记录"):
         run("ci", None, None, tmp_path, True)
+    assert {d.name for d in closed} == {"ci-0", "ci-1", "ci-2"}
     assert "PASS " not in capsys.readouterr().out
 
 
@@ -588,9 +597,9 @@ def test_ci_replay_staggers_large_workers_without_changing_manifest(monkeypatch)
     from ci_replay import replay_cases, replay_parts
 
     names = replay_cases()
-    left, right = replay_parts(names)
-    assert len(left) == len(right) == 140
-    assert sorted(left + right) == sorted(names)
+    left, right, rest = replay_parts(names)
+    assert [len(left), len(right), len(rest)] == [93, 93, 94]
+    assert sorted(left + right + rest) == sorted(names)
     assert left[0].endswith("::test_real_worker_large_settlement[100-local]")
     assert right[-1].endswith("::test_real_worker_large_settlement[1000-local]")
     assert set(left).isdisjoint(right)
