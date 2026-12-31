@@ -226,7 +226,7 @@ jobs:
       matrix:
         include:
           - name: Isolated MySQL, Docker and Worker Regression
-            suites: ci g1 scale
+            suites: scale ci g1
           - name: Faults and Upgrade Rollback
             suites: faults upgrade
             previous: 73b46ab2655dfa3a69c17ff579a9fe007e871351

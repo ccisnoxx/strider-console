@@ -174,6 +174,7 @@ def test_ci_replay_covers_each_suite_once_on_dedicated_runners(monkeypatch):
     strategy = replay["strategy"]
     lanes = strategy["matrix"]["include"]
     assert strategy["max-parallel"] == len(lanes) == 2 and strategy["fail-fast"] is False
+    assert [lane["suites"] for lane in lanes] == ["scale ci g1", "faults upgrade"]
     recovery = ci["jobs"]["backend-recovery"]
     assert recovery["needs"] == "frontend-e2e" and recovery["if"] == "${{ !cancelled() }}"
     assert recovery["runs-on"] == replay["runs-on"] and recovery["steps"] == replay["steps"]
@@ -207,11 +208,11 @@ def test_parallel_replay_keeps_independent_results_and_exclusive_suites(monkeypa
         if output != tmp_path:
             barriers[3 if suite == "ci" else 2].wait()
         calls.setdefault(suite, []).append((output, names))
-        return names
+        return names, None
 
     monkeypatch.setitem(run.__globals__, "replay", execute)
     for suite in ("ci", *replay["DRIVERS"], "scale", "special", "extended"):
-        run(suite, None, None, tmp_path, True)
+        run(suite, None, None, tmp_path, True, scale_seconds=17.2)
         parts = calls[suite]
         expected = replay["suite_cases"](suite)
         if suite in ("scale", "special", "extended"):
@@ -240,7 +241,7 @@ def test_parallel_replay_rejects_incomplete_results_and_waits_for_cleanup(monkey
             barriers[3 if suite == "ci" else 2].wait()
             if suite == "g1" and "success" in names:
                 raise RuntimeError("worker failed")
-            return names[:-1] + [names[0]]
+            return names[:-1] + [names[0]], None
         finally:
             closed.append(output)
 
@@ -250,7 +251,7 @@ def test_parallel_replay_rejects_incomplete_results_and_waits_for_cleanup(monkey
     assert len(closed) == 2
     closed.clear()
     with pytest.raises(ValueError, match="完成记录"):
-        run("ci", None, None, tmp_path, True)
+        run("ci", None, None, tmp_path, True, scale_seconds=17.2)
     assert {d.name for d in closed} == {"ci-0", "ci-1", "ci-2"}
     assert "PASS " not in capsys.readouterr().out
 
@@ -597,12 +598,40 @@ def test_ci_replay_staggers_large_workers_without_changing_manifest(monkeypatch)
     from ci_replay import replay_cases, replay_parts
 
     names = replay_cases()
-    left, right, rest = replay_parts(names)
+    left, right = replay_parts(names)
+    assert replay_parts(names, 8.6) == [left, right]
+    assert len(left) == len(right) == 140 and sorted(left + right) == sorted(names)
+    assert left[0].endswith("::test_real_worker_large_settlement[100-local]")
+    assert right[-1].endswith("::test_real_worker_large_settlement[1000-local]")
+
+    left, right, rest = replay_parts(names, 11)
     assert [len(left), len(right), len(rest)] == [93, 93, 94]
     assert sorted(left + right + rest) == sorted(names)
     assert left[0].endswith("::test_real_worker_large_settlement[100-local]")
     assert right[-1].endswith("::test_real_worker_large_settlement[1000-local]")
     assert set(left).isdisjoint(right)
+
+
+def test_ci_capacity_uses_only_full_exact_read_and_rejects_incomplete_results(monkeypatch, tmp_path):
+    monkeypatch.syspath_prepend(str(ROOT / "scripts"))
+    verify = runpy.run_path(str(ROOT / "scripts/replay-console"))["verify_log"]
+    path = tmp_path / "scale.log"
+    rows = [
+        dict(size=size, mode=mode, seconds=12.5 if (size, mode) == (100000, "exact") else 0.1, rss_kib=42)
+        for size in (100000, 10000, 0) for mode in ("exact", "summary")
+    ]
+
+    def read():
+        path.write_text("".join(".F11 " + json.dumps(row) + "\n" for row in rows))
+        return verify("scale", "scale", path)
+
+    assert read() == 12.5
+    rows[0]["seconds"] = 0
+    with pytest.raises(ValueError, match="有效计时"):
+        read()
+    rows.pop()
+    with pytest.raises(ValueError, match="不完整"):
+        read()
 
 
 def test_ci_usage_separates_replay_from_job_and_aligns_samples(monkeypatch, tmp_path, capsys):

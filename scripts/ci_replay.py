@@ -19,26 +19,30 @@ def replay_cases():
     return cases
 
 
-def replay_parts(names):
-    """在四核托管运行器上保留 MySQL 和 Docker 的执行余量，三个控制器各自独占一套服务。"""
+def replay_parts(names, scale_seconds=None):
+    """复用同一运行器的容量验收计时。未先跑容量验收时仍按两组执行。"""
+    # 基线十万条精确读取 8.6 秒时两路已可在 160 秒内完成，11.9–17.2 秒时需 187–242 秒。
+    # 只给后一档增加一套服务，第四核留给数据库与 Docker。
+    expand = scale_seconds is not None and scale_seconds >= 11
+
     def cost(name):
         # 以实测慢机的大批结算耗时作为权重。只影响排程，不改变任何验收预算。
         module, case = name.split("::", 1)
-        if module == "backend/tests/test_stage5_acceptance.py":
+        if expand and module == "backend/tests/test_stage5_acceptance.py":
             return 4.5
-        if case.startswith("test_background_pages_receipts_across_default_limit["):
+        if expand and case.startswith("test_background_pages_receipts_across_default_limit["):
             return 3
         if module != "backend/tests/test_c03_execution.py":
             return 0.25
         if case == "test_real_worker_large_settlement[100-local]":
-            return 100
+            return 100 if expand else 70
         if case == "test_real_worker_large_settlement[1000-local]":
-            return 50
+            return 50 if expand else 40
         if case.startswith("test_ambiguous_creation_needs_actual_container["):
             return 12
-        return 4 if case.endswith("docker]") else 2.5
+        return 4 if case.endswith("docker]") else (2.5 if expand else 2.25)
 
-    parts = [[], [], []]
+    parts = [[] for _ in range(3 if expand else 2)]
     loads = [0.0] * len(parts)
     # 多出来的用例交给没有大批结算的最后一组。
     limits = [(len(names) + i) // len(parts) for i in range(len(parts))]
