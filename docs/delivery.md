@@ -144,7 +144,7 @@ print('Web isolation OK')
 
 PR 和 main 的 [CI](../.github/workflows/ci.yml) 将后端 pytest 分给两个独立的 GitHub 托管运行器。两个作业均须通过。Action 使用原生 Node.js 24 运行时，前端项目仍用 Node.js 22。
 
-- 常规作业构建前端，从清单固定的 Redis 镜像提取服务端程序。测试夹具在回环地址和临时目录内启停实例。仅 CI 通过 `-p ci_replay` 加载[分组插件](../scripts/ci_replay.py)，核对实机清单与实际收集的完整用例名后，将这部分交给专用作业。常规 JUnit 不允许重复、跳过或失败，两个 schema 检查必须各通过一次。
+- 常规作业构建前端，从清单固定的 Redis 镜像提取服务端程序。测试夹具在回环地址和临时目录内启停实例。仅 CI 通过 `-p ci_replay` 加载[分组插件](../scripts/ci_replay.py)，核对实机清单与实际收集的完整用例名后，将这部分交给专用作业。常规 JUnit 不允许重复、跳过或失败，[129 项 Redis 用例](../backend/tests/ci_redis_cases.txt)和两个 schema 检查必须各通过一次。
 - 专用作业在空的 Docker 引擎内运行 `scripts/replay-console --suite ci`。它合并 [149 项交付专项](../backend/tests/replay_cases.txt)和 [131 项补充用例](../backend/tests/replay_ci_extra.txt)，使用正式 wheel、内部网络、临时 MySQL 和真实 Worker。280 项均须逐名通过，包括两项 500,001 行的 Worker 结算。该组直接按本地镜像 ID 运行。
 - 新测试默认在常规作业执行。若需独占环境，请同步调整清单和分组数量，保留完整参数 ID。新增跳过、清单过期、重名或缺少结果都会使 CI 失败。
 

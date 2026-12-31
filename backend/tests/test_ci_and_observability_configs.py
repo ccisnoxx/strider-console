@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import re
 import runpy
+import xml.etree.ElementTree as ET
 from pathlib import Path
 
 import pytest
@@ -97,21 +98,40 @@ def test_github_actions_ci_matches_release_manifest_and_security_invariants():
     )
 
 
-def test_ci_backend_rejects_skips_and_missing_or_duplicate_schema_checks(tmp_path):
+def test_ci_backend_requires_all_redis_and_schema_checks_and_rejects_any_skip(tmp_path):
     verify = runpy.run_path(str(ROOT / "scripts/ci_replay.py"))["verify_backend"]
     xml = tmp_path / "results.xml"
-    schema = (
-        '<testcase classname="backend.tests.test_frontend_e2e_fixture" '
-        'name="test_frontend_e2e_fixture_seeds_current_platform_schema_revision"/>'
-        '<testcase classname="backend.tests.test_delivery_pipeline" '
-        'name="test_release_manifest_schema_revision_matches_alembic_head"/>'
-    )
-    xml.write_text(f"<testsuite>{schema}</testsuite>")
+    suite = ET.Element("testsuite")
+    for module, test in (
+        ("test_frontend_e2e_fixture", "test_frontend_e2e_fixture_seeds_current_platform_schema_revision"),
+        ("test_delivery_pipeline", "test_release_manifest_schema_revision_matches_alembic_head"),
+    ):
+        ET.SubElement(suite, "testcase", classname=f"backend.tests.{module}", name=test)
+    for nodeid in (ROOT / "backend/tests/ci_redis_cases.txt").read_text().splitlines():
+        path, test = nodeid.split("::", 1)
+        ET.SubElement(suite, "testcase", classname=f"backend.tests.{Path(path).stem}", name=test)
+    tree = ET.ElementTree(suite)
+    tree.write(xml)
     verify(xml)
-    for cases in ("", schema * 2, schema + '<testcase classname="redis" name="restart"><skipped/></testcase>'):
-        xml.write_text(f"<testsuite>{cases}</testsuite>")
-        with pytest.raises(ValueError):
+
+    for missing in (suite[0], suite[-1]):
+        suite.remove(missing)
+        tree.write(xml)
+        with pytest.raises(ValueError, match="缺少必验用例"):
             verify(xml)
+        suite.append(missing)
+
+    duplicate = ET.SubElement(suite, "testcase", **suite[0].attrib)
+    tree.write(xml)
+    with pytest.raises(ValueError, match="重复"):
+        verify(xml)
+    suite.remove(duplicate)
+
+    extra = ET.SubElement(suite, "testcase", classname="other", name="unrelated")
+    ET.SubElement(extra, "skipped")
+    tree.write(xml)
+    with pytest.raises(ValueError, match="跳过"):
+        verify(xml)
 
 
 def test_grafana_dashboards_and_prometheus_alerts_reference_only_real_metrics():

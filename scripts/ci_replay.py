@@ -31,7 +31,7 @@ def pytest_collection_modifyitems(config, items):
 
 
 def verify_backend(xml):
-    """常规作业也必须零跳过，并保留两项 schema 检查的单次通过要求。"""
+    """常规作业必须零跳过，原先缺少 Redis 的用例和两项 schema 检查必须各通过一次。"""
     passed = set()
     for case in ET.parse(xml).iter("testcase"):
         name = f"{case.attrib['classname']}::{case.attrib['name']}"
@@ -39,12 +39,18 @@ def verify_backend(xml):
             raise ValueError(f"常规用例重复、跳过或失败 {name}")
         passed.add(name)
         print("PASS", name)
-    for required in (
-        "test_frontend_e2e_fixture::test_frontend_e2e_fixture_seeds_current_platform_schema_revision",
-        "test_delivery_pipeline::test_release_manifest_schema_revision_matches_alembic_head",
-    ):
-        if sum(name.rsplit(".", 1)[-1] == required for name in passed) != 1:
-            raise ValueError(f"必须且只能通过一次的 schema 用例 {required}")
+    redis = (TESTS / "ci_redis_cases.txt").read_text().splitlines()
+    if len(redis) != 129 or len(set(redis)) != len(redis):
+        raise ValueError("Redis 必验清单必须包含 129 个不同用例")
+    required = {
+        "backend.tests.test_frontend_e2e_fixture::test_frontend_e2e_fixture_seeds_current_platform_schema_revision",
+        "backend.tests.test_delivery_pipeline::test_release_manifest_schema_revision_matches_alembic_head",
+    }
+    for nodeid in redis:
+        module, test = nodeid.split(".py::", 1)
+        required.add(f"{module.replace('/', '.')}::{test}")
+    if missing := required - passed:
+        raise ValueError(f"常规作业缺少必验用例 {sorted(missing)}")
 
 
 if __name__ == "__main__":
