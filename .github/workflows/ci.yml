@@ -227,7 +227,7 @@ jobs:
         include:
           - name: Isolated MySQL, Docker and Worker Regression
             suites: scale ci g1
-            runner: ubuntu-24.04-arm
+            runner: ubuntu-26.04-arm
           - name: Faults and Upgrade Rollback
             suites: faults upgrade
             runner: ubuntu-latest

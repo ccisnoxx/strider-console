@@ -181,7 +181,7 @@ def test_ci_replay_covers_each_suite_once_on_dedicated_runners(monkeypatch):
     deferred = recovery["strategy"]["matrix"]["include"]
     assert [lane["suites"] for lane in deferred] == ["g2 c10"]
     lanes = lanes + deferred
-    assert [lane["runner"] for lane in lanes] == ["ubuntu-24.04-arm", "ubuntu-latest", "ubuntu-latest"]
+    assert [lane["runner"] for lane in lanes] == ["ubuntu-26.04-arm", "ubuntu-latest", "ubuntu-latest"]
     assert sorted(name for lane in lanes for name in lane["suites"].split()) == sorted(
         [*drivers, "ci", "scale", "upgrade"]
     )
