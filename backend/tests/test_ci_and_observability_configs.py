@@ -668,6 +668,44 @@ def test_ci_docker_workers_require_no_third_mysql_and_clean_up_on_failure(monkey
     assert commands == [("network", "create", "--internal", network), ("network", "rm", network)]
 
 
+def test_ci_replay_requires_mysql_durability_and_monitoring(monkeypatch, capsys):
+    monkeypatch.syspath_prepend(str(ROOT / "scripts"))
+    wait = runpy.run_path(str(ROOT / "scripts/replay-console"))["wait_for_mysql"]
+    values = ["0", "8388608", "1", "1", "1", "50331648"]
+    ready_at = 90
+
+    def docker(*args, **kwargs):
+        if args[2] == "mysql":
+            return "\t".join(values)
+        # 在同一 shell 内模拟轮询，禁止调用本机 mysqladmin 或真实等待。
+        probe = """
+            n=0
+            mysqladmin() { n=$((n+1)); [ "$n" = "$READY_AT" ]; }
+            sleep() { [ "$1" = 1 ]; }
+        """
+        return subprocess.check_output(
+            ["/bin/sh", *args[3:-1], probe + args[-1]], text=True, stderr=subprocess.PIPE, timeout=5,
+            env={"READY_AT": str(ready_at), "PATH": "/nonexistent"},
+        )
+
+    monkeypatch.setitem(wait.__globals__, "docker", docker)
+    wait("db", runtime_label=None)
+    assert not capsys.readouterr().out
+    ready_at = 91
+    with pytest.raises(subprocess.CalledProcessError) as failed:
+        wait("db", runtime_label="ci-0")
+    assert "独占 MySQL 未就绪" in failed.value.stderr
+    ready_at = 1
+    wait("db", runtime_label="ci-0")
+    assert capsys.readouterr().out.split() == ["MYSQL_RUNTIME", "ci-0", *values]
+    for index, replacement in enumerate(["1", "16777216", "2", "0", "0", "134217728"]):
+        old, values[index] = values[index], replacement
+        with pytest.raises(RuntimeError, match="实机 MySQL"):
+            wait("db", runtime_label="extended")
+        values[index] = old
+    assert not capsys.readouterr().out
+
+
 def test_ci_capacity_uses_only_full_exact_read_and_rejects_incomplete_results(monkeypatch, tmp_path):
     monkeypatch.syspath_prepend(str(ROOT / "scripts"))
     verify = runpy.run_path(str(ROOT / "scripts/replay-console"))["verify_log"]

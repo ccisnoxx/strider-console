@@ -86,7 +86,7 @@ spiders:
 """
 
 
-def _setup_env(tmp_path: Path):
+def _setup_env(tmp_path: Path, *, with_viewer=False):
     engine = make_sqlite_engine(tmp_path / "overlap.db")
     with engine.begin() as conn:
         conn.execute(project.insert().values(id="p2_overlap", repository="repo_overlap"))
@@ -142,13 +142,15 @@ def _setup_env(tmp_path: Path):
         )
         access.create_account(conn, "o_adm", "AdminPass_12345678!", [("p2_overlap", "prod")])
         op_id = access.create_account(conn, "o_op", "OperPass_123456789!")
-        vw_id = access.create_account(conn, "o_vw", "ViewPass_123456789!")
         adm_tok = access.login(conn, "o_adm", "AdminPass_12345678!")["access_token"]
         adm_sess = access.authenticate(conn, f"Bearer {adm_tok}", "member.grant")
         access.set_role(conn, adm_sess, "p2_overlap", "prod", op_id, "operator")
-        access.set_role(conn, adm_sess, "p2_overlap", "prod", vw_id, "viewer")
         op_tok = access.login(conn, "o_op", "OperPass_123456789!")["access_token"]
-        vw_tok = access.login(conn, "o_vw", "ViewPass_123456789!")["access_token"]
+        vw_tok = None
+        if with_viewer:
+            vw_id = access.create_account(conn, "o_vw", "ViewPass_123456789!")
+            access.set_role(conn, adm_sess, "p2_overlap", "prod", vw_id, "viewer")
+            vw_tok = access.login(conn, "o_vw", "ViewPass_123456789!")["access_token"]
     return engine, op_tok, vw_tok
 
 
@@ -704,7 +706,7 @@ def test_replace_cooperative_group_stops_all_members_and_waits_for_all(tmp_path:
 
 
 def test_cross_job_resource_busy_never_triggers_replace_and_cancel_pending_rbac(tmp_path: Path):
-    engine, op_tok, vw_tok = _setup_env(tmp_path)
+    engine, op_tok, vw_tok = _setup_env(tmp_path, with_viewer=True)
     with patch("strider_console.api.platform_engine", return_value=engine):
         client = create_app().test_client()
         job_a = _create_job(client, op_tok, entry="books")
@@ -824,7 +826,7 @@ def test_review_regressions_no_queue_jump_stable_deadline_and_pending_check(tmp_
                 sa.select(crawl_run.c.snapshot).where(crawl_run.c.id == promoted[0]["crawl_run_id"])
             )
             assert snap["parameters"]["threads"] == 7
-            tr_id = conn.scalar(sa.select(trigger_record.c.id).limit(1))
+            assert conn.scalar(sa.select(trigger_record.c.id).limit(1)) is not None
 
         # 3. SQL 三值逻辑防护：用 models.pending_trigger 真实 CHECK 约束建表验证，确保 NULL 不绕过
         ck_expr = next(

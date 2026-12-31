@@ -90,11 +90,33 @@ def suite_cases(suite):
     return replay_cases() if suite == "ci" else extended_cases()
 
 
+def wait_for_mysql(name, *, runtime_label):
+    # 初始化阶段只监听 socket。等正式进程响应 TCP，再从本机 socket 读取配置。
+    # 将原有 90 次探测放在同一次 exec 内，避免反复创建 Docker 客户端和执行会话。
+    docker("exec", name, "sh", "-ec", """
+        remaining=90
+        until mysqladmin -h127.0.0.1 ping --silent; do
+            remaining=$((remaining - 1))
+            if [ "$remaining" -eq 0 ]; then echo "独占 MySQL 未就绪" >&2; exit 1; fi
+            sleep 1
+        done
+    """, timeout=100)
+    if runtime_label:
+        settings = docker("exec", name, "mysql", "--protocol=socket", "--user=root", "-BN", "-e",
+                          "SELECT @@innodb_log_writer_threads, @@innodb_log_buffer_size, "
+                          "@@innodb_flush_log_at_trx_commit, @@sync_binlog, @@performance_schema, "
+                          "@@innodb_buffer_pool_size")
+        if settings.split() != ["0", "8388608", "1", "1", "1", "50331648"]:
+            raise RuntimeError(f"实机 MySQL 写入或监测配置不符 {settings}")
+        print("MYSQL_RUNTIME", runtime_label, settings, flush=True)
+
+
 def replay(suite, expected, current, services, output):
     image = current.id
     network = "isolated-c04-" + secrets.token_hex(6)
     client = network + "-client"
     password = secrets.token_urlsafe(24)
+    hosted = os.environ.get("RUNNER_ENVIRONMENT") == "github-hosted"
     is_pytest = suite not in DRIVERS
     docker_only = suite == "ci" and all(map(docker_worker_case, expected))
     env = {}
@@ -131,13 +153,14 @@ def replay(suite, expected, current, services, output):
             mysql = alias == "g1db"
             args = ["--tmpfs", "/var/lib/mysql:rw", *options] if mysql else []
             args.append(services["mysql_image" if mysql else "redis_image"])
-            if mysql and os.environ.get("RUNNER_ENVIRONMENT") == "github-hosted":
-                # 仅限制临时实例的缓存与日志容量，保留事务、刷盘和性能监测。
+            if mysql and hosted and (suite in DRIVERS or suite in ("ci", "extended")):
+                # 每套独立库只服务一个控制器。让提交线程直接写 redo，保留刷盘和锁监测。
+                args.extend(["--innodb-log-writer-threads=OFF", "--innodb-log-buffer-size=8M"])
                 if suite in DRIVERS:
-                    args.extend(["--innodb-buffer-pool-size=32M", "--innodb-log-buffer-size=8M",
-                                 "--innodb-redo-log-capacity=32M"])
-                elif suite == "ci":
-                    args.append("--innodb-log-buffer-size=16M")
+                    args.extend(["--innodb-buffer-pool-size=32M", "--innodb-redo-log-capacity=32M"])
+                else:
+                    # 两组实机与扩展库同时运行，数据目录本身也在内存中。
+                    args.append("--innodb-buffer-pool-size=48M")
             if is_pytest:
                 args.extend(["--collation-server=utf8mb4_0900_bin", "--default-time-zone=+00:00",
                              "--log-bin-trust-function-creators=1"])
@@ -147,13 +170,7 @@ def replay(suite, expected, current, services, output):
             stack.callback(docker, "rm", "-fv", ident)
             docker("start", ident)
         if is_pytest and not docker_only:
-            for _ in range(90):
-                if not subprocess.call(["docker", "exec", name, "mysqladmin", "-h127.0.0.1", "ping", "--silent"],
-                                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL):
-                    break
-                time.sleep(1)
-            else:
-                raise TimeoutError("独占 MySQL 未就绪")
+            wait_for_mysql(name, runtime_label=output.name if hosted and suite in ("ci", "extended") else None)
         if is_pytest:
             if suite in ("ci", "extended"):
                 env.update(CONSOLE_A09_SCALE="1", PYTHONWARNINGS="error::DeprecationWarning")
