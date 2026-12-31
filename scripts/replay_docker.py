@@ -101,8 +101,20 @@ def controller(image, network, client, mounts, env, command):
         docker("rm", "-fv", ident)
         # 只清理共享本次控制器网络的 Worker。即使清理成功也须报告残留。
         leftovers = []
-        for worker in docker("ps", "-aq", "--filter", "ancestor=" + image).splitlines():
-            mode = docker("inspect", "-f", "{{.HostConfig.NetworkMode}}", worker)
+        for worker in docker("ps", "-aq", "--no-trunc", "--filter", "ancestor=" + image).splitlines():
+            # 同镜像的另一组可能在列举后已完成清理。只接受确认消失的完整容器 ID。
+            inspected = subprocess.run(
+                ["docker", "container", "inspect", "-f", "{{.HostConfig.NetworkMode}}", worker],
+                text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=90,
+            )
+            if inspected.returncode:
+                missing = inspected.stderr.strip().endswith((f"No such container: {worker}", f"No such object: {worker}"))
+                if missing and not docker("ps", "-aq", "--no-trunc", "--filter", "id=" + worker):
+                    continue
+            if inspected.stderr:
+                print(inspected.stderr, end="", file=sys.stderr)
+            inspected.check_returncode()
+            mode = inspected.stdout.strip()
             if mode in ("container:" + client, "container:" + ident):
                 docker("rm", "-fv", worker)
                 leftovers.append(worker)

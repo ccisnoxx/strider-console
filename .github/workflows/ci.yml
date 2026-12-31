@@ -165,10 +165,21 @@ jobs:
           "$RUNNER_TEMP/redis-bin/redis-server" --version
           echo "$RUNNER_TEMP/redis-bin" >> "$GITHUB_PATH"
 
-      - name: Run backend tests outside the dedicated Docker suite
-        env:
-          PYTHONPATH: backend/src:backend:scripts
-        run: pytest backend/tests --rootdir=. -p ci_replay -q --durations=12 --junitxml="$RUNNER_TEMP/backend-tests.xml"
+      - name: Run backend tests and isolated MySQL receipt budgets
+        run: |
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          docker context create ci-extended --docker host=unix:///var/run/docker.sock
+          trap 'docker context rm ci-extended' EXIT
+          wheel=$(jq -er '.strider.wheel_filename' release-manifest.json)
+          python scripts/replay-console --context ci-extended --suite extended \
+            --wheel ".delivery/$wheel" --output "$RUNNER_TEMP/extended" >"$RUNNER_TEMP/extended.log" 2>&1 &
+          extended_pid=$!
+          status=0
+          PYTHONPATH=backend/src:backend:scripts pytest backend/tests --rootdir=. -p ci_replay \
+            -q --durations=12 --junitxml="$RUNNER_TEMP/backend-tests.xml" || status=$?
+          wait "$extended_pid" || status=$?
+          cat "$RUNNER_TEMP/extended.log"
+          exit "$status"
 
       - name: Compare backend passes and isolated cases with full collection
         env:
@@ -181,15 +192,6 @@ jobs:
 
       - name: Run local-smoke E2E acceptance gate
         run: python scripts/verify-e2e-live --mode local-smoke --json
-
-      - name: Check MySQL lock waits, real histograms and four receipt budgets
-        run: |
-          test "$RUNNER_ENVIRONMENT" = github-hosted
-          docker context create ci-extended --docker host=unix:///var/run/docker.sock
-          trap 'docker context rm ci-extended' EXIT
-          wheel=$(jq -er '.strider.wheel_filename' release-manifest.json)
-          python scripts/replay-console --context ci-extended --suite extended \
-            --wheel ".delivery/$wheel" --output "$RUNNER_TEMP/extended"
 
   backend-replay:
     name: ${{ matrix.name }}
@@ -240,7 +242,7 @@ jobs:
           trap 'docker context rm ci-replay' EXIT
           wheel=$(jq -er '.strider.wheel_filename' release-manifest.json)
           read -r -a suites <<< "$REPLAY_SUITES"
-          python scripts/replay-console --context ci-replay --suite "${suites[@]}" \
+          python scripts/replay-console --parallel --context ci-replay --suite "${suites[@]}" \
             --wheel ".delivery/$wheel" --output "$RUNNER_TEMP/replay"
 
   live-mysql8-and-redis7-e2e:

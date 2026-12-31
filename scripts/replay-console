@@ -10,6 +10,7 @@ import secrets
 import subprocess
 import time
 import xml.etree.ElementTree as ET
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from pathlib import Path
 
@@ -46,6 +47,7 @@ def verify_results(expected, xml):
         seen.add(key)
     if seen != set(expected):
         raise ValueError(f"专项结果与清单不一致 {sorted(seen.symmetric_difference(expected))}")
+    return sorted(seen)
 
 
 def verify_log(suite, case, path):
@@ -67,14 +69,30 @@ def verify_log(suite, case, path):
             raise ValueError(f"缺少或重复完成记录 {suite} {case}")
 
 
-def replay(suite, image, digest, services, base, output):
+def suite_cases(suite):
+    if suite in DRIVERS:
+        return DRIVERS[suite][2].split()
+    if suite == "special":
+        names = (TESTS / "replay_cases.txt").read_text().splitlines()
+        if len(names) != 149:
+            raise ValueError("必验清单数量异常")
+        return names
+    if suite == "scale":
+        return [f"backend/tests/replay_scale.py::test_scale[{n}]" for n in (0, 10000, 100000)]
+    from ci_replay import extended_cases, replay_cases
+
+    return replay_cases() if suite == "ci" else extended_cases()
+
+
+def replay(suite, expected, current, services, output):
+    image = current.id
     network = "isolated-c04-" + secrets.token_hex(6)
     client = network + "-client"
     password = secrets.token_urlsafe(24)
-    is_pytest = suite in ("special", "scale", "ci", "extended")
+    is_pytest = suite not in DRIVERS
     env = {}
     if not is_pytest:
-        env.update(G1_BASE=base, G1_PASSWORD=password, G1_ID=image, G1_DIGEST=digest,
+        env.update(G1_BASE=current.commit, G1_PASSWORD=password, G1_ID=image, G1_DIGEST=current.digest,
                    G2_NETWORK="container:" + client, G2_BIZ=network + "-g1biz", G2_CTRL=network + "-g1ctrl")
     with ExitStack() as stack:
         docker("network", "create", "--internal", network)
@@ -118,23 +136,15 @@ def replay(suite, image, digest, services, base, output):
             else:
                 raise TimeoutError("独占 MySQL 未就绪")
             if suite in ("ci", "extended"):
-                from ci_replay import extended_cases, replay_cases
-
-                expected = replay_cases() if suite == "ci" else extended_cases()
                 env.update(CONSOLE_A09_SCALE="1", PYTHONWARNINGS="error::DeprecationWarning")
-            elif suite == "special":
-                expected = (TESTS / "replay_cases.txt").read_text().splitlines()
-                if len(expected) != 149:
-                    raise ValueError("必验清单数量异常")
-            else:
-                expected = [f"backend/tests/replay_scale.py::test_scale[{n}]" for n in (0, 10000, 100000)]
             cases = [suite]
         else:
-            driver, worker, names = DRIVERS[suite]
+            driver, worker, _ = DRIVERS[suite]
             env["G1_SOURCE"] = "sha256:" + hashlib.sha256((TESTS / (worker + ".py")).read_bytes()).hexdigest()
-            cases = names.split()
+            cases = expected
+        completed = []
         for case in cases:
-            print("CASE", suite, case, flush=True)
+            print(f"CASE {suite} {case}", flush=True)
             if is_pytest:
                 options = ["-W", "error::DeprecationWarning", "--durations=12"] if suite in ("ci", "extended") else ["-s"]
                 command = ["-m", "pytest", "-p", "no:cacheprovider", "--tb=short", "--show-capture=no",
@@ -150,12 +160,43 @@ def replay(suite, image, digest, services, base, output):
                 if is_pytest:
                     xml = output / (suite + ".xml")
                     docker("cp", ident + ":/tmp/result.xml", str(xml))
-                    verify_results(expected, xml)
+                    completed.extend(verify_results(expected, xml))
                 verify_log(suite, case, log_path)
-            if suite in ("ci", "extended"):
-                for name in expected:
-                    print("PASS", name)
+            if not is_pytest:
+                completed.append(case)
+    return completed
+
+
+def run_suite(suite, current, services, output, parallel):
+    names = suite_cases(suite)
+    if not names or len(names) != len(set(names)):
+        raise ValueError(f"{suite} 清单为空或重复")
+
+    if parallel and (suite == "ci" or suite in DRIVERS):
+        # 按原清单交错分配，分散相邻的同类参数。每份独占网络、数据库和证据目录。
+        def run_part(index):
+            directory = output / f"{suite}-{index}"
+            directory.mkdir()
+            start = time.monotonic()
+            done = replay(suite, names[index::2], current, services, directory)
+            print(f"SHARD {directory.name} {len(done)} {time.monotonic() - start:.1f}s", flush=True)
+            return done
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            completed = [name for part in pool.map(run_part, range(2)) for name in part]
+    else:
+        completed = replay(suite, names, current, services, output)
+
+    if sorted(completed) != sorted(names):
+        raise ValueError(f"{suite} 完成记录与清单不一致")
+    if suite in DRIVERS:
+        for case in completed:
             print("PASS", suite, case, flush=True)
+    else:
+        if suite in ("ci", "extended"):
+            for name in completed:
+                print("PASS", name)
+        print("PASS", suite, suite, flush=True)
 
 
 def main():
@@ -164,6 +205,7 @@ def main():
     parser.add_argument("--wheel", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--suite", nargs="+", choices=("all", "ci", "extended", "upgrade", *SUITES), default=["all"])
+    parser.add_argument("--parallel", action="store_true", help="将 ci 和各业务分组分别拆为两个独立环境并行执行")
     parser.add_argument("--base-commit", help="仅无 .git 的隔离副本指定其来源基线")
     args = parser.parse_args()
     if not __debug__ or args.context in ("", "default", "desktop-linux"):
@@ -195,13 +237,15 @@ def main():
                       require_digest=not set(suites) <= {"ci", "extended"}) as current:
         for suite in suites:
             started = time.monotonic()
-            if suite == "upgrade":
-                from replay_upgrade import check_upgrade
+            try:
+                if suite == "upgrade":
+                    from replay_upgrade import check_upgrade
 
-                check_upgrade(current, spec, args.output)
-            else:
-                replay(suite, current.id, current.digest, spec["services"], base, args.output)
-            require_empty()
+                    check_upgrade(current, spec, args.output)
+                else:
+                    run_suite(suite, current, spec["services"], args.output, args.parallel)
+            finally:
+                require_empty()
             print("ACCEPTED", suite, f"{time.monotonic() - started:.1f}s", flush=True)
     print("COMPLETE", *suites, flush=True)
 

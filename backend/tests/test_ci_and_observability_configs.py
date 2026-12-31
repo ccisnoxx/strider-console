@@ -168,6 +168,7 @@ def test_ci_replay_covers_each_suite_once_on_dedicated_runners(monkeypatch):
     assert "if" not in regular and regular["runs-on"] == "ubuntu-latest"
     extended = next(s for s in regular["steps"] if "--suite extended" in s.get("run", ""))
     assert "if" not in extended and "github-hosted" in extended["run"]
+    assert 'wait "$extended_pid" || status=$?' in extended["run"] and 'exit "$status"' in extended["run"]
     collection = next(s for s in regular["steps"] if "python scripts/ci_replay.py" in s.get("run", ""))
     assert collection["env"]["CONSOLE_A09_SCALE"] == "1" and collection["env"]["CONSOLE_C06_MYSQL_SOCKET"]
     strategy = replay["strategy"]
@@ -184,7 +185,110 @@ def test_ci_replay_covers_each_suite_once_on_dedicated_runners(monkeypatch):
     step = next(s for s in replay["steps"] if "scripts/replay-console" in s.get("run", ""))
     assert "if" not in step and "github-hosted" in step["run"]
     assert step["env"]["REPLAY_SUITES"] == "${{ matrix.suites }}"
-    assert '--context ci-replay --suite "${suites[@]}"' in step["run"]
+    assert '--parallel --context ci-replay --suite "${suites[@]}"' in step["run"]
+
+
+def test_parallel_replay_keeps_independent_results_and_exclusive_suites(monkeypatch, tmp_path, capsys):
+    from threading import Barrier
+
+    monkeypatch.syspath_prepend(str(ROOT / "scripts"))
+    replay = runpy.run_path(str(ROOT / "scripts/replay-console"))
+    run = replay["run_suite"]
+    barrier = Barrier(2, timeout=5)
+    calls = {}
+
+    def execute(suite, names, current, services, output):
+        if output != tmp_path:
+            barrier.wait()
+        calls.setdefault(suite, []).append((output, names))
+        return names
+
+    monkeypatch.setitem(run.__globals__, "replay", execute)
+    for suite in ("ci", *replay["DRIVERS"], "scale", "special", "extended"):
+        run(suite, None, None, tmp_path, True)
+        parts = calls[suite]
+        expected = replay["suite_cases"](suite)
+        if suite in ("scale", "special", "extended"):
+            assert parts == [(tmp_path, expected)]
+        else:
+            assert len(parts) == len({output for output, _ in parts}) == 2
+            assert all(output.is_dir() and output.parent == tmp_path for output, _ in parts)
+            assert sorted(name for _, names in parts for name in names) == sorted(expected)
+            assert abs(len(parts[0][1]) - len(parts[1][1])) <= 1
+    assert capsys.readouterr().out.splitlines().count("PASS ci ci") == 1
+    run("ci", None, None, tmp_path, False)
+    assert calls["ci"][-1] == (tmp_path, replay["suite_cases"]("ci"))
+
+
+def test_parallel_replay_rejects_incomplete_results_and_waits_for_cleanup(monkeypatch, tmp_path, capsys):
+    from threading import Barrier
+
+    monkeypatch.syspath_prepend(str(ROOT / "scripts"))
+    run = runpy.run_path(str(ROOT / "scripts/replay-console"))["run_suite"]
+    barrier = Barrier(2, timeout=5)
+    closed = []
+
+    def execute(suite, names, current, services, output):
+        try:
+            barrier.wait()
+            if suite == "g1" and "success" in names:
+                raise RuntimeError("worker failed")
+            return names[:-1] + [names[0]]
+        finally:
+            closed.append(output)
+
+    monkeypatch.setitem(run.__globals__, "replay", execute)
+    with pytest.raises(RuntimeError, match="worker failed"):
+        run("g1", None, None, tmp_path, True)
+    assert len(closed) == 2
+    with pytest.raises(ValueError, match="完成记录"):
+        run("ci", None, None, tmp_path, True)
+    assert "PASS " not in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("outcome", ["peer-removed", "still-present", "daemon-error", "leftover"])
+def test_parallel_replay_worker_ownership(monkeypatch, outcome):
+    monkeypatch.syspath_prepend(str(ROOT / "scripts"))
+    import replay_docker
+
+    removed = []
+    worker = "a" * 64
+
+    def engine(action, *args, **kwargs):
+        if action == "create":
+            return "controller-id"
+        if action == "rm":
+            removed.append(args[-1])
+            return args[-1]
+        assert action == "ps" and "--no-trunc" in args
+        if args[-1] == "id=" + worker:
+            return worker if outcome == "still-present" else ""
+        return "peer-id\n" + worker
+
+    def inspect(command, **kwargs):
+        if command[-1] == "peer-id":
+            return subprocess.CompletedProcess(command, 0, "container:peer", "")
+        if outcome == "leftover":
+            return subprocess.CompletedProcess(command, 0, "container:controller-id", "")
+        error = "daemon unavailable" if outcome == "daemon-error" else f"Error: No such container: {worker}"
+        return subprocess.CompletedProcess(command, 1, "", error)
+
+    monkeypatch.setattr(replay_docker, "docker", engine)
+    monkeypatch.setattr(subprocess, "run", inspect)
+
+    def close():
+        with replay_docker.controller("image", "network", "client", [], {}, []):
+            pass
+
+    if outcome == "peer-removed":
+        close()
+    elif outcome == "leftover":
+        with pytest.raises(RuntimeError, match="遗留 Worker"):
+            close()
+    else:
+        with pytest.raises(subprocess.CalledProcessError):
+            close()
+    assert removed == ["controller-id"] + ([worker] if outcome == "leftover" else [])
 
 
 def test_cutover_requires_complete_evidence_and_stopped_sources(monkeypatch, tmp_path):
