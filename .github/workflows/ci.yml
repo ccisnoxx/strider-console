@@ -227,12 +227,10 @@ jobs:
         include:
           - name: Isolated MySQL, Docker and Worker Regression
             suites: scale ci g1
-            runner: ubuntu-26.04-arm
           - name: Faults and Upgrade Rollback
             suites: faults upgrade
-            runner: ubuntu-latest
             previous: 73b46ab2655dfa3a69c17ff579a9fe007e871351
-    runs-on: ${{ matrix.runner }}
+    runs-on: ubuntu-26.04-arm
     timeout-minutes: 35
     steps: &replay_steps
       - name: Checkout repository
@@ -279,7 +277,7 @@ jobs:
     needs: frontend-e2e
     if: ${{ !cancelled() }}
     name: ${{ matrix.name }}
-    runs-on: ${{ matrix.runner }}
+    runs-on: ubuntu-26.04-arm
     timeout-minutes: 35
     strategy:
       fail-fast: false
@@ -287,7 +285,6 @@ jobs:
         include:
           - name: Recovery and Task Chains
             suites: g2 c10
-            runner: ubuntu-latest
     steps: *replay_steps
 
   live-mysql8-and-redis7-e2e:

@@ -413,19 +413,23 @@ def test_late_writes_do_not_mix_frozen_sink_scan_with_new_batches(ledger, monkey
     ledger.snap["deployment"]["sink_targets"] = {MAIN: "orders"}
     freeze_transaction(ledger.snap)
     assert _write(ledger, 1).ok
-    check = reader._outside_frozen_sinks
+    check = reader._snapshot_receipt_counts
 
     def write_after_scan(cursor, run, sinks):
-        assert not check(cursor, run, sinks)
+        counts = check(cursor, run, sinks)
+        assert counts == {MAIN: 1}
         assert _write(ledger, 2).ok and _write(ledger, 3, sink=AUX).ok
-        return False
+        return counts
 
     with monkeypatch.context() as scope:
-        scope.setattr(reader, "_outside_frozen_sinks", write_after_scan)
+        scope.setattr(reader, "_snapshot_receipt_counts", write_after_scan)
         old = _inputs(ledger, batch_limit=4)
         assert len(old[MAIN]["commits"]) == 1 and old[MAIN]["receipts"] == {("order", 3): 1}
     assert _inputs(ledger, batch_limit=4)[MAIN]["error"] == "unexpected_sink"
     assert len(ledger.native.read_commits("Run", MAIN)) == 2
+    _change(ledger, "DELETE FROM strider_sink_commits WHERE sink_id=%s", AUX)
+    assert _inputs(ledger)[MAIN]["error"] == "unexpected_sink"
+    assert _inputs(ledger, batch_limit=4)[MAIN]["error"] == "unexpected_sink"
 
 
 @pytest.mark.parametrize("damage", ["commit", "receipt", "both"])
@@ -782,6 +786,12 @@ def _install_epoch(ledger):
     "after_stats", "commit_recheck", "replace_after_stats",
 ])
 def test_durable_receipt_progress(ledger, console_engine, monkeypatch, change):
+    from strider_console.adapters.strider import commits as reader
+
+    def redundant_scan(*args):
+        pytest.fail("同一快照已核对全部目标，不应逐目标重扫收据总数")
+
+    monkeypatch.setattr(reader, "_read_receipt_count", redundant_scan)
     _install_epoch(ledger)
     assert _write(ledger, 1, sink=AUX).ok
     assert _write(ledger, *range(1, 152)).ok
@@ -808,7 +818,6 @@ def test_durable_receipt_progress(ledger, console_engine, monkeypatch, change):
         expired, partial = step(time_budget_sec=0)
         assert expired["seal"]["budget_exhausted"] and not partial[MAIN]["complete"]
     elif change in ("after_stats", "commit_recheck", "replace_after_stats"):
-        from strider_console.adapters.strider import commits as reader
         from time import monotonic
 
         now = monotonic()

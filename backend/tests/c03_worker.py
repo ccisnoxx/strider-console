@@ -130,51 +130,6 @@ def redis_orders(*, run_id, parameters, stop_event, run_context=None):
                                                   insert_policy="strict")]} if output == "sparse" else {},
     )
     worker.pipeline = pipeline
-    if output == "scale":
-        import json
-        import sys
-        import threading
-        import time
-        from collections import Counter
-
-        # 仅为实机诊断记录各忙碌线程停留的函数，不记录局部变量、参数或输入。
-        original = worker.run_blocking
-
-        def profile(**kwargs):
-            counts = Counter()
-            last = {}
-            stop = threading.Event()
-
-            def collect():
-                while not stop.wait(0.013):
-                    frames = sys._current_frames()
-                    for thread in threading.enumerate():
-                        if thread is threading.current_thread() or thread.ident not in frames:
-                            continue
-                        try:
-                            fields = Path(f"/proc/self/task/{thread.native_id}/stat").read_text().rsplit(")", 1)[1].split()
-                        except FileNotFoundError:
-                            continue
-                        ticks = int(fields[11]) + int(fields[12])
-                        diff = ticks - last.get(thread.native_id, ticks)
-                        last[thread.native_id] = ticks
-                        if diff > 0:
-                            frame = frames[thread.ident]
-                            name = Path(frame.f_code.co_filename).name
-                            counts[name + ":" + frame.f_code.co_name] += diff
-                    del frames
-
-            t = threading.Thread(target=collect)
-            t.start()
-            try:
-                return original(**kwargs)
-            finally:
-                stop.set()
-                t.join()
-                Path(os.environ["C03_PROFILE"]).write_text(json.dumps(
-                    [time.process_time(), sum(counts.values()), counts.most_common(30)]))
-
-        worker.run_blocking = profile
     if output == "interrupt" and (run_context is None or not run_context.previous_control_run_id):
         execute = worker.run_blocking
 

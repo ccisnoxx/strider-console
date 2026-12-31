@@ -41,7 +41,8 @@ def verify_results(expected, xml):
     if not expected or len(expected) != len(set(expected)):
         raise ValueError("必验清单为空或重复")
     seen = {}
-    for case in ET.parse(xml).iter("testcase"):
+    results = ET.parse(xml)
+    for case in results.iter("testcase"):
         module = case.attrib["classname"].split(".")[-1]
         key = f"backend/tests/{module}.py::{case.attrib['name']}"
         if key in seen or any(case.find(tag) is not None for tag in ("skipped", "error", "failure")):
@@ -49,6 +50,8 @@ def verify_results(expected, xml):
         seen[key] = float(case.attrib["time"])
     if seen.keys() != set(expected):
         raise ValueError(f"专项结果与清单不一致 {sorted(seen.keys() ^ set(expected))}")
+    for metric in results.findall("./testsuite/properties/property[@name='WORKER_CPU']"):
+        print("WORKER_CPU", metric.attrib["value"], flush=True)
     return seen
 
 
@@ -151,7 +154,9 @@ def replay(suite, expected, current, services, output):
         for alias in aliases:
             name = network + "-" + alias
             mysql = alias == "g1db"
-            args = ["--tmpfs", "/var/lib/mysql:rw", *options] if mysql else []
+            # 半百万行的表空间、二进制日志与 redo 随写入增长。匿名卷由下方 rm -fv 一并释放。
+            data = ["-v", "/var/lib/mysql"] if hosted and suite in ("ci", "extended") else ["--tmpfs", "/var/lib/mysql:rw"]
+            args = [*data, *options] if mysql else []
             args.append(services["mysql_image" if mysql else "redis_image"])
             if mysql and hosted and (suite in DRIVERS or suite in ("ci", "extended")):
                 # 每套独立库只服务一个控制器。让提交线程直接写 redo，保留刷盘和锁监测。
@@ -159,7 +164,7 @@ def replay(suite, expected, current, services, output):
                 if suite in DRIVERS:
                     args.extend(["--innodb-buffer-pool-size=32M", "--innodb-redo-log-capacity=32M"])
                 else:
-                    # 两组实机与扩展库同时运行，数据目录本身也在内存中。
+                    # 限制两组实机与扩展库同时运行时的缓存总量。
                     args.append("--innodb-buffer-pool-size=48M")
             if is_pytest:
                 args.extend(["--collation-server=utf8mb4_0900_bin", "--default-time-zone=+00:00",
@@ -185,7 +190,7 @@ def replay(suite, expected, current, services, output):
             print(f"CASE {suite} {case}", flush=True)
             if is_pytest:
                 options = ["-W", "error::DeprecationWarning", "--durations=12"] if suite in ("ci", "extended") else ["-s"]
-                command = ["-m", "pytest", "-o", "junit_logging=out-err", "-p", "no:cacheprovider", "--tb=short", "--show-capture=no",
+                command = ["-m", "pytest", "-p", "no:cacheprovider", "--tb=short", "--show-capture=no",
                            "-q", *options, "--junitxml=/tmp/result.xml", *expected]
             else:
                 command = [f"backend/tests/{driver}.py", case]
@@ -198,10 +203,6 @@ def replay(suite, expected, current, services, output):
                 if is_pytest:
                     xml = output / (suite + ".xml")
                     docker("cp", ident + ":/tmp/result.xml", str(xml))
-                    for case in ET.parse(xml).iter("testcase"):
-                        for line in (case.findtext("system-out") or "").splitlines():
-                            if line.startswith("WORKER_CPU "):
-                                print(line, flush=True)
                     timings = verify_results(expected, xml)
                     completed.extend(timings)
                     if suite == "ci":

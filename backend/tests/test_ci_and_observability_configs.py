@@ -163,7 +163,7 @@ def test_ci_replay_covers_each_suite_once_on_dedicated_runners(monkeypatch):
 
     ci = yaml.safe_load((ROOT / ".github/workflows/ci.yml").read_text())
     replay = ci["jobs"]["backend-replay"]
-    assert replay["runs-on"] == "${{ matrix.runner }}" and "if" not in replay
+    assert replay["runs-on"] == "ubuntu-26.04-arm" and "if" not in replay
     regular = ci["jobs"]["backend-unit-and-offline-gates"]
     assert "if" not in regular and regular["runs-on"] == "ubuntu-latest"
     extended = next(s for s in regular["steps"] if "--suite extended" in s.get("run", ""))
@@ -181,7 +181,6 @@ def test_ci_replay_covers_each_suite_once_on_dedicated_runners(monkeypatch):
     deferred = recovery["strategy"]["matrix"]["include"]
     assert [lane["suites"] for lane in deferred] == ["g2 c10"]
     lanes = lanes + deferred
-    assert [lane["runner"] for lane in lanes] == ["ubuntu-26.04-arm", "ubuntu-latest", "ubuntu-latest"]
     assert sorted(name for lane in lanes for name in lane["suites"].split()) == sorted(
         [*drivers, "ci", "scale", "upgrade"]
     )
@@ -667,6 +666,27 @@ def test_ci_docker_workers_require_no_third_mysql_and_clean_up_on_failure(monkey
         replay("ci", workers, SimpleNamespace(id="test-image"), {}, tmp_path)
     network = commands[0][-1]
     assert commands == [("network", "create", "--internal", network), ("network", "rm", network)]
+
+
+def test_worker_cpu_metrics_require_a_complete_replay(monkeypatch, tmp_path, capsys):
+    monkeypatch.syspath_prepend(str(ROOT / "scripts"))
+    verify = runpy.run_path(str(ROOT / "scripts/replay-console"))["verify_results"]
+    xml = tmp_path / "result.xml"
+    report = ET.Element("testsuites")
+    suite = ET.SubElement(report, "testsuite")
+    properties = ET.SubElement(suite, "properties")
+    ET.SubElement(properties, "property", name="WORKER_CPU", value='{"batch_size": 100}')
+    ET.SubElement(properties, "property", name="other", value="unrelated")
+    case = ET.SubElement(suite, "testcase", classname="tests.test_replay", name="test_worker", time="2.3")
+    expected = "backend/tests/test_replay.py::test_worker"
+    ET.ElementTree(report).write(xml)
+    assert verify([expected], xml) == {expected: 2.3}
+    assert capsys.readouterr().out.splitlines() == ['WORKER_CPU {"batch_size": 100}']
+    ET.SubElement(case, "skipped")
+    ET.ElementTree(report).write(xml)
+    with pytest.raises(ValueError, match="跳过"):
+        verify([expected], xml)
+    assert not capsys.readouterr().out
 
 
 def test_ci_replay_requires_mysql_durability_and_monitoring(monkeypatch, capsys):

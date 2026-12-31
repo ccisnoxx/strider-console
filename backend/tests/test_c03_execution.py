@@ -613,7 +613,7 @@ def test_real_sparse_worker(chain, ledger, redis_factory):
 @pytest.mark.skipif(not SOCKET or os.getenv("CONSOLE_A09_SCALE") != "1", reason="独立 Worker 容量入口")
 @pytest.mark.parametrize("chain", ["local"], indirect=True)
 @pytest.mark.parametrize("batch_size", [1000, 100])
-def test_real_worker_large_settlement(chain, ledger, redis_factory, batch_size, tmp_path):
+def test_real_worker_large_settlement(chain, ledger, redis_factory, batch_size, record_testsuite_property):
     import resource
     from strider_console.services.commits import archived_watermarks
     from tests.test_c06_mysql import _install_epoch
@@ -621,10 +621,9 @@ def test_real_worker_large_settlement(chain, ledger, redis_factory, batch_size, 
     _install_epoch(ledger)
     chain.env["C03_OUTPUT"] = "scale"
     chain.env["C03_BATCH_SIZE"] = str(batch_size)
-    chain.env["C03_PROFILE"] = str(tmp_path / "profile.json")
-    cpu0 = os.times()
     chain.registry = {"s": "tests.c03_worker:redis_orders"}
     chain.prepare(database=ledger, business_redis=redis_factory("large"))
+    before = os.times()
     chain.start()
     proc = chain.sup._executions[chain.cid].proc
     started = time.monotonic()
@@ -632,7 +631,7 @@ def test_real_worker_large_settlement(chain, ledger, redis_factory, batch_size, 
         assert time.monotonic() - started < 600
         chain.sup.process_once(timeout=0.1)
     exited = time.monotonic()
-    cpu1 = os.times()
+    reaped = os.times()
     count = (500001 + batch_size - 1) // batch_size
     assert proc.returncode == 0 and chain.record().terminal_receipt["run_result"]["succeeded"] == count
     chain.sup.reap_finished()
@@ -652,15 +651,20 @@ def test_real_worker_large_settlement(chain, ledger, redis_factory, batch_size, 
             break
         assert len(chain.held) == 3 and not chain.events("assessment")[-1]["settled"]
     released = time.monotonic()
+    settled = os.times()
     assert chain.verdict == "PASSED" and progress[-1] == 500001 and progress == sorted(progress)
     assert state["commit_count"] == count
     assert ledger.reader.find("SELECT COUNT(*) FROM orders")[0][0] == 500001
     assert ledger.reader.find("SELECT COUNT(*) FROM strider_sink_receipts")[0][0] == 500001
     assert sorted(row["kind"] for row in chain.events("release")) == ["business", "compute"]
-    cpu2 = os.times()
-    report = json.loads((tmp_path / "profile.json").read_text())
-    print("WORKER_CPU", json.dumps([batch_size, report, sum(cpu1[2:4])-sum(cpu0[2:4]),
-                                     sum(cpu2[:2])-sum(cpu1[:2]), exited-started, released-exited]))
+    # 子进程已由 poll 回收。后半段只计控制器，数据库等独立进程由 CI_USAGE 统计。
+    record_testsuite_property("WORKER_CPU", json.dumps({
+        "batch_size": batch_size,
+        "worker_cpu": round(reaped.children_user + reaped.children_system - before.children_user - before.children_system, 2),
+        "settlement_cpu": round(settled.user + settled.system - reaped.user - reaped.system, 2),
+        "worker_seconds": round(exited - started, 2),
+        "settlement_seconds": round(released - exited, 2),
+    }))
     print("WORKER_A09", state["commit_count"], progress, exited - started, released - exited,
           resource.getrusage(resource.RUSAGE_SELF).ru_maxrss,
           resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss)

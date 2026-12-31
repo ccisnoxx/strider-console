@@ -306,10 +306,7 @@ def _ordered_receipts(conn, run, sink, deadline):
 def _resume_receipts(conn, target, run, sink, commits, deadline, continuity):
     from strider.pipelines.receipt_progress import ReceiptProgress
 
-    scope, prior = continuity
-    total = target["seal"].get("receipt_count")
-    if total is None:
-        total = _read_receipt_count(conn, run, sink)
+    scope, prior, total = continuity
     progress = ReceiptProgress(commits, scope=[*scope, run, sink], total=total, prior=prior)
     remaining = default_receipt_row_limit()
     while progress.seen < total:
@@ -425,17 +422,49 @@ def _sink_read(conn, target, run, sink, table, version, limit, deadline, continu
             target.pop("receipt_distinct_requests", None)
 
 
+def _outside_frozen_commits(cursor, run, sinks):
+    cursor.execute(
+        "SELECT 1 FROM strider_sink_commits WHERE run_id=CAST(%s AS BINARY) "
+        "AND CAST(sink_id AS BINARY) NOT IN %s LIMIT 1",
+        (run, tuple(sinks)),
+    )
+    return cursor.fetchone() is not None
+
+
 def _outside_frozen_sinks(cursor, run, sinks):
-    """同一只读快照中排除遗漏的 sink，不能由各自的分页计数推出全量覆盖。"""
-    for ledger, column in (("strider_sink_commits", "sink_id"), ("strider_sink_receipts", "pipeline_name")):
+    if _outside_frozen_commits(cursor, run, sinks):
+        return True
+    cursor.execute(
+        "SELECT 1 FROM strider_sink_receipts WHERE run_id=CAST(%s AS BINARY) "
+        "AND CAST(pipeline_name AS BINARY) NOT IN %s LIMIT 1",
+        (run, tuple(sinks)),
+    )
+    return cursor.fetchone() is not None
+
+
+def _snapshot_receipt_counts(cursor, run, sinks):
+    """在同一只读快照中检查冻结范围并统计收据。None 表示越界，缺少的目标按零计。"""
+    if _outside_frozen_commits(cursor, run, sinks):
+        return None
+    if len(sinks) == 1:
+        # 单目标无需分组。只要有一行不属于该目标就拒绝整个运行。
         cursor.execute(
-            f"SELECT 1 FROM {ledger} WHERE run_id=CAST(%s AS BINARY) "
-            f"AND CAST({column} AS BINARY) NOT IN %s LIMIT 1",
-            (run, tuple(sinks)),
+            "SELECT COUNT(*), COUNT(CASE WHEN pipeline_name=CAST(%s AS BINARY) THEN 1 END) "
+            "FROM strider_sink_receipts WHERE run_id=CAST(%s AS BINARY)",
+            (sinks[0], run),
         )
-        if cursor.fetchall():
-            return True
-    return False
+        total, matching = cursor.fetchone()
+        return {sinks[0]: total} if matching == total else None
+
+    # 未声明的目标统一归入 NULL 组，返回的分组数最多为声明数加一。
+    cursor.execute(
+        "SELECT frozen_sink, COUNT(*) FROM ("
+        "SELECT CASE WHEN CAST(pipeline_name AS BINARY) IN %s THEN pipeline_name END AS frozen_sink "
+        "FROM strider_sink_receipts WHERE run_id=CAST(%s AS BINARY)) AS scoped GROUP BY frozen_sink",
+        (tuple(sinks), run),
+    )
+    counts = dict(cursor.fetchall())
+    return counts if counts.keys() <= set(sinks) else None
 
 
 def read_inputs(
@@ -490,6 +519,7 @@ def read_inputs(
         return ReadInputsResult({sink: {"error": "unsupported_settlement"} for sink in all_sinks})
     version = adapter.version
     epoch = None
+    receipt_counts = None
     if version == "2":
         from strider.pipelines.receipt_progress import receipt_epoch
 
@@ -502,7 +532,13 @@ def read_inputs(
                 check_commit_schema(cursor)
                 if final_settlement and batch_limit and request_ids is None and max_receipt_rows is None:
                     epoch = receipt_epoch(cursor)
-                if _outside_frozen_sinks(cursor, run, all_sinks):
+                # 即使没有续读版本，分页的 sealed_recheck 仍需要当前快照的收据总数。
+                if request_ids is None and (batch_limit is not None or receipt_cap is not None):
+                    receipt_counts = _snapshot_receipt_counts(cursor, run, all_sinks)
+                    outside = receipt_counts is None
+                else:
+                    outside = _outside_frozen_sinks(cursor, run, all_sinks)
+                if outside:
                     return ReadInputsResult({sink: {"error": "unexpected_sink"} for sink in all_sinks})
         except ValueError:
             return ReadInputsResult({sink: {"error": "missing_schema"} for sink in all_sinks})
@@ -542,9 +578,14 @@ def read_inputs(
             continue
         if final_settlement and version == "2" and batch_limit and deadline is not None:
             target["seal_deadline"] = deadline
+        receipt_total = receipt_counts.get(sink, 0) if receipt_counts is not None else None
         continuity = None
         if epoch is not None:
-            continuity = ([server, database, table, epoch], (eff_sink_states.get(sink) or {}).get("receipt_progress"))
+            continuity = (
+                [server, database, table, epoch],
+                (eff_sink_states.get(sink) or {}).get("receipt_progress"),
+                receipt_total,
+            )
         with _sink_read(conn, target, run, sink, table, version, batch_limit, deadline, continuity) as identities:
             # 历史调用保留 v1 的只读列和开销，v2 在相同查询中取真实收据身份。
             identity_args = {"identities": identities} if identities is not None else {}
@@ -579,7 +620,8 @@ def read_inputs(
                         continue
 
                     source_count, min_id, max_id = _read_commit_seal_stats(conn, run, sink)
-                    receipt_total = _read_receipt_count(conn, run, sink)
+                    if receipt_total is None:
+                        receipt_total = _read_receipt_count(conn, run, sink)
                     if receipt_cap is not None and receipt_total > receipt_cap:
                         target["error"] = "receipt_budget_exceeded"
                         target["stage"] = "verify_receipts"
@@ -718,7 +760,7 @@ def read_inputs(
                             partial_unfinished.append(sink)
                             continue
                         receipts, rec_err = _read_bounded_receipts(
-                            conn, run, sink, max_receipt_rows=receipt_cap, **identity_args
+                            conn, run, sink, max_receipt_rows=receipt_cap, known_total=receipt_total, **identity_args
                         )
                         if rec_err:
                             target["error"] = rec_err
@@ -769,7 +811,7 @@ def read_inputs(
                     partial_unfinished.append(sink)
                     continue
                 receipts, rec_err = _read_bounded_receipts(
-                    conn, run, sink, max_receipt_rows=receipt_cap, **identity_args
+                    conn, run, sink, max_receipt_rows=receipt_cap, known_total=receipt_total, **identity_args
                 )
                 target["stage"] = "verify_receipts"
                 if rec_err:
@@ -778,7 +820,7 @@ def read_inputs(
                     target["receipts"] = receipts
             else:
                 receipts, rec_err = _read_bounded_receipts(
-                    conn, run, sink, max_receipt_rows=receipt_cap, **identity_args
+                    conn, run, sink, max_receipt_rows=receipt_cap, known_total=receipt_total, **identity_args
                 )
                 if rec_err:
                     target["error"] = rec_err
