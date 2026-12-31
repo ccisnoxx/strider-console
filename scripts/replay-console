@@ -11,7 +11,7 @@ import subprocess
 import time
 import xml.etree.ElementTree as ET
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import ExitStack
+from contextlib import ExitStack, nullcontext
 from pathlib import Path
 
 from replay_docker import (
@@ -163,7 +163,7 @@ def replay(suite, expected, current, services, output):
                     timings = verify_results(expected, xml)
                     completed.extend(timings)
                     if suite == "ci":
-                        print(f"CI_TIMINGS {output.name} {json.dumps(list(timings.values()))}", flush=True)
+                        print(f"CI_TIMINGS {output.name} {json.dumps(timings)}", flush=True)
                 verify_log(suite, case, log_path)
             if not is_pytest:
                 completed.append(case)
@@ -242,24 +242,22 @@ def main():
     with replay_image(ROOT, args.wheel, base, spec, service_images=service_images,
                       require_digest=not set(suites) <= {"ci", "extended"}) as current:
         for suite in suites:
-            measure = suite == "ci" and os.environ.get("CI_USAGE_DIR")
-            if measure:
-                from ci_resources import snapshot
+            measurement = nullcontext()
+            if suite == "ci" and os.environ.get("CI_USAGE_DIR"):
+                from ci_resources import measure_ci
 
-                before = snapshot()
+                measurement = measure_ci(Path(os.environ["CI_USAGE_DIR"]))
             started = time.monotonic()
-            try:
-                if suite == "upgrade":
-                    from replay_upgrade import check_upgrade
+            with measurement:
+                try:
+                    if suite == "upgrade":
+                        from replay_upgrade import check_upgrade
 
-                    check_upgrade(current, spec, args.output)
-                else:
-                    run_suite(suite, current, spec["services"], args.output, args.parallel)
-            finally:
-                require_empty()
-            if measure:
-                window = Path(os.environ["CI_USAGE_DIR"]) / "ci.json"
-                window.write_text(json.dumps([before, snapshot()]))
+                        check_upgrade(current, spec, args.output)
+                    else:
+                        run_suite(suite, current, spec["services"], args.output, args.parallel)
+                finally:
+                    require_empty()
             print("ACCEPTED", suite, f"{time.monotonic() - started:.1f}s", flush=True)
     print("COMPLETE", *suites, flush=True)
 

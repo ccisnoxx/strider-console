@@ -602,7 +602,7 @@ def test_ci_usage_separates_replay_from_job_and_aligns_samples(monkeypatch, tmp_
 
     # 构建时的峰值不能算到 280 项中。空缺的整秒不能被下一秒的读数填补。
     readings = iter([(1, 0, 9216), (1.5, 80, 4096), (3.1, 180, 3072), (3.2, 190, 3072)])
-    (tmp_path / "ci.json").write_text(json.dumps([[1.2, 50, 2048], [1.8, 110, 1024]]))
+    (tmp_path / "ci.json").write_text(json.dumps([[1.2, 50, 2048], [1.8, 110, 1024], True]))
 
     def tick():
         value = next(readings)
@@ -618,6 +618,25 @@ def test_ci_usage_separates_replay_from_job_and_aligns_samples(monkeypatch, tmp_
     report, memory = capsys.readouterr().out.splitlines()
     results = json.loads(report.removeprefix("CI_USAGE "))
     assert results["job"]["cpu_seconds"] == 1.9 and results["job"]["peak_mib"] == 9
+    assert results["ci"]["complete"]
     assert results["ci"]["cpu_seconds"] == 0.6 and results["ci"]["peak_mib"] == 4
     assert memory == "CI_MEMORY_MIB 10 [9,null,3]"
     assert (tmp_path / "done").exists()
+
+
+def test_ci_usage_stops_late_sampler_and_marks_failed_replay(monkeypatch, tmp_path):
+    monkeypatch.syspath_prepend(str(ROOT / "scripts"))
+    import ci_resources
+
+    clock = iter([0, 11])
+    monkeypatch.setattr(ci_resources.time, "monotonic", lambda: next(clock))
+    with pytest.raises(TimeoutError):
+        ci_resources.wait_for_start(tmp_path)
+    assert (tmp_path / "stop").exists()
+
+    samples = iter([(2, 10, 100), (4, 30, 200)])
+    monkeypatch.setattr(ci_resources, "snapshot", lambda: next(samples))
+    with pytest.raises(RuntimeError, match="cleanup"):
+        with ci_resources.measure_ci(tmp_path):
+            raise RuntimeError("cleanup")
+    assert json.loads((tmp_path / "ci.json").read_text()) == [[2, 10, 100], [4, 30, 200], False]

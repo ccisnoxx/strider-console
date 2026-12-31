@@ -34,6 +34,7 @@ jobs:
         id: usage
         run: |
           test "$RUNNER_ENVIRONMENT" = github-hosted
+          mkdir -m 700 "$RUNNER_TEMP/ci-usage"
           python3 -I scripts/ci_resources.py sample </dev/null >"$RUNNER_TEMP/ci-usage.log" 2>&1 &
           python3 -I scripts/ci_resources.py ready || { cat "$RUNNER_TEMP/ci-usage.log"; exit 1; }
 

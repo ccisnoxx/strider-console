@@ -4,6 +4,7 @@ import json
 import os
 import sys
 import time
+from contextlib import contextmanager
 from pathlib import Path
 
 
@@ -38,6 +39,18 @@ def summarize(samples, hz):
     }
 
 
+@contextmanager
+def measure_ci(root):
+    """即使重放或清理失败，也保留不完整区间，不能作为成功样本。"""
+    before = snapshot()
+    complete = False
+    try:
+        yield
+        complete = True
+    finally:
+        (root / "ci.json").write_text(json.dumps([before, snapshot(), complete]))
+
+
 def sample(root):
     start = time.time()
     samples = [snapshot()]
@@ -50,9 +63,9 @@ def sample(root):
     report = {"job": summarize(samples, hz)}
     window = root / "ci.json"
     if window.exists():
-        before, after = json.loads(window.read_text())
+        before, after, complete = json.loads(window.read_text())
         inside = [row for row in samples if before[0] < row[0] < after[0]]
-        report["ci"] = summarize([before, *inside, after], hz)
+        report["ci"] = {**summarize([before, *inside, after], hz), "complete": complete}
     # 便于跨运行器按秒对齐，避免把不同时间的峰值相加。
     peaks = {}
     for tick, _, kib in samples:
@@ -72,16 +85,23 @@ def wait_for(path):
         time.sleep(0.05)
 
 
+def wait_for_start(root):
+    try:
+        wait_for(root / "ready")
+    except TimeoutError:
+        (root / "stop").touch()
+        raise
+
+
 if __name__ == "__main__":
     if os.environ.get("RUNNER_ENVIRONMENT") != "github-hosted":
         raise SystemExit("仅用于 GitHub 托管运行器")
     root = Path(os.environ["RUNNER_TEMP"]) / "ci-usage"
     match sys.argv[1]:
         case "sample":
-            root.mkdir(mode=0o700)
             sample(root)
         case "ready":
-            wait_for(root / "ready")
+            wait_for_start(root)
         case "finish":
             (root / "stop").touch()
             wait_for(root / "done")
