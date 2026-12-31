@@ -1389,18 +1389,17 @@ def test_p3_canonical_claim_lock_order_and_scheduler_deadlock_retry(
     assert {r["job_id"] for r in res} == {j1, j2}
 
 
-@pytest.fixture
-def histogram_store():
-    if os.getenv("CONSOLE_C06_MYSQL_SOCKET"):
-        with transaction_store() as store:
-            yield store
-    else:
-        yield None
+def test_p3_runtime_latency_histograms_and_run_deeplink_route(console_engine, redis_factory, tmp_path, monkeypatch):
+    _check_histograms_and_deeplink(console_engine, redis_factory, tmp_path, monkeypatch, None)
 
 
-def test_p3_runtime_latency_histograms_and_run_deeplink_route(
-    console_engine, redis_factory, tmp_path, monkeypatch, histogram_store
-):
+@pytest.mark.skipif(not os.getenv("CONSOLE_C06_MYSQL_SOCKET"), reason="需独占 MySQL 验证真实业务读取")
+def test_mysql_runtime_latency_histograms_and_run_deeplink_route(console_engine, redis_factory, tmp_path, monkeypatch):
+    with transaction_store() as store:
+        _check_histograms_and_deeplink(console_engine, redis_factory, tmp_path, monkeypatch, store)
+
+
+def _check_histograms_and_deeplink(console_engine, redis_factory, tmp_path, monkeypatch, histogram_store):
     """P3-1 + P3-2 回归：
     1. 真实 scheduler.tick + dispatcher.cycle (START 确认 -> STOP 确认 -> 退出核实) 驱动全部 4 个延迟直方图产生真实观测计数。
     2. Flask 托管 frontend/dist 时 /runs/<crawl_run_id> 返回 SPA index.html，非法路径返回 404。

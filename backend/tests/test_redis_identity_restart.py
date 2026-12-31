@@ -1,7 +1,6 @@
 """P1 #2 真实 Redis 重启回归测试：持久数据集身份、单实例结算/恢复、协作组结算、诊断与旧备份回档保护。"""
 
 import json
-import shutil
 import sys
 import time
 from collections import Counter
@@ -50,9 +49,8 @@ from strider_console.models import (
     run_operation,
     trigger_record,
 )
-from strider_console.services import access, publications, releases, resources, schedules, triggers
+from strider_console.services import access, publications, releases, resources, triggers
 from strider_console.services.evidence import Archive, apply_observation
-from strider_console.services.settlement import resolve_settlement
 from strider_console.services.snapshots import effective, member_snapshot, persist_start, request_digest
 from strider_console.services.triggers import attach_claims
 from strider_console.services.run_directives import new_control_run_id
@@ -1628,8 +1626,8 @@ def _check_initial_and_rerun(engine, actor):
         old = {m["control_run_id"] for m in snap["members"]}
         assert old.isdisjoint(m["control_run_id"] for m in child["members"])
         for group in (snap, child):
-            for member in group["members"]:
-                attempt = member_snapshot(group, member)
+            for worker in group["members"]:
+                attempt = member_snapshot(group, worker)
                 options, _ = start_inputs(attempt, request_digest(attempt), None)
                 plan = options["cooperation"]
                 assert plan.runtime_run_id == group["runtime_run_id"] and plan.seed_count == 0
@@ -1720,3 +1718,17 @@ def _assert_group_view_invalidation(ctrl, snapshot, info, seal, inst):
             changed = _observe_external(ctrl, snapshot, None, info, seal=seal)["group"]
         assert observed.call_count == 1
         assert changed["decision"] is None and changed["facts"]["inventory"] is None, fault
+
+
+def test_busy_redis_port_never_adopts_other_instance(redis_factory, tmp_path):
+    owner = redis_factory("owner")
+    other = type(owner)(tmp_path / "other", port=owner.port)
+    with owner.client() as client:
+        before = client.info("server")["run_id"]
+        try:
+            with pytest.raises(RuntimeError, match="redis-server"):
+                other.start()
+            assert other.proc is None
+        finally:
+            other.stop(save=False)
+        assert client.info("server")["run_id"] == before

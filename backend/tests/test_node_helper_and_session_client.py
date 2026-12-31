@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import io
-import json
 import os
 import shutil
 import stat
@@ -68,13 +67,18 @@ def test_node_helper_reuse_redaction_timeout_restart_and_limits(tmp_path):
     buf = io.StringIO()
     emitter = TelemetryEmitter(TelemetryIdentity(), stream=buf)
     stderr_lines: list[str] = []
+    stderr_received = threading.Event()
+
+    def record_stderr(line):
+        stderr_lines.append(line)
+        stderr_received.set()
 
     with NodeHelperClient(
         handler_module=handler,
         max_frame_bytes=2048,
         max_restarts=2,
         emitter=emitter,
-        on_stderr=stderr_lines.append,
+        on_stderr=record_stderr,
     ) as client:
         # 1. 长驻进程复用：连续调用复用同一 Node PID
         r1 = client.call("echo", {"value": 1})
@@ -93,7 +97,7 @@ def test_node_helper_reuse_redaction_timeout_restart_and_limits(tmp_path):
         assert r3["pid"] == pid1  # 进程仍然健康复用
 
         # 等待 stderr 守护线程排空并验证凭据脱敏
-        time.sleep(0.1)
+        assert stderr_received.wait(5), "未收到 Node 助手的 stderr"
         joined_err = "\n".join(stderr_lines)
         assert "SuperSecretToken_999999999999" not in joined_err
         assert "[redacted]" in joined_err

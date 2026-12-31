@@ -1,7 +1,7 @@
 """a4 故障联验。仅限 C04 独占 Docker 环境，独立于镜像加载，不改应用或框架实现。"""
 
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack
 from datetime import timedelta
 import json
 import os
@@ -15,7 +15,6 @@ import pymysql
 from redis import Redis, Connection
 from redis.exceptions import ConnectionError as RedisDisconnect
 import sqlalchemy as sa
-from werkzeug.serving import make_server
 
 import g1_acceptance as g1
 import g2_acceptance as g2
@@ -43,18 +42,6 @@ def fact(name, **values):
 
 def docker(*args):
     return subprocess.check_output(['docker', *args], text=True, timeout=25).strip()
-
-
-@contextmanager
-def http(application):
-    with make_server('127.0.0.1', 0, application, threaded=True) as server:
-        thread = threading.Thread(target=server.serve_forever)
-        thread.start()
-        try:
-            yield server.server_port
-        finally:
-            server.shutdown()
-            thread.join()
 
 
 class FaultControl(Control):
@@ -99,7 +86,7 @@ class Check:
         self.engine = g1.platform_engine()
         stack.callback(self.engine.dispose)
         stack.callback(app.extensions['console_engine'].dispose)
-        api = self.api = g1.Api(stack.enter_context(http(app)))
+        api = self.api = g1.Api(stack.enter_context(g1.http(app, threaded=True)))
         api.login(self.engine)
         self.leases = []
         self.block_orders = False
@@ -123,7 +110,7 @@ class Check:
                         assert self.release_orders.wait(15)
             return g1.orders(environ, start_response)
 
-        origin = stack.enter_context(http(orders))
+        origin = stack.enter_context(g1.http(orders, threaded=True))
         self.policy = None
         if case in {'auto', 'race', 'limit', 'stop', 'window'}:
             self.policy = dict(enabled=True, strategy='recover_only', retry_on=['oom_killed', 'runtime_failed'],

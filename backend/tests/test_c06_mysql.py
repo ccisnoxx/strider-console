@@ -895,8 +895,9 @@ def _compare_full_ledger(ledger, console_engine, sink):
 
 @pytest.mark.parametrize("n,seconds,batch_size", [
     (205, None, 150),
-    *([(500001, seconds, size) for size in (2000, 100) for seconds in (None, 20.0)]
-      if os.getenv("CONSOLE_A09_SCALE") == "1" else []),
+    *(pytest.param(500001, seconds, size, marks=pytest.mark.skipif(
+        os.getenv("CONSOLE_A09_SCALE") != "1", reason="独立收据容量入口"
+    )) for size in (2000, 100) for seconds in (None, 20.0)),
 ])
 def test_receipt_rounds_through_release(ledger, console_engine, monkeypatch, n, seconds, batch_size):
     import resource
@@ -996,7 +997,16 @@ def test_receipt_rounds_through_release(ledger, console_engine, monkeypatch, n, 
         assert digest == actual["evidence_digest"]
     if n > 500000:
         datadir = Path(ledger.reader.find("SELECT @@datadir")[0][0]) / ledger.name
-        disk = sum(f.stat().st_size for f in datadir.iterdir() if f.is_file())
+        if datadir.is_dir():
+            disk = {"directory_bytes": sum(f.stat().st_size for f in datadir.iterdir() if f.is_file())}
+        else:
+            # 分容器时只能读取服务端表空间大小，不能用控制器文件系统推断库目录大小。
+            size = ledger.reader.find(
+                "SELECT SUM(FILE_SIZE) FROM information_schema.INNODB_TABLESPACES "
+                "WHERE SUBSTRING_INDEX(NAME, '/', 1) = DATABASE()"
+            )[0][0]
+            assert size and size > 0
+            disk = {"tablespace_bytes": int(size)}
         print("A09", n, seconds, seen, archived, elapsed, duration, resource.getrusage(resource.RUSAGE_SELF).ru_maxrss, disk)
 
 

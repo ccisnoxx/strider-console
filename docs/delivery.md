@@ -140,23 +140,28 @@ print('Web isolation OK')
   --write-evidence .delivery/e2e-acceptance.json
 ```
 
-### GitHub Actions 后端全量回归
+### GitHub Actions 全量回归
 
-PR 和 main 的 [CI](../.github/workflows/ci.yml) 将后端 pytest 分给两个独立的 GitHub 托管运行器。两个作业均须通过。Action 使用原生 Node.js 24 运行时，前端项目仍用 Node.js 22。
+PR 和 main 的 [CI](../.github/workflows/ci.yml) 在 GitHub 托管运行器上执行。Action 使用原生 Node.js 24 运行时，前端项目仍用 Node.js 22。
 
-- 常规作业构建前端，从清单固定的 Redis 镜像提取服务端程序。测试夹具在回环地址和临时目录内启停实例。仅 CI 通过 `-p ci_replay` 加载[分组插件](../scripts/ci_replay.py)，核对实机清单与实际收集的完整用例名后，将这部分交给专用作业。常规 JUnit 不允许重复、跳过或失败，[129 项 Redis 用例](../backend/tests/ci_redis_cases.txt)和两个 schema 检查必须各通过一次。
-- 专用作业在空的 Docker 引擎内运行 `scripts/replay-console --suite ci g1`。其中 `ci` 合并 [149 项交付专项](../backend/tests/replay_cases.txt)和 [131 项补充用例](../backend/tests/replay_ci_extra.txt)，使用正式 wheel、内部网络、临时 MySQL 和真实 Worker。280 项均须逐名通过，包括两项 500,001 行的 Worker 结算。单独运行 `ci` 时只需本地镜像 ID，合跑业务场景还需镜像摘要。
-- 新测试默认在常规作业执行。若需独占环境，请同步调整清单和分组数量，保留完整参数 ID。新增跳过、清单过期、重名或缺少结果都会使 CI 失败。
+- [Vitest 报告器](../frontend/ci-reporter.ts)核对原始状态、预期失败标志和重试次数，Playwright 逐条核对 JSON 报告。空报告、跳过、待实现、预期失败和重试后通过均不予接受。浏览器只安装项目使用的 Chromium headless shell。
+- 常规后端作业从刚构建的 Console 镜像提取前端，检查派发入口、Alembic 版本和静态文件，再运行 Flask 验收。Redis 服务端来自清单固定的镜像。测试夹具核对回环端口上的 Redis 进程身份，使用临时目录。
+- 仅 CI 通过 `-p ci_replay` 加载[分组插件](../scripts/ci_replay.py)。常规 JUnit 不允许重复、跳过或失败，[129 项 Redis 用例](../backend/tests/ci_redis_cases.txt)和两个 schema 检查必须各通过一次。再次开启 MySQL、Docker 和大规模开关收集完整参数名，逐名比对常规通过项及两份实机分组的并集。实机结果各自按清单验证，任何一组遗漏都不通过。
+- 常规作业随后在同一运行器的空引擎执行 [extended](../backend/tests/replay_extended.txt)。包括 6 项真实锁等待与超时、真实业务库直方图与深链接，以及 4 项 500,001 行回执核销，交叉验证两种提交密度与默认、指定时间预算。分容器时报告 MySQL 表空间大小，不能据此推算磁盘峰值。
+- 专用作业的 `ci` 合并 [149 项交付专项](../backend/tests/replay_cases.txt)和 [131 项补充用例](../backend/tests/replay_ci_extra.txt)，使用正式 wheel、内部网络、临时 MySQL 和真实 Worker。280 项均须逐名通过，包括两项 500,001 行的 Worker 结算。
+- 实机迁移作业核对已发布的 Strider 标签、源码、wheel 和安装结果，运行 MySQL 往返迁移、Redis Lua CAS 与保留策略试算，另行构建 Node Agent 镜像并验证入口及 Docker CLI。两份生产 Compose 配置均用示例参数解析，镜像入口检查禁用网络，不启动生产栈。
+
+新增测试默认在常规作业执行。若需独占环境，请同步调整清单和分组数量，保留完整参数 ID。
 
 #### 业务链、容量与升级回退
 
-PR、main 推送和手动 CI 均执行下表三组实机回归。矩阵最多并发三个托管运行器，每组限时 35 分钟。组内串行，共用一次当前镜像构建，每个分组结束后检查容器、卷和自建网络均已清空。同一引用的新运行取消旧运行。任一组失败不会中止其他组，也不能通过整轮 CI。
+PR、main 推送和手动 CI 均执行下表三组实机回归。矩阵最多并发三个托管运行器，每组限时 35 分钟。宿主机只准备并验证 wheel，依赖安装、`pip check` 和实装兼容性探测均在重放镜像中执行。组内串行，共用一次当前镜像构建，每个分组结束后检查容器、卷和自建网络均已清空。同一引用的新运行取消旧运行。任一组失败不会中止其他组，也不能通过整轮 CI。
 
 | 重放分组 | 验收内容 |
 | --- | --- |
-| `ci g1` | 上述 280 项，以及 11 个结算场景的首次和重复结算 |
+| `ci g1 scale` | 上述 280 项，11 个结算场景的首次和重复结算，0、1 万、10 万三档的摘要与精确读取 |
 | `g2 c10` | 8 个恢复场景，21 个任务和批次场景 |
-| `faults scale upgrade` | 16 个故障注入场景，0、1 万、10 万三档的摘要与精确读取，a6 到 a7 冷切换与独立回退 |
+| `faults upgrade` | 16 个故障注入场景，a6 到 a7 冷切换与独立回退 |
 
 [升级驱动](../scripts/replay_upgrade.py)使用独立的探针和完整恢复环境。探针核对未决阻断、原键重放和旧部署拒绝。完整恢复先停写并保存临时 MySQL 与 Redis 的数据卷，确认所有写端和数据库进程已退出，再用只读源卷复制。先验证备份可恢复，再核对冲突阻断、新域 Docker Worker 写入、从升级前副本回退和升级后证据保留。[阶段断言](../backend/tests/upgrade_acceptance.py)分别在配套镜像内执行。旧读端可解码保留的历史回执，禁止接管新执行。测试仅使用内部网络与一次性数据，不连接已部署实例。
 
@@ -181,6 +186,8 @@ python3.12 scripts/replay-console --context "$ctx" \
 入口校验 wheel 文件摘要并在新镜像内核验原生能力，生成驱动所需的冻结记录，无需历史验收目录。默认依次执行 [149 项必验集合](../backend/tests/replay_cases.txt)（`special`）、F11 三档规模（`scale`）、`g1`、`g2`、`faults` 和 `c10`。前两组逐项核对 JUnit，缺项、替换、重复、跳过或失败均不通过。其余组按场景核对驱动完成记录。仅无 Git 元数据的导出副本需显式传入 `--base-commit` 和 40 位基线提交，不能据此认定已正式提交。
 
 输出目录必须尚不存在，保留本地日志和专项 XML。检查退出码、末行 `COMPLETE` 及引擎清理结果。结束后回收专用引擎。使用 `--suite` 选跑仅证明对应分组，可传入表中同一行的多个分组名。默认的 `all` 保留原有交付范围，须单独运行。`ci` 已含全部 149 项交付专项，不能与 `special` 合跑。
+
+单独复现 `--suite extended` 前，请在同一检出构建 `frontend/dist`。驱动只将该目录和仓库中的断点示例复制到临时控制器。单独执行 `ci`、`extended` 只需本地镜像 ID，合跑业务场景还需镜像摘要。
 
 单独复现 `--suite upgrade` 前，在 `.delivery/previous` 独立检出工作流锁定的 Console 提交 `73b46ab2655dfa3a69c17ff579a9fe007e871351`。脚本核对 HEAD 后导出旧源码和清单，下载并核对 a6 wheel 整包与内容摘要，单独构建旧镜像。升级组还要求两个版本的 MySQL、Redis 镜像一致。检查 `probe`、`roundtrip` 两轮的阶段记录与 `CLEAN`。下次变更版本配对时需同步复核切换断言及降级边界。
 

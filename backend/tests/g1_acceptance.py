@@ -94,9 +94,9 @@ def setup_stores(case):
 
 
 @contextmanager
-def http(app):
-    with make_server("127.0.0.1", 0, app) as server:
-        thread = Thread(target=server.serve_forever)
+def http(app, *, threaded=False):
+    with make_server("127.0.0.1", 0, app, threaded=threaded) as server:
+        thread = Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05})
         thread.start()
         try:
             yield server.server_port
