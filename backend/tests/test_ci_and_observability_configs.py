@@ -558,3 +558,26 @@ def test_loki_production_config_has_retention_limits_and_tenant_auth():
     loki_ds = next(item for item in datasource["datasources"] if item["uid"] == "strider-loki")
     assert loki_ds["jsonData"]["httpHeaderName1"] == "X-Scope-OrgID"
     assert "httpHeaderValue1" in loki_ds["secureJsonData"]
+
+
+def test_ci_usage_counts_busy_cpu_once_and_keeps_interior_peak(monkeypatch):
+    monkeypatch.syspath_prepend(str(ROOT / "scripts"))
+    from ci_resources import cpu_ticks, summarize
+
+    ticks = cpu_ticks("cpu 100 20 30 800 100 2 3 10 35 5")
+    assert ticks == 155
+    assert summarize([(0, ticks, 2048), (0.25, 200, 5120), (0.5, 255, 1024)], 100) == {
+        "seconds": 0.5, "cpu_seconds": 1.0, "peak_mib": 5.0, "samples": 3, "max_gap": 0.25,
+    }
+    with pytest.raises(ValueError):
+        summarize([(0, ticks, 2048), (1, 0, 2048)], 100)
+
+
+def test_ci_usage_covers_each_hosted_job():
+    jobs = yaml.safe_load((ROOT / ".github/workflows/ci.yml").read_text())["jobs"]
+    for job in jobs.values():
+        checkout, start, *work, report = job["steps"]
+        assert checkout["uses"].startswith("actions/checkout@")
+        assert start["id"] == "usage" and "ci_resources.py ready" in start["run"]
+        assert "ci_resources.py finish" in report["run"] and "always()" in report["if"]
+        assert work

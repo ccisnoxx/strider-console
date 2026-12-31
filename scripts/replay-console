@@ -38,16 +38,16 @@ def verify_results(expected, xml):
     """逐个核对完整名称。缺失、替换、重复或跳过均不能用总数抵消。"""
     if not expected or len(expected) != len(set(expected)):
         raise ValueError("必验清单为空或重复")
-    seen = set()
+    seen = {}
     for case in ET.parse(xml).iter("testcase"):
         module = case.attrib["classname"].split(".")[-1]
         key = f"backend/tests/{module}.py::{case.attrib['name']}"
         if key in seen or any(case.find(tag) is not None for tag in ("skipped", "error", "failure")):
             raise ValueError(f"专项重复、跳过或失败 {key}")
-        seen.add(key)
-    if seen != set(expected):
-        raise ValueError(f"专项结果与清单不一致 {sorted(seen.symmetric_difference(expected))}")
-    return sorted(seen)
+        seen[key] = float(case.attrib["time"])
+    if seen.keys() != set(expected):
+        raise ValueError(f"专项结果与清单不一致 {sorted(seen.keys() ^ set(expected))}")
+    return seen
 
 
 def verify_log(suite, case, path):
@@ -160,7 +160,10 @@ def replay(suite, expected, current, services, output):
                 if is_pytest:
                     xml = output / (suite + ".xml")
                     docker("cp", ident + ":/tmp/result.xml", str(xml))
-                    completed.extend(verify_results(expected, xml))
+                    timings = verify_results(expected, xml)
+                    completed.extend(timings)
+                    if suite == "ci":
+                        print(f"CI_TIMINGS {output.name} {json.dumps(list(timings.values()))}", flush=True)
                 verify_log(suite, case, log_path)
             if not is_pytest:
                 completed.append(case)
@@ -236,6 +239,11 @@ def main():
     with replay_image(ROOT, args.wheel, base, spec, service_images=service_images,
                       require_digest=not set(suites) <= {"ci", "extended"}) as current:
         for suite in suites:
+            measure = suite == "ci" and os.environ.get("CI_USAGE_DIR")
+            if measure:
+                from ci_resources import snapshot
+
+                before = snapshot()
             started = time.monotonic()
             try:
                 if suite == "upgrade":
@@ -246,6 +254,9 @@ def main():
                     run_suite(suite, current, spec["services"], args.output, args.parallel)
             finally:
                 require_empty()
+            if measure:
+                window = Path(os.environ["CI_USAGE_DIR"]) / "ci.json"
+                window.write_text(json.dumps([before, snapshot()]))
             print("ACCEPTED", suite, f"{time.monotonic() - started:.1f}s", flush=True)
     print("COMPLETE", *suites, flush=True)
 
