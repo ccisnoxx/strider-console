@@ -77,7 +77,7 @@ def _manifest(project_id: str, entry: str) -> str:
 
 
 def _setup_env(engine, pub_root, ctrl_redis, biz_redis, *, project_id="books", entry="books_sync",
-               ledger=None, mode="none"):
+               ledger=None, mode="none", with_viewer=False):
     with biz_redis.client() as r:
         ident = ensure_redis_identity(r, f"ds_{project_id}", generation=1)
 
@@ -167,13 +167,14 @@ def _setup_env(engine, pub_root, ctrl_redis, biz_redis, *, project_id="books", e
         conn.execute(project.insert().values(id=project_id, repository=artifacts[build_id]["repository"]))
         admin_uid = access.create_account(conn, f"admin_{project_id}", "AdminPass_12345678!", [(project_id, "prod")])
         op_uid = access.create_account(conn, f"op_{project_id}", "OperPass_123456789!")
-        viewer_uid = access.create_account(conn, f"view_{project_id}", "ViewPass_123456789!")
         admin_login = access.login(conn, f"admin_{project_id}", "AdminPass_12345678!")
         admin_sess = access.authenticate(conn, f"Bearer {admin_login['access_token']}", "member.grant")
         access.set_role(conn, admin_sess, project_id, "prod", op_uid, "operator")
-        access.set_role(conn, admin_sess, project_id, "prod", viewer_uid, "viewer")
+        if with_viewer:
+            viewer_uid = access.create_account(conn, f"view_{project_id}", "ViewPass_123456789!")
+            access.set_role(conn, admin_sess, project_id, "prod", viewer_uid, "viewer")
+            viewer_login = access.login(conn, f"view_{project_id}", "ViewPass_123456789!")
         op_login = access.login(conn, f"op_{project_id}", "OperPass_123456789!")
-        viewer_login = access.login(conn, f"view_{project_id}", "ViewPass_123456789!")
         op_sess = access.authenticate(conn, f"Bearer {op_login['access_token']}", "run.start")
         _, st = releases.publish(
             conn, op_sess, "release.create", {"environment": "prod", "artifact_id": build_id}, project_id=project_id
@@ -232,7 +233,7 @@ def _setup_env(engine, pub_root, ctrl_redis, biz_redis, *, project_id="books", e
         "op_token": op_login["access_token"],
         "op_uid": op_uid,
         "op_sess": op_sess,
-        "viewer_token": viewer_login["access_token"],
+        "viewer_token": viewer_login["access_token"] if with_viewer else None,
         "ctrl": Control({target_id: route}),
     }
 
@@ -397,7 +398,7 @@ def test_retention_elapsed_reverify_settles_and_closes_via_api(
     monkeypatch.setenv("CONSOLE_PUBLICATIONS", str(pub_root))
     ctrl_redis = redis_factory("mr_ctrl_1")
     biz_redis = redis_factory("mr_biz_1")
-    env = _setup_env(console_engine, pub_root, ctrl_redis, biz_redis)
+    env = _setup_env(console_engine, pub_root, ctrl_redis, biz_redis, with_viewer=True)
     client = _make_client(console_engine, pub_root, monkeypatch)
     op_headers = {"Authorization": f"Bearer {env['op_token']}"}
     viewer_headers = {"Authorization": f"Bearer {env['viewer_token']}"}

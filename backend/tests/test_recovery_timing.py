@@ -9,7 +9,7 @@ import sqlalchemy as sa
 from strider_console.dispatcher import auto_recovery as ar
 from strider_console.models import auto_recovery_attempt as attempts, crawl_run, execution, run_event
 from strider_console.services import evidence
-from tests.test_p4_auto_recovery import _seed_single_run, _setup_env
+from tests.test_p4_auto_recovery import _seed_single_run, _setup_deployment, _setup_env
 
 
 POLICY = {
@@ -21,7 +21,11 @@ POLICY = {
 
 @pytest.fixture
 def engine(tmp_path, monkeypatch):
-    return _setup_env(tmp_path, monkeypatch)[0]
+    db = _setup_deployment(tmp_path, monkeypatch)
+    try:
+        yield db
+    finally:
+        db.dispose()
 
 
 def _seed(engine, name="job", **kwargs):
@@ -245,14 +249,15 @@ def test_mid_page_stop_and_transaction_failure_leave_tail_due(engine, monkeypatc
 
 
 @pytest.mark.parametrize("decision,expected", [("REJECTED", 1), ("ACCEPTED", 0)])
-def test_manual_takeover_only_final_when_accepted(engine, decision, expected):
-    from strider_console.models import account, run_operation
+def test_manual_takeover_only_final_when_accepted(tmp_path, monkeypatch, decision, expected):
+    from strider_console.models import run_operation
+
+    engine, operator, _, _ = _setup_env(tmp_path, monkeypatch)
     rid, eid = _seed(engine)
     now = datetime.now(UTC).replace(tzinfo=None)
     with engine.begin() as conn:
         conn.execute(run_operation.insert().values(
-            id="op", crawl_run_id=rid, execution_id=eid, account_id=conn.scalar(
-                sa.select(account.c.id).limit(1)),
+            id="op", crawl_run_id=rid, execution_id=eid, account_id=operator,
             kind="rerun", request_key="m1", state="PENDING",
         ))
     assert ar.schedule_auto_recoveries(engine, now=now) == 0

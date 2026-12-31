@@ -87,7 +87,7 @@ spiders:
 """
 
 
-def _setup_env(tmp_path: Path, monkeypatch, *, environment: str = "prod"):
+def _setup_deployment(tmp_path: Path, monkeypatch, *, environment: str = "prod"):
     tmp_path.mkdir(parents=True, exist_ok=True)
     pub_root = tmp_path / f"pub_{environment}"
     monkeypatch.setenv("CONSOLE_PUBLICATIONS", str(pub_root))
@@ -126,24 +126,6 @@ def _setup_env(tmp_path: Path, monkeypatch, *, environment: str = "prod"):
     }
     with engine.begin() as conn:
         conn.execute(project.insert().values(id="p4_ar", repository="https://example.invalid/p4_ar"))
-        admin_id = access.create_account(
-            conn, "admin_ar", "AdminArPass12345!", admin_scopes=[("p4_ar", environment)]
-        )
-        op_id = access.create_account(conn, "op_ar", "OpArPass1234567!")
-        dev_id = access.create_account(conn, "dev_ar", "DevArPass123456!")
-        conn.execute(
-            member.insert().values(
-                project_id="p4_ar", environment=environment, account_id=op_id, role="operator"
-            )
-        )
-        conn.execute(
-            member.insert().values(
-                project_id="p4_ar", environment=environment, account_id=dev_id, role="developer"
-            )
-        )
-        op_token = access.login(conn, "op_ar", "OpArPass1234567!")["access_token"]
-        dev_token = access.login(conn, "dev_ar", "DevArPass123456!")["access_token"]
-
         conn.execute(
             release.insert().values(
                 id="rel_ar1",
@@ -180,6 +162,31 @@ def _setup_env(tmp_path: Path, monkeypatch, *, environment: str = "prod"):
                 revision=1,
             )
         )
+    return engine
+
+
+def _setup_env(tmp_path: Path, monkeypatch, *, environment: str = "prod", with_rbac=False):
+    engine = _setup_deployment(tmp_path, monkeypatch, environment=environment)
+    with engine.begin() as conn:
+        op_id = access.create_account(conn, "op_ar", "OpArPass1234567!")
+        conn.execute(
+            member.insert().values(
+                project_id="p4_ar", environment=environment, account_id=op_id, role="operator"
+            )
+        )
+        op_token = access.login(conn, "op_ar", "OpArPass1234567!")["access_token"]
+        dev_token = None
+        if with_rbac:
+            access.create_account(
+                conn, "admin_ar", "AdminArPass12345!", admin_scopes=[("p4_ar", environment)]
+            )
+            dev_id = access.create_account(conn, "dev_ar", "DevArPass123456!")
+            conn.execute(
+                member.insert().values(
+                    project_id="p4_ar", environment=environment, account_id=dev_id, role="developer"
+                )
+            )
+            dev_token = access.login(conn, "dev_ar", "DevArPass123456!")["access_token"]
     return engine, op_id, op_token, dev_token
 
 
@@ -190,7 +197,7 @@ def _make_client(engine):
 
 
 def test_auto_recovery_policy_validation_and_rbac(tmp_path: Path, monkeypatch):
-    engine, _, op_token, dev_token = _setup_env(tmp_path, monkeypatch, environment="prod")
+    engine, _, op_token, dev_token = _setup_env(tmp_path, monkeypatch, environment="prod", with_rbac=True)
     client = _make_client(engine)
     op_hdr = {"Authorization": f"Bearer {op_token}"}
     dev_hdr = {"Authorization": f"Bearer {dev_token}"}
@@ -293,7 +300,7 @@ def test_auto_recovery_policy_validation_and_rbac(tmp_path: Path, monkeypatch):
     assert body["auto_recovery_policy"]["strategy"] == "recover_only"
 
     # 6. test 环境 developer 允许修改自动恢复策略
-    engine_t, _, op_t, dev_t = _setup_env(tmp_path, monkeypatch, environment="test")
+    engine_t, _, op_t, dev_t = _setup_env(tmp_path, monkeypatch, environment="test", with_rbac=True)
     client_t = _make_client(engine_t)
     created_t = client_t.post(
         "/api/v1/jobs",

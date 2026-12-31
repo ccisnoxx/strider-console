@@ -2,7 +2,8 @@
 
 import json
 import re
-from functools import cache
+import sqlite3
+from functools import cache, lru_cache
 from pathlib import Path
 from datetime import UTC, datetime, timedelta
 
@@ -113,6 +114,8 @@ def _json_array(*args):
 _SQLITE_NOW_6 = "(strftime('%Y-%m-%d %H:%M:%f', 'now') || '000')"
 
 
+# 仅缓存有限条 SQL 模板，参数仍由每次调用独立绑定。
+@lru_cache(maxsize=256)
 def _rewrite_sql(sql: str) -> str:
     # 将 MySQL 特有时间间隔与 timestampadd/timestampdiff 语法转换为保序 SQLite UDF，严禁对调 ? 占位符顺序。
     sql = re.sub(
@@ -146,6 +149,28 @@ def _rewrite_sql(sql: str) -> str:
 
 
 def make_sqlite_engine(db_path: Path | None = None) -> sa.Engine:
+    engine = _new_engine(db_path)
+    if db_path is None and hasattr(sqlite3.Connection, "deserialize"):
+        with engine.connect() as conn:
+            conn.connection.driver_connection.deserialize(_empty_database())
+    else:
+        _sqlite_metadata().create_all(engine, checkfirst=db_path is not None)
+    return engine
+
+
+@cache
+def _empty_database() -> bytes:
+    """只缓存建表后的空库字节。每个内存库仍持有自己的连接和数据页。"""
+    template = _new_engine(None)
+    try:
+        _sqlite_metadata().create_all(template, checkfirst=False)
+        with template.connect() as conn:
+            return conn.connection.driver_connection.serialize()
+    finally:
+        template.dispose()
+
+
+def _new_engine(db_path: Path | None) -> sa.Engine:
     if db_path is None:
         engine = sa.create_engine(
             "sqlite:///:memory:",
@@ -186,9 +211,6 @@ def make_sqlite_engine(db_path: Path | None = None) -> sa.Engine:
     @sa.event.listens_for(engine, "before_cursor_execute", retval=True)
     def _before_exec(conn, cursor, statement, parameters, context, executemany):
         return _rewrite_sql(statement), parameters
-
-    # 每次都有全新的内存库，文件库可能已经存在。
-    _sqlite_metadata().create_all(engine, checkfirst=db_path is not None)
 
     # SQLite 不支持 READ COMMITTED 隔离级别参数，在测试连接层透传忽略。
     orig_exec_options = engine.execution_options

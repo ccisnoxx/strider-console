@@ -1037,6 +1037,12 @@ def test_sqlite_schema_reuse_keeps_memory_databases_private_and_reopens_files(tm
     with database() as first, database() as second:
         first.exec_driver_sql("CREATE TABLE isolated_marker(value INTEGER)")
         assert not sa.inspect(second).has_table("isolated_marker")
+        first.exec_driver_sql("INSERT INTO project(id, repository) VALUES ('p', 'repo')")
+        assert second.exec_driver_sql("SELECT COUNT(*) FROM project").scalar_one() == 0
+    with database() as third:
+        assert not sa.inspect(third).has_table("isolated_marker")
+        assert third.exec_driver_sql("SELECT COUNT(*) FROM project").scalar_one() == 0
+        assert third.exec_driver_sql("PRAGMA foreign_keys").scalar_one() == 1
 
     path = tmp_path / "existing.db"
     with database(path) as conn:
