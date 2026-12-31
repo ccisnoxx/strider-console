@@ -104,8 +104,9 @@ def wait_for_mysql(name, *, runtime_label):
     if runtime_label:
         settings = docker("exec", name, "mysql", "--protocol=socket", "--user=root", "-BN", "-e",
                           "SELECT @@innodb_log_writer_threads, @@innodb_log_buffer_size, "
-                          "@@innodb_flush_log_at_trx_commit, @@sync_binlog, @@performance_schema")
-        if settings.split() != ["0", "8388608", "1", "1", "1"]:
+                          "@@innodb_flush_log_at_trx_commit, @@sync_binlog, @@performance_schema, "
+                          "@@innodb_buffer_pool_size")
+        if settings.split() != ["0", "8388608", "1", "1", "1", "50331648"]:
             raise RuntimeError(f"实机 MySQL 写入或监测配置不符 {settings}")
         print("MYSQL_RUNTIME", runtime_label, settings, flush=True)
 
@@ -157,6 +158,9 @@ def replay(suite, expected, current, services, output):
                 args.extend(["--innodb-log-writer-threads=OFF", "--innodb-log-buffer-size=8M"])
                 if suite in DRIVERS:
                     args.extend(["--innodb-buffer-pool-size=32M", "--innodb-redo-log-capacity=32M"])
+                else:
+                    # 两组实机与扩展库同时运行，数据目录本身也在内存中。
+                    args.append("--innodb-buffer-pool-size=48M")
             if is_pytest:
                 args.extend(["--collation-server=utf8mb4_0900_bin", "--default-time-zone=+00:00",
                              "--log-bin-trust-function-creators=1"])

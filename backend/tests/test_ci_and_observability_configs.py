@@ -671,7 +671,7 @@ def test_ci_docker_workers_require_no_third_mysql_and_clean_up_on_failure(monkey
 def test_ci_replay_requires_mysql_durability_and_monitoring(monkeypatch, capsys):
     monkeypatch.syspath_prepend(str(ROOT / "scripts"))
     wait = runpy.run_path(str(ROOT / "scripts/replay-console"))["wait_for_mysql"]
-    values = ["0", "8388608", "1", "1", "1"]
+    values = ["0", "8388608", "1", "1", "1", "50331648"]
     ready_at = 90
 
     def docker(*args, **kwargs):
@@ -698,7 +698,7 @@ def test_ci_replay_requires_mysql_durability_and_monitoring(monkeypatch, capsys)
     ready_at = 1
     wait("db", runtime_label="ci-0")
     assert capsys.readouterr().out.split() == ["MYSQL_RUNTIME", "ci-0", *values]
-    for index, replacement in enumerate(["1", "16777216", "2", "0", "0"]):
+    for index, replacement in enumerate(["1", "16777216", "2", "0", "0", "134217728"]):
         old, values[index] = values[index], replacement
         with pytest.raises(RuntimeError, match="实机 MySQL"):
             wait("db", runtime_label="extended")
