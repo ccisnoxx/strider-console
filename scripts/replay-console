@@ -104,7 +104,7 @@ def replay(suite, image, digest, services, base, output):
             if is_pytest:
                 args.extend(["--collation-server=utf8mb4_0900_bin", "--default-time-zone=+00:00",
                              "--log-bin-trust-function-creators=1"])
-            ident = subprocess.check_output(["docker", "create", "--name", name, "--network", network,
+            ident = subprocess.check_output(["docker", "create", "--pull=never", "--name", name, "--network", network,
                                              "--network-alias", alias, *args], text=True,
                                             env=dict(os.environ, MYSQL_ROOT_PASSWORD=password, MYSQL_PASSWORD=password)).strip()
             stack.callback(docker, "rm", "-fv", ident)
@@ -188,7 +188,11 @@ def main():
     require_empty()
     spec = json.loads((ROOT / "release-manifest.json").read_bytes())
     args.output.mkdir(parents=True, mode=0o700)
-    with replay_image(ROOT, args.wheel, base, spec, require_digest=not set(suites) <= {"ci", "extended"}) as current:
+    service_images = [spec["services"]["mysql_image"]]
+    if any(suite in DRIVERS or suite == "upgrade" for suite in suites):
+        service_images.append(spec["services"]["redis_image"])
+    with replay_image(ROOT, args.wheel, base, spec, service_images=service_images,
+                      require_digest=not set(suites) <= {"ci", "extended"}) as current:
         for suite in suites:
             started = time.monotonic()
             if suite == "upgrade":

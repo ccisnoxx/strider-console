@@ -37,6 +37,46 @@ def test_replay_image_defaults_match_release_manifest():
     assert defaults["REDIS_IMAGE"] == manifest["services"]["redis_image"]
 
 
+@pytest.mark.parametrize(
+    ("local", "responses", "delays", "succeeds"),
+    [
+        (True, [], [], True),
+        (False, ["failed to authorize: failed to fetch oauth token: 502 Bad Gateway", ""], [2], True),
+        (False, ["502 Bad Gateway", "503 Service Unavailable", "504 Gateway Timeout"], [2, 5], False),
+        (False, ["401 Unauthorized"], [], False),
+    ],
+    ids=["local", "gateway-recovered", "gateway-exhausted", "unauthorized"],
+)
+def test_replay_service_image_pull(monkeypatch, capsys, local, responses, delays, succeeds):
+    monkeypatch.syspath_prepend(str(ROOT / "scripts"))
+    import replay_docker
+
+    image = json.loads((ROOT / "release-manifest.json").read_text())["services"]["redis_image"]
+    pulls, waits = [], []
+
+    def docker(*args):
+        assert args == ("image", "ls", "--quiet", "--", image)
+        return "existing-id" if local else ""
+
+    def pull(command, **kwargs):
+        assert command == ["docker", "pull", "--quiet", "--", image]
+        error = responses[len(pulls)]
+        pulls.append(error)
+        return subprocess.CompletedProcess(command, 1 if error else 0, stderr=error)
+
+    monkeypatch.setattr(replay_docker, "docker", docker)
+    monkeypatch.setattr(subprocess, "run", pull)
+    monkeypatch.setattr(replay_docker.time, "sleep", waits.append)
+    if succeeds:
+        replay_docker.ensure_service_image(image)
+    else:
+        with pytest.raises(subprocess.CalledProcessError):
+            replay_docker.ensure_service_image(image)
+    assert pulls == responses
+    assert waits == delays
+    assert capsys.readouterr().err == "".join(responses)
+
+
 def test_github_actions_ci_matches_release_manifest_and_security_invariants():
     """校验 CI 工作流与复用 Action 严格对齐 release-manifest.json 版本、权限最小化且无非法 Docker 参数。"""
     manifest = json.loads((ROOT / "release-manifest.json").read_text(encoding="utf-8"))
