@@ -1,6 +1,7 @@
 """G1 隔离部署的普通 Spider。只访问本轮测试网络和进程内 HTTP 数据源。"""
 
 import os
+import time
 from pathlib import Path
 
 from redis import Redis
@@ -26,8 +27,14 @@ def build_orders(*, run_id, parameters, stop_event):
         def start_requests(self):
             if case == 3:
                 Path("/tmp/g1-started").touch()
+                deadline = time.monotonic() + 30
                 if not stop_event.wait(30):
                     raise TimeoutError("未收到 STOP")
+                # 信号转发先设置工厂事件，再通知执行器。空投种过早返回会被视为自然结束。
+                while worker.executor.status not in ("stopping", "stopped"):
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError("执行器未进入停止状态")
+                    time.sleep(0.01)
                 return
             for number in (1, 2):
                 yield Request(f"http://127.0.0.1:{os.environ['G1_HTTP']}/orders/{number}")
