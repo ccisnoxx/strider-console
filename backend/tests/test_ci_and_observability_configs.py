@@ -267,7 +267,7 @@ def test_parallel_replay_keeps_independent_results_and_exclusive_suites(monkeypa
 
     check("ci", [140, 140])
     check("ci", [140, 140], seconds=8.6)
-    check("ci", [72, 44, 164], seconds=17.2)
+    check("ci", [132, 133, 15], seconds=17.2)
     check("ci", [280], parallel=False)
     for suite in replay["DRIVERS"]:
         count = len(replay["suite_cases"](suite))
@@ -672,6 +672,14 @@ def test_ci_replay_staggers_large_workers_without_changing_manifest(monkeypatch)
     assert right[-1].endswith("::test_real_worker_large_settlement[1000-local]")
 
     left, right, rest = replay_parts(names, 11)
+    assert [len(left), len(right), len(rest)] == [132, 133, 15]
+    assert rest == [n for n in names if n.endswith("docker]")]
+    assert sorted(left + right + rest) == sorted(names)
+    assert left[0].endswith("::test_real_worker_large_settlement[100-local]")
+    assert right[-1].endswith("::test_real_worker_large_settlement[1000-local]")
+    assert set(left).isdisjoint(right)
+
+    left, right, rest = replay_parts(names, 11, shared_mysql=True)
     assert [len(left), len(right), len(rest)] == [72, 44, 164]
     assert [n for n in rest if n.endswith("docker]")] == [n for n in names if n.endswith("docker]")]
     assert all("/test_c03_execution.py::" in n for n in right)
@@ -688,8 +696,8 @@ def test_ci_docker_workers_require_no_third_mysql_and_clean_up_on_failure(monkey
     replay = runpy.run_path(str(ROOT / "scripts/replay-console"))["replay"]
     from ci_replay import replay_cases, replay_parts
 
-    workers = [n for n in replay_parts(replay_cases(), 17)[2] if n.endswith("docker]")]
-    assert len(workers) == 15
+    workers = replay_parts(replay_cases(), 17)[2]
+    assert workers == [n for n in replay_cases() if n.endswith("docker]")]
     commands = []
 
     def controller(image, network, client, mounts, env, command):
@@ -780,7 +788,7 @@ def test_worker_cpu_metrics_require_a_complete_replay(monkeypatch, tmp_path, cap
 def test_ci_replay_requires_mysql_durability_and_monitoring(monkeypatch, capsys):
     monkeypatch.syspath_prepend(str(ROOT / "scripts"))
     wait = runpy.run_path(str(ROOT / "scripts/replay-console"))["wait_for_mysql"]
-    values = ["0", "8388608", "1", "1", "1", "50331648", "0"]
+    values = ["0", "8388608", "1", "1", "1", "100663296", "0", "+00:00", "0"]
     ready_at = 90
 
     def docker(*args, **kwargs):
@@ -814,10 +822,13 @@ def test_ci_replay_requires_mysql_durability_and_monitoring(monkeypatch, capsys)
     assert capsys.readouterr().out.split() == ["MYSQL_RUNTIME", "ci", *values]
     with pytest.raises(RuntimeError, match="实机 MySQL"):
         wait("db", suite="extended", runtime_label="result")
-    values[-1] = "1"
+    values[5] = "50331648"
+    with pytest.raises(RuntimeError, match="实机 MySQL"):
+        wait("db", suite="ci", runtime_label="ci")
+    values[6] = "1"
     wait("db", suite="extended", runtime_label="result")
     assert capsys.readouterr().out.split() == ["MYSQL_RUNTIME", "result", *values]
-    for index, replacement in enumerate(["1", "16777216", "2", "0", "0", "134217728", "0"]):
+    for index, replacement in enumerate(["1", "16777216", "2", "0", "0", "134217728", "0", "SYSTEM", "1"]):
         old, values[index] = values[index], replacement
         with pytest.raises(RuntimeError, match="实机 MySQL"):
             wait("db", suite="extended", runtime_label="result")

@@ -24,47 +24,62 @@ def docker_worker_case(name):
     return name.startswith("backend/tests/test_c03_execution.py::") and name.endswith("docker]")
 
 
-def replay_parts(names, scale_seconds=None):
+def replay_parts(names, scale_seconds=None, *, shared_mysql=False):
     """只用容量验收选择并行度，所有组仍按原清单逐名验收。"""
-    if scale_seconds is not None and scale_seconds >= 11:
+    separate = scale_seconds is not None and scale_seconds >= 11
+    if separate and shared_mysql:
         # 慢档实测：约 90s 的小批次搭配 C06 和 Stage5，另一批次接在本地 Worker 后。
         # Docker 生命周期约 57s，其余时间可承接约 52s 的任务、批次及准入测试。
         first, local, workers = [], [], []
         for name in names:
             if name.endswith("::test_real_worker_large_settlement[100-local]"):
                 first.insert(0, name)
-            elif name.endswith("::test_real_worker_large_settlement[1000-local]"):
-                local.append(name)
             elif docker_worker_case(name) or name.startswith(("backend/tests/test_c10_", "backend/tests/test_c11_")):
                 workers.append(name)
             elif name.startswith("backend/tests/test_c03_execution.py::"):
-                local.insert(0, name)
+                local.append(name)
             else:
                 first.append(name)
+        local.sort(key=lambda n: n.endswith("::test_real_worker_large_settlement[1000-local]"))
         return [first, local, workers]
 
+    # 本地并行重放仍用独立实例，第三组只能包含无需数据库的 Docker 场景。
+    workers = [n for n in names if docker_worker_case(n)] if separate else []
+    database = [n for n in names if not docker_worker_case(n)] if separate else names
+
     def cost(name):
+        # 实测相对权重只影响排程，不改变任何验收预算。
         module, case = name.split("::", 1)
+        if separate:
+            if module == "backend/tests/test_stage5_acceptance.py":
+                return 4.5
+            if case.startswith("test_background_pages_receipts_across_default_limit["):
+                return 3
+            if module == "backend/tests/test_c10_mysql.py":
+                return 0.5
         if module != "backend/tests/test_c03_execution.py":
             return 0.25
         if case == "test_real_worker_large_settlement[100-local]":
-            return 70
+            # 慢档中该组两次落后约 14 秒，按逐项计时回放后让出部分短任务。
+            return 106 if separate else 70
         if case == "test_real_worker_large_settlement[1000-local]":
             return 40
         if case.startswith("test_ambiguous_creation_needs_actual_container["):
             return 12
-        return 4 if docker_worker_case(name) else 2.25
+        return 4 if docker_worker_case(name) else (2.5 if separate else 2.25)
 
     parts = [[], []]
     loads = [0.0, 0.0]
-    limits = [len(names) // 2, (len(names) + 1) // 2]
-    for name in sorted(names, key=cost, reverse=True):
+    limits = [len(database) // 2, (len(database) + 1) // 2]
+    for name in sorted(database, key=cost, reverse=True):
         available = (i for i, part in enumerate(parts) if len(part) < limits[i])
         index = min(available, key=loads.__getitem__)
         parts[index].append(name)
         loads[index] += cost(name)
     # 两项 500,001 行结算仍在不同组的首尾执行。
     parts[1].reverse()
+    if workers:
+        parts.append(workers)
     return parts
 
 
