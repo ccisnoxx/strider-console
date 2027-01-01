@@ -107,16 +107,20 @@ def pytest_collection_modifyitems(config, items):
     config.hook.pytest_deselected(items=isolated)
 
 
-def pytest_runtest_setup(item):
-    # 普通用例可与构建并行。Stage5 中的 Flask 必须使用本轮验证过的完整静态文件。
-    status = os.environ.get("CI_UI_STATUS")
-    if status and item.path == TESTS / "test_stage5_acceptance.py":
+def require_verified_images():
+    # 每个进程独立打开状态文件。构建分支退出释放独占锁后，空文件或不完整的结果都必须失败。
+    if status := os.environ.get("CI_UI_STATUS"):
         import fcntl
 
         with open(status) as stream:
             fcntl.flock(stream, fcntl.LOCK_SH)
             if stream.read() != "verified\n":
-                raise RuntimeError("Console 镜像的 UI 未通过检查")
+                raise RuntimeError("Console 镜像的 UI 未通过检查或镜像入口核验失败")
+
+
+def pytest_runtest_setup(item):
+    if item.path == TESTS / "test_stage5_acceptance.py":
+        require_verified_images()
 
 
 def junit_id(nodeid):

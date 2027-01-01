@@ -180,25 +180,15 @@ jobs:
           set -euo pipefail
           test "$RUNNER_ENVIRONMENT" = github-hosted
 
-          # 只有这条分支使用 Docker。构建与入口核验全部成功且临时容器已回收后才能启动扩展组。
-          # 后台调用已经在子进程中执行，再包一层子 shell 会让外层持有 UI 锁直到扩展组结束。
-          images_and_extended() {
+          # 镜像可以同时构建。两个入口和 UI 都通过、临时容器回收后才能放行扩展组。
+          check_images() {
             docker compose --env-file deploy/production/.env.example -f deploy/production/compose.yaml config --quiet
             docker compose --env-file deploy/production/.env.example -f deploy/production/node-agent.compose.yaml config --quiet
-            # 只准备扩展组依赖层，与实际重放使用相同的两个输入。此时不启动测试容器。
-            wheel=$(jq -er '.strider.wheel_filename' release-manifest.json)
-            deps=$(mktemp -d "$RUNNER_TEMP/replay-deps.XXXXXX")
-            mkdir "$deps/backend"
-            install -m 644 backend/requirements.txt "$deps/backend/requirements.txt"
-            install -m 644 ".delivery/$wheel" "$deps/$wheel"
-            docker build --target dependencies --output=type=cacheonly -f backend/tests/replay.Dockerfile "$deps" &
-            deps_pid=$!
             docker build -f deploy/compose/node-agent.Dockerfile -t agent-ci:"$GITHUB_RUN_ID" . &
             agent_pid=$!
             status=0
             docker build -f deploy/compose/console.Dockerfile -t console-ci:"$GITHUB_RUN_ID" . || status=$?
             wait "$agent_pid" || status=$?
-            wait "$deps_pid" || status=$?
             if ((status)); then exit "$status"; fi
 
             (
@@ -212,32 +202,38 @@ jobs:
               test -s frontend/dist/index.html
               python scripts/verify-migration-references --root frontend/dist
               find frontend/dist -type f -print0 | sort -z | xargs -0 sha256sum | sha256sum
+              trap - EXIT
+              docker rm -v "$container"
             )
 
-            echo verified >&3
-            exec 3>&-
             image=$(docker image inspect --format '{{.Id}}' agent-ci:"$GITHUB_RUN_ID")
             echo "NODE_AGENT_IMAGE $image"
             docker run --rm --network none "$image" python -m strider_console.node_agent --help
             docker run --rm --network none "$image" docker --version
 
-            docker context create ci-extended --docker host=unix:///var/run/docker.sock
-            trap 'docker context rm ci-extended' EXIT
-            python scripts/replay-console --context ci-extended --suite extended \
-              --wheel ".delivery/$wheel" --output "$RUNNER_TEMP/extended"
+            echo verified >&3
           }
 
-          # 先锁定空文件。镜像分支只在 UI 校验通过后写入结果，提前退出会释放锁并留下空文件。
+          wheel=$(jq -er '.strider.wheel_filename' release-manifest.json)
+          docker context create ci-extended --docker host=unix:///var/run/docker.sock
+          trap 'docker context rm ci-extended' EXIT
+          DOCKER_CONTEXT=ci-extended PYTHONPATH=scripts python -c 'from replay_docker import require_empty; require_empty()'
+
+          # 父进程立即关闭锁，镜像分支提前退出时留下空文件，两位读者均须拒绝。
           ui_status=$(mktemp "$RUNNER_TEMP/ui-status.XXXXXX")
           exec 3>"$ui_status"
           python3 -c 'import fcntl; fcntl.flock(3, fcntl.LOCK_EX)'
-          images_and_extended &
-          extended_pid=$!
+          check_images &
+          images_pid=$!
           exec 3>&-
+          CI_UI_STATUS="$ui_status" python scripts/replay-console --context ci-extended --suite extended \
+            --wheel ".delivery/$wheel" --output "$RUNNER_TEMP/extended" &
+          extended_pid=$!
           status=0
           CI_UI_STATUS="$ui_status" PYTHONPATH=backend/src:backend:scripts pytest backend/tests --rootdir=. -p ci_replay \
             -q --durations=12 --junitxml="$RUNNER_TEMP/backend-tests.xml" >"$RUNNER_TEMP/backend-tests.log" 2>&1 || status=$?
           wait "$extended_pid" || status=$?
+          wait "$images_pid" || status=$?
           cat "$RUNNER_TEMP/backend-tests.log"
           exit "$status"
 

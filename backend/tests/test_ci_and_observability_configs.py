@@ -246,19 +246,15 @@ def test_backend_waits_for_both_branches_and_propagates_failure(tmp_path):
     RUNNER_ENVIRONMENT=github-hosted GITHUB_RUN_ID=123 RUNNER_TEMP=$PWD
     docker() {
         case "$*" in
-            "build --target dependencies "*)
-                [[ -s ${!#}/backend/requirements.txt && -s ${!#}/verified.whl ]] || return 9
-                echo deps >> events
-                return "$DEPS" ;;
             "build "*node-agent*) echo agent >> events; return "$AGENT" ;;
             "build "*console*) echo console >> events; return "$CONSOLE" ;;
             "run "*alembic*) echo '0021 (head)' ;;
             "run "*node_agent*) return "$ENTRY" ;;
             "cp "*)
                 mkdir -p frontend/dist
-                until [[ -e waiting ]]; do (( SECONDS < 5 )) || return 8; sleep 0.02; done
+                until [[ -e waiting && -e preparing ]]; do (( SECONDS < 5 )) || return 8; sleep 0.02; done
                 echo ui > frontend/dist/index.html ;;
-            "rm "*) echo clean >> events ;;
+            "rm "*) echo clean >> events; return "$CLEAN" ;;
             "context rm "*) echo removed >> events ;;
         esac
     }
@@ -271,6 +267,30 @@ def test_backend_waits_for_both_branches_and_propagates_failure(tmp_path):
     }
     python() {
         if [[ $1 == scripts/replay-console ]]; then
+            touch preparing
+            echo prepare >> events
+            [[ "$PREPARE" == 0 ]] || return "$PREPARE"
+            PYTHONPATH=scripts python3 -c '
+import runpy, sys
+from contextlib import nullcontext
+from pathlib import Path
+from types import SimpleNamespace
+main = runpy.run_path(sys.argv[1])["main"]
+calls = []
+main.__globals__.update(
+    ROOT=Path.cwd(), require_empty=lambda: calls.append("empty"),
+    replay_image=lambda *a, **kw: nullcontext(SimpleNamespace(id="replay")),
+    docker=lambda *a: calls.append("run"),
+    run_suite=lambda *a, **kw: calls.append("suite"),
+)
+sys.argv = sys.argv[1:] + ["--base-commit", "a" * 40]
+try:
+    main()
+finally:
+    if calls:
+        Path("started").touch()
+assert calls == ["empty", "run", "suite", "empty"]
+' "$@" || return 1
             grep -Fxq clean events || return 2
             # UI 检查不能反过来等整组扩展测试退出。
             until [[ -e checked ]]; do (( SECONDS < 5 )) || return 8; sleep 0.02; done
@@ -298,6 +318,7 @@ if os.environ["EXPECT_UI"] == "1":
     ci_replay.pytest_runtest_setup(stage)
     assert Path("frontend/dist/index.html").read_text().strip() == "ui"
 else:
+    Path("waiting").touch()
     try:
         ci_replay.pytest_runtest_setup(stage)
     except RuntimeError as exc:
@@ -308,30 +329,28 @@ Path("checked").touch()
 ' || return 3
         return "$HOST"
     }
-    export EXPECT_UI=$7 DEPS=$6
+    export EXPECT_UI=$8 PREPARE=$6 CLEAN=$7 RUNNER_ENVIRONMENT
     AGENT=$1 CONSOLE=$2 ENTRY=$3 HOST=$4 EXTENDED=$5
     """
-    for i, failure in enumerate((None, "agent", "console", "deps", "entry", "host", "extended")):
+    for i, failure in enumerate((None, "agent", "console", "prepare", "clean", "entry", "host", "extended")):
         root = tmp_path / str(i)
         root.mkdir()
-        (root / "backend").mkdir()
-        (root / "backend/requirements.txt").write_text("locked")
-        (root / ".delivery").mkdir()
-        (root / ".delivery/verified.whl").write_text("wheel")
+        (root / "release-manifest.json").write_text('{"services":{"mysql_image":"mysql"}}')
         states = ["7" if branch == failure else "0" for branch in (
-            "agent", "console", "entry", "host", "extended", "deps"
+            "agent", "console", "entry", "host", "extended", "prepare", "clean"
         )]
         (root / "scripts").symlink_to(ROOT / "scripts", target_is_directory=True)
-        build_failed = failure in ("agent", "console", "deps")
-        ready = "0" if build_failed else "1"
+        build_failed = failure in ("agent", "console")
+        ready = "0" if build_failed or failure in ("entry", "clean") else "1"
         rc = subprocess.run(["bash", "-c", commands + script, "ci", *states, ready], cwd=root, timeout=10)
         assert (root / "checked").exists()
         assert rc.returncode == (7 if failure else 0), failure
-        expected = ["host", "agent", "console", "deps"]
+        expected = ["host", "agent", "console", "prepare", "removed"]
         if not build_failed:
             expected.append("clean")
-            if failure != "entry":
-                expected.extend(["extended", "removed"])
+            if failure not in ("entry", "prepare", "clean"):
+                expected.append("extended")
+        assert (root / "started").exists() == ("extended" in expected)
         assert sorted((root / "events").read_text().splitlines()) == sorted(expected)
 
 
@@ -980,7 +999,8 @@ def test_ci_replay_requires_mysql_durability_and_monitoring(monkeypatch, capsys)
     monkeypatch.syspath_prepend(str(ROOT / "scripts"))
     replay = runpy.run_path(str(ROOT / "scripts/replay-console"))
     wait = replay["wait_for_mysql"]
-    values = ["0", "8388608", "1", "1", "1", "100663296", "0", "+00:00", "0", "134217728", "256", "400"]
+    values = ["0", "8388608", "1", "1", "1", "100663296", "0", "+00:00", "0", "268435456",
+              "1024", "400", "1", "256", "NO"]
     ready_at = 90
 
     def docker(*args, **kwargs):
@@ -1014,13 +1034,18 @@ def test_ci_replay_requires_mysql_durability_and_monitoring(monkeypatch, capsys)
     assert capsys.readouterr().out.split() == ["MYSQL_RUNTIME", "ci", *values]
     with pytest.raises(RuntimeError, match="实机 MySQL"):
         wait("db", suite="extended", runtime_label="result")
-    for index, replacement in ((5, "50331648"), (10, "4000"), (11, "2000")):
+    for index, replacement in ((5, "50331648"), (10, "4000"), (11, "2000"), (12, "16"), (13, "10000"), (14, "YES")):
         old, values[index] = values[index], replacement
         with pytest.raises(RuntimeError, match="实机 MySQL"):
             wait("db", suite="ci", runtime_label="ci")
         values[index] = old
     values[5:7] = ["50331648", "1"]
-    del values[10:]
+    with pytest.raises(RuntimeError, match="实机 MySQL"):
+        wait("db", suite="scale", runtime_label="scale")
+    values[9] = "134217728"
+    wait("db", suite="scale", runtime_label="scale")
+    assert capsys.readouterr().out.split() == ["MYSQL_RUNTIME", "scale", *values]
+    values[9] = "268435456"
     wait("db", suite="extended", runtime_label="result")
     assert capsys.readouterr().out.split() == ["MYSQL_RUNTIME", "result", *values]
     for index, replacement in enumerate(["1", "16777216", "2", "0", "0", "134217728", "0", "SYSTEM", "1", "33554432"]):
@@ -1031,11 +1056,11 @@ def test_ci_replay_requires_mysql_durability_and_monitoring(monkeypatch, capsys)
     assert not capsys.readouterr().out
 
     verify = replay["verify_business_mysql"]
-    values = ["1", "1", "1", "2048", "256", "YES", "NO", "0", "1357"]
+    values = ["1", "1", "1", "2048", "256", "YES", "NO", "16777216", "1", "0", "1357"]
     monkeypatch.setitem(verify.__globals__, "docker", lambda *args: "\t".join(values))
     verify("db", "g2-1", 2048)
     assert capsys.readouterr().out.split() == ["BUSINESS_MYSQL", "g2-1", *values]
-    for index, replacement in enumerate(["2", "0", "0", "10000", "10000", "NO", "YES", "1", "0"]):
+    for index, replacement in enumerate(["2", "0", "0", "10000", "10000", "NO", "YES", "33554432", "16", "1", "0"]):
         old, values[index] = values[index], replacement
         with pytest.raises(RuntimeError, match="业务 MySQL"):
             verify("db", "g2-1", 2048)
