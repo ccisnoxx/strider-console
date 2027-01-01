@@ -2,10 +2,8 @@
 
 import hashlib
 import json
-import multiprocessing
 import os
 import platform
-import runpy
 import secrets
 import subprocess
 import sys
@@ -180,37 +178,17 @@ def prepare(api, bindings, env):
     return job["job_id"], route["namespace"], reporter, checks
 
 
-def _dispatch_once(environ):
-    # forkserver 不继承控制器后续的环境变更。每次都用当前的路由和凭据执行模块入口。
-    os.environ.clear()
-    os.environ.update(environ)
-    sys.argv = ["strider_console.dispatcher", "--once"]
-    runpy.run_module("strider_console.dispatcher", run_name="__main__", alter_sys=True)
+# 只有托管业务驱动在本场景启动前提供私有通道。冷切换、G1 和本地仍直接执行 CLI。
+dispatch_channel = None
 
 
 def dispatch():
-    command = [sys.executable, "-m", "strider_console.dispatcher", "--once"]
-    if os.environ.get("REPLAY_DISPATCH") != "forkserver":
-        subprocess.run(command, check=True, timeout=30)
+    if dispatch_channel is None:
+        subprocess.run([sys.executable, "-m", "strider_console.dispatcher", "--once"], check=True, timeout=30)
         return
-
-    # 控制器已有 HTTP 和节点线程。独立的单线程进程只预导入模块，不继承客户端或复用执行进程。
-    ctx = multiprocessing.get_context("forkserver")
-    ctx.set_forkserver_preload(["strider_console.dispatcher", "g1_acceptance"])
-    child = ctx.Process(target=_dispatch_once, args=(dict(os.environ),))
-    deadline = time.monotonic() + 30
-    child.start()
-    try:
-        child.join(max(0, deadline - time.monotonic()))
-        if child.exitcode is None:
-            raise subprocess.TimeoutExpired(command, 30)
-        if child.exitcode:
-            raise subprocess.CalledProcessError(child.exitcode, command)
-    finally:
-        if child.is_alive():
-            child.kill()
-            child.join()
-        child.close()
+    dispatch_channel.send_bytes(json.dumps(dict(os.environ)).encode())
+    if dispatch_channel.recv_bytes() != b"done":
+        raise RuntimeError("派发进程未确认完成")
 
 
 def main(case):

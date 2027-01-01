@@ -190,17 +190,16 @@ def test_github_actions_ci_matches_release_manifest_and_security_invariants():
 @pytest.mark.parametrize("status", [None, 9])
 def test_dispatch_reaps_failed_process_and_rejects_timeout(monkeypatch, status):
     from unittest.mock import Mock
-    from tests import g1_acceptance as driver
+    monkeypatch.syspath_prepend(str(ROOT / "backend/tests"))
+    import replay_driver as driver
 
     process = Mock(exitcode=status)
     process.is_alive.return_value = status is None
     ctx = Mock()
     ctx.Process.return_value = process
-    monkeypatch.setenv("REPLAY_DISPATCH", "forkserver")
-    monkeypatch.setattr(driver.multiprocessing, "get_context", lambda _: ctx)
     error = subprocess.TimeoutExpired if status is None else subprocess.CalledProcessError
     with pytest.raises(error) as failed:
-        driver.dispatch()
+        driver.dispatch_once(ctx, {})
     if status is None:
         assert failed.value.timeout == 30
         process.kill.assert_called_once_with()

@@ -235,12 +235,9 @@ def run_cases(suite, expected, current, output, network, client, mounts, env):
         else:
             command = [f"backend/tests/{driver}.py", case]
         log_path = output / f"{suite}-{case}.log"
-        settings = env
-        if (suite in ("g2", "faults", "c10") and os.environ.get("RUNNER_ENVIRONMENT") == "github-hosted"
-                and not case.endswith("takeover")):
-            # 接管时旧 Worker 仍在容器中暂停，不同时驻留预加载服务。
-            settings = dict(env, REPLAY_DISPATCH="forkserver")
-        with controller(image, network, client, mounts, settings, command) as ident:
+        if suite in ("g2", "c10", "faults") and os.environ.get("RUNNER_ENVIRONMENT") == "github-hosted":
+            command.insert(0, "backend/tests/replay_driver.py")
+        with controller(image, network, client, mounts, env, command) as ident:
             if suite == "extended":
                 docker("cp", str(ROOT / "examples/python-checkpoint-script"), ident + ":/app/examples/python-checkpoint-script")
                 docker("cp", str(ROOT / "frontend/dist"), ident + ":/app/frontend/dist")
