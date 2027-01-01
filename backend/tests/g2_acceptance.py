@@ -311,6 +311,16 @@ def launch(agent, cid, *, takeover=False):
     ident = current.execution_ref[7:]
     image = subprocess.check_output(["docker", "inspect", "--format", "{{.Config.Image}}", ident], text=True)
     assert image.strip() == os.environ["G1_ID"]
+    if start.run_context and start.run_context.previous_control_run_id is not None:
+        # 短任务可在 process_once 返回前结束。按本次控制 ID 握手，不能用终态代替运行态。
+        key = "g2:resume:" + cid
+        with Redis(host="g1biz", decode_responses=True) as client:
+            ready = client.blpop(key + ":ready", timeout=18)
+            assert ready and ready[1] == cid
+            active = sup.store.get(cid)
+            assert active.status == control.RunStatus.RUNNING and active.worker_heartbeat_at
+            assert active.owner_epoch == current.owner_epoch and active.execution_ref == current.execution_ref
+            assert client.rpush(key + ":go", cid) == 1
     return current
 
 

@@ -63,6 +63,13 @@ def orders(*, run_id, parameters, stop_event, control_run_id=None, run_context=N
             client.rpush(run_id + ":calls", member)
             if run_context:
                 client.rpush(run_id + ":contexts", json.dumps(run_context.to_dict()))
+            if run_context and not initial:
+                # 恢复可能只剩一条请求，甚至无需投种。等控制器核实本次启动后再继续。
+                key = "g2:resume:" + member
+                client.rpush(key + ":ready", member)
+                release = client.blpop(key + ":go", timeout=18)
+                if not release or release[1] != member:
+                    raise RuntimeError("恢复启动未获控制器确认")
             super().run_blocking(seed=seed)
             if initial and parameters["scenario"] == 2:
                 client.set(run_id + ":drained", member)
