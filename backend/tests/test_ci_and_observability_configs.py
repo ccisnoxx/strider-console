@@ -163,6 +163,14 @@ def test_github_actions_ci_matches_release_manifest_and_security_invariants():
     ):
         assert required_cmd in ci_text
 
+    backend_steps = jobs["backend-unit-and-offline-gates"]["steps"]
+    builds = next(s for s in backend_steps if "docker build" in s.get("run", ""))
+    assert "if" not in builds
+    for target in ("console", "node-agent"):
+        assert f"docker build -f deploy/compose/{target}.Dockerfile" in builds["run"]
+    assert 'wait "$agent_pid" || status=$?' in builds["run"] and 'exit "$status"' in builds["run"]
+    assert not any("docker build" in step.get("run", "") for step in live_job["steps"])
+
     frontend_e2e_steps = jobs["frontend-e2e"]["steps"]
     setup = next(s for s in frontend_e2e_steps if "ci_playwright.py install" in s.get("run", ""))
     assert "if" not in setup

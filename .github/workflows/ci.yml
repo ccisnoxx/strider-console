@@ -162,11 +162,20 @@ jobs:
         with:
           node-version: "22"
 
-      - name: Build the Console image and test its packaged UI
+      - name: Build the Console and Node Agent images
         run: |
           test "$RUNNER_ENVIRONMENT" = github-hosted
           docker compose --env-file deploy/production/.env.example -f deploy/production/compose.yaml config --quiet
-          docker build -f deploy/compose/console.Dockerfile -t console-ci:"$GITHUB_RUN_ID" .
+          docker compose --env-file deploy/production/.env.example -f deploy/production/node-agent.compose.yaml config --quiet
+          docker build -f deploy/compose/node-agent.Dockerfile -t agent-ci:"$GITHUB_RUN_ID" . &
+          agent_pid=$!
+          status=0
+          docker build -f deploy/compose/console.Dockerfile -t console-ci:"$GITHUB_RUN_ID" . || status=$?
+          wait "$agent_pid" || status=$?
+          exit "$status"
+
+      - name: Test the Console entry points and packaged UI
+        run: |
           image=$(docker image inspect --format '{{.Id}}' console-ci:"$GITHUB_RUN_ID")
           echo "CONSOLE_IMAGE $image"
           docker run --rm --network none "$image" python -m strider_console.dispatcher --help
@@ -177,6 +186,13 @@ jobs:
           test -s frontend/dist/index.html
           python scripts/verify-migration-references --root frontend/dist
           find frontend/dist -type f -print0 | sort -z | xargs -0 sha256sum | sha256sum
+
+      - name: Smoke-test the isolated Node Agent image
+        run: |
+          image=$(docker image inspect --format '{{.Id}}' agent-ci:"$GITHUB_RUN_ID")
+          echo "NODE_AGENT_IMAGE $image"
+          docker run --rm --network none "$image" python -m strider_console.node_agent --help
+          docker run --rm --network none "$image" docker --version
 
       - name: Provide redis-server for isolated restart tests
         run: |
@@ -384,15 +400,5 @@ jobs:
         run: |
           alembic -c backend/alembic.ini upgrade head
           python -m strider_console.services.retention --dry-run --json
-
-      - name: Build and smoke-test the isolated Node Agent image
-        run: |
-          test "$RUNNER_ENVIRONMENT" = github-hosted
-          docker compose --env-file deploy/production/.env.example -f deploy/production/node-agent.compose.yaml config --quiet
-          docker build -f deploy/compose/node-agent.Dockerfile -t agent-ci:"$GITHUB_RUN_ID" .
-          image=$(docker image inspect --format '{{.Id}}' agent-ci:"$GITHUB_RUN_ID")
-          echo "NODE_AGENT_IMAGE $image"
-          docker run --rm --network none "$image" python -m strider_console.node_agent --help
-          docker run --rm --network none "$image" docker --version
 
       - *usage_end
