@@ -631,6 +631,14 @@ class Check:
         g1.dispatch()
         agents = [self.agents[m['node']['id']] for m in (seeder, consumer)]
         scid, ccid = plan.members
+        # 同一轮两个命名空间各有一个 START，不能靠再次派发补齐被跳过的成员。
+        for member, agent in zip((seeder, consumer), agents, strict=True):
+            start, = self.rows(dispatch_outbox, dispatch_outbox.c.execution_id == member['execution_id'],
+                               dispatch_outbox.c.action == 'START')
+            assert start.phase == 'CONFIRMED' and start.claim_epoch == 1
+            queued = agent.supervisor.store.get(member['control_run_id'])
+            assert queued and queued.status == control.RunStatus.QUEUED
+            assert queued.request_digest == start.request_digest and queued.owner_epoch == 0
         first = g2.launch(agents[1], ccid)
         g2.wait_for(lambda: agents[1].supervisor.store.get(ccid).seed_dataset)
         second = g2.launch(agents[0], scid)

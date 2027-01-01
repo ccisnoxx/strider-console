@@ -12,7 +12,7 @@ import subprocess
 import time
 import xml.etree.ElementTree as ET
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import ExitStack, nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext
 from pathlib import Path
 
 from ci_replay import docker_worker_case, replay_parts
@@ -109,14 +109,18 @@ def wait_for_mysql(name, *, suite, runtime_label):
         settings = docker("exec", name, "mysql", "--protocol=socket", "--user=root", "-BN", "-e",
                           "SELECT @@innodb_log_writer_threads, @@innodb_log_buffer_size, "
                           "@@innodb_flush_log_at_trx_commit, @@sync_binlog, @@performance_schema, "
-                          "@@innodb_buffer_pool_size, @@innodb_file_per_table")
+                          "@@innodb_buffer_pool_size, @@innodb_file_per_table, "
+                          "@@session.time_zone, (SELECT COUNT(*) FROM mysql.time_zone_name), "
+                          "@@innodb_redo_log_capacity")
         per_table = "1" if suite == "extended" else "0"
-        if settings.split() != ["0", "8388608", "1", "1", "1", "50331648", per_table]:
+        pool_bytes = "100663296" if suite == "ci" else "50331648"
+        if settings.split() != ["0", "8388608", "1", "1", "1", pool_bytes, per_table, "+00:00", "0", "134217728"]:
             raise RuntimeError(f"实机 MySQL 写入或监测配置不符 {settings}")
         print("MYSQL_RUNTIME", runtime_label or suite, settings, flush=True)
 
 
-def replay(suite, expected, current, services, output):
+@contextmanager
+def replay_environment(suite, expected, current, services, output):
     image = current.id
     network = "isolated-c04-" + secrets.token_hex(6)
     client = network + "-client"
@@ -145,7 +149,7 @@ def replay(suite, expected, current, services, output):
             aliases = ["g1db"]
             volume = docker("volume", "create", network + "-socket")
             stack.callback(docker, "volume", "rm", volume)
-            mounts += ["-v", volume + ":/var/run/mysqld"]
+            mounts += ["-v", volume + ":/var/run/mysqld" + (":ro" if hosted and suite == "ci" else "")]
             # 收据夹具通过共享 Unix socket 访问本次实例，Stage5 使用独立账号和库。
             options = ["-v", volume + ":/var/run/mysqld", "-e", "MYSQL_ALLOW_EMPTY_PASSWORD=yes",
                        "-e", "MYSQL_ROOT_HOST=localhost", "-e", "MYSQL_DATABASE=g3check",
@@ -166,16 +170,22 @@ def replay(suite, expected, current, services, output):
                 args.extend(["-v", "/var/lib/mysql"] if buffered_volume else ["--tmpfs", "/var/lib/mysql:rw"])
                 args.extend(options)
                 if buffered_volume:
-                    # 单控制器的小库限制 glibc 分配区，避免各个连接线程分别保留空闲堆。
-                    args.extend(["-e", "MALLOC_ARENA_MAX=2"])
+                    # 测试只用 UTC 数字偏移，不在每套临时实例重复导入命名时区表。
+                    args.extend(["-e", "MALLOC_ARENA_MAX=2", "-e", "MYSQL_INITDB_SKIP_TZINFO=1"])
             args.append(services["mysql_image" if mysql else "redis_image"])
             if mysql and buffered_volume:
-                # 每套独立库只服务一个控制器。让提交线程直接写 redo，保留刷盘和锁监测。
+                # 让提交线程直接写 redo，保留刷盘和锁监测。
                 args.extend(["--innodb-log-writer-threads=OFF", "--innodb-log-buffer-size=8M"])
-                pool = "32M" if suite in DRIVERS else "48M"
+                # 实机组沿用两套 48 MiB 的总预算，所有控制器复用同一个缓冲池。
+                pool = {"ci": "96M", "extended": "48M"}.get(suite, "32M")
+                if suite in DRIVERS:
+                    # 每个控制器只运行一个场景，限制前面各临时库的打开表及表定义留存。
+                    args.extend(["--table-open-cache=256", "--table-definition-cache=400"])
                 args.append("--innodb-buffer-pool-size=" + pool)
                 # fsync 保留逐笔同步，同时让限时核账可从可回收的文件缓存重复读取。
-                args.extend(["--innodb-redo-log-capacity=32M", "--innodb-flush-method=fsync"])
+                # 两组都有多轮 50 万行写入，给检查点留出足够的日志空间。
+                capacity = "128M" if suite in ("ci", "extended") else "32M"
+                args.extend(["--innodb-redo-log-capacity=" + capacity, "--innodb-flush-method=fsync"])
                 if suite != "extended":
                     # 在各实例内部复用表空间。扩展组须逐表计量，仍保留独立文件。
                     args.append("--innodb-file-per-table=OFF")
@@ -195,40 +205,51 @@ def replay(suite, expected, current, services, output):
                 ca = "/var/run/mysqld/c06-ca.pem"
                 docker("exec", name, "cp", "/var/lib/mysql/ca.pem", ca)
                 env["CONSOLE_C06_MYSQL_CA"] = ca
+        yield network, mounts, env
+
+
+def replay(suite, expected, current, services, output):
+    with replay_environment(suite, expected, current, services, output) as (network, mounts, env):
+        return run_cases(suite, expected, current, output, network, network + "-client", mounts, env)
+
+
+def run_cases(suite, expected, current, output, network, client, mounts, env):
+    image = current.id
+    is_pytest = suite not in DRIVERS
+    if is_pytest:
+        if suite in ("ci", "extended"):
+            env.update(CONSOLE_A09_SCALE="1", PYTHONWARNINGS="error::DeprecationWarning")
+        cases = [suite]
+    else:
+        driver, worker, _ = DRIVERS[suite]
+        env["G1_SOURCE"] = "sha256:" + hashlib.sha256((TESTS / (worker + ".py")).read_bytes()).hexdigest()
+        cases = expected
+    completed = []
+    exact_seconds = None
+    for case in cases:
+        print(f"CASE {suite} {case}", flush=True)
         if is_pytest:
-            if suite in ("ci", "extended"):
-                env.update(CONSOLE_A09_SCALE="1", PYTHONWARNINGS="error::DeprecationWarning")
-            cases = [suite]
+            options = ["-W", "error::DeprecationWarning", "--durations=12"] if suite in ("ci", "extended") else ["-s"]
+            command = ["-m", "pytest", "-p", "no:cacheprovider", "--tb=short", "--show-capture=no",
+                       "-q", *options, "--junitxml=/tmp/result.xml", *expected]
         else:
-            driver, worker, _ = DRIVERS[suite]
-            env["G1_SOURCE"] = "sha256:" + hashlib.sha256((TESTS / (worker + ".py")).read_bytes()).hexdigest()
-            cases = expected
-        completed = []
-        exact_seconds = None
-        for case in cases:
-            print(f"CASE {suite} {case}", flush=True)
+            command = [f"backend/tests/{driver}.py", case]
+        log_path = output / f"{suite}-{case}.log"
+        with controller(image, network, client, mounts, env, command) as ident:
+            if suite == "extended":
+                docker("cp", str(ROOT / "examples/python-checkpoint-script"), ident + ":/app/examples/python-checkpoint-script")
+                docker("cp", str(ROOT / "frontend/dist"), ident + ":/app/frontend/dist")
+            run_controller(ident, log_path, 1200 if is_pytest else 210, show_log=suite in ("ci", "extended"))
             if is_pytest:
-                options = ["-W", "error::DeprecationWarning", "--durations=12"] if suite in ("ci", "extended") else ["-s"]
-                command = ["-m", "pytest", "-p", "no:cacheprovider", "--tb=short", "--show-capture=no",
-                           "-q", *options, "--junitxml=/tmp/result.xml", *expected]
-            else:
-                command = [f"backend/tests/{driver}.py", case]
-            log_path = output / f"{suite}-{case}.log"
-            with controller(image, network, client, mounts, env, command) as ident:
-                if suite == "extended":
-                    docker("cp", str(ROOT / "examples/python-checkpoint-script"), ident + ":/app/examples/python-checkpoint-script")
-                    docker("cp", str(ROOT / "frontend/dist"), ident + ":/app/frontend/dist")
-                run_controller(ident, log_path, 1200 if is_pytest else 210, show_log=suite in ("ci", "extended"))
-                if is_pytest:
-                    xml = output / (suite + ".xml")
-                    docker("cp", ident + ":/tmp/result.xml", str(xml))
-                    timings = verify_results(expected, xml)
-                    completed.extend(timings)
-                    if suite == "ci":
-                        print(f"CI_TIMINGS {output.name} {json.dumps(timings)}", flush=True)
-                exact_seconds = verify_log(suite, case, log_path)
-            if not is_pytest:
-                completed.append(case)
+                xml = output / (suite + ".xml")
+                docker("cp", ident + ":/tmp/result.xml", str(xml))
+                timings = verify_results(expected, xml)
+                completed.extend(timings)
+                if suite == "ci":
+                    print(f"CI_TIMINGS {output.name} {json.dumps(timings)}", flush=True)
+            exact_seconds = verify_log(suite, case, log_path)
+        if not is_pytest:
+            completed.append(case)
     return completed, exact_seconds
 
 
@@ -239,17 +260,35 @@ def run_suite(suite, current, services, output, parallel, *, scale_seconds=None)
 
     exact_seconds = None
     if parallel and (suite == "ci" or suite in DRIVERS):
-        parts = replay_parts(names, scale_seconds) if suite == "ci" else (names[::2], names[1::2])
+        # 只有托管实机组的收据用例按 UUID 建库。业务、扩展和本地重放保留独立实例。
+        hosted_ci = suite == "ci" and os.environ.get("RUNNER_ENVIRONMENT") == "github-hosted"
+        if suite == "ci":
+            parts = replay_parts(names, scale_seconds, shared_mysql=hosted_ci)
+        else:
+            parts = names[::2], names[1::2]
+        environment = replay_environment(suite, names, current, services, output / suite) if hosted_ci else nullcontext()
 
         def run_part(index):
             directory = output / f"{suite}-{index}"
             directory.mkdir()
             start = time.monotonic()
-            done, _ = replay(suite, parts[index], current, services, directory)
+            expected = parts[index]
+            if shared is None:
+                done, _ = replay(suite, expected, current, services, directory)
+            else:
+                network, mounts, settings = shared
+                client = f"{network}-client-{index}"
+                env = dict(settings, CONSOLE_C03_CONTROLLER=client)
+                # 仅迁移测试通过 TCP 使用平台库。其他控制器有自己的回环网络，只挂载本轮 socket。
+                if not any(n.startswith("backend/tests/test_stage5_acceptance.py::") for n in expected):
+                    network = "none"
+                    env = {k: v for k, v in env.items() if not k.startswith(("CONSOLE_MYSQL_", "CONSOLE_TEST_USE_MYSQL"))}
+                done, _ = run_cases(suite, expected, current, directory, network, client, mounts, env)
             print(f"SHARD {directory.name} {len(done)} {time.monotonic() - start:.1f}s", flush=True)
             return done
 
-        with ThreadPoolExecutor(max_workers=len(parts)) as pool:
+        # 必须先等所有控制器退出并核对残留，再释放数据库、卷和网络。
+        with environment as shared, ThreadPoolExecutor(max_workers=len(parts)) as pool:
             completed = [name for part in pool.map(run_part, range(len(parts))) for name in part]
     else:
         completed, exact_seconds = replay(suite, names, current, services, output)

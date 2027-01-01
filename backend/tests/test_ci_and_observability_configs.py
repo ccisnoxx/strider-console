@@ -117,7 +117,7 @@ def test_github_actions_ci_matches_release_manifest_and_security_invariants():
     assert [
         name for name, job in ci["jobs"].items()
         for step in job["steps"] if step.get("with", {}).get("wheel-only") == "true"
-    ] == ["backend-replay", "backend-recovery"]
+    ] == ["backend-replay", "backend-isolated", "backend-recovery"]
     jobs = ci["jobs"]
     assert {"frontend-build", "frontend-e2e", "backend-unit-and-offline-gates", "live-mysql8-and-redis7-e2e"} <= set(jobs)
 
@@ -207,16 +207,22 @@ def test_ci_replay_covers_each_suite_once_on_dedicated_runners(monkeypatch):
     assert 'wait "$extended_pid" || status=$?' in extended["run"] and 'exit "$status"' in extended["run"]
     collection = next(s for s in regular["steps"] if "python scripts/ci_replay.py" in s.get("run", ""))
     assert collection["env"]["CONSOLE_A09_SCALE"] == "1" and collection["env"]["CONSOLE_C06_MYSQL_SOCKET"]
-    strategy = replay["strategy"]
-    lanes = strategy["matrix"]["include"]
-    assert strategy["max-parallel"] == len(lanes) == 2 and strategy["fail-fast"] is False
-    assert [lane["suites"] for lane in lanes] == ["scale ci g1", "faults upgrade"]
-    recovery = ci["jobs"]["backend-recovery"]
-    assert recovery["needs"] == "frontend-e2e" and recovery["if"] == "${{ !cancelled() }}"
-    assert recovery["runs-on"] == replay["runs-on"] and recovery["steps"] == replay["steps"]
-    deferred = recovery["strategy"]["matrix"]["include"]
-    assert [lane["suites"] for lane in deferred] == ["g2 c10"]
-    lanes = lanes + deferred
+    assert "needs" not in replay
+    lanes = []
+    for name, prerequisite, suites in (
+        ("backend-replay", None, "faults upgrade"),
+        ("backend-isolated", "frontend-build", "scale ci g1"),
+        ("backend-recovery", "frontend-e2e", "g2 c10"),
+    ):
+        job = ci["jobs"][name]
+        assert job.get("needs") == prerequisite
+        if prerequisite:
+            assert job["if"] == "${{ !cancelled() }}"
+        assert job["runs-on"] == replay["runs-on"] and job["steps"] == replay["steps"]
+        assert job["timeout-minutes"] == 35 and job["strategy"]["fail-fast"] is False
+        lane, = job["strategy"]["matrix"]["include"]
+        assert lane["suites"] == suites
+        lanes.append(lane)
     assert sorted(name for lane in lanes for name in lane["suites"].split()) == sorted(
         [*drivers, "ci", "scale", "upgrade"]
     )
@@ -236,6 +242,7 @@ def test_parallel_replay_keeps_independent_results_and_exclusive_suites(monkeypa
 
     monkeypatch.syspath_prepend(str(ROOT / "scripts"))
     replay = runpy.run_path(str(ROOT / "scripts/replay-console"))
+    monkeypatch.delenv("RUNNER_ENVIRONMENT", raising=False)
     run = replay["run_suite"]
 
     def check(suite, sizes, *, seconds=None, parallel=True):
@@ -279,6 +286,7 @@ def test_parallel_replay_rejects_incomplete_results_and_waits_for_cleanup(monkey
     from threading import Barrier, Event
 
     monkeypatch.syspath_prepend(str(ROOT / "scripts"))
+    monkeypatch.delenv("RUNNER_ENVIRONMENT", raising=False)
     run = runpy.run_path(str(ROOT / "scripts/replay-console"))["run_suite"]
     barrier = Barrier(2, timeout=5)
     closed = []
@@ -658,6 +666,30 @@ def test_ci_usage_covers_each_hosted_job():
         assert work
 
 
+def test_redis_teardown_reaps_every_child_after_a_wait_failure(tmp_path):
+    from unittest.mock import Mock
+    from tests.conftest import LocalRedisInstance, _stop_redis_instances
+
+    instances = [LocalRedisInstance(tmp_path / str(i), port=1) for i in range(3)]
+    processes = [Mock() for _ in instances]
+
+    def timeout_then_reap(*, timeout):
+        assert timeout == 5 and all(p.terminate.called for p in processes)
+        if not processes[1].kill.called:
+            raise subprocess.TimeoutExpired("redis-server", timeout)
+
+    for inst, proc in zip(instances, processes):
+        inst.proc = proc
+        proc.poll.return_value = None
+    processes[0].wait.side_effect = OSError("wait failed")
+    processes[1].wait.side_effect = timeout_then_reap
+    with pytest.raises(OSError, match="wait failed"):
+        _stop_redis_instances(instances)
+    processes[1].kill.assert_called_once_with()
+    processes[2].wait.assert_called_once_with(timeout=5)
+    assert instances[0].proc is processes[0] and instances[1].proc is instances[2].proc is None
+
+
 def test_ci_replay_staggers_large_workers_without_changing_manifest(monkeypatch):
     monkeypatch.syspath_prepend(str(ROOT / "scripts"))
     from ci_replay import replay_cases, replay_parts
@@ -677,6 +709,17 @@ def test_ci_replay_staggers_large_workers_without_changing_manifest(monkeypatch)
     assert right[-1].endswith("::test_real_worker_large_settlement[1000-local]")
     assert set(left).isdisjoint(right)
 
+    left, right, rest = replay_parts(names, 11, shared_mysql=True)
+    assert [len(left), len(right), len(rest)] == [71, 44, 165]
+    assert not any("test_stage5_acceptance.py::" in n for n in rest)
+    assert "backend/tests/test_c06_mysql.py::test_background_pages_receipts_across_default_limit[50000]" in rest
+    assert [n for n in rest if n.endswith("docker]")] == [n for n in names if n.endswith("docker]")]
+    assert all("/test_c03_execution.py::" in n for n in right)
+    assert sorted(left + right + rest) == sorted(names)
+    assert left[0].endswith("::test_real_worker_large_settlement[100-local]")
+    assert right[-1].endswith("::test_real_worker_large_settlement[1000-local]")
+    assert set(left).isdisjoint(right)
+
 
 def test_ci_docker_workers_require_no_third_mysql_and_clean_up_on_failure(monkeypatch, tmp_path):
     from types import SimpleNamespace
@@ -686,6 +729,7 @@ def test_ci_docker_workers_require_no_third_mysql_and_clean_up_on_failure(monkey
     from ci_replay import replay_cases, replay_parts
 
     workers = replay_parts(replay_cases(), 17)[2]
+    assert workers == [n for n in replay_cases() if n.endswith("docker]")]
     commands = []
 
     def controller(image, network, client, mounts, env, command):
@@ -702,6 +746,54 @@ def test_ci_docker_workers_require_no_third_mysql_and_clean_up_on_failure(monkey
         replay("ci", workers, SimpleNamespace(id="test-image"), {}, tmp_path)
     network = commands[0][-1]
     assert commands == [("network", "create", "--internal", network), ("network", "rm", network)]
+
+
+@pytest.mark.parametrize("seconds, count", [(8, 2), (11, 3)])
+def test_hosted_ci_keeps_socket_alive_until_last_controller_exits(monkeypatch, tmp_path, seconds, count):
+    from contextlib import contextmanager
+    from threading import Barrier, Event
+
+    monkeypatch.syspath_prepend(str(ROOT / "scripts"))
+    monkeypatch.setenv("RUNNER_ENVIRONMENT", "github-hosted")
+    run = runpy.run_path(str(ROOT / "scripts/replay-console"))["run_suite"]
+    start = Barrier(count, timeout=5)
+    failed = Event()
+    clients = {}
+    closed = []
+
+    @contextmanager
+    def environment(suite, names, current, services, output):
+        assert suite == "ci" and len(names) == 280
+        try:
+            yield "private", ["-v", "socket:/var/run/mysqld:ro"], dict(
+                CONSOLE_C06_MYSQL_SOCKET="/var/run/mysqld/mysqld.sock",
+                CONSOLE_MYSQL_PASSWORD="private", CONSOLE_TEST_USE_MYSQL="1",
+            )
+        finally:
+            assert len(closed) == count
+
+    def execute(suite, names, current, output, network, client, mounts, env):
+        assert env["CONSOLE_C03_CONTROLLER"] == client
+        assert env["CONSOLE_C06_MYSQL_SOCKET"] and mounts[-1].endswith(":ro")
+        platform = any("test_stage5_acceptance.py::" in n for n in names)
+        assert network == ("private" if platform else "none")
+        assert ("CONSOLE_MYSQL_PASSWORD" in env) == ("CONSOLE_TEST_USE_MYSQL" in env) == platform
+        clients[client] = network
+        try:
+            start.wait()
+            if output.name == "ci-0":
+                failed.set()
+                raise RuntimeError("controller failed")
+            assert failed.wait(timeout=5)
+            return names, None
+        finally:
+            closed.append(client)
+
+    monkeypatch.setitem(run.__globals__, "replay_environment", environment)
+    monkeypatch.setitem(run.__globals__, "run_cases", execute)
+    with pytest.raises(RuntimeError, match="controller failed"):
+        run("ci", None, None, tmp_path, True, scale_seconds=seconds)
+    assert len(clients) == count and list(clients.values()).count("private") == 1
 
 
 def test_worker_cpu_metrics_require_a_complete_replay(monkeypatch, tmp_path, capsys):
@@ -728,7 +820,7 @@ def test_worker_cpu_metrics_require_a_complete_replay(monkeypatch, tmp_path, cap
 def test_ci_replay_requires_mysql_durability_and_monitoring(monkeypatch, capsys):
     monkeypatch.syspath_prepend(str(ROOT / "scripts"))
     wait = runpy.run_path(str(ROOT / "scripts/replay-console"))["wait_for_mysql"]
-    values = ["0", "8388608", "1", "1", "1", "50331648", "0"]
+    values = ["0", "8388608", "1", "1", "1", "100663296", "0", "+00:00", "0", "134217728"]
     ready_at = 90
 
     def docker(*args, **kwargs):
@@ -762,10 +854,13 @@ def test_ci_replay_requires_mysql_durability_and_monitoring(monkeypatch, capsys)
     assert capsys.readouterr().out.split() == ["MYSQL_RUNTIME", "ci", *values]
     with pytest.raises(RuntimeError, match="实机 MySQL"):
         wait("db", suite="extended", runtime_label="result")
-    values[-1] = "1"
+    values[5] = "50331648"
+    with pytest.raises(RuntimeError, match="实机 MySQL"):
+        wait("db", suite="ci", runtime_label="ci")
+    values[6] = "1"
     wait("db", suite="extended", runtime_label="result")
     assert capsys.readouterr().out.split() == ["MYSQL_RUNTIME", "result", *values]
-    for index, replacement in enumerate(["1", "16777216", "2", "0", "0", "134217728", "0"]):
+    for index, replacement in enumerate(["1", "16777216", "2", "0", "0", "134217728", "0", "SYSTEM", "1", "33554432"]):
         old, values[index] = values[index], replacement
         with pytest.raises(RuntimeError, match="实机 MySQL"):
             wait("db", suite="extended", runtime_label="result")

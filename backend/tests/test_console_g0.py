@@ -209,6 +209,50 @@ def test_group_rollback_preserves_claims_and_retry_settles_once(console_engine):
             assert _held(conn) == 0
 
 
+@pytest.mark.parametrize("same_route", [True, False])
+def test_group_start_slots_match_due_members(console_engine, same_route):
+    with console_engine.begin() as conn:
+        snap = _prepare(conn, group=True)
+        if same_route:
+            conn.execute(execution.update().values(namespace=snap["deployment"]["namespace"]))
+        expected = set(conn.scalars(sa.select(dispatch_outbox.c.id)))
+    with patch.object(dispatcher, "send", return_value=None) as send:
+        started = dispatcher.dispatch_starts(console_engine, None)
+    assert {call.args[2].intent_id for call in send.call_args_list} == expected
+    assert started == send.call_count == len(expected) == 2
+
+
+def test_single_start_slot_rechecks_eligibility_without_claiming_its_peer(console_engine):
+    with console_engine.begin() as conn:
+        snap = _prepare(conn, group=True)
+        route = (snap["deployment"]["control_ref"], snap["deployment"]["namespace"])
+        conn.execute(execution.update().values(namespace=route[1]))
+        conn.execute(execution.update().where(execution.c.id == "peer").values(desired_state="STOP"))
+    assert dispatcher.claim(console_engine, route=route, intent_id="peer_start") is None
+    ticket = dispatcher.claim(console_engine, route=route)
+    assert ticket and ticket.intent_id != "peer_start"
+
+
+def test_stop_lease_prevents_duplicate_send_until_expiry(console_engine):
+    from strider_console.services.stops import request_stop
+
+    with console_engine.begin() as conn:
+        _prepare(conn)
+        conn.execute(dispatch_outbox.update().values(phase="CONFIRMED"))
+        worker = conn.execute(sa.select(execution)).one()
+        request_stop(conn, worker)
+        worker = conn.execute(sa.select(execution)).one()
+        # 第一条 STOP 已领取，下一次核对恰好在送达前看到仍可停止的同一条控制记录。
+        active = {"status": "running"}
+        first, _, _ = dispatcher._prepare_stop(conn, worker, "CONFIRMED", active)
+        assert first and first.epoch == 1
+        assert dispatcher._prepare_stop(conn, worker, "CONFIRMED", active)[0] is None
+        conn.execute(dispatch_outbox.update().where(dispatch_outbox.c.id == first.intent_id)
+                     .values(lease_until=dispatcher.now))
+        second, _, _ = dispatcher._prepare_stop(conn, worker, "CONFIRMED", active)
+        assert second == dispatcher.Claim(first.intent_id, 2)
+
+
 def test_local_plan_incompatibility_is_rejected_before_send(console_engine):
     with console_engine.begin() as conn:
         _prepare(conn, recovery=True)

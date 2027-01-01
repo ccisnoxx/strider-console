@@ -24,10 +24,30 @@ def docker_worker_case(name):
     return name.startswith("backend/tests/test_c03_execution.py::") and name.endswith("docker]")
 
 
-def replay_parts(names, scale_seconds=None):
-    """按同一运行器容量验收计时分配任务，始终只用两套独立 MySQL。"""
-    # 十万条精确读取较慢时，把 Docker 生命周期用例另交给独立控制器，不创建第三套数据库。
+def replay_parts(names, scale_seconds=None, *, shared_mysql=False):
+    """只用容量验收选择并行度，所有组仍按原清单逐名验收。"""
     separate = scale_seconds is not None and scale_seconds >= 11
+    if separate and shared_mysql:
+        # 慢档实测：约 90s 的小批次搭配 C06 和 Stage5，另一批次接在本地 Worker 后。
+        # Docker 组仍有约 8s 空余，接手约 3s 的分页边界，保留 Stage5 独立的 TCP 网络。
+        first, local, workers = [], [], []
+        for name in names:
+            if name.endswith("::test_real_worker_large_settlement[100-local]"):
+                first.insert(0, name)
+            elif (
+                docker_worker_case(name)
+                or name.startswith(("backend/tests/test_c10_", "backend/tests/test_c11_"))
+                or name.endswith("::test_background_pages_receipts_across_default_limit[50000]")
+            ):
+                workers.append(name)
+            elif name.startswith("backend/tests/test_c03_execution.py::"):
+                local.append(name)
+            else:
+                first.append(name)
+        local.sort(key=lambda n: n.endswith("::test_real_worker_large_settlement[1000-local]"))
+        return [first, local, workers]
+
+    # 本地并行重放仍用独立实例，第三组只能包含无需数据库的 Docker 场景。
     workers = [n for n in names if docker_worker_case(n)] if separate else []
     database = [n for n in names if not docker_worker_case(n)] if separate else names
 

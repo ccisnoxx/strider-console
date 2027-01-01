@@ -373,56 +373,38 @@ def _check_table_lock_compatibility(conn: sa.Connection, key: str) -> None:
             raise Busy(conflict, False)
 
 
+def _lock_claim(conn: sa.Connection, key: str, *, anchor_only=False, overlap=False) -> int:
+    """按主键建行或取得排他锁。仅作互斥锚点的已有行不推进代次。"""
+    # 在 REPEATABLE READ 下，先对缺失键做锁定读会让竞争者持有兼容的间隙锁，
+    # 随后同时插入时互相等待。直接按唯一主键写入，冲突时在行锁内判断是否可续代。
+    claim = resource_claim.c
+    generation = claim.generation
+    if not anchor_only:
+        generation = sa.case((claim.crawl_run_id.is_(None), generation + 1), else_=generation)
+    stmt = insert(resource_claim).values(resource_key=key, generation=1)
+    conn.execute(stmt.on_duplicate_key_update(generation=generation))
+    holder, current = conn.execute(
+        sa.select(claim.crawl_run_id, claim.generation)
+        .where(claim.resource_key == key)
+        .with_for_update()
+    ).one()
+    if holder is not None:
+        raise Busy(holder, overlap)
+    return current
+
+
 def reserve(conn: sa.Connection, job_id: str, keys: list[str]) -> dict[str, int]:
     """按固定顺序锁行并核验跨模式表锁兼容性。冲突时撤销本次全部新键和代次，外层仍能记录决定。"""
-    claim = resource_claim.c
     generations = {}
     key_set = set(keys)
     slot = job_slot(job_id)
 
-    def _acquire_exclusive(key: str, *, overlap: bool = False) -> int:
-        # 优先 SELECT ... FOR UPDATE 直接加 X 锁，避免稳态下 ON DUPLICATE KEY UPDATE 的 S->X 锁升级死锁。
-        row = conn.execute(
-            sa.select(claim.crawl_run_id, claim.generation)
-            .where(claim.resource_key == key)
-            .with_for_update()
-        ).one_or_none()
-        if row is not None:
-            holder, generation = row
-            if holder is not None:
-                raise Busy(holder, overlap)
-            next_gen = generation + 1
-            conn.execute(
-                resource_claim.update()
-                .where(claim.resource_key == key)
-                .values(generation=next_gen)
-            )
-            return next_gen
-        # 首次见到该资源键：通过主键幂等插入，随后锁行校验。
-        stmt = insert(resource_claim).values(resource_key=key, generation=1)
-        conn.execute(
-            stmt.on_duplicate_key_update(
-                generation=sa.case(
-                    (claim.crawl_run_id.is_(None), claim.generation + 1),
-                    else_=claim.generation,
-                )
-            )
-        )
-        holder, generation = conn.execute(
-            sa.select(claim.crawl_run_id, claim.generation)
-            .where(claim.resource_key == key)
-            .with_for_update()
-        ).one()
-        if holder is not None:
-            raise Busy(holder, overlap)
-        return generation
-
     with conn.begin_nested():
         # 1. 先锁当前作业槽，保持与外层 job 行锁一致并优先识别同作业重叠（job_overlap）。
         if slot in key_set:
-            generations[slot] = _acquire_exclusive(slot, overlap=True)
+            generations[slot] = _lock_claim(conn, slot, overlap=True)
 
-        # 2. 对全部涉表按规范排序先锁表锚点行（mysql_key），使整表/分区/并发锁对同表严格串行化且无死锁。
+        # 2. 对全部涉表按规范排序先锁表锚点行（mysql_key），使整表/分区/并发锁对同表串行化。
         table_anchors = sorted(
             {
                 mysql_key(parts[1], parts[2], parts[3])
@@ -432,33 +414,16 @@ def reserve(conn: sa.Connection, job_id: str, keys: list[str]) -> dict[str, int]
             }
         )
         for anchor in table_anchors:
+            generation = _lock_claim(conn, anchor, anchor_only=anchor not in key_set)
             if anchor in key_set:
-                generations[anchor] = _acquire_exclusive(anchor, overlap=False)
-            else:
-                row = conn.execute(
-                    sa.select(claim.crawl_run_id)
-                    .where(claim.resource_key == anchor)
-                    .with_for_update()
-                ).one_or_none()
-                if row is None:
-                    stmt = insert(resource_claim).values(resource_key=anchor, generation=1)
-                    conn.execute(stmt.on_duplicate_key_update(generation=claim.generation))
-                    holder = conn.execute(
-                        sa.select(claim.crawl_run_id)
-                        .where(claim.resource_key == anchor)
-                        .with_for_update()
-                    ).scalar_one()
-                else:
-                    holder = row[0]
-                if holder is not None:
-                    raise Busy(holder, False)
+                generations[anchor] = generation
 
         # 3. 在持有全部涉表锚点锁的前提下按规范顺序核对跨模式兼容性并预占剩余资源键。
         for key in sorted(keys, key=claim_lock_order):
             _check_table_lock_compatibility(conn, key)
             if key in generations:
                 continue
-            generations[key] = _acquire_exclusive(key, overlap=(key == slot))
+            generations[key] = _lock_claim(conn, key)
     return generations
 
 
@@ -581,36 +546,5 @@ def inherit(conn, worker, snapshot, *, new_node_keys: list[str] | None = None):
             )
             generations[key] = next_gen
         else:
-            row = conn.execute(
-                sa.select(c.crawl_run_id, c.generation)
-                .where(c.resource_key == key)
-                .with_for_update()
-            ).one_or_none()
-            if row is not None:
-                holder, gen = row
-                if holder is not None:
-                    raise Busy(holder, False)
-                next_gen = gen + 1
-                conn.execute(
-                    resource_claim.update().where(c.resource_key == key).values(generation=next_gen)
-                )
-                generations[key] = next_gen
-            else:
-                stmt = insert(resource_claim).values(resource_key=key, generation=1)
-                conn.execute(
-                    stmt.on_duplicate_key_update(
-                        generation=sa.case(
-                            (c.crawl_run_id.is_(None), c.generation + 1),
-                            else_=c.generation,
-                        )
-                    )
-                )
-                holder, gen = conn.execute(
-                    sa.select(c.crawl_run_id, c.generation)
-                    .where(c.resource_key == key)
-                    .with_for_update()
-                ).one()
-                if holder is not None:
-                    raise Busy(holder, False)
-                generations[key] = gen
+            generations[key] = _lock_claim(conn, key)
     return generations
