@@ -746,24 +746,29 @@ def test_ci_replay_requires_mysql_durability_and_monitoring(monkeypatch, capsys)
         )
 
     monkeypatch.setitem(wait.__globals__, "docker", docker)
-    wait("db", runtime_label=None)
+    wait("db", suite="special", runtime_label=None)
     assert not capsys.readouterr().out
     ready_at = 91
     with pytest.raises(subprocess.CalledProcessError) as failed:
-        wait("db", runtime_label="ci-0")
+        wait("db", suite="ci", runtime_label="ci-0")
     assert "独占 MySQL 未就绪" in failed.value.stderr
     ready_at = 1
-    wait("db", runtime_label="ci-0")
+    wait("db", suite="ci", runtime_label="ci-0")
     assert capsys.readouterr().out.split() == ["MYSQL_RUNTIME", "ci-0", *values]
-    with pytest.raises(RuntimeError, match="实机 MySQL"):
-        wait("db", runtime_label="extended")
-    values[-1] = "1"
-    wait("db", runtime_label="extended")
+    # 串行重放的输出目录可以任意指定，不能影响表空间校验。
+    wait("db", suite="ci", runtime_label="extended")
     assert capsys.readouterr().out.split() == ["MYSQL_RUNTIME", "extended", *values]
+    wait("db", suite="ci", runtime_label="")
+    assert capsys.readouterr().out.split() == ["MYSQL_RUNTIME", "ci", *values]
+    with pytest.raises(RuntimeError, match="实机 MySQL"):
+        wait("db", suite="extended", runtime_label="result")
+    values[-1] = "1"
+    wait("db", suite="extended", runtime_label="result")
+    assert capsys.readouterr().out.split() == ["MYSQL_RUNTIME", "result", *values]
     for index, replacement in enumerate(["1", "16777216", "2", "0", "0", "134217728", "0"]):
         old, values[index] = values[index], replacement
         with pytest.raises(RuntimeError, match="实机 MySQL"):
-            wait("db", runtime_label="extended")
+            wait("db", suite="extended", runtime_label="result")
         values[index] = old
     assert not capsys.readouterr().out
 

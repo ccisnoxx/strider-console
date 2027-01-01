@@ -94,7 +94,7 @@ def suite_cases(suite):
     return replay_cases() if suite == "ci" else extended_cases()
 
 
-def wait_for_mysql(name, *, runtime_label):
+def wait_for_mysql(name, *, suite, runtime_label):
     # 初始化阶段只监听 socket。等正式进程响应 TCP，再从本机 socket 读取配置。
     # 将原有 90 次探测放在同一次 exec 内，避免反复创建 Docker 客户端和执行会话。
     docker("exec", name, "sh", "-ec", """
@@ -105,15 +105,15 @@ def wait_for_mysql(name, *, runtime_label):
             sleep 1
         done
     """, timeout=100)
-    if runtime_label:
+    if runtime_label is not None:
         settings = docker("exec", name, "mysql", "--protocol=socket", "--user=root", "-BN", "-e",
                           "SELECT @@innodb_log_writer_threads, @@innodb_log_buffer_size, "
                           "@@innodb_flush_log_at_trx_commit, @@sync_binlog, @@performance_schema, "
                           "@@innodb_buffer_pool_size, @@innodb_file_per_table")
-        per_table = "1" if runtime_label == "extended" else "0"
+        per_table = "1" if suite == "extended" else "0"
         if settings.split() != ["0", "8388608", "1", "1", "1", "50331648", per_table]:
             raise RuntimeError(f"实机 MySQL 写入或监测配置不符 {settings}")
-        print("MYSQL_RUNTIME", runtime_label, settings, flush=True)
+        print("MYSQL_RUNTIME", runtime_label or suite, settings, flush=True)
 
 
 def replay(suite, expected, current, services, output):
@@ -188,7 +188,8 @@ def replay(suite, expected, current, services, output):
             stack.callback(docker, "rm", "-fv", ident)
             docker("start", ident)
         if is_pytest and not docker_only:
-            wait_for_mysql(name, runtime_label=output.name if hosted and suite in ("ci", "extended") else None)
+            verify_runtime = hosted and suite in ("ci", "extended")
+            wait_for_mysql(name, suite=suite, runtime_label=output.name if verify_runtime else None)
             if hosted and suite == "ci":
                 # 只共享该独占实例的公开 CA 证书，随 socket 卷一起销毁。
                 ca = "/var/run/mysqld/c06-ca.pem"
