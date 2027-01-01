@@ -181,7 +181,8 @@ jobs:
           test "$RUNNER_ENVIRONMENT" = github-hosted
 
           # 只有这条分支使用 Docker。构建与入口核验全部成功且临时容器已回收后才能启动扩展组。
-          images_and_extended() (
+          # 后台调用已经在子进程中执行，再包一层子 shell 会让外层持有 UI 锁直到扩展组结束。
+          images_and_extended() {
             docker compose --env-file deploy/production/.env.example -f deploy/production/compose.yaml config --quiet
             docker compose --env-file deploy/production/.env.example -f deploy/production/node-agent.compose.yaml config --quiet
             docker build -f deploy/compose/node-agent.Dockerfile -t agent-ci:"$GITHUB_RUN_ID" . &
@@ -216,7 +217,7 @@ jobs:
             wheel=$(jq -er '.strider.wheel_filename' release-manifest.json)
             python scripts/replay-console --context ci-extended --suite extended \
               --wheel ".delivery/$wheel" --output "$RUNNER_TEMP/extended"
-          )
+          }
 
           # 先锁定空文件。镜像分支只在 UI 校验通过后写入结果，提前退出会释放锁并留下空文件。
           ui_status=$(mktemp "$RUNNER_TEMP/ui-status.XXXXXX")
@@ -247,6 +248,9 @@ jobs:
       - *usage_end
 
   backend-replay:
+    # 避免两套故障库的启动峰值同时叠加镜像构建、迁移和浏览器测试。
+    needs: frontend-build
+    if: ${{ !cancelled() }}
     name: ${{ matrix.name }}
     strategy:
       fail-fast: false

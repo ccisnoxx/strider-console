@@ -1,5 +1,6 @@
 """托管 Linux 业务验收。只在建立连接和启动线程之前派生控制器与一次性派发进程。"""
 
+import gc
 import json
 import multiprocessing
 import os
@@ -49,6 +50,8 @@ def main():
     if not __debug__ or len(os.listdir("/proc/self/task")) != 1:
         raise RuntimeError("重放驱动要求开启断言的单线程 Linux 进程")
     ctx = multiprocessing.get_context("fork")
+    # 导入对象留在永久代，避免每个子进程的循环回收器写入共享页。新建对象仍正常回收。
+    gc.freeze()
     server, client = ctx.Pipe()
     scenario = ctx.Process(target=_scenario, args=(client, server))
     scenario.start()

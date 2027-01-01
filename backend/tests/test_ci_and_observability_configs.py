@@ -235,6 +235,8 @@ def test_backend_waits_for_both_branches_and_propagates_failure(tmp_path):
     python() {
         if [[ $1 == scripts/replay-console ]]; then
             grep -Fxq clean events || return 2
+            # UI 检查不能反过来等整组扩展测试退出。
+            until [[ -e checked ]]; do (( SECONDS < 5 )) || return 8; sleep 0.02; done
             echo extended >> events
             return "$EXTENDED"
         fi
@@ -301,7 +303,7 @@ def test_ci_replay_covers_each_suite_once_on_dedicated_runners(monkeypatch):
 
     ci = yaml.safe_load((ROOT / ".github/workflows/ci.yml").read_text())
     replay = ci["jobs"]["backend-replay"]
-    assert replay["runs-on"] == "ubuntu-26.04-arm" and "if" not in replay
+    assert replay["runs-on"] == "ubuntu-26.04-arm"
     regular = ci["jobs"]["backend-unit-and-offline-gates"]
     assert "if" not in regular and regular["runs-on"] == "ubuntu-latest"
     extended = next(s for s in regular["steps"] if "--suite extended" in s.get("run", ""))
@@ -309,17 +311,15 @@ def test_ci_replay_covers_each_suite_once_on_dedicated_runners(monkeypatch):
     assert 'wait "$extended_pid" || status=$?' in extended["run"] and 'exit "$status"' in extended["run"]
     collection = next(s for s in regular["steps"] if "python scripts/ci_replay.py" in s.get("run", ""))
     assert collection["env"]["CONSOLE_A09_SCALE"] == "1" and collection["env"]["CONSOLE_C06_MYSQL_SOCKET"]
-    assert "needs" not in replay
     lanes = []
     for name, prerequisite, suites in (
-        ("backend-replay", None, "faults upgrade"),
+        ("backend-replay", "frontend-build", "faults upgrade"),
         ("backend-isolated", "frontend-build", "scale ci g1"),
         ("backend-recovery", "frontend-e2e", "g2 c10"),
     ):
         job = ci["jobs"][name]
         assert job.get("needs") == prerequisite
-        if prerequisite:
-            assert job["if"] == "${{ !cancelled() }}"
+        assert job["if"] == "${{ !cancelled() }}"
         assert job["runs-on"] == replay["runs-on"] and job["steps"] == replay["steps"]
         assert job["timeout-minutes"] == 35 and job["strategy"]["fail-fast"] is False
         lane, = job["strategy"]["matrix"]["include"]
