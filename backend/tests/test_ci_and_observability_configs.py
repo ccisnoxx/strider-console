@@ -978,7 +978,8 @@ def test_worker_cpu_metrics_require_a_complete_replay(monkeypatch, tmp_path, cap
 
 def test_ci_replay_requires_mysql_durability_and_monitoring(monkeypatch, capsys):
     monkeypatch.syspath_prepend(str(ROOT / "scripts"))
-    wait = runpy.run_path(str(ROOT / "scripts/replay-console"))["wait_for_mysql"]
+    replay = runpy.run_path(str(ROOT / "scripts/replay-console"))
+    wait = replay["wait_for_mysql"]
     values = ["0", "8388608", "1", "1", "1", "100663296", "0", "+00:00", "0", "134217728", "256", "400"]
     ready_at = 90
 
@@ -1026,6 +1027,18 @@ def test_ci_replay_requires_mysql_durability_and_monitoring(monkeypatch, capsys)
         old, values[index] = values[index], replacement
         with pytest.raises(RuntimeError, match="实机 MySQL"):
             wait("db", suite="extended", runtime_label="result")
+        values[index] = old
+    assert not capsys.readouterr().out
+
+    verify = replay["verify_business_mysql"]
+    values = ["1", "1", "1", "4096", "256", "YES", "NO", "0", "710"]
+    monkeypatch.setitem(verify.__globals__, "docker", lambda *args: "\t".join(values))
+    verify("db", "g2-1")
+    assert capsys.readouterr().out.split() == ["BUSINESS_MYSQL", "g2-1", *values]
+    for index, replacement in enumerate(["2", "0", "0", "10000", "10000", "NO", "YES", "1", "0"]):
+        old, values[index] = values[index], replacement
+        with pytest.raises(RuntimeError, match="业务 MySQL"):
+            verify("db", "g2-1")
         values[index] = old
     assert not capsys.readouterr().out
 

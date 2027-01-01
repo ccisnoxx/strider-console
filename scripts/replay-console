@@ -123,6 +123,24 @@ def wait_for_mysql(name, *, suite, runtime_label):
         print("MYSQL_RUNTIME", runtime_label or suite, settings, flush=True)
 
 
+def verify_business_mysql(name, label):
+    # 在销毁前检查整组统计。摘要满后新语句会被合在 DIGEST IS NULL 的一行。
+    query = (
+        "SELECT @@innodb_flush_log_at_trx_commit, @@sync_binlog, @@performance_schema, "
+        "@@performance_schema_digests_size, @@performance_schema_events_statements_history_long_size, "
+        "(SELECT ENABLED FROM performance_schema.setup_consumers WHERE NAME='statements_digest'), "
+        "(SELECT ENABLED FROM performance_schema.setup_consumers WHERE NAME='events_statements_history_long'), "
+        "COUNT(*) - COUNT(DIGEST), COUNT(DIGEST) FROM performance_schema.events_statements_summary_by_digest"
+    )
+    settings = docker("exec", name, "sh", "-ec",
+                      'export MYSQL_PWD="$MYSQL_ROOT_PASSWORD"; exec mysql --protocol=socket --user=root -BN -e "$1"',
+                      "check", query)
+    values = settings.split()
+    if values[:-1] != ["1", "1", "1", "4096", "256", "YES", "NO", "0"] or int(values[-1]) <= 0:
+        raise RuntimeError(f"业务 MySQL 刷盘、监测或语句摘要不完整 {label} {settings}")
+    print("BUSINESS_MYSQL", label, settings, flush=True)
+
+
 @contextmanager
 def replay_environment(suite, expected, current, services, output):
     image = current.id
@@ -184,6 +202,10 @@ def replay_environment(suite, expected, current, services, output):
                 pool = {"ci": "96M", "extended": "48M"}.get(suite, "32M")
                 if suite != "extended":
                     args.extend(["--table-open-cache=256", "--table-definition-cache=400"])
+                if suite in DRIVERS:
+                    # CI 并行时每库最多 11 个场景。保留摘要统计和逐线程历史，收紧未启用的全局长历史预留。
+                    args.extend(["--performance-schema-digests-size=4096",
+                                 "--performance-schema-events-statements-history-long-size=256"])
                 args.append("--innodb-buffer-pool-size=" + pool)
                 # fsync 保留逐笔同步，同时让限时核账可从可回收的文件缓存重复读取。
                 # 两组都有多轮 50 万行写入，给检查点留出足够的日志空间。
@@ -209,6 +231,8 @@ def replay_environment(suite, expected, current, services, output):
                 docker("exec", name, "cp", "/var/lib/mysql/ca.pem", ca)
                 env["CONSOLE_C06_MYSQL_CA"] = ca
         yield network, mounts, env
+        if hosted and suite in DRIVERS:
+            verify_business_mysql(network + "-g1db", output.name or suite)
 
 
 def replay(suite, expected, current, services, output):
