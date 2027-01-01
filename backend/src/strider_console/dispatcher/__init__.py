@@ -57,7 +57,8 @@ from strider_console.services.stops import (
 log = logging.getLogger(__name__)
 out = dispatch_outbox.c
 ex = execution.c
-now = sa.text("UTC_TIMESTAMP(6)")
+# 同一数据库时钟既用于 SQL 期限判断，也用于在锁内和已解码的租约时间比较。
+now = sa.literal_column("UTC_TIMESTAMP(6)", type_=sa.DateTime())
 retry = sa.text("UTC_TIMESTAMP(6) + INTERVAL 10 SECOND")
 lease = sa.text("UTC_TIMESTAMP(6) + INTERVAL 30 SECOND")
 # 这些读数只说明暂时没有读到记录，不能抹去此前已发现的残缺记录或创建预留。
@@ -633,7 +634,7 @@ def _observe(
 
             db_now = None
             if runtime_metrics is not None and (start_newly_confirmed or worker.desired_state == "STOP"):
-                db_now = conn.scalar(sa.select(sa.func.utc_timestamp(6)))
+                db_now = conn.scalar(sa.select(now))
             if runtime_metrics is not None and start_newly_confirmed and db_now is not None:
                 metric_events.append(("start_confirm", db_now, current.created_at))
 
@@ -700,7 +701,7 @@ def _prepare_stop(conn, worker, phase, result, *, db_now=None):
         newly_confirmed = stop.phase != "CONFIRMED"
         _write(conn, stop, "CONFIRMED", result)
         confirmed_at = (
-            (db_now or conn.scalar(sa.select(sa.func.utc_timestamp(6))))
+            (db_now or conn.scalar(sa.select(now)))
             if newly_confirmed
             else None
         )
@@ -761,7 +762,7 @@ def _deliver_stop(engine, control, row, ticket, *, runtime_metrics=None) -> str:
                 return outcome
             _write(conn, stop, phase, result)
             if runtime_metrics is not None and phase == "CONFIRMED":
-                db_now = conn.scalar(sa.select(sa.func.utc_timestamp(6)))
+                db_now = conn.scalar(sa.select(now))
                 if db_now is not None:
                     metric_events.append(("stop_confirm", worker.id, db_now, stop.created_at))
                     post_exit = conn.scalar(sa.select(ex.exit_status).where(ex.id == worker.id))
