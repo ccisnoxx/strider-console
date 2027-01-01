@@ -209,6 +209,30 @@ def test_group_rollback_preserves_claims_and_retry_settles_once(console_engine):
             assert _held(conn) == 0
 
 
+@pytest.mark.parametrize("same_route", [True, False])
+def test_group_start_slots_match_due_members(console_engine, same_route):
+    with console_engine.begin() as conn:
+        snap = _prepare(conn, group=True)
+        if same_route:
+            conn.execute(execution.update().values(namespace=snap["deployment"]["namespace"]))
+        expected = set(conn.scalars(sa.select(dispatch_outbox.c.id)))
+    with patch.object(dispatcher, "send", return_value=None) as send:
+        started = dispatcher.dispatch_starts(console_engine, None)
+    assert {call.args[2].intent_id for call in send.call_args_list} == expected
+    assert started == send.call_count == len(expected) == 2
+
+
+def test_single_start_slot_rechecks_eligibility_without_claiming_its_peer(console_engine):
+    with console_engine.begin() as conn:
+        snap = _prepare(conn, group=True)
+        route = (snap["deployment"]["control_ref"], snap["deployment"]["namespace"])
+        conn.execute(execution.update().values(namespace=route[1]))
+        conn.execute(execution.update().where(execution.c.id == "peer").values(desired_state="STOP"))
+    assert dispatcher.claim(console_engine, route=route, intent_id="peer_start") is None
+    ticket = dispatcher.claim(console_engine, route=route)
+    assert ticket and ticket.intent_id != "peer_start"
+
+
 def test_local_plan_incompatibility_is_rejected_before_send(console_engine):
     with console_engine.begin() as conn:
         _prepare(conn, recovery=True)

@@ -37,7 +37,6 @@ from strider_console.models import (
     dispatch_outbox,
     execution,
     resource_claim,
-    run_event,
 )
 from strider_console.scheduler import tick
 from strider_console.services.evidence import (
@@ -72,7 +71,7 @@ class Claim:
     epoch: int
 
 
-def claim(engine: sa.Engine, *, route: RouteKey | None = None) -> Claim | None:
+def claim(engine: sa.Engine, *, route: RouteKey | None = None, intent_id: str | None = None) -> Claim | None:
     """短事务，只领取未发送或已过期且尚未进入 SENDING 的 START。"""
     conditions = [
         out.action == "START",
@@ -85,6 +84,8 @@ def claim(engine: sa.Engine, *, route: RouteKey | None = None) -> Claim | None:
     ]
     if route is not None:
         conditions.extend((ex.control_ref == route[0], ex.namespace == route[1]))
+    if intent_id is not None:
+        conditions.append(out.id == intent_id)
     with engine_db_lock(engine):
         with engine.begin() as conn:
             row = conn.execute(
@@ -756,7 +757,6 @@ def _deliver_stop(engine, control, row, ticket, *, runtime_metrics=None) -> str:
             stop = lock_intent(conn, worker.id, "STOP")
             if worker.superseded or stop.phase != "SENDING" or stop.claim_epoch != ticket.epoch:
                 return outcome
-            was_stop_unverified = worker.desired_state == "STOP" and worker.exit_status != "VERIFIED"
             if phase == "CONFIRMED" and not _record_control(conn, worker, row, result, settlement):
                 return outcome
             _write(conn, stop, phase, result)
@@ -1058,17 +1058,20 @@ def dispatch_starts(
         )
         with engine_db_lock(engine):
             with engine.connect() as conn:
-                due_routes = [
-                    (ref, ns)
-                    for ref, ns in conn.execute(
-                        sa.select(ex.control_ref, ex.namespace)
-                        .distinct()
+                # 只给到期的 START 分配槽位。每条路由只有一个成员时，按主键领取，
+                # 避免不同节点争扫同一个到期索引并被 SKIP LOCKED 跳过。
+                due = {
+                    (ref, ns): (count, intent if count == 1 else None)
+                    for ref, ns, count, intent in conn.execute(
+                        sa.select(ex.control_ref, ex.namespace, sa.func.count(), sa.func.min(out.id))
                         .select_from(dispatch_outbox.join(execution))
                         .where(~ex.superseded, out.action == "START", due_start)
-                    ).all()
-                ]
-        ordered = rt.order_routes("start", due_routes)
-        quotas = allocate_quotas(ordered, active_policy.start_batch_limit)
+                        .group_by(ex.control_ref, ex.namespace)
+                    )
+                }
+        ordered = rt.order_routes("start", list(due))
+        limits = [(route, min(cap, due[route][0]) if cap is not None else due[route][0]) for route, cap in ordered]
+        quotas = allocate_quotas(limits, active_policy.start_batch_limit)
         # 按路由配额生成交错槽位，待拿到路由并发名额后再短事务 claim，避免未派出条目提前占住 30s 租约。
         buckets: list[tuple[RouteKey, list[tuple[RouteKey, int]]]] = [
             (route, [(route, slot) for slot in range(quota)]) for route, quota in quotas
@@ -1076,7 +1079,8 @@ def dispatch_starts(
         items = interleave_by_route(buckets)
 
         def _claim_and_send(route: RouteKey, _slot_item: tuple[RouteKey, int]) -> str:
-            ticket = claim(engine, route=route)
+            # 统计仅用于排程。领取时仍在短事务内重新核验路由、意图、期望状态和期限。
+            ticket = claim(engine, route=route, intent_id=due[route][1])
             if ticket is None:
                 return OUTCOME_NOOP
             return send(engine, control, ticket, runtime_metrics=runtime_metrics)
