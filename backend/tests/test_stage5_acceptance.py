@@ -32,12 +32,12 @@ from strider_console.metrics import FORBIDDEN_LABELS, MetricsServer, collect_pla
 from strider_console.models import (
     crawl_run,
     deployment,
+    dispatch_outbox,
     execution,
     job,
     project,
     release,
     resource_claim,
-    run_event,
     trigger_record,
 )
 from strider_console.node_agent import NodeAgent, NodeConfig
@@ -683,7 +683,7 @@ def test_stage5_mysql_innodb_migration_and_concurrent_locks_gate():
         assert health.get_json() == {"database": "ok", "revision": PLATFORM_SCHEMA_REVISION}
 
         # 准备满足 MySQL 8.4 外键与触发器约束的隔离测试父记录（仅在 finally 释放 resource_claim，不删除只追加表）
-        from datetime import UTC, datetime
+        from strider_console.services.snapshots import persist_start
 
         suffix = uuid4().hex[:8]
         proj_id = f"p_s5m_{suffix}"
@@ -755,40 +755,23 @@ def test_stage5_mysql_innodb_migration_and_concurrent_locks_gate():
                     response={"decision": "ACCEPTED"},
                 )
             )
-            conn.execute(
-                crawl_run.insert().values(
-                    id=run_id,
-                    trigger_id=trig_id,
-                    runtime_run_id=f"rt_{run_id}",
-                    snapshot=snap,
-                )
-            )
-            if exec_id is not None:
+            if exec_id is None:
                 conn.execute(
-                    execution.insert().values(
-                        id=exec_id,
-                        crawl_run_id=run_id,
-                        control_run_id=f"ctrl_{run_id}",
-                        role="solo",
-                        slot=0,
-                        attempt=1,
-                        control_ref="ctrl_s5m",
-                        namespace=f"ns_s5m_{suffix}",
+                    crawl_run.insert().values(
+                        id=run_id, trigger_id=trig_id, runtime_run_id=f"rt_{run_id}", snapshot=snap
                     )
                 )
-                if claims is not None:
-                    conn.execute(
-                        run_event.insert().values(
-                            id=f"ev_{uuid4().hex}",
-                            crawl_run_id=run_id,
-                            execution_id=exec_id,
-                            source="console",
-                            owner_epoch=0,
-                            event_key="0:intent:START",
-                            occurred_at=datetime.now(UTC).replace(tzinfo=None),
-                            payload={"claims": claims},
-                        )
-                    )
+                return
+
+            # 诊断先于注销取得会话锁时，会核对已确认的 START、冻结身份和原始占用代次。
+            assert claims
+            snap.update(trigger_id=trig_id, runtime_run_id=f"rt_{run_id}",
+                        execution_id=exec_id, control_run_id=f"ctrl_{run_id}")
+            snap["deployment"].update(control_ref="ctrl_s5m", namespace=f"ns_s5m_{suffix}")
+            intent_id = f"start_{run_id}"
+            persist_start(conn, snap, intent_id)
+            conn.execute(dispatch_outbox.update().where(dispatch_outbox.c.id == intent_id).values(phase="CONFIRMED"))
+            triggers.attach_claims(conn, run_id, exec_id, claims, 1)
 
         # 1. 下划线转义与基础互斥验证
         run_a = f"run_a_{suffix}"
@@ -897,6 +880,7 @@ def test_stage5_mysql_innodb_migration_and_concurrent_locks_gate():
         assert len(busies) == workers_n - 1
         win_run, win_gens = winners[0]
 
+        k_diag = resources.job_slot(base_job_id)
         k_inh_job = resources.job_slot(f"job_inh_{suffix}")
         k_inh_tbl = resources.mysql_key("s5_inh", f"db_{suffix}", "inherit_target")
         try:
@@ -989,11 +973,6 @@ def test_stage5_mysql_innodb_migration_and_concurrent_locks_gate():
                 inh_gens = resources.reserve(conn, inh_job_id, [k_inh_job, k_inh_tbl])
                 _seed_fk_run(conn, inh_run, exec_id=inh_exec, claims=inh_gens)
                 _seed_fk_run(conn, inh_rival)
-                conn.execute(
-                    resource_claim.update()
-                    .where(resource_claim.c.resource_key.in_(inh_gens))
-                    .values(crawl_run_id=inh_run, reason="innodb_inherit_seed")
-                )
                 # 模拟核实退出后先释放计算槽，保留业务表占用以待恢复继承
                 resources.release_claims(conn, inh_run, {k_inh_job: inh_gens[k_inh_job]})
                 inh_worker = conn.execute(sa.select(execution).where(execution.c.id == inh_exec)).one()
@@ -1097,7 +1076,8 @@ def test_stage5_mysql_innodb_migration_and_concurrent_locks_gate():
 
             diag_run = f"run_diag_{suffix}"
             with engine.begin() as conn:
-                _seed_fk_run(conn, diag_run, exec_id=f"ex_diag_{suffix}")
+                diag_claims = resources.reserve(conn, base_job_id, [k_diag])
+                _seed_fk_run(conn, diag_run, exec_id=f"ex_diag_{suffix}", claims=diag_claims)
                 diag_uid = access.create_account(
                     conn, f"s5_diag_{suffix}", "StrongPass_12345678!"
                 )
@@ -1114,7 +1094,8 @@ def test_stage5_mysql_innodb_migration_and_concurrent_locks_gate():
                 diag_admin_sess = access.authenticate(
                     conn, f"Bearer {diag_admin_tok}", "member.grant"
                 )
-            for round_idx in range(10):
+            # 两端先后顺序各固定验证一次，另做原有的十轮并发竞争。
+            for round_idx in range(12):
                 with engine.begin() as conn:
                     access.set_role(conn, diag_admin_sess, proj_id, "prod", diag_uid, "operator")
                     tok = access.login(conn, f"s5_diag_{suffix}", "StrongPass_12345678!")["access_token"]
@@ -1130,42 +1111,51 @@ def test_stage5_mysql_innodb_migration_and_concurrent_locks_gate():
                             state="PENDING",
                         )
                     )
+
+                def _claim():
+                    with _patch.object(_diag, "inspect_object", return_value=("DONE", "ok", {"items": []})):
+                        _diag.process_one(engine, control=object())
+
+                def _logout():
+                    with engine.begin() as c:
+                        access.logout(c, sess)
+
                 b_diag = threading.Barrier(2)
                 diag_errs: list[BaseException] = []
 
-                def _do_logout(s=sess):
+                def _compete(operation):
                     try:
                         b_diag.wait(timeout=10.0)
-                        with engine.begin() as c:
-                            access.logout(c, s)
+                        operation()
                     except BaseException as exc:
                         with guard:
                             diag_errs.append(exc)
 
-                def _do_claim():
-                    try:
-                        b_diag.wait(timeout=10.0)
-                        with _patch.object(_diag, "inspect_object", return_value=("DONE", "ok", {"items": []})):
-                            _diag.process_one(engine, control=object())
-                    except BaseException as exc:
-                        with guard:
-                            diag_errs.append(exc)
-
-                t_lo = threading.Thread(target=_do_logout)
-                t_cl = threading.Thread(target=_do_claim)
-                t_lo.start()
-                t_cl.start()
-                t_lo.join(timeout=10.0)
-                t_cl.join(timeout=10.0)
+                if round_idx == 0:
+                    _claim()
+                    _logout()
+                elif round_idx == 1:
+                    _logout()
+                    _claim()
+                else:
+                    threads = [threading.Thread(target=_compete, args=(op,)) for op in (_logout, _claim)]
+                    for thread in threads:
+                        thread.start()
+                    for thread in threads:
+                        thread.join(timeout=10.0)
+                    assert all(not thread.is_alive() for thread in threads)
                 assert not diag_errs, f"InnoDB logout/diagnostics race failed on round {round_idx}: {diag_errs!r}"
                 with engine.connect() as conn:
-                    st = conn.scalar(sa.select(_diag_op.c.state).where(_diag_op.c.id == op_id))
-                assert st in ("DONE", "REJECTED")
+                    result = conn.execute(sa.select(_diag_op).where(_diag_op.c.id == op_id)).one()
+                assert result.session_ref is None
+                assert (result.state, result.reason) in {("DONE", "ok"), ("REJECTED", "unauthenticated")}
+                if round_idx < 2:
+                    assert result.state == ("DONE" if round_idx == 0 else "REJECTED")
         finally:
             with engine.begin() as conn:
                 conn.execute(
                     resource_claim.update()
-                    .where(resource_claim.c.resource_key.in_([k_t1, k_t2, k_inh_job, k_inh_tbl]))
+                    .where(resource_claim.c.resource_key.in_([k_t1, k_t2, k_inh_job, k_inh_tbl, k_diag]))
                     .values(crawl_run_id=None, reason=None)
                 )
     finally:

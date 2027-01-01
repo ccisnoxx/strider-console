@@ -257,6 +257,8 @@ def execute(case, api, engine, job, supervisor):
         assert time.monotonic() < until
         supervisor.process_once()
     end = supervisor.store.get(cid)
+    if case == "stop":
+        assert end.terminal_receipt["status"] == end.terminal_receipt["run_result"]["execution_status"] == "stopped"
     proof = end.exit_proof
     assert proof.matches(end) and proof.source == "local_process.poll"
     assert proof.execution_ref == current.execution_ref == f"pid:{current.pid}"

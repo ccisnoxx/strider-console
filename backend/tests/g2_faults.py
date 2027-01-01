@@ -468,14 +468,24 @@ class Check:
         with self.engine.connect() as conn:
             return conn.scalar(sa.select(sa.text('UTC_TIMESTAMP(6)'))) >= row.scheduled_at
 
+    def kill_during_fetch(self, cid):
+        # 心跳只能证明启动。阻塞本次 HTTP 响应，确保强制退出时还未写入终态回执。
+        self.block_orders = True
+        try:
+            record = g2.launch(self.agent, cid)
+            assert self.fetching.wait(8)
+            ident = record.execution_ref[7:]
+            assert docker('kill', ident) == ident
+            g2.finish(self.agent, cid, 137)
+        finally:
+            self.release_orders.set()
+            self.block_orders = False
+
     def exhaust(self, child):
         cid = child.control_run_id
         if not self.store.get(cid):
             g1.dispatch()
-        rec = g2.launch(self.agent, cid)
-        ident = rec.execution_ref[7:]
-        assert docker('kill', ident) == ident
-        g2.finish(self.agent, cid, 137)
+        self.kill_during_fetch(cid)
         g1.dispatch()
         for _ in range(2):
             auto.process_auto_recovery(self.engine, self.ctrl)
@@ -776,24 +786,16 @@ class Check:
 
     def next_window(self, charged):
         # 复用同一作业的窗口额度，独立受理第二个根运行，在首条响应到达前制造第二次失败。
-        self.block_orders = True
-        try:
-            receipt = self.api.call(f'/jobs/{self.job}/runs', dict(parameters={'scenario': 1}), 202,
-                                    **{'Idempotency-Key': 'second-'+self.case})
-            assert receipt['decision'] == 'ACCEPTED'
-            rid = receipt['crawl_run_id']
-            assert rid != self.rid
-            other, = self.rows(crawl_run, crawl_run.c.id == rid)
-            assert other.snapshot['auto_recovery_policy']['window_max_restarts'] == 1
-            g1.dispatch()
-            cid = other.snapshot['control_run_id']
-            record = g2.launch(self.agent, cid)
-            assert self.fetching.wait(8)
-            ident = record.execution_ref[7:]
-            assert docker('kill', ident) == ident
-            g2.finish(self.agent, cid, 137)
-        finally:
-            self.release_orders.set()
+        receipt = self.api.call(f'/jobs/{self.job}/runs', dict(parameters={'scenario': 1}), 202,
+                                **{'Idempotency-Key': 'second-'+self.case})
+        assert receipt['decision'] == 'ACCEPTED'
+        rid = receipt['crawl_run_id']
+        assert rid != self.rid
+        other, = self.rows(crawl_run, crawl_run.c.id == rid)
+        assert other.snapshot['auto_recovery_policy']['window_max_restarts'] == 1
+        g1.dispatch()
+        cid = other.snapshot['control_run_id']
+        self.kill_during_fetch(cid)
         g1.dispatch()
         auto.schedule_auto_recoveries(self.engine)
         other_ar, = self.rows(auto_recovery_attempt, auto_recovery_attempt.c.crawl_run_id == rid)

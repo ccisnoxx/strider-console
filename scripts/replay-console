@@ -34,6 +34,7 @@ DRIVERS = {
     "c10": ("c10_chain", "c10_worker", "task batch taskrerun taskdrift tasktakeover batchtakeover batchpeer tasknodes taskunsettled batchunsettled taskpending batchpending taskpartial batchpartial taskempty batchdue taskexpired batchexpired tasklost taskack batchprior"),
 }
 SUITES = ("special", "scale", *DRIVERS)
+DATABASE_SUITES = frozenset((*DRIVERS, "ci", "extended"))
 
 
 def verify_results(expected, xml):
@@ -93,7 +94,7 @@ def suite_cases(suite):
     return replay_cases() if suite == "ci" else extended_cases()
 
 
-def wait_for_mysql(name, *, runtime_label):
+def wait_for_mysql(name, *, suite, runtime_label):
     # 初始化阶段只监听 socket。等正式进程响应 TCP，再从本机 socket 读取配置。
     # 将原有 90 次探测放在同一次 exec 内，避免反复创建 Docker 客户端和执行会话。
     docker("exec", name, "sh", "-ec", """
@@ -104,14 +105,15 @@ def wait_for_mysql(name, *, runtime_label):
             sleep 1
         done
     """, timeout=100)
-    if runtime_label:
+    if runtime_label is not None:
         settings = docker("exec", name, "mysql", "--protocol=socket", "--user=root", "-BN", "-e",
                           "SELECT @@innodb_log_writer_threads, @@innodb_log_buffer_size, "
                           "@@innodb_flush_log_at_trx_commit, @@sync_binlog, @@performance_schema, "
-                          "@@innodb_buffer_pool_size")
-        if settings.split() != ["0", "8388608", "1", "1", "1", "50331648"]:
+                          "@@innodb_buffer_pool_size, @@innodb_file_per_table")
+        per_table = "1" if suite == "extended" else "0"
+        if settings.split() != ["0", "8388608", "1", "1", "1", "50331648", per_table]:
             raise RuntimeError(f"实机 MySQL 写入或监测配置不符 {settings}")
-        print("MYSQL_RUNTIME", runtime_label, settings, flush=True)
+        print("MYSQL_RUNTIME", runtime_label or suite, settings, flush=True)
 
 
 def replay(suite, expected, current, services, output):
@@ -123,6 +125,9 @@ def replay(suite, expected, current, services, output):
     is_pytest = suite not in DRIVERS
     docker_only = suite == "ci" and all(map(docker_worker_case, expected))
     env = {}
+    if hosted and suite in DATABASE_SUITES:
+        # 仅在已验证 CA 目录的当前重放镜像中按需加载。显式指定的独占库 CA 保持不变。
+        env["SSL_CERT_FILE"] = ""
     if is_pytest:
         env.update(CONSOLE_C03_DOCKER_IMAGE=image, CONSOLE_C03_CONTROLLER=client)
     else:
@@ -151,24 +156,29 @@ def replay(suite, expected, current, services, output):
         else:
             aliases = ["g1db", "g1ctrl", "g1biz"]
             options = ["-e", "MYSQL_ROOT_PASSWORD", "-e", "MYSQL_ROOT_HOST=%"]
-        buffered_volume = hosted and (suite == "ci" or suite in DRIVERS)
+        buffered_volume = hosted and suite in DATABASE_SUITES
         for alias in aliases:
             name = network + "-" + alias
             mysql = alias == "g1db"
             args = []
             if mysql:
-                # 匿名卷由 rm -fv 回收。保留扩展组限时核账的内存目录。
+                # 匿名卷由 rm -fv 回收。
                 args.extend(["-v", "/var/lib/mysql"] if buffered_volume else ["--tmpfs", "/var/lib/mysql:rw"])
                 args.extend(options)
+                if buffered_volume:
+                    # 单控制器的小库限制 glibc 分配区，避免各个连接线程分别保留空闲堆。
+                    args.extend(["-e", "MALLOC_ARENA_MAX=2"])
             args.append(services["mysql_image" if mysql else "redis_image"])
-            if mysql and hosted and (suite in DRIVERS or suite in ("ci", "extended")):
+            if mysql and buffered_volume:
                 # 每套独立库只服务一个控制器。让提交线程直接写 redo，保留刷盘和锁监测。
                 args.extend(["--innodb-log-writer-threads=OFF", "--innodb-log-buffer-size=8M"])
                 pool = "32M" if suite in DRIVERS else "48M"
                 args.append("--innodb-buffer-pool-size=" + pool)
-                if buffered_volume:
-                    # 通过可回收的文件缓存重复读取已写入的收据，提交仍同步刷盘。
-                    args.extend(["--innodb-redo-log-capacity=32M", "--innodb-flush-method=fsync"])
+                # fsync 保留逐笔同步，同时让限时核账可从可回收的文件缓存重复读取。
+                args.extend(["--innodb-redo-log-capacity=32M", "--innodb-flush-method=fsync"])
+                if suite != "extended":
+                    # 在各实例内部复用表空间。扩展组须逐表计量，仍保留独立文件。
+                    args.append("--innodb-file-per-table=OFF")
             if is_pytest:
                 args.extend(["--collation-server=utf8mb4_0900_bin", "--default-time-zone=+00:00",
                              "--log-bin-trust-function-creators=1"])
@@ -178,7 +188,8 @@ def replay(suite, expected, current, services, output):
             stack.callback(docker, "rm", "-fv", ident)
             docker("start", ident)
         if is_pytest and not docker_only:
-            wait_for_mysql(name, runtime_label=output.name if hosted and suite in ("ci", "extended") else None)
+            verify_runtime = hosted and suite in ("ci", "extended")
+            wait_for_mysql(name, suite=suite, runtime_label=output.name if verify_runtime else None)
             if hosted and suite == "ci":
                 # 只共享该独占实例的公开 CA 证书，随 socket 卷一起销毁。
                 ca = "/var/run/mysqld/c06-ca.pem"
@@ -292,6 +303,10 @@ def main():
         service_images.append(spec["services"]["redis_image"])
     with replay_image(ROOT, args.wheel, base, spec, service_images=service_images,
                       require_digest=not set(suites) <= {"ci", "extended"}) as current:
+        if os.environ.get("RUNNER_ENVIRONMENT") == "github-hosted" and DATABASE_SUITES.intersection(suites):
+            # 按实际镜像 ID 验证一次。缺失证书或目录不可用时，不启动任何重放分组。
+            print(docker("run", "--rm", "--network", "none", current.id, "python", "backend/tests/replay_ca.py"),
+                  flush=True)
         scale_seconds = None
         for suite in suites:
             measurement = nullcontext()

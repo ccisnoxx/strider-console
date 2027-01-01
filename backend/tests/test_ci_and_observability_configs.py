@@ -37,6 +37,32 @@ def test_replay_image_defaults_match_release_manifest():
     assert defaults["REDIS_IMAGE"] == manifest["services"]["redis_image"]
 
 
+def test_replay_ca_requires_all_indexed_roots(tmp_path):
+    import ssl
+    from tests.replay_ca import verify_ca_directory
+
+    # 对照本机两个公开根证书，不读写任何私钥或系统目录。
+    first, second = ssl.create_default_context().get_ca_certs(binary_form=True)[:2]
+    pem = ssl.DER_cert_to_PEM_cert
+    bundle = tmp_path / "bundle"
+    bundle.write_text(pem(first) + pem(second))
+    directory = tmp_path / "certs"
+    directory.mkdir()
+    for i, der in enumerate((first, second)):
+        (directory / f"{i}.pem").write_text(pem(der))
+    subprocess.run(["openssl", "rehash", directory], check=True)
+    assert verify_ca_directory(bundle, directory) == 2
+    (directory / "1.pem").write_text(pem(first))
+    with pytest.raises(ValueError, match="不一致"):
+        verify_ca_directory(bundle, directory)
+    (directory / "1.pem").unlink()
+    with pytest.raises(FileNotFoundError):
+        verify_ca_directory(bundle, directory)
+    bundle.write_text("")
+    with pytest.raises(ValueError, match="为空"):
+        verify_ca_directory(bundle, directory)
+
+
 @pytest.mark.parametrize(
     ("local", "responses", "delays", "succeeds"),
     [
@@ -137,6 +163,14 @@ def test_github_actions_ci_matches_release_manifest_and_security_invariants():
     ):
         assert required_cmd in ci_text
 
+    backend_steps = jobs["backend-unit-and-offline-gates"]["steps"]
+    builds = next(s for s in backend_steps if "docker build" in s.get("run", ""))
+    assert "if" not in builds
+    for target in ("console", "node-agent"):
+        assert f"docker build -f deploy/compose/{target}.Dockerfile" in builds["run"]
+    assert 'wait "$agent_pid" || status=$?' in builds["run"] and 'exit "$status"' in builds["run"]
+    assert not any("docker build" in step.get("run", "") for step in live_job["steps"])
+
     frontend_e2e_steps = jobs["frontend-e2e"]["steps"]
     setup = next(s for s in frontend_e2e_steps if "ci_playwright.py install" in s.get("run", ""))
     assert "if" not in setup
@@ -146,6 +180,8 @@ def test_github_actions_ci_matches_release_manifest_and_security_invariants():
     assert "github.event_name == 'push'" in save["if"] and "github.ref == 'refs/heads/main'" in save["if"]
     e2e_build_step = next(step for step in frontend_e2e_steps if step.get("name") == "Build UI for Playwright")
     e2e_build_run = e2e_build_step["run"]
+    assert 'wait "$apt_pid" || status=$?' in e2e_build_run
+    assert e2e_build_run.index('exit "$status"') < e2e_build_run.index("ci_playwright.py plan")
     assert e2e_build_run.index("npm --prefix frontend run build") < e2e_build_run.index(
         "python scripts/verify-migration-references --root frontend/dist"
     )
@@ -692,7 +728,7 @@ def test_worker_cpu_metrics_require_a_complete_replay(monkeypatch, tmp_path, cap
 def test_ci_replay_requires_mysql_durability_and_monitoring(monkeypatch, capsys):
     monkeypatch.syspath_prepend(str(ROOT / "scripts"))
     wait = runpy.run_path(str(ROOT / "scripts/replay-console"))["wait_for_mysql"]
-    values = ["0", "8388608", "1", "1", "1", "50331648"]
+    values = ["0", "8388608", "1", "1", "1", "50331648", "0"]
     ready_at = 90
 
     def docker(*args, **kwargs):
@@ -710,19 +746,29 @@ def test_ci_replay_requires_mysql_durability_and_monitoring(monkeypatch, capsys)
         )
 
     monkeypatch.setitem(wait.__globals__, "docker", docker)
-    wait("db", runtime_label=None)
+    wait("db", suite="special", runtime_label=None)
     assert not capsys.readouterr().out
     ready_at = 91
     with pytest.raises(subprocess.CalledProcessError) as failed:
-        wait("db", runtime_label="ci-0")
+        wait("db", suite="ci", runtime_label="ci-0")
     assert "独占 MySQL 未就绪" in failed.value.stderr
     ready_at = 1
-    wait("db", runtime_label="ci-0")
+    wait("db", suite="ci", runtime_label="ci-0")
     assert capsys.readouterr().out.split() == ["MYSQL_RUNTIME", "ci-0", *values]
-    for index, replacement in enumerate(["1", "16777216", "2", "0", "0", "134217728"]):
+    # 串行重放的输出目录可以任意指定，不能影响表空间校验。
+    wait("db", suite="ci", runtime_label="extended")
+    assert capsys.readouterr().out.split() == ["MYSQL_RUNTIME", "extended", *values]
+    wait("db", suite="ci", runtime_label="")
+    assert capsys.readouterr().out.split() == ["MYSQL_RUNTIME", "ci", *values]
+    with pytest.raises(RuntimeError, match="实机 MySQL"):
+        wait("db", suite="extended", runtime_label="result")
+    values[-1] = "1"
+    wait("db", suite="extended", runtime_label="result")
+    assert capsys.readouterr().out.split() == ["MYSQL_RUNTIME", "result", *values]
+    for index, replacement in enumerate(["1", "16777216", "2", "0", "0", "134217728", "0"]):
         old, values[index] = values[index], replacement
         with pytest.raises(RuntimeError, match="实机 MySQL"):
-            wait("db", runtime_label="extended")
+            wait("db", suite="extended", runtime_label="result")
         values[index] = old
     assert not capsys.readouterr().out
 
