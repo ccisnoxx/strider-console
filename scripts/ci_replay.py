@@ -29,12 +29,16 @@ def replay_parts(names, scale_seconds=None, *, shared_mysql=False):
     separate = scale_seconds is not None and scale_seconds >= 11
     if separate and shared_mysql:
         # 慢档实测：约 90s 的小批次搭配 C06 和 Stage5，另一批次接在本地 Worker 后。
-        # Docker 生命周期约 57s，其余时间可承接约 52s 的任务、批次及准入测试。
+        # Docker 组仍有约 8s 空余，接手约 3s 的分页边界，保留 Stage5 独立的 TCP 网络。
         first, local, workers = [], [], []
         for name in names:
             if name.endswith("::test_real_worker_large_settlement[100-local]"):
                 first.insert(0, name)
-            elif docker_worker_case(name) or name.startswith(("backend/tests/test_c10_", "backend/tests/test_c11_")):
+            elif (
+                docker_worker_case(name)
+                or name.startswith(("backend/tests/test_c10_", "backend/tests/test_c11_"))
+                or name.endswith("::test_background_pages_receipts_across_default_limit[50000]")
+            ):
                 workers.append(name)
             elif name.startswith("backend/tests/test_c03_execution.py::"):
                 local.append(name)

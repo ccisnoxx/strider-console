@@ -4,6 +4,7 @@ import shutil
 import socket
 import subprocess
 import time
+from contextlib import ExitStack
 from pathlib import Path
 
 import pytest
@@ -91,19 +92,19 @@ class LocalRedisInstance:
     def stop(self, *, save: bool = True) -> None:
         if self.proc is None:
             return
-        proc = self.proc
         try:
-            if save and proc.poll() is None:
+            if save and self.proc.poll() is None:
                 self.save_rdb()
         finally:
-            if proc.poll() is None:
-                proc.terminate()
-                try:
-                    proc.wait(timeout=5)
-                except subprocess.TimeoutExpired:
-                    proc.kill()
-                    proc.wait(timeout=5)
-            self.proc = None
+            _stop_redis_instances([self])
+
+    def _wait_for_exit(self) -> None:
+        try:
+            self.proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            self.proc.kill()
+            self.proc.wait(timeout=5)
+        self.proc = None
 
     def restart(self, *, save: bool = True) -> str:
         self.stop(save=save)
@@ -122,6 +123,17 @@ class LocalRedisInstance:
         self.start()
         with self.client() as client:
             return client.info("server")["run_id"]
+
+
+def _stop_redis_instances(instances: list[LocalRedisInstance]) -> None:
+    # 先通知本例的所有子进程退出，避免逐个等待 Redis 的定时任务处理信号。
+    # 任一进程等待失败时，其余已登记的进程仍须回收。
+    with ExitStack() as cleanup, ExitStack() as signals:
+        for inst in reversed(instances):
+            if inst.proc is not None:
+                cleanup.callback(inst._wait_for_exit)
+                if inst.proc.poll() is None:
+                    signals.callback(inst.proc.terminate)
 
 
 @pytest.fixture
@@ -146,5 +158,4 @@ def redis_factory(tmp_path):
     try:
         yield _create
     finally:
-        for inst in instances:
-            inst.stop(save=False)
+        _stop_redis_instances(instances)

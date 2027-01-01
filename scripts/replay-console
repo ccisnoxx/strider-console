@@ -114,8 +114,7 @@ def wait_for_mysql(name, *, suite, runtime_label):
                           "@@innodb_redo_log_capacity")
         per_table = "1" if suite == "extended" else "0"
         pool_bytes = "100663296" if suite == "ci" else "50331648"
-        redo_bytes = "134217728" if suite == "ci" else "33554432"
-        if settings.split() != ["0", "8388608", "1", "1", "1", pool_bytes, per_table, "+00:00", "0", redo_bytes]:
+        if settings.split() != ["0", "8388608", "1", "1", "1", pool_bytes, per_table, "+00:00", "0", "134217728"]:
             raise RuntimeError(f"实机 MySQL 写入或监测配置不符 {settings}")
         print("MYSQL_RUNTIME", runtime_label or suite, settings, flush=True)
 
@@ -184,8 +183,8 @@ def replay_environment(suite, expected, current, services, output):
                     args.extend(["--table-open-cache=256", "--table-definition-cache=400"])
                 args.append("--innodb-buffer-pool-size=" + pool)
                 # fsync 保留逐笔同步，同时让限时核账可从可回收的文件缓存重复读取。
-                # 实机组共用日志，避免大批次和并发建库同时挤压检查点。
-                capacity = "128M" if suite == "ci" else "32M"
+                # 两组都有多轮 50 万行写入，给检查点留出足够的日志空间。
+                capacity = "128M" if suite in ("ci", "extended") else "32M"
                 args.extend(["--innodb-redo-log-capacity=" + capacity, "--innodb-flush-method=fsync"])
                 if suite != "extended":
                     # 在各实例内部复用表空间。扩展组须逐表计量，仍保留独立文件。

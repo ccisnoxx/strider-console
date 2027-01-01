@@ -660,6 +660,30 @@ def test_ci_usage_covers_each_hosted_job():
         assert work
 
 
+def test_redis_teardown_reaps_every_child_after_a_wait_failure(tmp_path):
+    from unittest.mock import Mock
+    from tests.conftest import LocalRedisInstance, _stop_redis_instances
+
+    instances = [LocalRedisInstance(tmp_path / str(i), port=1) for i in range(3)]
+    processes = [Mock() for _ in instances]
+
+    def timeout_then_reap(*, timeout):
+        assert timeout == 5 and all(p.terminate.called for p in processes)
+        if not processes[1].kill.called:
+            raise subprocess.TimeoutExpired("redis-server", timeout)
+
+    for inst, proc in zip(instances, processes):
+        inst.proc = proc
+        proc.poll.return_value = None
+    processes[0].wait.side_effect = OSError("wait failed")
+    processes[1].wait.side_effect = timeout_then_reap
+    with pytest.raises(OSError, match="wait failed"):
+        _stop_redis_instances(instances)
+    processes[1].kill.assert_called_once_with()
+    processes[2].wait.assert_called_once_with(timeout=5)
+    assert instances[0].proc is processes[0] and instances[1].proc is instances[2].proc is None
+
+
 def test_ci_replay_staggers_large_workers_without_changing_manifest(monkeypatch):
     monkeypatch.syspath_prepend(str(ROOT / "scripts"))
     from ci_replay import replay_cases, replay_parts
@@ -680,7 +704,9 @@ def test_ci_replay_staggers_large_workers_without_changing_manifest(monkeypatch)
     assert set(left).isdisjoint(right)
 
     left, right, rest = replay_parts(names, 11, shared_mysql=True)
-    assert [len(left), len(right), len(rest)] == [72, 44, 164]
+    assert [len(left), len(right), len(rest)] == [71, 44, 165]
+    assert not any("test_stage5_acceptance.py::" in n for n in rest)
+    assert "backend/tests/test_c06_mysql.py::test_background_pages_receipts_across_default_limit[50000]" in rest
     assert [n for n in rest if n.endswith("docker]")] == [n for n in names if n.endswith("docker]")]
     assert all("/test_c03_execution.py::" in n for n in right)
     assert sorted(left + right + rest) == sorted(names)
@@ -826,10 +852,9 @@ def test_ci_replay_requires_mysql_durability_and_monitoring(monkeypatch, capsys)
     with pytest.raises(RuntimeError, match="实机 MySQL"):
         wait("db", suite="ci", runtime_label="ci")
     values[6] = "1"
-    values[9] = "33554432"
     wait("db", suite="extended", runtime_label="result")
     assert capsys.readouterr().out.split() == ["MYSQL_RUNTIME", "result", *values]
-    for index, replacement in enumerate(["1", "16777216", "2", "0", "0", "134217728", "0", "SYSTEM", "1", "134217728"]):
+    for index, replacement in enumerate(["1", "16777216", "2", "0", "0", "134217728", "0", "SYSTEM", "1", "33554432"]):
         old, values[index] = values[index], replacement
         with pytest.raises(RuntimeError, match="实机 MySQL"):
             wait("db", suite="extended", runtime_label="result")
