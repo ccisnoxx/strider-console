@@ -808,7 +808,14 @@ def test_stage5_mysql_innodb_migration_and_concurrent_locks_gate():
                 for conflicting in (left, key_a, resources.mysql_concurrent_key(*table, "writer")):
                     with pytest.raises(resources.Busy):
                         resources.reserve(conn, base_job_id, [conflicting])
+                # 失败的多键申请必须回滚新行和先前已推进的代次，外层事务还可继续。
+                fresh = resources.job_slot(base_job_id)
+                with pytest.raises(resources.Busy) as busy:
+                    resources.reserve(conn, base_job_id, [fresh, key_x, left])
+                assert busy.value.holder == run_a and not busy.value.overlap
+                assert resources.locked_claims(conn, [fresh, key_x]) == {key_x: (None, gens_x[key_x])}
                 second = resources.reserve(conn, base_job_id, [right])
+                assert resources.locked_claims(conn, [key_a]) == {key_a: (None, gens[key_a])}
                 conn.execute(resource_claim.update().where(resource_claim.c.resource_key == right).values(crawl_run_id=run_b))
                 assert dict(conn.execute(sa.select(resource_claim.c.resource_key, resource_claim.c.crawl_run_id)
                                          .where(resource_claim.c.resource_key.in_([left, right]))).all()) == {
@@ -838,35 +845,24 @@ def test_stage5_mysql_innodb_migration_and_concurrent_locks_gate():
             run_tag = f"run_race_{suffix}_{idx}"
             job_tag = f"job_race_{suffix}_{idx}"
             keys = [k_t1, k_t2] if idx % 2 == 0 else [k_t2, k_t1]
-            barrier.wait(timeout=10.0)
-            for attempt in range(4):
-                try:
-                    with engine.begin() as conn:
-                        claimed = resources.reserve(conn, job_tag, keys)
-                        conn.execute(
-                            resource_claim.update()
-                            .where(resource_claim.c.resource_key.in_(claimed))
-                            .values(crawl_run_id=run_tag, reason="innodb_concurrent_gate")
-                        )
-                    with guard:
-                        winners.append((run_tag, claimed))
-                    return
-                except resources.Busy:
-                    with guard:
-                        busies.append(run_tag)
-                    return
-                except OperationalError as exc:
-                    code = getattr(getattr(exc, "orig", None), "args", (None,))[0]
-                    if code in (1213, 1205) and attempt < 3:
-                        time.sleep(0.02 * (attempt + 1))
-                        continue
-                    with guard:
-                        errors.append(exc)
-                    return
-                except BaseException as exc:
-                    with guard:
-                        errors.append(exc)
-                    return
+            try:
+                with engine.begin() as conn:
+                    # 六条连接均已就绪才首次争抢缺失键，任何数据库异常都必须暴露。
+                    barrier.wait(timeout=10.0)
+                    claimed = resources.reserve(conn, job_tag, keys)
+                    conn.execute(
+                        resource_claim.update()
+                        .where(resource_claim.c.resource_key.in_(claimed))
+                        .values(crawl_run_id=run_tag, reason="innodb_concurrent_gate")
+                    )
+                with guard:
+                    winners.append((run_tag, claimed))
+            except resources.Busy as exc:
+                with guard:
+                    busies.append(exc.holder)
+            except BaseException as exc:
+                with guard:
+                    errors.append(exc)
 
         threads = [threading.Thread(target=_reserve_worker, args=(i,)) for i in range(workers_n)]
         for t in threads:
@@ -879,6 +875,8 @@ def test_stage5_mysql_innodb_migration_and_concurrent_locks_gate():
         assert len(winners) == 1, f"expected exactly 1 winner, got {winners!r}"
         assert len(busies) == workers_n - 1
         win_run, win_gens = winners[0]
+        assert win_gens == {k_t1: 1, k_t2: 1}
+        assert set(busies) == {win_run}
 
         k_diag = resources.job_slot(base_job_id)
         k_inh_job = resources.job_slot(f"job_inh_{suffix}")
