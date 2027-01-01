@@ -123,7 +123,7 @@ def wait_for_mysql(name, *, suite, runtime_label):
         print("MYSQL_RUNTIME", runtime_label or suite, settings, flush=True)
 
 
-def verify_business_mysql(name, label):
+def verify_business_mysql(name, label, digest_slots):
     # 在销毁前检查整组统计。摘要满后新语句会被合在 DIGEST IS NULL 的一行。
     query = (
         "SELECT @@innodb_flush_log_at_trx_commit, @@sync_binlog, @@performance_schema, "
@@ -136,7 +136,7 @@ def verify_business_mysql(name, label):
                       'export MYSQL_PWD="$MYSQL_ROOT_PASSWORD"; exec mysql --protocol=socket --user=root -BN -e "$1"',
                       "check", query)
     values = settings.split()
-    if values[:-1] != ["1", "1", "1", "4096", "256", "YES", "NO", "0"] or int(values[-1]) <= 0:
+    if values[:-1] != ["1", "1", "1", str(digest_slots), "256", "YES", "NO", "0"] or int(values[-1]) <= 0:
         raise RuntimeError(f"业务 MySQL 刷盘、监测或语句摘要不完整 {label} {settings}")
     print("BUSINESS_MYSQL", label, settings, flush=True)
 
@@ -183,6 +183,8 @@ def replay_environment(suite, expected, current, services, output):
             aliases = ["g1db", "g1ctrl", "g1biz"]
             options = ["-e", "MYSQL_ROOT_PASSWORD", "-e", "MYSQL_ROOT_HOST=%"]
         buffered_volume = hosted and suite in DATABASE_SUITES
+        # 每例独立建库，按场景数预留语句摘要。
+        digest_slots = 512 * len(expected) if hosted and suite in DRIVERS else None
         for alias in aliases:
             name = network + "-" + alias
             mysql = alias == "g1db"
@@ -202,9 +204,9 @@ def replay_environment(suite, expected, current, services, output):
                 pool = {"ci": "96M", "extended": "48M"}.get(suite, "32M")
                 if suite != "extended":
                     args.extend(["--table-open-cache=256", "--table-definition-cache=400"])
-                if suite in DRIVERS:
-                    # CI 并行时每库最多 11 个场景。保留摘要统计和逐线程历史，收紧未启用的全局长历史预留。
-                    args.extend(["--performance-schema-digests-size=4096",
+                if digest_slots is not None:
+                    # 保留逐线程历史，收紧未启用的全局长历史预留。
+                    args.extend([f"--performance-schema-digests-size={digest_slots}",
                                  "--performance-schema-events-statements-history-long-size=256"])
                 args.append("--innodb-buffer-pool-size=" + pool)
                 # fsync 保留逐笔同步，同时让限时核账可从可回收的文件缓存重复读取。
@@ -231,8 +233,8 @@ def replay_environment(suite, expected, current, services, output):
                 docker("exec", name, "cp", "/var/lib/mysql/ca.pem", ca)
                 env["CONSOLE_C06_MYSQL_CA"] = ca
         yield network, mounts, env
-        if hosted and suite in DRIVERS:
-            verify_business_mysql(network + "-g1db", output.name or suite)
+        if digest_slots is not None:
+            verify_business_mysql(network + "-g1db", output.name or suite, digest_slots)
 
 
 def replay(suite, expected, current, services, output):

@@ -1031,14 +1031,14 @@ def test_ci_replay_requires_mysql_durability_and_monitoring(monkeypatch, capsys)
     assert not capsys.readouterr().out
 
     verify = replay["verify_business_mysql"]
-    values = ["1", "1", "1", "4096", "256", "YES", "NO", "0", "710"]
+    values = ["1", "1", "1", "2048", "256", "YES", "NO", "0", "1357"]
     monkeypatch.setitem(verify.__globals__, "docker", lambda *args: "\t".join(values))
-    verify("db", "g2-1")
+    verify("db", "g2-1", 2048)
     assert capsys.readouterr().out.split() == ["BUSINESS_MYSQL", "g2-1", *values]
     for index, replacement in enumerate(["2", "0", "0", "10000", "10000", "NO", "YES", "1", "0"]):
         old, values[index] = values[index], replacement
         with pytest.raises(RuntimeError, match="业务 MySQL"):
-            verify("db", "g2-1")
+            verify("db", "g2-1", 2048)
         values[index] = old
     assert not capsys.readouterr().out
 
