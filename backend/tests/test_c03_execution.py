@@ -627,10 +627,17 @@ def test_real_worker_large_settlement(chain, ledger, redis_factory, batch_size, 
     chain.start()
     proc = chain.sup._executions[chain.cid].proc
     started = time.monotonic()
+    # 本场景没有后续命令。等子进程退出，长任务仍定期运行真实 Supervisor 续租和对账。
+    deadline = started + 600
     while proc.poll() is None:
-        assert time.monotonic() - started < 600
-        chain.sup.process_once(timeout=0.1)
+        remaining = deadline - time.monotonic()
+        assert remaining > 0
+        try:
+            proc.wait(timeout=min(1.0, remaining))
+        except subprocess.TimeoutExpired:
+            chain.sup.process_once(timeout=0)
     exited = time.monotonic()
+    assert exited <= deadline
     reaped = os.times()
     count = (500001 + batch_size - 1) // batch_size
     assert proc.returncode == 0 and chain.record().terminal_receipt["run_result"]["succeeded"] == count
