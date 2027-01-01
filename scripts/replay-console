@@ -113,11 +113,12 @@ def wait_for_mysql(name, *, suite, runtime_label):
                           "@@session.time_zone, (SELECT COUNT(*) FROM mysql.time_zone_name), "
                           "@@innodb_redo_log_capacity, @@table_open_cache, @@table_definition_cache, "
                           "@@table_open_cache_instances, @@performance_schema_events_statements_history_long_size, "
-                          "(SELECT ENABLED FROM performance_schema.setup_consumers WHERE NAME='events_statements_history_long')")
+                          "(SELECT ENABLED FROM performance_schema.setup_consumers WHERE NAME='events_statements_history_long'), "
+                          "@@innodb_sync_spin_loops, @@innodb_log_wait_for_flush_spin_hwm")
         per_table = "0" if suite == "ci" else "1"
-        pool_bytes = "50331648" if suite == "scale" else "134217728"
+        pool_bytes = "100663296" if suite == "ci" else "50331648"
         expected = ["0", "8388608", "1", "1", "1", pool_bytes, per_table, "+00:00", "0",
-                    "134217728", "4000", "2000", "16", "256", "NO"]
+                    "134217728", "1024", "400", "1", "256", "NO", "0", "0"]
         if settings.split() != expected:
             raise RuntimeError(f"实机 MySQL 写入或监测配置不符 {settings}")
         print("MYSQL_RUNTIME", runtime_label or suite, settings, flush=True)
@@ -201,18 +202,17 @@ def replay_environment(suite, expected, current, services, output):
             if mysql and buffered_volume:
                 # 让提交线程直接写 redo，保留刷盘和锁监测。
                 args.extend(["--innodb-log-writer-threads=OFF", "--innodb-log-buffer-size=8M"])
-                args.append("--performance-schema-events-statements-history-long-size=256")
+                args.extend(["--performance-schema-events-statements-history-long-size=256",
+                             "--table-open-cache-instances=1", "--table-definition-cache=400"])
                 if digest_slots is not None:
-                    # 业务组每个实例只有一个控制器，共享一个小表缓存。
                     args.extend(["--innodb-buffer-pool-size=16M", "--innodb-redo-log-capacity=32M",
-                                 "--table-open-cache-instances=1", "--table-open-cache=256",
-                                 "--table-definition-cache=400", f"--performance-schema-digests-size={digest_slots}"])
+                                 "--table-open-cache=256", f"--performance-schema-digests-size={digest_slots}"])
                 else:
-                    # 大批量写入完成后还需多轮按序核销，优先保留数据页和表定义。
-                    pool = "48M" if suite == "scale" else "128M"
+                    # 在与 Worker 共享 CPU 的测试机上，争用互斥锁和等待刷盘时让出 CPU。
+                    pool = "96M" if suite == "ci" else "48M"
                     args.extend(["--innodb-buffer-pool-size=" + pool, "--innodb-redo-log-capacity=128M",
-                                 "--table-open-cache=4000", "--table-definition-cache=2000",
-                                 "--table-open-cache-instances=16"])
+                                 "--table-open-cache=1024", "--innodb-sync-spin-loops=0",
+                                 "--innodb-log-wait-for-flush-spin-hwm=0"])
                 args.append("--innodb-flush-method=fsync")
                 if suite not in ("extended", "scale"):
                     # 业务与实机组在同一实例内部复用表空间。扩展组仍需逐表计量。
