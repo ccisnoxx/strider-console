@@ -999,8 +999,8 @@ def test_ci_replay_requires_mysql_durability_and_monitoring(monkeypatch, capsys)
     monkeypatch.syspath_prepend(str(ROOT / "scripts"))
     replay = runpy.run_path(str(ROOT / "scripts/replay-console"))
     wait = replay["wait_for_mysql"]
-    values = ["0", "8388608", "1", "1", "1", "100663296", "0", "+00:00", "0", "268435456",
-              "1024", "400", "1", "256", "NO"]
+    values = ["0", "8388608", "1", "1", "1", "134217728", "0", "+00:00", "0", "134217728",
+              "4000", "2000", "16", "256", "NO"]
     ready_at = 90
 
     def docker(*args, **kwargs):
@@ -1034,21 +1034,21 @@ def test_ci_replay_requires_mysql_durability_and_monitoring(monkeypatch, capsys)
     assert capsys.readouterr().out.split() == ["MYSQL_RUNTIME", "ci", *values]
     with pytest.raises(RuntimeError, match="实机 MySQL"):
         wait("db", suite="extended", runtime_label="result")
-    for index, replacement in ((5, "50331648"), (10, "4000"), (11, "2000"), (12, "16"), (13, "10000"), (14, "YES")):
+    for index, replacement in ((5, "50331648"), (10, "256"), (11, "400"), (12, "1"), (13, "10000"), (14, "YES")):
         old, values[index] = values[index], replacement
         with pytest.raises(RuntimeError, match="实机 MySQL"):
             wait("db", suite="ci", runtime_label="ci")
         values[index] = old
-    values[5:7] = ["50331648", "1"]
+    values[6] = "1"
     with pytest.raises(RuntimeError, match="实机 MySQL"):
         wait("db", suite="scale", runtime_label="scale")
-    values[9] = "134217728"
+    values[5] = "50331648"
     wait("db", suite="scale", runtime_label="scale")
     assert capsys.readouterr().out.split() == ["MYSQL_RUNTIME", "scale", *values]
-    values[9] = "268435456"
+    values[5] = "134217728"
     wait("db", suite="extended", runtime_label="result")
     assert capsys.readouterr().out.split() == ["MYSQL_RUNTIME", "result", *values]
-    for index, replacement in enumerate(["1", "16777216", "2", "0", "0", "134217728", "0", "SYSTEM", "1", "33554432"]):
+    for index, replacement in enumerate(["1", "16777216", "2", "0", "0", "50331648", "0", "SYSTEM", "1", "33554432"]):
         old, values[index] = values[index], replacement
         with pytest.raises(RuntimeError, match="实机 MySQL"):
             wait("db", suite="extended", runtime_label="result")

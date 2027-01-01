@@ -115,10 +115,9 @@ def wait_for_mysql(name, *, suite, runtime_label):
                           "@@table_open_cache_instances, @@performance_schema_events_statements_history_long_size, "
                           "(SELECT ENABLED FROM performance_schema.setup_consumers WHERE NAME='events_statements_history_long')")
         per_table = "0" if suite == "ci" else "1"
-        pool_bytes = "100663296" if suite == "ci" else "50331648"
-        redo_bytes = "134217728" if suite == "scale" else "268435456"
+        pool_bytes = "50331648" if suite == "scale" else "134217728"
         expected = ["0", "8388608", "1", "1", "1", pool_bytes, per_table, "+00:00", "0",
-                    redo_bytes, "1024", "400", "1", "256", "NO"]
+                    "134217728", "4000", "2000", "16", "256", "NO"]
         if settings.split() != expected:
             raise RuntimeError(f"实机 MySQL 写入或监测配置不符 {settings}")
         print("MYSQL_RUNTIME", runtime_label or suite, settings, flush=True)
@@ -131,7 +130,8 @@ def verify_business_mysql(name, label, digest_slots):
         "@@performance_schema_digests_size, @@performance_schema_events_statements_history_long_size, "
         "(SELECT ENABLED FROM performance_schema.setup_consumers WHERE NAME='statements_digest'), "
         "(SELECT ENABLED FROM performance_schema.setup_consumers WHERE NAME='events_statements_history_long'), "
-        "@@innodb_buffer_pool_size, @@table_open_cache_instances, COUNT(*) - COUNT(DIGEST), COUNT(DIGEST) FROM performance_schema.events_statements_summary_by_digest"
+        "@@innodb_buffer_pool_size, @@table_open_cache_instances, COUNT(*) - COUNT(DIGEST), COUNT(DIGEST) "
+        "FROM performance_schema.events_statements_summary_by_digest"
     )
     settings = docker("exec", name, "sh", "-ec",
                       'export MYSQL_PWD="$MYSQL_ROOT_PASSWORD"; exec mysql --protocol=socket --user=root -BN -e "$1"',
@@ -201,18 +201,18 @@ def replay_environment(suite, expected, current, services, output):
             if mysql and buffered_volume:
                 # 让提交线程直接写 redo，保留刷盘和锁监测。
                 args.extend(["--innodb-log-writer-threads=OFF", "--innodb-log-buffer-size=8M"])
-                # 少量控制器共享表缓存，避免把打开表预算切成多个小分区并重复打开相同表。
-                args.extend(["--table-open-cache-instances=1", "--table-definition-cache=400",
-                             "--performance-schema-events-statements-history-long-size=256"])
+                args.append("--performance-schema-events-statements-history-long-size=256")
                 if digest_slots is not None:
+                    # 业务组每个实例只有一个控制器，共享一个小表缓存。
                     args.extend(["--innodb-buffer-pool-size=16M", "--innodb-redo-log-capacity=32M",
-                                 "--table-open-cache=256", f"--performance-schema-digests-size={digest_slots}"])
+                                 "--table-open-cache-instances=1", "--table-open-cache=256",
+                                 "--table-definition-cache=400", f"--performance-schema-digests-size={digest_slots}"])
                 else:
-                    # 两个批量组各有多轮 50 万行的写入，给检查点留出日志空间。
-                    pool = "96M" if suite == "ci" else "48M"
-                    redo = "128M" if suite == "scale" else "256M"
-                    args.extend(["--innodb-buffer-pool-size=" + pool, "--innodb-redo-log-capacity=" + redo,
-                                 "--table-open-cache=1024"])
+                    # 大批量写入完成后还需多轮按序核销，优先保留数据页和表定义。
+                    pool = "48M" if suite == "scale" else "128M"
+                    args.extend(["--innodb-buffer-pool-size=" + pool, "--innodb-redo-log-capacity=128M",
+                                 "--table-open-cache=4000", "--table-definition-cache=2000",
+                                 "--table-open-cache-instances=16"])
                 args.append("--innodb-flush-method=fsync")
                 if suite not in ("extended", "scale"):
                     # 业务与实机组在同一实例内部复用表空间。扩展组仍需逐表计量。
@@ -234,6 +234,13 @@ def replay_environment(suite, expected, current, services, output):
                 docker("exec", name, "cp", "/var/lib/mysql/ca.pem", ca)
                 env["CONSOLE_C06_MYSQL_CA"] = ca
         yield network, mounts, env
+        if buffered_volume and suite in ("ci", "extended") and not docker_only:
+            # 只取实例累计计数，不记录语句或业务数据。
+            counters = docker("exec", name, "mysql", "--protocol=socket", "--user=root", "-BN", "-e",
+                              "SHOW GLOBAL STATUS WHERE Variable_name IN ('Innodb_buffer_pool_reads', "
+                              "'Innodb_buffer_pool_read_requests', 'Innodb_log_waits', "
+                              "'Table_open_cache_hits', 'Table_open_cache_misses', 'Table_open_cache_overflows')")
+            print("MYSQL_CACHE", suite, json.dumps(dict(line.split() for line in counters.splitlines())), flush=True)
         if digest_slots is not None:
             verify_business_mysql(network + "-g1db", output.name or suite, digest_slots)
 
