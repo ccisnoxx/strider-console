@@ -239,11 +239,8 @@ jobs:
     name: ${{ matrix.name }}
     strategy:
       fail-fast: false
-      max-parallel: 2
       matrix:
         include:
-          - name: Isolated MySQL, Docker and Worker Regression
-            suites: scale ci g1
           - name: Faults and Upgrade Rollback
             suites: faults upgrade
             previous: 73b46ab2655dfa3a69c17ff579a9fe007e871351
@@ -288,6 +285,21 @@ jobs:
             --wheel ".delivery/$wheel" --output "$RUNNER_TEMP/replay"
 
       - *usage_end
+
+  backend-isolated:
+    # 错开前端构建和重放镜像的内存峰值。前端失败时仍独立验收。
+    needs: frontend-build
+    if: ${{ !cancelled() }}
+    name: ${{ matrix.name }}
+    runs-on: ubuntu-26.04-arm
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Isolated MySQL, Docker and Worker Regression
+            suites: scale ci g1
+    steps: *replay_steps
 
   backend-recovery:
     # 前端释放运行器后再创建两套业务库。浏览器验收失败仍须独立执行恢复验收。

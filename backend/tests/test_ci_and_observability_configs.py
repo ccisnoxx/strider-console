@@ -117,7 +117,7 @@ def test_github_actions_ci_matches_release_manifest_and_security_invariants():
     assert [
         name for name, job in ci["jobs"].items()
         for step in job["steps"] if step.get("with", {}).get("wheel-only") == "true"
-    ] == ["backend-replay", "backend-recovery"]
+    ] == ["backend-replay", "backend-isolated", "backend-recovery"]
     jobs = ci["jobs"]
     assert {"frontend-build", "frontend-e2e", "backend-unit-and-offline-gates", "live-mysql8-and-redis7-e2e"} <= set(jobs)
 
@@ -207,16 +207,22 @@ def test_ci_replay_covers_each_suite_once_on_dedicated_runners(monkeypatch):
     assert 'wait "$extended_pid" || status=$?' in extended["run"] and 'exit "$status"' in extended["run"]
     collection = next(s for s in regular["steps"] if "python scripts/ci_replay.py" in s.get("run", ""))
     assert collection["env"]["CONSOLE_A09_SCALE"] == "1" and collection["env"]["CONSOLE_C06_MYSQL_SOCKET"]
-    strategy = replay["strategy"]
-    lanes = strategy["matrix"]["include"]
-    assert strategy["max-parallel"] == len(lanes) == 2 and strategy["fail-fast"] is False
-    assert [lane["suites"] for lane in lanes] == ["scale ci g1", "faults upgrade"]
-    recovery = ci["jobs"]["backend-recovery"]
-    assert recovery["needs"] == "frontend-e2e" and recovery["if"] == "${{ !cancelled() }}"
-    assert recovery["runs-on"] == replay["runs-on"] and recovery["steps"] == replay["steps"]
-    deferred = recovery["strategy"]["matrix"]["include"]
-    assert [lane["suites"] for lane in deferred] == ["g2 c10"]
-    lanes = lanes + deferred
+    assert "needs" not in replay
+    lanes = []
+    for name, prerequisite, suites in (
+        ("backend-replay", None, "faults upgrade"),
+        ("backend-isolated", "frontend-build", "scale ci g1"),
+        ("backend-recovery", "frontend-e2e", "g2 c10"),
+    ):
+        job = ci["jobs"][name]
+        assert job.get("needs") == prerequisite
+        if prerequisite:
+            assert job["if"] == "${{ !cancelled() }}"
+        assert job["runs-on"] == replay["runs-on"] and job["steps"] == replay["steps"]
+        assert job["timeout-minutes"] == 35 and job["strategy"]["fail-fast"] is False
+        lane, = job["strategy"]["matrix"]["include"]
+        assert lane["suites"] == suites
+        lanes.append(lane)
     assert sorted(name for lane in lanes for name in lane["suites"].split()) == sorted(
         [*drivers, "ci", "scale", "upgrade"]
     )
