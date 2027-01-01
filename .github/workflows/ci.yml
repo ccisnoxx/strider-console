@@ -86,12 +86,18 @@ jobs:
           cache: "npm"
           cache-dependency-path: "frontend/package-lock.json"
 
-      - name: Resolve Chromium dependencies from the signed Ubuntu indexes
+      - name: Build UI for Playwright
         id: apt
         run: |
           test "$RUNNER_ENVIRONMENT" = github-hosted
-          npm --prefix frontend ci --no-audit --no-fund
-          sudo apt-get -o Acquire::Languages=none update --error-on=any
+          sudo apt-get -o Acquire::Languages=none update --error-on=any &
+          apt_pid=$!
+          status=0
+          npm --prefix frontend ci --no-audit --no-fund &&
+            npm --prefix frontend run build &&
+            python scripts/verify-migration-references --root frontend/dist || status=$?
+          wait "$apt_pid" || status=$?
+          if (( status != 0 )); then exit "$status"; fi
           python scripts/ci_playwright.py plan
 
       - name: Restore Chromium system packages
@@ -108,11 +114,6 @@ jobs:
           python scripts/ci_playwright.py install
           frontend/node_modules/.bin/playwright install-deps --dry-run chromium
           frontend/node_modules/.bin/playwright install --only-shell chromium
-
-      - name: Build UI for Playwright
-        run: |
-          npm --prefix frontend run build
-          python scripts/verify-migration-references --root frontend/dist
 
       - name: Run Playwright browser E2E & mobile layout smoke tests
         run: |

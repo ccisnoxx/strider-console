@@ -109,8 +109,9 @@ def wait_for_mysql(name, *, runtime_label):
         settings = docker("exec", name, "mysql", "--protocol=socket", "--user=root", "-BN", "-e",
                           "SELECT @@innodb_log_writer_threads, @@innodb_log_buffer_size, "
                           "@@innodb_flush_log_at_trx_commit, @@sync_binlog, @@performance_schema, "
-                          "@@innodb_buffer_pool_size")
-        if settings.split() != ["0", "8388608", "1", "1", "1", "50331648"]:
+                          "@@innodb_buffer_pool_size, @@innodb_file_per_table")
+        per_table = "1" if runtime_label == "extended" else "0"
+        if settings.split() != ["0", "8388608", "1", "1", "1", "50331648", per_table]:
             raise RuntimeError(f"实机 MySQL 写入或监测配置不符 {settings}")
         print("MYSQL_RUNTIME", runtime_label, settings, flush=True)
 
@@ -175,7 +176,9 @@ def replay(suite, expected, current, services, output):
                 args.append("--innodb-buffer-pool-size=" + pool)
                 if buffered_volume:
                     # 通过可回收的文件缓存重复读取已写入的收据，提交仍同步刷盘。
-                    args.extend(["--innodb-redo-log-capacity=32M", "--innodb-flush-method=fsync"])
+                    # 在各实例内部复用表空间。扩展组须逐表计量，仍保留独立文件。
+                    args.extend(["--innodb-redo-log-capacity=32M", "--innodb-flush-method=fsync",
+                                 "--innodb-file-per-table=OFF"])
             if is_pytest:
                 args.extend(["--collation-server=utf8mb4_0900_bin", "--default-time-zone=+00:00",
                              "--log-bin-trust-function-creators=1"])

@@ -180,6 +180,8 @@ def test_github_actions_ci_matches_release_manifest_and_security_invariants():
     assert "github.event_name == 'push'" in save["if"] and "github.ref == 'refs/heads/main'" in save["if"]
     e2e_build_step = next(step for step in frontend_e2e_steps if step.get("name") == "Build UI for Playwright")
     e2e_build_run = e2e_build_step["run"]
+    assert 'wait "$apt_pid" || status=$?' in e2e_build_run
+    assert e2e_build_run.index('exit "$status"') < e2e_build_run.index("ci_playwright.py plan")
     assert e2e_build_run.index("npm --prefix frontend run build") < e2e_build_run.index(
         "python scripts/verify-migration-references --root frontend/dist"
     )
@@ -726,7 +728,7 @@ def test_worker_cpu_metrics_require_a_complete_replay(monkeypatch, tmp_path, cap
 def test_ci_replay_requires_mysql_durability_and_monitoring(monkeypatch, capsys):
     monkeypatch.syspath_prepend(str(ROOT / "scripts"))
     wait = runpy.run_path(str(ROOT / "scripts/replay-console"))["wait_for_mysql"]
-    values = ["0", "8388608", "1", "1", "1", "50331648"]
+    values = ["0", "8388608", "1", "1", "1", "50331648", "0"]
     ready_at = 90
 
     def docker(*args, **kwargs):
@@ -753,7 +755,12 @@ def test_ci_replay_requires_mysql_durability_and_monitoring(monkeypatch, capsys)
     ready_at = 1
     wait("db", runtime_label="ci-0")
     assert capsys.readouterr().out.split() == ["MYSQL_RUNTIME", "ci-0", *values]
-    for index, replacement in enumerate(["1", "16777216", "2", "0", "0", "134217728"]):
+    with pytest.raises(RuntimeError, match="实机 MySQL"):
+        wait("db", runtime_label="extended")
+    values[-1] = "1"
+    wait("db", runtime_label="extended")
+    assert capsys.readouterr().out.split() == ["MYSQL_RUNTIME", "extended", *values]
+    for index, replacement in enumerate(["1", "16777216", "2", "0", "0", "134217728", "0"]):
         old, values[index] = values[index], replacement
         with pytest.raises(RuntimeError, match="实机 MySQL"):
             wait("db", runtime_label="extended")
