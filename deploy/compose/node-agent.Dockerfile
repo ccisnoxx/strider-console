@@ -14,8 +14,6 @@ ENV PYTHONPATH=/console/src \
     PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1
 
-COPY --from=docker-cli /usr/local/bin/docker /usr/local/bin/docker
-
 COPY backend/requirements.txt ./requirements.txt
 COPY release-manifest.json ./release-manifest.json
 COPY backend/src ./src
@@ -23,8 +21,6 @@ COPY scripts/verify-delivery ./scripts/verify-delivery
 COPY ${STRIDER_WHEEL} /tmp/wheels/
 
 RUN set -eu \
-    && command -v docker >/dev/null 2>&1 \
-    && docker --version \
     && wheel="$(find /tmp/wheels -maxdepth 1 -name '*.whl' | head -n 1)" \
     && [ -n "$wheel" ] \
     && python scripts/verify-delivery --manifest /console/release-manifest.json --wheel "$wheel" --verify-file-sha256 \
@@ -33,6 +29,9 @@ RUN set -eu \
     && python -m pip check \
     && python scripts/verify-delivery --manifest /console/release-manifest.json --installed --require-exact-version \
     && rm -rf /tmp/wheels
+
+COPY --from=docker-cli /usr/local/bin/docker /usr/local/bin/docker
+RUN command -v docker >/dev/null 2>&1 && docker --version
 
 RUN groupadd --system console \
     && useradd --system --gid console --home /console --shell /usr/sbin/nologin console \

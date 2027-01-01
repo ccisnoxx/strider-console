@@ -163,40 +163,9 @@ jobs:
         with:
           node-version: "22"
 
-      - name: Build the Console and Node Agent images
-        run: |
-          test "$RUNNER_ENVIRONMENT" = github-hosted
-          docker compose --env-file deploy/production/.env.example -f deploy/production/compose.yaml config --quiet
-          docker compose --env-file deploy/production/.env.example -f deploy/production/node-agent.compose.yaml config --quiet
-          docker build -f deploy/compose/node-agent.Dockerfile -t agent-ci:"$GITHUB_RUN_ID" . &
-          agent_pid=$!
-          status=0
-          docker build -f deploy/compose/console.Dockerfile -t console-ci:"$GITHUB_RUN_ID" . || status=$?
-          wait "$agent_pid" || status=$?
-          exit "$status"
-
-      - name: Test the Console entry points and packaged UI
-        run: |
-          image=$(docker image inspect --format '{{.Id}}' console-ci:"$GITHUB_RUN_ID")
-          echo "CONSOLE_IMAGE $image"
-          docker run --rm --network none "$image" python -m strider_console.dispatcher --help
-          docker run --rm --network none "$image" alembic -c /console/alembic.ini heads | grep -Fx "$(jq -er '.console.schema_revision' release-manifest.json) (head)"
-          container=$(docker create --network none "$image")
-          trap 'docker rm -v "$container"' EXIT
-          docker cp "$container:/console/ui" frontend/dist
-          test -s frontend/dist/index.html
-          python scripts/verify-migration-references --root frontend/dist
-          find frontend/dist -type f -print0 | sort -z | xargs -0 sha256sum | sha256sum
-
-      - name: Smoke-test the isolated Node Agent image
-        run: |
-          image=$(docker image inspect --format '{{.Id}}' agent-ci:"$GITHUB_RUN_ID")
-          echo "NODE_AGENT_IMAGE $image"
-          docker run --rm --network none "$image" python -m strider_console.node_agent --help
-          docker run --rm --network none "$image" docker --version
-
       - name: Provide redis-server for isolated restart tests
         run: |
+          test "$RUNNER_ENVIRONMENT" = github-hosted
           image=$(jq -er '.services.redis_image' release-manifest.json)
           container=$(docker create --network none "$image")
           trap 'docker rm -v "$container"' EXIT
@@ -205,20 +174,71 @@ jobs:
           "$RUNNER_TEMP/redis-bin/redis-server" --version
           echo "$RUNNER_TEMP/redis-bin" >> "$GITHUB_PATH"
 
-      - name: Run backend tests and isolated MySQL receipt budgets
+      - name: Run backend tests alongside image checks and isolated receipt budgets
+        shell: bash
         run: |
+          set -euo pipefail
           test "$RUNNER_ENVIRONMENT" = github-hosted
-          docker context create ci-extended --docker host=unix:///var/run/docker.sock
-          trap 'docker context rm ci-extended' EXIT
-          wheel=$(jq -er '.strider.wheel_filename' release-manifest.json)
-          python scripts/replay-console --context ci-extended --suite extended \
-            --wheel ".delivery/$wheel" --output "$RUNNER_TEMP/extended" >"$RUNNER_TEMP/extended.log" 2>&1 &
+
+          # 只有这条分支使用 Docker。构建与入口核验全部成功且临时容器已回收后才能启动扩展组。
+          # 后台调用已经在子进程中执行，再包一层子 shell 会让外层持有 UI 锁直到扩展组结束。
+          images_and_extended() {
+            docker compose --env-file deploy/production/.env.example -f deploy/production/compose.yaml config --quiet
+            docker compose --env-file deploy/production/.env.example -f deploy/production/node-agent.compose.yaml config --quiet
+            # 只准备扩展组依赖层，与实际重放使用相同的两个输入。此时不启动测试容器。
+            wheel=$(jq -er '.strider.wheel_filename' release-manifest.json)
+            deps=$(mktemp -d "$RUNNER_TEMP/replay-deps.XXXXXX")
+            mkdir "$deps/backend"
+            install -m 644 backend/requirements.txt "$deps/backend/requirements.txt"
+            install -m 644 ".delivery/$wheel" "$deps/$wheel"
+            docker build --target dependencies --output=type=cacheonly -f backend/tests/replay.Dockerfile "$deps" &
+            deps_pid=$!
+            docker build -f deploy/compose/node-agent.Dockerfile -t agent-ci:"$GITHUB_RUN_ID" . &
+            agent_pid=$!
+            status=0
+            docker build -f deploy/compose/console.Dockerfile -t console-ci:"$GITHUB_RUN_ID" . || status=$?
+            wait "$agent_pid" || status=$?
+            wait "$deps_pid" || status=$?
+            if ((status)); then exit "$status"; fi
+
+            (
+              image=$(docker image inspect --format '{{.Id}}' console-ci:"$GITHUB_RUN_ID")
+              echo "CONSOLE_IMAGE $image"
+              docker run --rm --network none "$image" python -m strider_console.dispatcher --help
+              docker run --rm --network none "$image" alembic -c /console/alembic.ini heads | grep -Fx "$(jq -er '.console.schema_revision' release-manifest.json) (head)"
+              container=$(docker create --network none "$image")
+              trap 'docker rm -v "$container"' EXIT
+              docker cp "$container:/console/ui" frontend/dist
+              test -s frontend/dist/index.html
+              python scripts/verify-migration-references --root frontend/dist
+              find frontend/dist -type f -print0 | sort -z | xargs -0 sha256sum | sha256sum
+            )
+
+            echo verified >&3
+            exec 3>&-
+            image=$(docker image inspect --format '{{.Id}}' agent-ci:"$GITHUB_RUN_ID")
+            echo "NODE_AGENT_IMAGE $image"
+            docker run --rm --network none "$image" python -m strider_console.node_agent --help
+            docker run --rm --network none "$image" docker --version
+
+            docker context create ci-extended --docker host=unix:///var/run/docker.sock
+            trap 'docker context rm ci-extended' EXIT
+            python scripts/replay-console --context ci-extended --suite extended \
+              --wheel ".delivery/$wheel" --output "$RUNNER_TEMP/extended"
+          }
+
+          # 先锁定空文件。镜像分支只在 UI 校验通过后写入结果，提前退出会释放锁并留下空文件。
+          ui_status=$(mktemp "$RUNNER_TEMP/ui-status.XXXXXX")
+          exec 3>"$ui_status"
+          python3 -c 'import fcntl; fcntl.flock(3, fcntl.LOCK_EX)'
+          images_and_extended &
           extended_pid=$!
+          exec 3>&-
           status=0
-          PYTHONPATH=backend/src:backend:scripts pytest backend/tests --rootdir=. -p ci_replay \
-            -q --durations=12 --junitxml="$RUNNER_TEMP/backend-tests.xml" || status=$?
+          CI_UI_STATUS="$ui_status" PYTHONPATH=backend/src:backend:scripts pytest backend/tests --rootdir=. -p ci_replay \
+            -q --durations=12 --junitxml="$RUNNER_TEMP/backend-tests.xml" >"$RUNNER_TEMP/backend-tests.log" 2>&1 || status=$?
           wait "$extended_pid" || status=$?
-          cat "$RUNNER_TEMP/extended.log"
+          cat "$RUNNER_TEMP/backend-tests.log"
           exit "$status"
 
       - name: Compare backend passes and isolated cases with full collection
@@ -236,13 +256,16 @@ jobs:
       - *usage_end
 
   backend-replay:
+    # 先独占执行升级回退，再启动两套故障库，错开容量和恢复组建库高峰。
+    needs: frontend-build
+    if: ${{ !cancelled() }}
     name: ${{ matrix.name }}
     strategy:
       fail-fast: false
       matrix:
         include:
           - name: Faults and Upgrade Rollback
-            suites: faults upgrade
+            suites: upgrade faults
             previous: 73b46ab2655dfa3a69c17ff579a9fe007e871351
     runs-on: ubuntu-26.04-arm
     timeout-minutes: 35

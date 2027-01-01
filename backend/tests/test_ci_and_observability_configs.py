@@ -187,6 +187,154 @@ def test_github_actions_ci_matches_release_manifest_and_security_invariants():
     )
 
 
+def test_g1_cold_dispatch_and_current_route(monkeypatch):
+    import sys
+    from unittest.mock import Mock
+
+    monkeypatch.syspath_prepend(str(ROOT / "backend/tests"))
+    import g1_acceptance as g1
+
+    run = Mock()
+    channel = Mock()
+    monkeypatch.setattr(g1.subprocess, "run", run)
+    monkeypatch.setattr(g1, "dispatch_channel", channel)
+    monkeypatch.setenv("CONSOLE_CONTROL_ROUTES", "first")
+    g1.dispatch(cold=True)
+    channel.send_bytes.assert_not_called()
+    run.assert_called_once_with([sys.executable, "-m", "strider_console.dispatcher", "--once"],
+                                check=True, timeout=30)
+
+    channel.recv_bytes.side_effect = [b"done", b"failed"]
+    g1.dispatch()
+    monkeypatch.setenv("CONSOLE_CONTROL_ROUTES", "second")
+    with pytest.raises(RuntimeError, match="未确认完成"):
+        g1.dispatch()
+    routes = [json.loads(call.args[0])["CONSOLE_CONTROL_ROUTES"] for call in channel.send_bytes.call_args_list]
+    assert routes == ["first", "second"]
+    run.assert_called_once()
+
+
+@pytest.mark.parametrize("status", [None, 9])
+def test_dispatch_reaps_failed_process_and_rejects_timeout(monkeypatch, status):
+    from unittest.mock import Mock
+    monkeypatch.syspath_prepend(str(ROOT / "backend/tests"))
+    import replay_driver as driver
+
+    process = Mock(exitcode=status)
+    process.is_alive.return_value = status is None
+    ctx = Mock()
+    ctx.Process.return_value = process
+    error = subprocess.TimeoutExpired if status is None else subprocess.CalledProcessError
+    with pytest.raises(error) as failed:
+        driver.dispatch_once(ctx, {})
+    if status is None:
+        assert failed.value.timeout == 30
+        process.kill.assert_called_once_with()
+        process.join.assert_called_with()
+    else:
+        assert failed.value.returncode == status
+        process.kill.assert_not_called()
+    process.close.assert_called_once_with()
+
+
+def test_backend_waits_for_both_branches_and_propagates_failure(tmp_path):
+    jobs = yaml.safe_load((ROOT / ".github/workflows/ci.yml").read_text())["jobs"]
+    steps = jobs["backend-unit-and-offline-gates"]["steps"]
+    script, = [s["run"] for s in steps if "--suite extended" in s.get("run", "")]
+    # 执行实际的 Bash 控制流，替身只记录外部命令。构建或入口失败时不得启动扩展组。
+    commands = """
+    RUNNER_ENVIRONMENT=github-hosted GITHUB_RUN_ID=123 RUNNER_TEMP=$PWD
+    docker() {
+        case "$*" in
+            "build --target dependencies "*)
+                [[ -s ${!#}/backend/requirements.txt && -s ${!#}/verified.whl ]] || return 9
+                echo deps >> events
+                return "$DEPS" ;;
+            "build "*node-agent*) echo agent >> events; return "$AGENT" ;;
+            "build "*console*) echo console >> events; return "$CONSOLE" ;;
+            "run "*alembic*) echo '0021 (head)' ;;
+            "run "*node_agent*) return "$ENTRY" ;;
+            "cp "*)
+                mkdir -p frontend/dist
+                until [[ -e waiting ]]; do (( SECONDS < 5 )) || return 8; sleep 0.02; done
+                echo ui > frontend/dist/index.html ;;
+            "rm "*) echo clean >> events ;;
+            "context rm "*) echo removed >> events ;;
+        esac
+    }
+    jq() {
+        case "$2" in
+            .strider.wheel_filename) echo verified.whl ;;
+            .console.schema_revision) echo 0021 ;;
+            *) return 1 ;;
+        esac
+    }
+    python() {
+        if [[ $1 == scripts/replay-console ]]; then
+            grep -Fxq clean events || return 2
+            # UI 检查不能反过来等整组扩展测试退出。
+            until [[ -e checked ]]; do (( SECONDS < 5 )) || return 8; sleep 0.02; done
+            echo extended >> events
+            return "$EXTENDED"
+        fi
+    }
+    pytest() {
+        echo host >> events
+        python3 -c '
+import fcntl, os
+from pathlib import Path
+from types import SimpleNamespace
+import ci_replay
+stage = SimpleNamespace(path=ci_replay.TESTS / "test_stage5_acceptance.py")
+if os.environ["EXPECT_UI"] == "1":
+    with open(os.environ["CI_UI_STATUS"]) as f:
+        try:
+            fcntl.flock(f, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        except BlockingIOError:
+            pass
+        else:
+            raise AssertionError("镜像构建期间未锁定 UI")
+    Path("waiting").touch()
+    ci_replay.pytest_runtest_setup(stage)
+    assert Path("frontend/dist/index.html").read_text().strip() == "ui"
+else:
+    try:
+        ci_replay.pytest_runtest_setup(stage)
+    except RuntimeError as exc:
+        assert "UI 未通过" in str(exc)
+    else:
+        raise AssertionError("构建失败后仍采纳 UI")
+Path("checked").touch()
+' || return 3
+        return "$HOST"
+    }
+    export EXPECT_UI=$7 DEPS=$6
+    AGENT=$1 CONSOLE=$2 ENTRY=$3 HOST=$4 EXTENDED=$5
+    """
+    for i, failure in enumerate((None, "agent", "console", "deps", "entry", "host", "extended")):
+        root = tmp_path / str(i)
+        root.mkdir()
+        (root / "backend").mkdir()
+        (root / "backend/requirements.txt").write_text("locked")
+        (root / ".delivery").mkdir()
+        (root / ".delivery/verified.whl").write_text("wheel")
+        states = ["7" if branch == failure else "0" for branch in (
+            "agent", "console", "entry", "host", "extended", "deps"
+        )]
+        (root / "scripts").symlink_to(ROOT / "scripts", target_is_directory=True)
+        build_failed = failure in ("agent", "console", "deps")
+        ready = "0" if build_failed else "1"
+        rc = subprocess.run(["bash", "-c", commands + script, "ci", *states, ready], cwd=root, timeout=10)
+        assert (root / "checked").exists()
+        assert rc.returncode == (7 if failure else 0), failure
+        expected = ["host", "agent", "console", "deps"]
+        if not build_failed:
+            expected.append("clean")
+            if failure != "entry":
+                expected.extend(["extended", "removed"])
+        assert sorted((root / "events").read_text().splitlines()) == sorted(expected)
+
+
 def test_ci_replay_covers_each_suite_once_on_dedicated_runners(monkeypatch):
     monkeypatch.syspath_prepend(str(ROOT / "scripts"))
     from replay_upgrade import PREVIOUS_COMMIT
@@ -199,7 +347,7 @@ def test_ci_replay_covers_each_suite_once_on_dedicated_runners(monkeypatch):
 
     ci = yaml.safe_load((ROOT / ".github/workflows/ci.yml").read_text())
     replay = ci["jobs"]["backend-replay"]
-    assert replay["runs-on"] == "ubuntu-26.04-arm" and "if" not in replay
+    assert replay["runs-on"] == "ubuntu-26.04-arm"
     regular = ci["jobs"]["backend-unit-and-offline-gates"]
     assert "if" not in regular and regular["runs-on"] == "ubuntu-latest"
     extended = next(s for s in regular["steps"] if "--suite extended" in s.get("run", ""))
@@ -207,17 +355,15 @@ def test_ci_replay_covers_each_suite_once_on_dedicated_runners(monkeypatch):
     assert 'wait "$extended_pid" || status=$?' in extended["run"] and 'exit "$status"' in extended["run"]
     collection = next(s for s in regular["steps"] if "python scripts/ci_replay.py" in s.get("run", ""))
     assert collection["env"]["CONSOLE_A09_SCALE"] == "1" and collection["env"]["CONSOLE_C06_MYSQL_SOCKET"]
-    assert "needs" not in replay
     lanes = []
     for name, prerequisite, suites in (
-        ("backend-replay", None, "faults upgrade"),
+        ("backend-replay", "frontend-build", "upgrade faults"),
         ("backend-isolated", "frontend-build", "scale ci g1"),
         ("backend-recovery", "frontend-e2e", "g2 c10"),
     ):
         job = ci["jobs"][name]
         assert job.get("needs") == prerequisite
-        if prerequisite:
-            assert job["if"] == "${{ !cancelled() }}"
+        assert job["if"] == "${{ !cancelled() }}"
         assert job["runs-on"] == replay["runs-on"] and job["steps"] == replay["steps"]
         assert job["timeout-minutes"] == 35 and job["strategy"]["fail-fast"] is False
         lane, = job["strategy"]["matrix"]["include"]
@@ -245,8 +391,8 @@ def test_parallel_replay_keeps_independent_results_and_exclusive_suites(monkeypa
     monkeypatch.delenv("RUNNER_ENVIRONMENT", raising=False)
     run = replay["run_suite"]
 
-    def check(suite, sizes, *, seconds=None, parallel=True):
-        root = tmp_path / f"{suite}-{seconds}-{parallel}"
+    def check(suite, sizes, *, seconds=None, parallel=True, hosted=False):
+        root = tmp_path / f"{suite}-{seconds}-{parallel}-{hosted}"
         root.mkdir()
         barrier = Barrier(len(sizes), timeout=5)
         calls = []
@@ -270,6 +416,12 @@ def test_parallel_replay_keeps_independent_results_and_exclusive_suites(monkeypa
             assert sorted(name for _, names in calls for name in names) == sorted(expected)
         if suite == "ci":
             assert capsys.readouterr().out.splitlines().count("PASS ci ci") == 1
+        if suite in replay["DRIVERS"]:
+            left, right = [names for _, names in sorted(calls)]
+            assert left == expected[::2] and sorted(right) == sorted(expected[1::2])
+            if not hosted:
+                assert right == expected[1::2]
+            return left, right
 
     check("ci", [140, 140])
     check("ci", [140, 140], seconds=8.6)
@@ -280,6 +432,13 @@ def test_parallel_replay_keeps_independent_results_and_exclusive_suites(monkeypa
         check(suite, [(count + 1) // 2, count // 2])
     for suite in ("scale", "special", "extended"):
         check(suite, [len(replay["suite_cases"](suite))])
+
+    monkeypatch.setenv("RUNNER_ENVIRONMENT", "github-hosted")
+    for suite, pair in (("c10", ("tasktakeover", "batchtakeover")), ("g2", ("drain_before", "drain_after")),
+                        ("faults", ("rerun", "fresh"))):
+        count = len(replay["suite_cases"](suite))
+        left, right = check(suite, [(count + 1) // 2, count // 2], hosted=True)
+        assert left.index(pair[0]) != right.index(pair[1])
 
 
 def test_parallel_replay_rejects_incomplete_results_and_waits_for_cleanup(monkeypatch, tmp_path, capsys):
@@ -819,8 +978,9 @@ def test_worker_cpu_metrics_require_a_complete_replay(monkeypatch, tmp_path, cap
 
 def test_ci_replay_requires_mysql_durability_and_monitoring(monkeypatch, capsys):
     monkeypatch.syspath_prepend(str(ROOT / "scripts"))
-    wait = runpy.run_path(str(ROOT / "scripts/replay-console"))["wait_for_mysql"]
-    values = ["0", "8388608", "1", "1", "1", "100663296", "0", "+00:00", "0", "134217728"]
+    replay = runpy.run_path(str(ROOT / "scripts/replay-console"))
+    wait = replay["wait_for_mysql"]
+    values = ["0", "8388608", "1", "1", "1", "100663296", "0", "+00:00", "0", "134217728", "256", "400"]
     ready_at = 90
 
     def docker(*args, **kwargs):
@@ -854,16 +1014,31 @@ def test_ci_replay_requires_mysql_durability_and_monitoring(monkeypatch, capsys)
     assert capsys.readouterr().out.split() == ["MYSQL_RUNTIME", "ci", *values]
     with pytest.raises(RuntimeError, match="实机 MySQL"):
         wait("db", suite="extended", runtime_label="result")
-    values[5] = "50331648"
-    with pytest.raises(RuntimeError, match="实机 MySQL"):
-        wait("db", suite="ci", runtime_label="ci")
-    values[6] = "1"
+    for index, replacement in ((5, "50331648"), (10, "4000"), (11, "2000")):
+        old, values[index] = values[index], replacement
+        with pytest.raises(RuntimeError, match="实机 MySQL"):
+            wait("db", suite="ci", runtime_label="ci")
+        values[index] = old
+    values[5:7] = ["50331648", "1"]
+    del values[10:]
     wait("db", suite="extended", runtime_label="result")
     assert capsys.readouterr().out.split() == ["MYSQL_RUNTIME", "result", *values]
     for index, replacement in enumerate(["1", "16777216", "2", "0", "0", "134217728", "0", "SYSTEM", "1", "33554432"]):
         old, values[index] = values[index], replacement
         with pytest.raises(RuntimeError, match="实机 MySQL"):
             wait("db", suite="extended", runtime_label="result")
+        values[index] = old
+    assert not capsys.readouterr().out
+
+    verify = replay["verify_business_mysql"]
+    values = ["1", "1", "1", "2048", "256", "YES", "NO", "0", "1357"]
+    monkeypatch.setitem(verify.__globals__, "docker", lambda *args: "\t".join(values))
+    verify("db", "g2-1", 2048)
+    assert capsys.readouterr().out.split() == ["BUSINESS_MYSQL", "g2-1", *values]
+    for index, replacement in enumerate(["2", "0", "0", "10000", "10000", "NO", "YES", "1", "0"]):
+        old, values[index] = values[index], replacement
+        with pytest.raises(RuntimeError, match="业务 MySQL"):
+            verify("db", "g2-1", 2048)
         values[index] = old
     assert not capsys.readouterr().out
 

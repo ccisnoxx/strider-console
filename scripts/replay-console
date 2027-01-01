@@ -111,12 +111,34 @@ def wait_for_mysql(name, *, suite, runtime_label):
                           "@@innodb_flush_log_at_trx_commit, @@sync_binlog, @@performance_schema, "
                           "@@innodb_buffer_pool_size, @@innodb_file_per_table, "
                           "@@session.time_zone, (SELECT COUNT(*) FROM mysql.time_zone_name), "
-                          "@@innodb_redo_log_capacity")
+                          "@@innodb_redo_log_capacity" +
+                          (", @@table_open_cache, @@table_definition_cache" if suite == "ci" else ""))
         per_table = "1" if suite == "extended" else "0"
         pool_bytes = "100663296" if suite == "ci" else "50331648"
-        if settings.split() != ["0", "8388608", "1", "1", "1", pool_bytes, per_table, "+00:00", "0", "134217728"]:
+        expected = ["0", "8388608", "1", "1", "1", pool_bytes, per_table, "+00:00", "0", "134217728"]
+        if suite == "ci":
+            expected.extend(["256", "400"])
+        if settings.split() != expected:
             raise RuntimeError(f"实机 MySQL 写入或监测配置不符 {settings}")
         print("MYSQL_RUNTIME", runtime_label or suite, settings, flush=True)
+
+
+def verify_business_mysql(name, label, digest_slots):
+    # 在销毁前检查整组统计。摘要满后新语句会被合在 DIGEST IS NULL 的一行。
+    query = (
+        "SELECT @@innodb_flush_log_at_trx_commit, @@sync_binlog, @@performance_schema, "
+        "@@performance_schema_digests_size, @@performance_schema_events_statements_history_long_size, "
+        "(SELECT ENABLED FROM performance_schema.setup_consumers WHERE NAME='statements_digest'), "
+        "(SELECT ENABLED FROM performance_schema.setup_consumers WHERE NAME='events_statements_history_long'), "
+        "COUNT(*) - COUNT(DIGEST), COUNT(DIGEST) FROM performance_schema.events_statements_summary_by_digest"
+    )
+    settings = docker("exec", name, "sh", "-ec",
+                      'export MYSQL_PWD="$MYSQL_ROOT_PASSWORD"; exec mysql --protocol=socket --user=root -BN -e "$1"',
+                      "check", query)
+    values = settings.split()
+    if values[:-1] != ["1", "1", "1", str(digest_slots), "256", "YES", "NO", "0"] or int(values[-1]) <= 0:
+        raise RuntimeError(f"业务 MySQL 刷盘、监测或语句摘要不完整 {label} {settings}")
+    print("BUSINESS_MYSQL", label, settings, flush=True)
 
 
 @contextmanager
@@ -161,6 +183,8 @@ def replay_environment(suite, expected, current, services, output):
             aliases = ["g1db", "g1ctrl", "g1biz"]
             options = ["-e", "MYSQL_ROOT_PASSWORD", "-e", "MYSQL_ROOT_HOST=%"]
         buffered_volume = hosted and suite in DATABASE_SUITES
+        # 每例独立建库，按场景数预留语句摘要。
+        digest_slots = 512 * len(expected) if hosted and suite in DRIVERS else None
         for alias in aliases:
             name = network + "-" + alias
             mysql = alias == "g1db"
@@ -176,11 +200,14 @@ def replay_environment(suite, expected, current, services, output):
             if mysql and buffered_volume:
                 # 让提交线程直接写 redo，保留刷盘和锁监测。
                 args.extend(["--innodb-log-writer-threads=OFF", "--innodb-log-buffer-size=8M"])
-                # 实机组沿用两套 48 MiB 的总预算，所有控制器复用同一个缓冲池。
+                # 批量写入沿用原缓冲池，限制逐例建库时表和表定义的留存。
                 pool = {"ci": "96M", "extended": "48M"}.get(suite, "32M")
-                if suite in DRIVERS:
-                    # 每个控制器只运行一个场景，限制前面各临时库的打开表及表定义留存。
+                if suite != "extended":
                     args.extend(["--table-open-cache=256", "--table-definition-cache=400"])
+                if digest_slots is not None:
+                    # 保留逐线程历史，收紧未启用的全局长历史预留。
+                    args.extend([f"--performance-schema-digests-size={digest_slots}",
+                                 "--performance-schema-events-statements-history-long-size=256"])
                 args.append("--innodb-buffer-pool-size=" + pool)
                 # fsync 保留逐笔同步，同时让限时核账可从可回收的文件缓存重复读取。
                 # 两组都有多轮 50 万行写入，给检查点留出足够的日志空间。
@@ -206,6 +233,8 @@ def replay_environment(suite, expected, current, services, output):
                 docker("exec", name, "cp", "/var/lib/mysql/ca.pem", ca)
                 env["CONSOLE_C06_MYSQL_CA"] = ca
         yield network, mounts, env
+        if digest_slots is not None:
+            verify_business_mysql(network + "-g1db", output.name or suite, digest_slots)
 
 
 def replay(suite, expected, current, services, output):
@@ -234,6 +263,8 @@ def run_cases(suite, expected, current, output, network, client, mounts, env):
                        "-q", *options, "--junitxml=/tmp/result.xml", *expected]
         else:
             command = [f"backend/tests/{driver}.py", case]
+            if os.environ.get("RUNNER_ENVIRONMENT") == "github-hosted":
+                command.insert(0, "backend/tests/replay_driver.py")
         log_path = output / f"{suite}-{case}.log"
         with controller(image, network, client, mounts, env, command) as ident:
             if suite == "extended":
@@ -266,6 +297,12 @@ def run_suite(suite, current, services, output, parallel, *, scale_seconds=None)
             parts = replay_parts(names, scale_seconds, shared_mysql=hosted_ci)
         else:
             parts = names[::2], names[1::2]
+            if os.environ.get("RUNNER_ENVIRONMENT") == "github-hosted":
+                # 二路原有 fresh / rerun、两个 takeover 和两个 drain 各自重叠。保留所属实例，错开多 Worker 阶段。
+                last = {"faults": "fresh", "c10": "batchtakeover", "g2": "conflict"}.get(suite)
+                if last:
+                    parts[1].remove(last)
+                    parts[1].append(last)
         environment = replay_environment(suite, names, current, services, output / suite) if hosted_ci else nullcontext()
 
         def run_part(index):
