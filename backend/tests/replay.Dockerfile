@@ -1,7 +1,7 @@
 ARG REDIS_IMAGE=redis:7.4.5-bookworm
 ARG PYTHON_IMAGE=python:3.12.11-slim-bookworm
 FROM ${REDIS_IMAGE} AS redis
-FROM ${PYTHON_IMAGE}
+FROM ${PYTHON_IMAGE} AS dependencies
 WORKDIR /app
 ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 PYTEST_DISABLE_PLUGIN_AUTOLOAD=1
 COPY backend/requirements.txt /tmp/
@@ -10,6 +10,8 @@ COPY *.whl /tmp/
 RUN --mount=type=cache,target=/root/.cache/pip \
     python -m pip install --disable-pip-version-check -r /tmp/requirements.txt /tmp/*.whl pytest==9.2.0 \
     && python -m pip check
+
+FROM dependencies
 COPY --from=redis /usr/local/bin/redis-server /usr/local/bin/
 COPY backend/ backend/
 COPY release-manifest.json ./

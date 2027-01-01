@@ -185,11 +185,20 @@ jobs:
           images_and_extended() {
             docker compose --env-file deploy/production/.env.example -f deploy/production/compose.yaml config --quiet
             docker compose --env-file deploy/production/.env.example -f deploy/production/node-agent.compose.yaml config --quiet
+            # 只准备扩展组依赖层，与实际重放使用相同的两个输入。此时不启动测试容器。
+            wheel=$(jq -er '.strider.wheel_filename' release-manifest.json)
+            deps=$(mktemp -d "$RUNNER_TEMP/replay-deps.XXXXXX")
+            mkdir "$deps/backend"
+            install -m 644 backend/requirements.txt "$deps/backend/requirements.txt"
+            install -m 644 ".delivery/$wheel" "$deps/$wheel"
+            docker build --target dependencies --output=type=cacheonly -f backend/tests/replay.Dockerfile "$deps" &
+            deps_pid=$!
             docker build -f deploy/compose/node-agent.Dockerfile -t agent-ci:"$GITHUB_RUN_ID" . &
             agent_pid=$!
             status=0
             docker build -f deploy/compose/console.Dockerfile -t console-ci:"$GITHUB_RUN_ID" . || status=$?
             wait "$agent_pid" || status=$?
+            wait "$deps_pid" || status=$?
             if ((status)); then exit "$status"; fi
 
             (
@@ -214,7 +223,6 @@ jobs:
 
             docker context create ci-extended --docker host=unix:///var/run/docker.sock
             trap 'docker context rm ci-extended' EXIT
-            wheel=$(jq -er '.strider.wheel_filename' release-manifest.json)
             python scripts/replay-console --context ci-extended --suite extended \
               --wheel ".delivery/$wheel" --output "$RUNNER_TEMP/extended"
           }

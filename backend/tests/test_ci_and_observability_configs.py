@@ -219,6 +219,10 @@ def test_backend_waits_for_both_branches_and_propagates_failure(tmp_path):
     RUNNER_ENVIRONMENT=github-hosted GITHUB_RUN_ID=123 RUNNER_TEMP=$PWD
     docker() {
         case "$*" in
+            "build --target dependencies "*)
+                [[ -s ${!#}/backend/requirements.txt && -s ${!#}/verified.whl ]] || return 9
+                echo deps >> events
+                return "$DEPS" ;;
             "build "*node-agent*) echo agent >> events; return "$AGENT" ;;
             "build "*console*) echo console >> events; return "$CONSOLE" ;;
             "run "*alembic*) echo '0021 (head)' ;;
@@ -231,7 +235,13 @@ def test_backend_waits_for_both_branches_and_propagates_failure(tmp_path):
             "context rm "*) echo removed >> events ;;
         esac
     }
-    jq() { echo 0021; }
+    jq() {
+        case "$2" in
+            .strider.wheel_filename) echo verified.whl ;;
+            .console.schema_revision) echo 0021 ;;
+            *) return 1 ;;
+        esac
+    }
     python() {
         if [[ $1 == scripts/replay-console ]]; then
             grep -Fxq clean events || return 2
@@ -271,20 +281,27 @@ Path("checked").touch()
 ' || return 3
         return "$HOST"
     }
-    export EXPECT_UI=$6
+    export EXPECT_UI=$7 DEPS=$6
     AGENT=$1 CONSOLE=$2 ENTRY=$3 HOST=$4 EXTENDED=$5
     """
-    for i, failure in enumerate((None, "agent", "console", "entry", "host", "extended")):
+    for i, failure in enumerate((None, "agent", "console", "deps", "entry", "host", "extended")):
         root = tmp_path / str(i)
         root.mkdir()
-        states = ["7" if branch == failure else "0" for branch in ("agent", "console", "entry", "host", "extended")]
+        (root / "backend").mkdir()
+        (root / "backend/requirements.txt").write_text("locked")
+        (root / ".delivery").mkdir()
+        (root / ".delivery/verified.whl").write_text("wheel")
+        states = ["7" if branch == failure else "0" for branch in (
+            "agent", "console", "entry", "host", "extended", "deps"
+        )]
         (root / "scripts").symlink_to(ROOT / "scripts", target_is_directory=True)
-        ready = "0" if failure in ("agent", "console") else "1"
+        build_failed = failure in ("agent", "console", "deps")
+        ready = "0" if build_failed else "1"
         rc = subprocess.run(["bash", "-c", commands + script, "ci", *states, ready], cwd=root, timeout=10)
         assert (root / "checked").exists()
         assert rc.returncode == (7 if failure else 0), failure
-        expected = ["host", "agent", "console"]
-        if failure not in ("agent", "console"):
+        expected = ["host", "agent", "console", "deps"]
+        if not build_failed:
             expected.append("clean")
             if failure != "entry":
                 expected.extend(["extended", "removed"])
