@@ -132,6 +132,8 @@ def replay_environment(suite, expected, current, services, output):
     if hosted and suite in DATABASE_SUITES:
         # 仅在已验证 CA 目录的当前重放镜像中按需加载。显式指定的独占库 CA 保持不变。
         env["SSL_CERT_FILE"] = ""
+    if hosted and suite in ("g2", "c10", "faults"):
+        env["REPLAY_DISPATCH"] = "forkserver"
     if is_pytest:
         env.update(CONSOLE_C03_DOCKER_IMAGE=image, CONSOLE_C03_CONTROLLER=client)
     else:

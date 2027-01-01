@@ -2,8 +2,10 @@
 
 import hashlib
 import json
+import multiprocessing
 import os
 import platform
+import runpy
 import secrets
 import subprocess
 import sys
@@ -178,8 +180,37 @@ def prepare(api, bindings, env):
     return job["job_id"], route["namespace"], reporter, checks
 
 
+def _dispatch_once(environ):
+    # forkserver 不继承控制器后续的环境变更。每次都用当前的路由和凭据执行模块入口。
+    os.environ.clear()
+    os.environ.update(environ)
+    sys.argv = ["strider_console.dispatcher", "--once"]
+    runpy.run_module("strider_console.dispatcher", run_name="__main__", alter_sys=True)
+
+
 def dispatch():
-    subprocess.run([sys.executable, "-m", "strider_console.dispatcher", "--once"], check=True, timeout=30)
+    command = [sys.executable, "-m", "strider_console.dispatcher", "--once"]
+    if os.environ.get("REPLAY_DISPATCH") != "forkserver":
+        subprocess.run(command, check=True, timeout=30)
+        return
+
+    # 控制器已有 HTTP 和节点线程。独立的单线程进程只预导入模块，不继承客户端或复用执行进程。
+    ctx = multiprocessing.get_context("forkserver")
+    ctx.set_forkserver_preload(["strider_console.dispatcher", "g1_acceptance"])
+    child = ctx.Process(target=_dispatch_once, args=(dict(os.environ),))
+    deadline = time.monotonic() + 30
+    child.start()
+    try:
+        child.join(max(0, deadline - time.monotonic()))
+        if child.exitcode is None:
+            raise subprocess.TimeoutExpired(command, 30)
+        if child.exitcode:
+            raise subprocess.CalledProcessError(child.exitcode, command)
+    finally:
+        if child.is_alive():
+            child.kill()
+            child.join()
+        child.close()
 
 
 def main(case):

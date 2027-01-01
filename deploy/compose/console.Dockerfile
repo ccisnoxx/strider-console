@@ -16,14 +16,11 @@ ARG INSTALL_PARQUET=0
 WORKDIR /console
 ENV PYTHONPATH=/console/src \
     PYTHONDONTWRITEBYTECODE=1 \
-    PYTHONUNBUFFERED=1 \
-    CONSOLE_UI_ROOT=/console/ui
+    PYTHONUNBUFFERED=1
 
 COPY backend/requirements.txt ./requirements.txt
 COPY release-manifest.json ./release-manifest.json
 COPY backend/src ./src
-COPY backend/migrations ./migrations
-COPY backend/alembic.ini ./alembic.ini
 COPY scripts/verify-delivery ./scripts/verify-delivery
 COPY ${STRIDER_WHEEL} /tmp/wheels/
 
@@ -37,6 +34,9 @@ RUN set -eu \
     && python scripts/verify-delivery --manifest /console/release-manifest.json --installed --require-exact-version \
     && rm -rf /tmp/wheels
 
+ENV CONSOLE_UI_ROOT=/console/ui
+COPY backend/migrations ./migrations
+COPY backend/alembic.ini ./alembic.ini
 COPY --from=frontend-builder /ui/dist /console/ui
 
 RUN groupadd --system console \

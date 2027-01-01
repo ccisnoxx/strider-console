@@ -187,6 +187,73 @@ def test_github_actions_ci_matches_release_manifest_and_security_invariants():
     )
 
 
+@pytest.mark.parametrize("status", [None, 9])
+def test_dispatch_reaps_failed_process_and_rejects_timeout(monkeypatch, status):
+    from unittest.mock import Mock
+    from tests import g1_acceptance as driver
+
+    process = Mock(exitcode=status)
+    process.is_alive.return_value = status is None
+    ctx = Mock()
+    ctx.Process.return_value = process
+    monkeypatch.setenv("REPLAY_DISPATCH", "forkserver")
+    monkeypatch.setattr(driver.multiprocessing, "get_context", lambda _: ctx)
+    error = subprocess.TimeoutExpired if status is None else subprocess.CalledProcessError
+    with pytest.raises(error) as failed:
+        driver.dispatch()
+    if status is None:
+        assert failed.value.timeout == 30
+        process.kill.assert_called_once_with()
+        process.join.assert_called_with()
+    else:
+        assert failed.value.returncode == status
+        process.kill.assert_not_called()
+    process.close.assert_called_once_with()
+
+
+def test_backend_waits_for_both_branches_and_propagates_failure(tmp_path):
+    jobs = yaml.safe_load((ROOT / ".github/workflows/ci.yml").read_text())["jobs"]
+    steps = jobs["backend-unit-and-offline-gates"]["steps"]
+    script, = [s["run"] for s in steps if "--suite extended" in s.get("run", "")]
+    # 执行实际的 Bash 控制流，替身只记录外部命令。构建或入口失败时不得启动扩展组。
+    commands = """
+    RUNNER_ENVIRONMENT=github-hosted GITHUB_RUN_ID=123 RUNNER_TEMP=$PWD
+    docker() {
+        case "$*" in
+            "build "*node-agent*) echo agent >> events; return "$AGENT" ;;
+            "build "*console*) echo console >> events; return "$CONSOLE" ;;
+            "run "*alembic*) echo '0021 (head)' ;;
+            "run "*node_agent*) return "$ENTRY" ;;
+            "cp "*) mkdir -p frontend/dist; echo ui > frontend/dist/index.html ;;
+            "rm "*) echo clean >> events ;;
+            "context rm "*) echo removed >> events ;;
+        esac
+    }
+    jq() { echo 0021; }
+    python() {
+        if [[ $1 == scripts/replay-console ]]; then
+            grep -Fxq clean events || return 2
+            echo extended >> events
+            return "$EXTENDED"
+        fi
+    }
+    pytest() { echo host >> events; return "$HOST"; }
+    AGENT=$1 CONSOLE=$2 ENTRY=$3 HOST=$4 EXTENDED=$5
+    """
+    for i, failure in enumerate((None, "agent", "console", "entry", "host", "extended")):
+        root = tmp_path / str(i)
+        root.mkdir()
+        states = ["7" if branch == failure else "0" for branch in ("agent", "console", "entry", "host", "extended")]
+        rc = subprocess.run(["bash", "-c", commands + script, "ci", *states], cwd=root, timeout=10)
+        assert rc.returncode == (7 if failure else 0), failure
+        expected = ["host", "agent", "console"]
+        if failure not in ("agent", "console"):
+            expected.append("clean")
+            if failure != "entry":
+                expected.extend(["extended", "removed"])
+        assert sorted((root / "events").read_text().splitlines()) == sorted(expected)
+
+
 def test_ci_replay_covers_each_suite_once_on_dedicated_runners(monkeypatch):
     monkeypatch.syspath_prepend(str(ROOT / "scripts"))
     from replay_upgrade import PREVIOUS_COMMIT

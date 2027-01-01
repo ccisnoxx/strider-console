@@ -146,9 +146,9 @@ PR 和 main 的 [CI](../.github/workflows/ci.yml) 在 GitHub 托管运行器上�
 
 - [Vitest 报告器](../frontend/ci-reporter.ts)核对原始状态、预期失败标志和重试次数，Playwright 逐条核对 JSON 报告。空报告、跳过、待实现、预期失败和重试后通过均不予接受。浏览器只安装项目使用的 Chromium headless shell。
 - [浏览器系统依赖](../scripts/ci_playwright.py)在托管 Ubuntu 上并行刷新 APT 签名索引和构建前端。两者及迁移引用检查均通过后，用锁定的 Playwright 查询 Chromium 所缺的库、字体及升级项。只缓存 `.deb`，缓存键包含运行器架构与包清单摘要。PR 只读，只有 main 推送的浏览器作业通过后才保存。即使命中缓存也逐包按本轮索引验证 SHA-256。未命中时从 Ubuntu 官方主站最多并发预取 3 个包，缺项交给原 APT 源补齐。禁止安装阶段联网取包，安装后再次执行 `playwright install-deps --dry-run chromium`。日志 `PLAYWRIGHT_APT` 列出总包数、命中数及 APT 补取数。
-- 常规后端作业在同一台 x64 主机并行构建 Console 和 Node Agent 镜像，两个构建均成功后分别核对入口。检查 Node Agent 内置的 Docker CLI，从 Console 镜像提取前端，检查派发入口、Alembic 版本和静态文件，再运行 Flask 验收。Redis 服务端来自清单固定的镜像。测试夹具核对回环端口上的 Redis 进程身份，使用临时目录。
+- 常规后端作业在同一台 x64 主机并行构建 Console 和 Node Agent 镜像。两个 Dockerfile 把相同的 Python 依赖安装与核验放在各自专属内容之前，供本轮 BuildKit 复用。两份镜像都必须构建成功并分别核对入口。检查 Node Agent 内置的 Docker CLI，从 Console 镜像提取前端，检查派发入口、Alembic 版本和静态文件，再运行 Flask 验收。Redis 服务端来自清单固定的镜像。测试夹具核对回环端口上的 Redis 进程身份，使用临时目录。
 - 仅 CI 通过 `-p ci_replay` 加载[分组插件](../scripts/ci_replay.py)。常规 JUnit 不允许重复、跳过或失败，[129 项 Redis 用例](../backend/tests/ci_redis_cases.txt)和两个 schema 检查必须各通过一次。再次开启 MySQL、Docker 和大规模开关收集完整参数名，逐名比对常规通过项及两份实机分组的并集。实机结果各自按清单验证，任何一组遗漏都不通过。
-- 常规 pytest 与 [extended](../backend/tests/replay_extended.txt) 同时运行。只有后者使用此时已清空的独占 Docker 引擎，二者分别生成 JUnit。等待两者结束后核对退出状态，任一失败均阻断验收。包括 6 项真实锁等待与超时、真实业务库直方图与深链接，以及 4 项 500,001 行回执核销，交叉验证两种提交密度与默认、指定时间预算。分容器时报告 MySQL 表空间大小，不能据此推算磁盘峰值。
+- 提取 Redis 并清理临时容器后，常规 pytest 与镜像构建并行启动。常规组不使用 Docker。两份镜像与入口、打包 UI 验证通过并回收临时容器后，[extended](../backend/tests/replay_extended.txt) 才接管空的独占引擎。常规与扩展分别生成 JUnit。等待两者结束后核对退出状态，任一失败均阻断验收。包括 6 项真实锁等待与超时、真实业务库直方图与深链接，以及 4 项 500,001 行回执核销，交叉验证两种提交密度与默认、指定时间预算。分容器时报告 MySQL 表空间大小，不能据此推算磁盘峰值。
 - 专用作业的 `ci` 合并 [149 项交付专项](../backend/tests/replay_cases.txt)和 [131 项补充用例](../backend/tests/replay_ci_extra.txt)，使用正式 wheel、内部网络、临时 MySQL 和真实 Worker。280 项均须逐名通过，包括两项 500,001 行的 Worker 结算。
 - 实机迁移作业核对已发布的 Strider 标签、源码、wheel 和安装结果，运行 MySQL 往返迁移、Redis Lua CAS 与保留策略试算，随后释放两套服务。两份生产 Compose 配置均用示例参数解析，镜像入口检查禁用网络，不启动生产栈。
 
@@ -172,7 +172,9 @@ GitHub 托管的 280 项、扩展组和四组业务场景用 OpenSSL 默认目�
 
 测试夹具仅复用 SQLite 建表后的空库字节和有限数量的 SQL 模板。每个内存库独立持有连接和数据页，文件库仍执行建表检查。恢复计时、调度和人工复核按场景创建所需角色，鉴权用例仍执行正式的账户创建、登录和授权流程。
 
-[重放镜像](../backend/tests/replay.Dockerfile)构建时预编译应用，并为构建驱动实际导入的模块生成字节码。只在构建命令中允许写缓存，执行测试时仍禁止写入。
+[重放镜像](../backend/tests/replay.Dockerfile)在专用引擎内通过 BuildKit 挂载 pip 下载缓存。新旧 wheel 仍逐个验证，分别在干净基础镜像内安装和执行 `pip check`。构建时预编译应用和迁移，只为构建驱动实际导入的依赖写入字节码，测试运行时仍禁止写入。
+
+托管的 `g2`、`c10` 和 `faults` 在各场景自己的控制器容器内使用 Python `forkserver` 预导入模块，避免从已有 HTTP 线程的控制器直接派生。每次调用仍在新子进程中以当前环境执行 `strider_console.dispatcher --once` 模块入口，重新创建数据库连接、路由和派发状态。30 秒超时或非零退出均阻断验收。G1、升级回退和本地重放保留直接启动解释器的路径。
 
 [运行器资源测量](../scripts/ci_resources.py)从主仓库检出完成后持续到最后一个业务步骤结束，包含该时段内的系统、Docker 引擎和容器。每个作业的 `CI_USAGE` 记录整机 CPU 秒、采样内存峰值（MiB）、样本数和最大采样间隔。CPU 统计 Linux `/proc/stat` 中的 user、nice、system、irq 与 softirq 增量，按系统时钟频率换算。内存每 250 毫秒读取一次 `MemTotal - MemAvailable`，更短的尖峰可能漏采。主机启动、服务预置、首次检出和 Action 收尾在测量范围外。
 
