@@ -8,7 +8,7 @@ COPY backend/requirements.txt /tmp/
 COPY *.whl /tmp/
 # 同一专用引擎的两个版本只共用下载缓存，各自在干净的 Python 镜像内解析并检查依赖。
 RUN --mount=type=cache,target=/root/.cache/pip \
-    python -m pip install --disable-pip-version-check --no-compile -r /tmp/requirements.txt /tmp/*.whl pytest==9.2.0 \
+    python -m pip install --disable-pip-version-check -r /tmp/requirements.txt /tmp/*.whl pytest==9.2.0 \
     && python -m pip check
 COPY --from=redis /usr/local/bin/redis-server /usr/local/bin/
 COPY backend/ backend/

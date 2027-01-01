@@ -348,8 +348,8 @@ def test_parallel_replay_keeps_independent_results_and_exclusive_suites(monkeypa
     monkeypatch.delenv("RUNNER_ENVIRONMENT", raising=False)
     run = replay["run_suite"]
 
-    def check(suite, sizes, *, seconds=None, parallel=True):
-        root = tmp_path / f"{suite}-{seconds}-{parallel}"
+    def check(suite, sizes, *, seconds=None, parallel=True, hosted=False):
+        root = tmp_path / f"{suite}-{seconds}-{parallel}-{hosted}"
         root.mkdir()
         barrier = Barrier(len(sizes), timeout=5)
         calls = []
@@ -373,6 +373,12 @@ def test_parallel_replay_keeps_independent_results_and_exclusive_suites(monkeypa
             assert sorted(name for _, names in calls for name in names) == sorted(expected)
         if suite == "ci":
             assert capsys.readouterr().out.splitlines().count("PASS ci ci") == 1
+        if suite in replay["DRIVERS"]:
+            left, right = [names for _, names in sorted(calls)]
+            assert left == expected[::2] and sorted(right) == sorted(expected[1::2])
+            if not hosted:
+                assert right == expected[1::2]
+            return left, right
 
     check("ci", [140, 140])
     check("ci", [140, 140], seconds=8.6)
@@ -383,6 +389,13 @@ def test_parallel_replay_keeps_independent_results_and_exclusive_suites(monkeypa
         check(suite, [(count + 1) // 2, count // 2])
     for suite in ("scale", "special", "extended"):
         check(suite, [len(replay["suite_cases"](suite))])
+
+    monkeypatch.setenv("RUNNER_ENVIRONMENT", "github-hosted")
+    for suite, pair in (("c10", ("tasktakeover", "batchtakeover")), ("g2", ("drain_before", "drain_after")),
+                        ("faults", ("rerun", "fresh"))):
+        count = len(replay["suite_cases"](suite))
+        left, right = check(suite, [(count + 1) // 2, count // 2], hosted=True)
+        assert left.index(pair[0]) != right.index(pair[1])
 
 
 def test_parallel_replay_rejects_incomplete_results_and_waits_for_cleanup(monkeypatch, tmp_path, capsys):

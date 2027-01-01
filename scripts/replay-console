@@ -132,8 +132,6 @@ def replay_environment(suite, expected, current, services, output):
     if hosted and suite in DATABASE_SUITES:
         # 仅在已验证 CA 目录的当前重放镜像中按需加载。显式指定的独占库 CA 保持不变。
         env["SSL_CERT_FILE"] = ""
-    if hosted and suite in ("g2", "c10", "faults"):
-        env["REPLAY_DISPATCH"] = "forkserver"
     if is_pytest:
         env.update(CONSOLE_C03_DOCKER_IMAGE=image, CONSOLE_C03_CONTROLLER=client)
     else:
@@ -237,7 +235,12 @@ def run_cases(suite, expected, current, output, network, client, mounts, env):
         else:
             command = [f"backend/tests/{driver}.py", case]
         log_path = output / f"{suite}-{case}.log"
-        with controller(image, network, client, mounts, env, command) as ident:
+        settings = env
+        if (suite in ("g2", "faults", "c10") and os.environ.get("RUNNER_ENVIRONMENT") == "github-hosted"
+                and not case.endswith("takeover")):
+            # 接管时旧 Worker 仍在容器中暂停，不同时驻留预加载服务。
+            settings = dict(env, REPLAY_DISPATCH="forkserver")
+        with controller(image, network, client, mounts, settings, command) as ident:
             if suite == "extended":
                 docker("cp", str(ROOT / "examples/python-checkpoint-script"), ident + ":/app/examples/python-checkpoint-script")
                 docker("cp", str(ROOT / "frontend/dist"), ident + ":/app/frontend/dist")
@@ -268,6 +271,12 @@ def run_suite(suite, current, services, output, parallel, *, scale_seconds=None)
             parts = replay_parts(names, scale_seconds, shared_mysql=hosted_ci)
         else:
             parts = names[::2], names[1::2]
+            if os.environ.get("RUNNER_ENVIRONMENT") == "github-hosted":
+                # 二路原有 fresh / rerun、两个 takeover 和两个 drain 各自重叠。保留所属实例，错开多 Worker 阶段。
+                last = {"faults": "fresh", "c10": "batchtakeover", "g2": "conflict"}.get(suite)
+                if last:
+                    parts[1].remove(last)
+                    parts[1].append(last)
         environment = replay_environment(suite, names, current, services, output / suite) if hosted_ci else nullcontext()
 
         def run_part(index):

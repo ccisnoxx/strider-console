@@ -172,9 +172,9 @@ GitHub 托管的 280 项、扩展组和四组业务场景用 OpenSSL 默认目�
 
 测试夹具仅复用 SQLite 建表后的空库字节和有限数量的 SQL 模板。每个内存库独立持有连接和数据页，文件库仍执行建表检查。恢复计时、调度和人工复核按场景创建所需角色，鉴权用例仍执行正式的账户创建、登录和授权流程。
 
-[重放镜像](../backend/tests/replay.Dockerfile)在专用引擎内通过 BuildKit 挂载 pip 下载缓存。新旧 wheel 仍逐个验证，分别在干净基础镜像内安装和执行 `pip check`。构建时预编译应用和迁移，只为构建驱动实际导入的依赖写入字节码，测试运行时仍禁止写入。
+[重放镜像](../backend/tests/replay.Dockerfile)在专用引擎内通过 BuildKit 挂载 pip 下载缓存。新旧 wheel 仍逐个验证，分别在干净基础镜像内安装和执行 `pip check`。构建时预编译应用和迁移，保留依赖字节码并缓存构建驱动实际导入的标准库模块，测试运行时仍禁止写入。
 
-托管的 `g2`、`c10` 和 `faults` 在各场景自己的控制器容器内使用 Python `forkserver` 预导入模块，避免从已有 HTTP 线程的控制器直接派生。每次调用仍在新子进程中以当前环境执行 `strider_console.dispatcher --once` 模块入口，重新创建数据库连接、路由和派发状态。30 秒超时或非零退出均阻断验收。G1、升级回退和本地重放保留直接启动解释器的路径。
+托管的 `g2`、`c10` 和 `faults` 将协作和接管场景错开，分别在第二路末尾运行 `conflict`、`batchtakeover` 和 `fresh`。需要同时保留多名 Worker 的协作和接管场景使用原有的独立解释器。其余场景在各场景自己的控制器容器内使用 Python `forkserver` 预导入模块，避免从已有 HTTP 线程的控制器直接派生。每次调用仍在新子进程中以当前环境执行 `strider_console.dispatcher --once` 模块入口，重新创建数据库连接、路由和派发状态。30 秒超时或非零退出均阻断验收。G1、升级回退和本地重放保留直接启动解释器的路径。
 
 [运行器资源测量](../scripts/ci_resources.py)从主仓库检出完成后持续到最后一个业务步骤结束，包含该时段内的系统、Docker 引擎和容器。每个作业的 `CI_USAGE` 记录整机 CPU 秒、采样内存峰值（MiB）、样本数和最大采样间隔。CPU 统计 Linux `/proc/stat` 中的 user、nice、system、irq 与 softirq 增量，按系统时钟频率换算。内存每 250 毫秒读取一次 `MemTotal - MemAvailable`，更短的尖峰可能漏采。主机启动、服务预置、首次检出和 Action 收尾在测量范围外。
 

@@ -50,6 +50,8 @@ def prepare(case, stack, api, bindings, origin):
     spec = dict(project_id="g1", environment="test", release_id="build", pool="private", backend="docker",
                 control_ref="control", config_revision="cfg1", binding_revision="bind1", bindings=bindings)
     if coop:
+        # 协作场景已同时运行两套节点和 Worker，留出原有峰值预算。每个场景都有独立的控制器。
+        os.environ.pop("REPLAY_DISPATCH", None)
         spec["cooperation"] = "orders"
     root.mkdir()
     (root / "artifacts.json").write_text(json.dumps({"build": meta}))
