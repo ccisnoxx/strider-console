@@ -37,6 +37,32 @@ def test_replay_image_defaults_match_release_manifest():
     assert defaults["REDIS_IMAGE"] == manifest["services"]["redis_image"]
 
 
+def test_replay_ca_requires_all_indexed_roots(tmp_path):
+    import ssl
+    from tests.replay_ca import verify_ca_directory
+
+    # 对照本机两个公开根证书，不读写任何私钥或系统目录。
+    first, second = ssl.create_default_context().get_ca_certs(binary_form=True)[:2]
+    pem = ssl.DER_cert_to_PEM_cert
+    bundle = tmp_path / "bundle"
+    bundle.write_text(pem(first) + pem(second))
+    directory = tmp_path / "certs"
+    directory.mkdir()
+    for i, der in enumerate((first, second)):
+        (directory / f"{i}.pem").write_text(pem(der))
+    subprocess.run(["openssl", "rehash", directory], check=True)
+    assert verify_ca_directory(bundle, directory) == 2
+    (directory / "1.pem").write_text(pem(first))
+    with pytest.raises(ValueError, match="不一致"):
+        verify_ca_directory(bundle, directory)
+    (directory / "1.pem").unlink()
+    with pytest.raises(FileNotFoundError):
+        verify_ca_directory(bundle, directory)
+    bundle.write_text("")
+    with pytest.raises(ValueError, match="为空"):
+        verify_ca_directory(bundle, directory)
+
+
 @pytest.mark.parametrize(
     ("local", "responses", "delays", "succeeds"),
     [
