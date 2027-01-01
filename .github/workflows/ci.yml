@@ -256,7 +256,7 @@ jobs:
       - *usage_end
 
   backend-replay:
-    # 避免两套故障库的启动峰值同时叠加镜像构建、迁移和浏览器测试。
+    # 先独占执行升级回退，再启动两套故障库，错开容量和恢复组建库高峰。
     needs: frontend-build
     if: ${{ !cancelled() }}
     name: ${{ matrix.name }}
@@ -265,7 +265,7 @@ jobs:
       matrix:
         include:
           - name: Faults and Upgrade Rollback
-            suites: faults upgrade
+            suites: upgrade faults
             previous: 73b46ab2655dfa3a69c17ff579a9fe007e871351
     runs-on: ubuntu-26.04-arm
     timeout-minutes: 35

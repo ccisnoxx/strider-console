@@ -357,7 +357,7 @@ def test_ci_replay_covers_each_suite_once_on_dedicated_runners(monkeypatch):
     assert collection["env"]["CONSOLE_A09_SCALE"] == "1" and collection["env"]["CONSOLE_C06_MYSQL_SOCKET"]
     lanes = []
     for name, prerequisite, suites in (
-        ("backend-replay", "frontend-build", "faults upgrade"),
+        ("backend-replay", "frontend-build", "upgrade faults"),
         ("backend-isolated", "frontend-build", "scale ci g1"),
         ("backend-recovery", "frontend-e2e", "g2 c10"),
     ):
