@@ -204,6 +204,8 @@ jobs:
               find frontend/dist -type f -print0 | sort -z | xargs -0 sha256sum | sha256sum
             )
 
+            echo verified >&3
+            exec 3>&-
             image=$(docker image inspect --format '{{.Id}}' agent-ci:"$GITHUB_RUN_ID")
             echo "NODE_AGENT_IMAGE $image"
             docker run --rm --network none "$image" python -m strider_console.node_agent --help
@@ -216,10 +218,15 @@ jobs:
               --wheel ".delivery/$wheel" --output "$RUNNER_TEMP/extended"
           )
 
+          # 先锁定空文件。镜像分支只在 UI 校验通过后写入结果，提前退出会释放锁并留下空文件。
+          ui_status=$(mktemp "$RUNNER_TEMP/ui-status.XXXXXX")
+          exec 3>"$ui_status"
+          python3 -c 'import fcntl; fcntl.flock(3, fcntl.LOCK_EX)'
           images_and_extended &
           extended_pid=$!
+          exec 3>&-
           status=0
-          PYTHONPATH=backend/src:backend:scripts pytest backend/tests --rootdir=. -p ci_replay \
+          CI_UI_STATUS="$ui_status" PYTHONPATH=backend/src:backend:scripts pytest backend/tests --rootdir=. -p ci_replay \
             -q --durations=12 --junitxml="$RUNNER_TEMP/backend-tests.xml" >"$RUNNER_TEMP/backend-tests.log" 2>&1 || status=$?
           wait "$extended_pid" || status=$?
           cat "$RUNNER_TEMP/backend-tests.log"

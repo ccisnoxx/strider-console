@@ -224,7 +224,10 @@ def test_backend_waits_for_both_branches_and_propagates_failure(tmp_path):
             "build "*console*) echo console >> events; return "$CONSOLE" ;;
             "run "*alembic*) echo '0021 (head)' ;;
             "run "*node_agent*) return "$ENTRY" ;;
-            "cp "*) mkdir -p frontend/dist; echo ui > frontend/dist/index.html ;;
+            "cp "*)
+                mkdir -p frontend/dist
+                until [[ -e waiting ]]; do (( SECONDS < 5 )) || return 8; sleep 0.02; done
+                echo ui > frontend/dist/index.html ;;
             "rm "*) echo clean >> events ;;
             "context rm "*) echo removed >> events ;;
         esac
@@ -237,14 +240,47 @@ def test_backend_waits_for_both_branches_and_propagates_failure(tmp_path):
             return "$EXTENDED"
         fi
     }
-    pytest() { echo host >> events; return "$HOST"; }
+    pytest() {
+        echo host >> events
+        python3 -c '
+import fcntl, os
+from pathlib import Path
+from types import SimpleNamespace
+import ci_replay
+stage = SimpleNamespace(path=ci_replay.TESTS / "test_stage5_acceptance.py")
+if os.environ["EXPECT_UI"] == "1":
+    with open(os.environ["CI_UI_STATUS"]) as f:
+        try:
+            fcntl.flock(f, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        except BlockingIOError:
+            pass
+        else:
+            raise AssertionError("镜像构建期间未锁定 UI")
+    Path("waiting").touch()
+    ci_replay.pytest_runtest_setup(stage)
+    assert Path("frontend/dist/index.html").read_text().strip() == "ui"
+else:
+    try:
+        ci_replay.pytest_runtest_setup(stage)
+    except RuntimeError as exc:
+        assert "UI 未通过" in str(exc)
+    else:
+        raise AssertionError("构建失败后仍采纳 UI")
+Path("checked").touch()
+' || return 3
+        return "$HOST"
+    }
+    export EXPECT_UI=$6
     AGENT=$1 CONSOLE=$2 ENTRY=$3 HOST=$4 EXTENDED=$5
     """
     for i, failure in enumerate((None, "agent", "console", "entry", "host", "extended")):
         root = tmp_path / str(i)
         root.mkdir()
         states = ["7" if branch == failure else "0" for branch in ("agent", "console", "entry", "host", "extended")]
-        rc = subprocess.run(["bash", "-c", commands + script, "ci", *states], cwd=root, timeout=10)
+        (root / "scripts").symlink_to(ROOT / "scripts", target_is_directory=True)
+        ready = "0" if failure in ("agent", "console") else "1"
+        rc = subprocess.run(["bash", "-c", commands + script, "ci", *states, ready], cwd=root, timeout=10)
+        assert (root / "checked").exists()
         assert rc.returncode == (7 if failure else 0), failure
         expected = ["host", "agent", "console"]
         if failure not in ("agent", "console"):

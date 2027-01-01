@@ -2,6 +2,7 @@
 
 import argparse
 import json
+import os
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
@@ -104,6 +105,18 @@ def pytest_collection_modifyitems(config, items):
         raise pytest.UsageError(f"实机用例未被唯一收集，缺少 {sorted(missing)}")
     items[:] = [item for item in items if item.nodeid not in expected]
     config.hook.pytest_deselected(items=isolated)
+
+
+def pytest_runtest_setup(item):
+    # 普通用例可与构建并行。Stage5 中的 Flask 必须使用本轮验证过的完整静态文件。
+    status = os.environ.get("CI_UI_STATUS")
+    if status and item.path == TESTS / "test_stage5_acceptance.py":
+        import fcntl
+
+        with open(status) as stream:
+            fcntl.flock(stream, fcntl.LOCK_SH)
+            if stream.read() != "verified\n":
+                raise RuntimeError("Console 镜像的 UI 未通过检查")
 
 
 def junit_id(nodeid):
