@@ -178,12 +178,12 @@ def prepare(api, bindings, env):
     return job["job_id"], route["namespace"], reporter, checks
 
 
-# 只有托管业务驱动在本场景启动前提供私有通道。冷切换、G1 和本地仍直接执行 CLI。
+# 只有托管业务驱动在本场景启动前提供私有通道。冷切换、本地和 G1 首次派发仍直接执行 CLI。
 dispatch_channel = None
 
 
-def dispatch():
-    if dispatch_channel is None:
+def dispatch(*, cold=False):
+    if cold or dispatch_channel is None:
         subprocess.run([sys.executable, "-m", "strider_console.dispatcher", "--once"], check=True, timeout=30)
         return
     dispatch_channel.send_bytes(json.dumps(dict(os.environ)).encode())
@@ -235,7 +235,7 @@ def execute(case, api, engine, job, supervisor):
         assert snap["settlement"]["version"] == "2"
         assert snap["spider_kind"] == "Spider" and snap["deployment"]["backend"] == "local"
         assert conn.scalars(sa.select(dispatch_outbox.c.phase)).all() == ["PENDING"]
-    dispatch()
+    dispatch(cold=True)
     cid = snap["control_run_id"]
     start = supervisor.store.get(cid)
     assert start and start.status == control.RunStatus.QUEUED

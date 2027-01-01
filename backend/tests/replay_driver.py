@@ -43,7 +43,11 @@ def _scenario(client, server):
     with client:
         g1.dispatch_channel = client
         sys.argv.pop(0)
-        runpy.run_path(sys.argv[0], run_name="__main__")
+        if os.path.samefile(sys.argv[0], g1.__file__):
+            # G1 自身持有派发通道，不能以 __main__ 再初始化一份模块状态。
+            g1.main(sys.argv[1])
+        else:
+            runpy.run_path(sys.argv[0], run_name="__main__")
 
 
 def main():

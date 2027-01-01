@@ -187,6 +187,33 @@ def test_github_actions_ci_matches_release_manifest_and_security_invariants():
     )
 
 
+def test_g1_cold_dispatch_and_current_route(monkeypatch):
+    import sys
+    from unittest.mock import Mock
+
+    monkeypatch.syspath_prepend(str(ROOT / "backend/tests"))
+    import g1_acceptance as g1
+
+    run = Mock()
+    channel = Mock()
+    monkeypatch.setattr(g1.subprocess, "run", run)
+    monkeypatch.setattr(g1, "dispatch_channel", channel)
+    monkeypatch.setenv("CONSOLE_CONTROL_ROUTES", "first")
+    g1.dispatch(cold=True)
+    channel.send_bytes.assert_not_called()
+    run.assert_called_once_with([sys.executable, "-m", "strider_console.dispatcher", "--once"],
+                                check=True, timeout=30)
+
+    channel.recv_bytes.side_effect = [b"done", b"failed"]
+    g1.dispatch()
+    monkeypatch.setenv("CONSOLE_CONTROL_ROUTES", "second")
+    with pytest.raises(RuntimeError, match="未确认完成"):
+        g1.dispatch()
+    routes = [json.loads(call.args[0])["CONSOLE_CONTROL_ROUTES"] for call in channel.send_bytes.call_args_list]
+    assert routes == ["first", "second"]
+    run.assert_called_once()
+
+
 @pytest.mark.parametrize("status", [None, 9])
 def test_dispatch_reaps_failed_process_and_rejects_timeout(monkeypatch, status):
     from unittest.mock import Mock
@@ -952,7 +979,7 @@ def test_worker_cpu_metrics_require_a_complete_replay(monkeypatch, tmp_path, cap
 def test_ci_replay_requires_mysql_durability_and_monitoring(monkeypatch, capsys):
     monkeypatch.syspath_prepend(str(ROOT / "scripts"))
     wait = runpy.run_path(str(ROOT / "scripts/replay-console"))["wait_for_mysql"]
-    values = ["0", "8388608", "1", "1", "1", "50331648", "0", "+00:00", "0", "134217728"]
+    values = ["0", "8388608", "1", "1", "1", "100663296", "0", "+00:00", "0", "134217728", "256", "400"]
     ready_at = 90
 
     def docker(*args, **kwargs):
@@ -986,11 +1013,13 @@ def test_ci_replay_requires_mysql_durability_and_monitoring(monkeypatch, capsys)
     assert capsys.readouterr().out.split() == ["MYSQL_RUNTIME", "ci", *values]
     with pytest.raises(RuntimeError, match="实机 MySQL"):
         wait("db", suite="extended", runtime_label="result")
-    values[5] = "100663296"
-    with pytest.raises(RuntimeError, match="实机 MySQL"):
-        wait("db", suite="ci", runtime_label="ci")
-    values[5] = "50331648"
-    values[6] = "1"
+    for index, replacement in ((5, "50331648"), (10, "4000"), (11, "2000")):
+        old, values[index] = values[index], replacement
+        with pytest.raises(RuntimeError, match="实机 MySQL"):
+            wait("db", suite="ci", runtime_label="ci")
+        values[index] = old
+    values[5:7] = ["50331648", "1"]
+    del values[10:]
     wait("db", suite="extended", runtime_label="result")
     assert capsys.readouterr().out.split() == ["MYSQL_RUNTIME", "result", *values]
     for index, replacement in enumerate(["1", "16777216", "2", "0", "0", "134217728", "0", "SYSTEM", "1", "33554432"]):
