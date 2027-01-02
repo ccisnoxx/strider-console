@@ -24,18 +24,22 @@ def build_orders(*, run_id, parameters, stop_event):
     class Orders(Spider):
         name = "orders"
 
-        def start_requests(self):
+        def start_callback(self):
             if case == 3:
+                # 在执行器主循环开始检查空队列前等待真实 STOP，避免与空投种和解析线程退出竞争。
                 Path("/tmp/g1-started").touch()
                 deadline = time.monotonic() + 30
                 if not stop_event.wait(30):
                     raise TimeoutError("未收到 STOP")
-                # 信号转发先设置工厂事件，再通知执行器。空投种过早返回会被视为自然结束。
+                # 信号转发先设置工厂事件，再通知执行器。两步都要完成。
                 while worker.executor.status not in ("stopping", "stopped"):
                     if time.monotonic() >= deadline:
                         raise TimeoutError("执行器未进入停止状态")
                     time.sleep(0.01)
-                return
+
+        def start_requests(self):
+            if case == 3:
+                raise AssertionError("STOP 场景不应开始投种")
             for number in (1, 2):
                 yield Request(f"http://127.0.0.1:{os.environ['G1_HTTP']}/orders/{number}")
 

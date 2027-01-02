@@ -187,6 +187,49 @@ def test_github_actions_ci_matches_release_manifest_and_security_invariants():
     )
 
 
+def test_g1_stop_reaches_running_executor_before_seeding(monkeypatch, tmp_path):
+    from threading import current_thread
+    from unittest.mock import Mock
+
+    from strider import InMemoryEventOutboxStore, Spider
+    from strider.queue import InMemoryLeaseQueue
+    from tests import g1_worker
+
+    # 使用正式包的执行器。回调必须在主执行线程收到 STOP，不能拖到独立投种线程。
+    runner = current_thread()
+    ready = tmp_path / "started"
+    monkeypatch.setattr(g1_worker, "Path", lambda path: ready)
+    monkeypatch.setenv("G1_PASSWORD", "fixture")
+    monkeypatch.setenv("G1_BUSINESS", "fixture")
+    for name in ("Redis", "MysqlDB", "MysqlPipeline", "RedisLeaseQueue", "RedisEventOutboxStore", "MysqlReceiptStore"):
+        monkeypatch.setattr(g1_worker, name, Mock())
+
+    factory = Spider.as_runtime_adapter.__func__
+
+    def in_memory(cls, *, run_id, keep_alive, thread_count, **kwargs):
+        assert not keep_alive
+        return factory(cls, run_id=run_id, keep_alive=keep_alive, thread_count=thread_count,
+                       queue=InMemoryLeaseQueue(), event_outbox=InMemoryEventOutboxStore())
+
+    monkeypatch.setattr(Spider, "as_runtime_adapter", classmethod(in_memory))
+
+    def stop(timeout):
+        assert current_thread() is runner and ready.exists() and worker.status == "running"
+        worker.stop()
+        return True
+
+    signal = Mock()
+    signal.wait.side_effect = stop
+    worker = g1_worker.build_orders(run_id="stop-test", parameters={"scenario": 3}, stop_event=signal)
+    try:
+        worker.run_blocking()
+        signal.wait.assert_called_once_with(30)
+        assert worker.result.execution_status == "stopped"
+        assert worker.executor.stats().seeded_count == 0
+    finally:
+        worker.close()
+
+
 def test_g1_cold_dispatch_and_current_route(monkeypatch):
     import sys
     from unittest.mock import Mock
