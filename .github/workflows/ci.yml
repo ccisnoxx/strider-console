@@ -266,8 +266,7 @@ jobs:
       - *usage_end
 
   backend-replay:
-    # 先独占执行升级回退，再启动两套故障库，错开容量和恢复组建库高峰。
-    needs: frontend-build
+    # 升级回退独占本机，可与前端构建同时启动。回收后再运行故障场景。
     if: ${{ !cancelled() }}
     name: ${{ matrix.name }}
     strategy:

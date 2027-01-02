@@ -308,6 +308,13 @@ def run_suite(suite, current, services, output, parallel, *, scale_seconds=None)
                 if last:
                     parts[1].remove(last)
                     parts[1].append(last)
+                if suite == "faults":
+                    # 避开 stop / race 的同时恢复，并让 group_backup 晚于另一路的 wire。
+                    right = parts[1]
+                    right.remove("rerun_stop")
+                    right.insert(0, "rerun_stop")
+                    right.remove("group_backup")
+                    right.insert(right.index("auto") + 1, "group_backup")
         environment = replay_environment(suite, names, current, services, output / suite) if hosted_ci else nullcontext()
 
         def run_part(index):

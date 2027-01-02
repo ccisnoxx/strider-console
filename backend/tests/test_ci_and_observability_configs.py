@@ -426,7 +426,7 @@ def test_ci_replay_covers_each_suite_once_on_dedicated_runners(monkeypatch):
     assert collection["env"]["CONSOLE_A09_SCALE"] == "1" and collection["env"]["CONSOLE_C06_MYSQL_SOCKET"]
     lanes = []
     for name, prerequisite, suites in (
-        ("backend-replay", "frontend-build", "upgrade faults"),
+        ("backend-replay", None, "upgrade faults"),
         ("backend-isolated", "frontend-build", "scale ci g1"),
         ("backend-recovery", "frontend-e2e", "g2 c10"),
     ):
@@ -508,6 +508,10 @@ def test_parallel_replay_keeps_independent_results_and_exclusive_suites(monkeypa
         count = len(replay["suite_cases"](suite))
         left, right = check(suite, [(count + 1) // 2, count // 2], hosted=True)
         assert left.index(pair[0]) != right.index(pair[1])
+        if suite == "faults":
+            assert right.index("rerun_stop") < right.index("race")
+            assert right.index("group_backup") > right.index("auto")
+            assert right.index("group_backup") != left.index("wire")
 
 
 def test_parallel_replay_rejects_incomplete_results_and_waits_for_cleanup(monkeypatch, tmp_path, capsys):
