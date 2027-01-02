@@ -28,25 +28,31 @@ def docker_worker_case(name):
 def replay_parts(names, scale_seconds=None, *, shared_mysql=False):
     """只用容量验收选择并行度，所有组仍按原清单逐名验收。"""
     separate = scale_seconds is not None and scale_seconds >= 11
-    if separate and shared_mysql:
-        # 慢档实测：约 90s 的小批次搭配 C06 和 Stage5，另一批次接在本地 Worker 后。
-        # Docker 组仍有约 8s 空余，接手约 3s 的分页边界，保留 Stage5 独立的 TCP 网络。
+    if shared_mysql and scale_seconds is not None:
+        # 两项大批量结算仍在不同控制器的首尾。把密集建删库与第二项写入错开。
         first, local, workers = [], [], []
         for name in names:
             if name.endswith("::test_real_worker_large_settlement[100-local]"):
                 first.insert(0, name)
-            elif (
-                docker_worker_case(name)
-                or name.startswith(("backend/tests/test_c10_", "backend/tests/test_c11_"))
-                or name.endswith("::test_background_pages_receipts_across_default_limit[50000]")
-            ):
+            elif docker_worker_case(name) or name.startswith(("backend/tests/test_c10_", "backend/tests/test_c11_")):
                 workers.append(name)
             elif name.startswith("backend/tests/test_c03_execution.py::"):
                 local.append(name)
+            elif separate and name.endswith("::test_background_pages_receipts_across_default_limit[50000]"):
+                workers.append(name)
             else:
                 first.append(name)
         local.sort(key=lambda n: n.endswith("::test_real_worker_large_settlement[1000-local]"))
-        return [first, local, workers]
+        if separate:
+            # 慢档前半段完成 C10/C11，后半段用无需 MySQL 的 Docker 用例与大批量核销并行。
+            workers.sort(key=docker_worker_case)
+            return [first, local, workers]
+
+        # 快档把 C06 与本地 Worker 放在一起，另一组先跑 Docker，再建库，最后跑大批次。
+        workers.sort(key=lambda n: not docker_worker_case(n))
+        first.extend(local[:-1])
+        workers.extend(local[-1:])
+        return [first, workers]
 
     # 本地并行重放仍用独立实例，第三组只能包含无需数据库的 Docker 场景。
     workers = [n for n in names if docker_worker_case(n)] if separate else []

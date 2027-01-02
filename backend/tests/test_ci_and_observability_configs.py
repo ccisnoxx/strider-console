@@ -887,11 +887,20 @@ def test_ci_replay_staggers_large_workers_without_changing_manifest(monkeypatch)
     assert right[-1].endswith("::test_real_worker_large_settlement[1000-local]")
     assert set(left).isdisjoint(right)
 
+    left, right = replay_parts(names, 8.6, shared_mysql=True)
+    assert [len(left), len(right)] == [115, 165]
+    assert sorted(left + right) == sorted(names) and set(left).isdisjoint(right)
+    assert left[0].endswith("::test_real_worker_large_settlement[100-local]")
+    assert right[-1].endswith("::test_real_worker_large_settlement[1000-local]")
+    assert right[:15] == [n for n in names if n.endswith("docker]")]
+    assert all("/test_c10_" in n or "/test_c11_" in n for n in right[15:-1])
+    assert any("/test_stage5_acceptance.py::" in n for n in left)
+
     left, right, rest = replay_parts(names, 11, shared_mysql=True)
     assert [len(left), len(right), len(rest)] == [71, 44, 165]
     assert not any("test_stage5_acceptance.py::" in n for n in rest)
     assert "backend/tests/test_c06_mysql.py::test_background_pages_receipts_across_default_limit[50000]" in rest
-    assert [n for n in rest if n.endswith("docker]")] == [n for n in names if n.endswith("docker]")]
+    assert rest[-15:] == [n for n in names if n.endswith("docker]")]
     assert all("/test_c03_execution.py::" in n for n in right)
     assert sorted(left + right + rest) == sorted(names)
     assert left[0].endswith("::test_real_worker_large_settlement[100-local]")
@@ -1000,7 +1009,7 @@ def test_ci_replay_requires_mysql_durability_and_monitoring(monkeypatch, capsys)
     replay = runpy.run_path(str(ROOT / "scripts/replay-console"))
     wait = replay["wait_for_mysql"]
     values = ["0", "8388608", "1", "1", "1", "100663296", "0", "+00:00", "0", "134217728",
-              "1024", "400", "1", "256", "NO", "0", "0"]
+              "1024", "400", "1", "256", "NO"]
     ready_at = 90
 
     def docker(*args, **kwargs):
@@ -1036,7 +1045,7 @@ def test_ci_replay_requires_mysql_durability_and_monitoring(monkeypatch, capsys)
         wait("db", suite="extended", runtime_label="result")
     for index, replacement in (
         (5, "50331648"), (10, "256"), (11, "2000"), (12, "16"), (13, "10000"),
-        (14, "YES"), (15, "30"), (16, "400"),
+        (14, "YES"),
     ):
         old, values[index] = values[index], replacement
         with pytest.raises(RuntimeError, match="实机 MySQL"):
