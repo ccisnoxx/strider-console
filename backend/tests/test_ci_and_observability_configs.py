@@ -180,11 +180,12 @@ def test_github_actions_ci_matches_release_manifest_and_security_invariants():
     assert "github.event_name == 'push'" in save["if"] and "github.ref == 'refs/heads/main'" in save["if"]
     e2e_build_step = next(step for step in frontend_e2e_steps if step.get("name") == "Build UI for Playwright")
     e2e_build_run = e2e_build_step["run"]
-    for run in (e2e_build_run, setup["run"]):
-        assert 'export APT_CONFIG="$RUNNER_TEMP/pw-apt.conf"' in run
+    assert 'mktemp -d /tmp/pw-apt.' in e2e_build_run
+    assert 'echo "APT_CONFIG=$APT_CONFIG" >> "$GITHUB_ENV"' in e2e_build_run
+    assert 'test -s "$APT_CONFIG"' in setup["run"]
     assert 'Dir::Etc::sourcelist "/etc/apt/sources.list.d/ubuntu.sources"' in e2e_build_run
-    assert 'Dir::Etc::sourceparts "$RUNNER_TEMP/pw-sources"' in e2e_build_run
-    assert 'Dir::State::lists "$RUNNER_TEMP/pw-lists"' in e2e_build_run
+    assert 'Dir::Etc::sourceparts "$apt_root/sources"' in e2e_build_run
+    assert 'Dir::State::lists "$apt_root/lists"' in e2e_build_run
     assert 'apt-get -c "$APT_CONFIG"' in e2e_build_run and "update --error-on=any" in e2e_build_run
     assert 'wait "$apt_pid" || status=$?' in e2e_build_run
     assert e2e_build_run.index('exit "$status"') < e2e_build_run.index("ci_playwright.py plan")
@@ -712,7 +713,7 @@ def test_playwright_cache_only_reuses_matching_debs_and_installs_offline(tmp_pat
 
     monkeypatch.setattr(subprocess, "run", run)
     (tmp_path / "pw-plan.json").write_text(plan)
-    ci["install"](tmp_path)
+    ci["install"](tmp_path, tmp_path / "apt.conf")
     assert len(calls) == 2 and calls[0][0] == "curl" and "--no-download" in calls[1]
     assert {p.name: p.read_bytes() for p in cache.iterdir()} == {"fonts.deb": b"fonts", "lib.deb": b"lib"}
 
@@ -721,7 +722,7 @@ def test_playwright_cache_only_reuses_matching_debs_and_installs_offline(tmp_pat
     cache.rename(warm / "pw-debs")
     (warm / "pw-plan.json").write_text(plan)
     calls.clear()
-    ci["install"](warm)
+    ci["install"](warm, warm / "apt.conf")
     assert len(calls) == 1 and "--no-download" in calls[0]
 
 
@@ -731,7 +732,9 @@ def test_playwright_partial_download_requires_verified_apt_recovery(tmp_path, mo
     digest = hashlib.sha256(b"package").hexdigest()
     plan = [["fonts"], {"fonts.deb": (digest, "main/fonts.deb")}]
     (tmp_path / "pw-plan.json").write_text(json.dumps(plan))
-    path = tmp_path / "pw-archives/fonts.deb"
+    public = tmp_path / "apt"
+    public.mkdir()
+    path = public / "pw-archives/fonts.deb"
 
     installed = []
 
@@ -740,7 +743,9 @@ def test_playwright_partial_download_requires_verified_apt_recovery(tmp_path, mo
             path.write_bytes(b"partial")
             return subprocess.CompletedProcess(command, 28)
         assert kwargs["check"]
-        assert command[command.index("-c") + 1] == str(tmp_path / "pw-apt.conf")
+        assert command[command.index("-c") + 1] == str(public / "apt.conf")
+        assert f"Dir::Cache::archives={path.parent}" in command
+        assert path.parent.stat().st_mode & 0o777 == 0o755
         if "--download-only" in command:
             assert not path.exists()
             path.write_bytes(b"package" if valid else b"invalid")
@@ -755,12 +760,12 @@ def test_playwright_partial_download_requires_verified_apt_recovery(tmp_path, mo
     monkeypatch.setattr(subprocess, "run", run)
     monkeypatch.setattr("os.link", protected_link)
     if valid:
-        ci["install"](tmp_path)
+        ci["install"](tmp_path, public / "apt.conf")
         assert installed == [b"package"]
         assert (tmp_path / "pw-debs/fonts.deb").read_bytes() == b"package"
     else:
         with pytest.raises(ValueError, match="校验失败"):
-            ci["install"](tmp_path)
+            ci["install"](tmp_path, public / "apt.conf")
         assert not installed
 
 

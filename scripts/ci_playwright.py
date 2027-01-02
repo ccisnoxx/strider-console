@@ -79,7 +79,7 @@ def prepare(files, cache, ready):
     fetch = []
     for name, (digest, pool) in files.items():
         if verified(cache / name, digest):
-            (cache / name).replace(ready / name)
+            shutil.copyfile(cache / name, ready / name)
             hits += 1
         elif pool:
             fetch.extend(["--output", str(ready / name), "https://archive.ubuntu.com/ubuntu/pool/" + pool])
@@ -99,7 +99,7 @@ def prepare(files, cache, ready):
     return missing
 
 
-def install(root):
+def install(root, apt_config):
     packages, files = json.loads((root / "pw-plan.json").read_text())
     if not packages:
         return
@@ -110,10 +110,11 @@ def install(root):
     if cache.exists():
         cache.rename(restored)
     cache.mkdir()
-    ready = root / "pw-archives"
-    ready.mkdir(mode=0o755)
+    ready = apt_config.parent / "pw-archives"
+    ready.mkdir()
+    ready.chmod(0o755)
     # sudo 不依赖继承调用方的 APT_CONFIG。下载和安装都要读与 dry-run 一致的索引。
-    command = ["sudo", *APT, "-c", str(root / "pw-apt.conf"), "-o", f"Dir::Cache::archives={ready}", *packages]
+    command = ["sudo", *APT, "-c", str(apt_config), "-o", f"Dir::Cache::archives={ready}", *packages]
     if prepare(files, restored, ready):
         subprocess.run([*command, "--download-only"], check=True)
         for name, (digest, _) in files.items():
@@ -130,4 +131,8 @@ if __name__ == "__main__":
     args = parser.parse_args()
     if os.environ.get("RUNNER_ENVIRONMENT") != "github-hosted":
         raise SystemExit("仅限 GitHub 托管运行器")
-    (plan if args.stage == "plan" else install)(Path(os.environ["RUNNER_TEMP"]))
+    root = Path(os.environ["RUNNER_TEMP"])
+    if args.stage == "plan":
+        plan(root)
+    else:
+        install(root, Path(os.environ["APT_CONFIG"]))
