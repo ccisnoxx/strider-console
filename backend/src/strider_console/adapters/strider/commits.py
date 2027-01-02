@@ -446,15 +446,17 @@ def _snapshot_receipt_counts(cursor, run, sinks):
     """在同一只读快照中检查冻结范围并统计收据。None 表示越界，缺少的目标按零计。"""
     if _outside_frozen_commits(cursor, run, sinks):
         return None
-    if len(sinks) == 1:
-        # 单目标无需分组。只要有一行不属于该目标就拒绝整个运行。
+    if len(sinks) in (1, 2):
+        # 冻结目标是互异的字典键，每条收据最多匹配一个。总数不符即有越界行。
+        # 单、双目标续读避免每轮按名称分组。更多目标仍用下方有界分组，避免列数随配置增长。
+        match = "COUNT(CASE WHEN pipeline_name=CAST(%s AS BINARY) THEN 1 END)"
         cursor.execute(
-            "SELECT COUNT(*), COUNT(CASE WHEN pipeline_name=CAST(%s AS BINARY) THEN 1 END) "
-            "FROM strider_sink_receipts WHERE run_id=CAST(%s AS BINARY)",
-            (sinks[0], run),
+            "SELECT COUNT(*), " + ", ".join([match] * len(sinks))
+            + " FROM strider_sink_receipts WHERE run_id=CAST(%s AS BINARY)",
+            (*sinks, run),
         )
-        total, matching = cursor.fetchone()
-        return {sinks[0]: total} if matching == total else None
+        total, *counts = cursor.fetchone()
+        return dict(zip(sinks, counts, strict=True)) if sum(counts) == total else None
 
     # 未声明的目标统一归入 NULL 组，返回的分组数最多为声明数加一。
     cursor.execute(

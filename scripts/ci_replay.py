@@ -28,25 +28,29 @@ def docker_worker_case(name):
 def replay_parts(names, scale_seconds=None, *, shared_mysql=False):
     """只用容量验收选择并行度，所有组仍按原清单逐名验收。"""
     separate = scale_seconds is not None and scale_seconds >= 11
-    if separate and shared_mysql:
-        # 慢档实测：约 90s 的小批次搭配 C06 和 Stage5，另一批次接在本地 Worker 后。
-        # Docker 组仍有约 8s 空余，接手约 3s 的分页边界，保留 Stage5 独立的 TCP 网络。
+    if shared_mysql and scale_seconds is not None:
+        # 两项大批量结算仍在不同控制器的首尾。把密集建删库与第二项写入错开。
         first, local, workers = [], [], []
         for name in names:
             if name.endswith("::test_real_worker_large_settlement[100-local]"):
                 first.insert(0, name)
-            elif (
-                docker_worker_case(name)
-                or name.startswith(("backend/tests/test_c10_", "backend/tests/test_c11_"))
-                or name.endswith("::test_background_pages_receipts_across_default_limit[50000]")
-            ):
+            elif docker_worker_case(name) or name.startswith(("backend/tests/test_c10_", "backend/tests/test_c11_")):
                 workers.append(name)
             elif name.startswith("backend/tests/test_c03_execution.py::"):
                 local.append(name)
+            elif separate and name.endswith("::test_background_pages_receipts_across_default_limit[50000]"):
+                workers.append(name)
             else:
                 first.append(name)
         local.sort(key=lambda n: n.endswith("::test_real_worker_large_settlement[1000-local]"))
-        return [first, local, workers]
+        workers.sort(key=lambda n: not docker_worker_case(n))
+        if separate:
+            return [first, local, workers]
+
+        # 快档把 C06 与本地 Worker 放在一起，另一组先跑 Docker，再建库，最后跑大批次。
+        first.extend(local[:-1])
+        workers.extend(local[-1:])
+        return [first, workers]
 
     # 本地并行重放仍用独立实例，第三组只能包含无需数据库的 Docker 场景。
     workers = [n for n in names if docker_worker_case(n)] if separate else []
@@ -107,16 +111,20 @@ def pytest_collection_modifyitems(config, items):
     config.hook.pytest_deselected(items=isolated)
 
 
-def pytest_runtest_setup(item):
-    # 普通用例可与构建并行。Stage5 中的 Flask 必须使用本轮验证过的完整静态文件。
-    status = os.environ.get("CI_UI_STATUS")
-    if status and item.path == TESTS / "test_stage5_acceptance.py":
+def require_verified_images():
+    # 每个进程独立打开状态文件。构建分支退出释放独占锁后，空文件或不完整的结果都必须失败。
+    if status := os.environ.get("CI_UI_STATUS"):
         import fcntl
 
         with open(status) as stream:
             fcntl.flock(stream, fcntl.LOCK_SH)
             if stream.read() != "verified\n":
-                raise RuntimeError("Console 镜像的 UI 未通过检查")
+                raise RuntimeError("Console 镜像的 UI 未通过检查或镜像入口核验失败")
+
+
+def pytest_runtest_setup(item):
+    if item.path == TESTS / "test_stage5_acceptance.py":
+        require_verified_images()
 
 
 def junit_id(nodeid):

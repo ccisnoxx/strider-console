@@ -180,11 +180,61 @@ def test_github_actions_ci_matches_release_manifest_and_security_invariants():
     assert "github.event_name == 'push'" in save["if"] and "github.ref == 'refs/heads/main'" in save["if"]
     e2e_build_step = next(step for step in frontend_e2e_steps if step.get("name") == "Build UI for Playwright")
     e2e_build_run = e2e_build_step["run"]
+    assert 'mktemp -d /tmp/pw-apt.' in e2e_build_run
+    assert 'echo "APT_CONFIG=$APT_CONFIG" >> "$GITHUB_ENV"' in e2e_build_run
+    assert 'test -s "$APT_CONFIG"' in setup["run"]
+    assert 'Dir::Etc::sourcelist "/etc/apt/sources.list.d/ubuntu.sources"' in e2e_build_run
+    assert 'Dir::Etc::sourceparts "$apt_root/sources"' in e2e_build_run
+    assert 'Dir::State::lists "$apt_root/lists"' in e2e_build_run
+    assert 'apt-get -c "$APT_CONFIG"' in e2e_build_run and "update --error-on=any" in e2e_build_run
     assert 'wait "$apt_pid" || status=$?' in e2e_build_run
     assert e2e_build_run.index('exit "$status"') < e2e_build_run.index("ci_playwright.py plan")
     assert e2e_build_run.index("npm --prefix frontend run build") < e2e_build_run.index(
         "python scripts/verify-migration-references --root frontend/dist"
     )
+
+
+def test_g1_stop_reaches_running_executor_before_seeding(monkeypatch, tmp_path):
+    from threading import current_thread
+    from unittest.mock import Mock
+
+    from strider import InMemoryEventOutboxStore, Spider
+    from strider.queue import InMemoryLeaseQueue
+    from tests import g1_worker
+
+    # 使用正式包的执行器。回调必须在主执行线程收到 STOP，不能拖到独立投种线程。
+    runner = current_thread()
+    ready = tmp_path / "started"
+    monkeypatch.setattr(g1_worker, "Path", lambda path: ready)
+    monkeypatch.setenv("G1_PASSWORD", "fixture")
+    monkeypatch.setenv("G1_BUSINESS", "fixture")
+    for name in ("Redis", "MysqlDB", "MysqlPipeline", "RedisLeaseQueue", "RedisEventOutboxStore", "MysqlReceiptStore"):
+        monkeypatch.setattr(g1_worker, name, Mock())
+
+    factory = Spider.as_runtime_adapter.__func__
+
+    def in_memory(cls, *, run_id, keep_alive, thread_count, **kwargs):
+        assert not keep_alive
+        return factory(cls, run_id=run_id, keep_alive=keep_alive, thread_count=thread_count,
+                       queue=InMemoryLeaseQueue(), event_outbox=InMemoryEventOutboxStore())
+
+    monkeypatch.setattr(Spider, "as_runtime_adapter", classmethod(in_memory))
+
+    def stop(timeout):
+        assert current_thread() is runner and ready.exists() and worker.status == "running"
+        worker.stop()
+        return True
+
+    signal = Mock()
+    signal.wait.side_effect = stop
+    worker = g1_worker.build_orders(run_id="stop-test", parameters={"scenario": 3}, stop_event=signal)
+    try:
+        worker.run_blocking()
+        signal.wait.assert_called_once_with(30)
+        assert worker.result.execution_status == "stopped"
+        assert worker.executor.stats().seeded_count == 0
+    finally:
+        worker.close()
 
 
 def test_g1_cold_dispatch_and_current_route(monkeypatch):
@@ -246,19 +296,15 @@ def test_backend_waits_for_both_branches_and_propagates_failure(tmp_path):
     RUNNER_ENVIRONMENT=github-hosted GITHUB_RUN_ID=123 RUNNER_TEMP=$PWD
     docker() {
         case "$*" in
-            "build --target dependencies "*)
-                [[ -s ${!#}/backend/requirements.txt && -s ${!#}/verified.whl ]] || return 9
-                echo deps >> events
-                return "$DEPS" ;;
             "build "*node-agent*) echo agent >> events; return "$AGENT" ;;
             "build "*console*) echo console >> events; return "$CONSOLE" ;;
             "run "*alembic*) echo '0021 (head)' ;;
             "run "*node_agent*) return "$ENTRY" ;;
             "cp "*)
                 mkdir -p frontend/dist
-                until [[ -e waiting ]]; do (( SECONDS < 5 )) || return 8; sleep 0.02; done
+                until [[ -e waiting && -e preparing ]]; do (( SECONDS < 5 )) || return 8; sleep 0.02; done
                 echo ui > frontend/dist/index.html ;;
-            "rm "*) echo clean >> events ;;
+            "rm "*) echo clean >> events; return "$CLEAN" ;;
             "context rm "*) echo removed >> events ;;
         esac
     }
@@ -271,6 +317,30 @@ def test_backend_waits_for_both_branches_and_propagates_failure(tmp_path):
     }
     python() {
         if [[ $1 == scripts/replay-console ]]; then
+            touch preparing
+            echo prepare >> events
+            [[ "$PREPARE" == 0 ]] || return "$PREPARE"
+            PYTHONPATH=scripts python3 -c '
+import runpy, sys
+from contextlib import nullcontext
+from pathlib import Path
+from types import SimpleNamespace
+main = runpy.run_path(sys.argv[1])["main"]
+calls = []
+main.__globals__.update(
+    ROOT=Path.cwd(), require_empty=lambda: calls.append("empty"),
+    replay_image=lambda *a, **kw: nullcontext(SimpleNamespace(id="replay")),
+    docker=lambda *a: calls.append("run"),
+    run_suite=lambda *a, **kw: calls.append("suite"),
+)
+sys.argv = sys.argv[1:] + ["--base-commit", "a" * 40]
+try:
+    main()
+finally:
+    if calls:
+        Path("started").touch()
+assert calls == ["empty", "run", "suite", "empty"]
+' "$@" || return 1
             grep -Fxq clean events || return 2
             # UI 检查不能反过来等整组扩展测试退出。
             until [[ -e checked ]]; do (( SECONDS < 5 )) || return 8; sleep 0.02; done
@@ -298,6 +368,7 @@ if os.environ["EXPECT_UI"] == "1":
     ci_replay.pytest_runtest_setup(stage)
     assert Path("frontend/dist/index.html").read_text().strip() == "ui"
 else:
+    Path("waiting").touch()
     try:
         ci_replay.pytest_runtest_setup(stage)
     except RuntimeError as exc:
@@ -308,30 +379,28 @@ Path("checked").touch()
 ' || return 3
         return "$HOST"
     }
-    export EXPECT_UI=$7 DEPS=$6
+    export EXPECT_UI=$8 PREPARE=$6 CLEAN=$7 RUNNER_ENVIRONMENT
     AGENT=$1 CONSOLE=$2 ENTRY=$3 HOST=$4 EXTENDED=$5
     """
-    for i, failure in enumerate((None, "agent", "console", "deps", "entry", "host", "extended")):
+    for i, failure in enumerate((None, "agent", "console", "prepare", "clean", "entry", "host", "extended")):
         root = tmp_path / str(i)
         root.mkdir()
-        (root / "backend").mkdir()
-        (root / "backend/requirements.txt").write_text("locked")
-        (root / ".delivery").mkdir()
-        (root / ".delivery/verified.whl").write_text("wheel")
+        (root / "release-manifest.json").write_text('{"services":{"mysql_image":"mysql"}}')
         states = ["7" if branch == failure else "0" for branch in (
-            "agent", "console", "entry", "host", "extended", "deps"
+            "agent", "console", "entry", "host", "extended", "prepare", "clean"
         )]
         (root / "scripts").symlink_to(ROOT / "scripts", target_is_directory=True)
-        build_failed = failure in ("agent", "console", "deps")
-        ready = "0" if build_failed else "1"
+        build_failed = failure in ("agent", "console")
+        ready = "0" if build_failed or failure in ("entry", "clean") else "1"
         rc = subprocess.run(["bash", "-c", commands + script, "ci", *states, ready], cwd=root, timeout=10)
         assert (root / "checked").exists()
         assert rc.returncode == (7 if failure else 0), failure
-        expected = ["host", "agent", "console", "deps"]
+        expected = ["host", "agent", "console", "prepare", "removed"]
         if not build_failed:
             expected.append("clean")
-            if failure != "entry":
-                expected.extend(["extended", "removed"])
+            if failure not in ("entry", "prepare", "clean"):
+                expected.append("extended")
+        assert (root / "started").exists() == ("extended" in expected)
         assert sorted((root / "events").read_text().splitlines()) == sorted(expected)
 
 
@@ -357,7 +426,7 @@ def test_ci_replay_covers_each_suite_once_on_dedicated_runners(monkeypatch):
     assert collection["env"]["CONSOLE_A09_SCALE"] == "1" and collection["env"]["CONSOLE_C06_MYSQL_SOCKET"]
     lanes = []
     for name, prerequisite, suites in (
-        ("backend-replay", "frontend-build", "upgrade faults"),
+        ("backend-replay", None, "upgrade faults"),
         ("backend-isolated", "frontend-build", "scale ci g1"),
         ("backend-recovery", "frontend-e2e", "g2 c10"),
     ):
@@ -439,6 +508,10 @@ def test_parallel_replay_keeps_independent_results_and_exclusive_suites(monkeypa
         count = len(replay["suite_cases"](suite))
         left, right = check(suite, [(count + 1) // 2, count // 2], hosted=True)
         assert left.index(pair[0]) != right.index(pair[1])
+        if suite == "faults":
+            assert right.index("rerun_stop") < right.index("race")
+            assert right.index("group_backup") > right.index("auto")
+            assert right.index("group_backup") != left.index("wire")
 
 
 def test_parallel_replay_rejects_incomplete_results_and_waits_for_cleanup(monkeypatch, tmp_path, capsys):
@@ -644,7 +717,7 @@ def test_playwright_cache_only_reuses_matching_debs_and_installs_offline(tmp_pat
 
     monkeypatch.setattr(subprocess, "run", run)
     (tmp_path / "pw-plan.json").write_text(plan)
-    ci["install"](tmp_path)
+    ci["install"](tmp_path, tmp_path / "apt.conf")
     assert len(calls) == 2 and calls[0][0] == "curl" and "--no-download" in calls[1]
     assert {p.name: p.read_bytes() for p in cache.iterdir()} == {"fonts.deb": b"fonts", "lib.deb": b"lib"}
 
@@ -653,7 +726,7 @@ def test_playwright_cache_only_reuses_matching_debs_and_installs_offline(tmp_pat
     cache.rename(warm / "pw-debs")
     (warm / "pw-plan.json").write_text(plan)
     calls.clear()
-    ci["install"](warm)
+    ci["install"](warm, warm / "apt.conf")
     assert len(calls) == 1 and "--no-download" in calls[0]
 
 
@@ -663,7 +736,9 @@ def test_playwright_partial_download_requires_verified_apt_recovery(tmp_path, mo
     digest = hashlib.sha256(b"package").hexdigest()
     plan = [["fonts"], {"fonts.deb": (digest, "main/fonts.deb")}]
     (tmp_path / "pw-plan.json").write_text(json.dumps(plan))
-    path = tmp_path / "pw-archives/fonts.deb"
+    public = tmp_path / "apt"
+    public.mkdir()
+    path = public / "pw-archives/fonts.deb"
 
     installed = []
 
@@ -672,6 +747,9 @@ def test_playwright_partial_download_requires_verified_apt_recovery(tmp_path, mo
             path.write_bytes(b"partial")
             return subprocess.CompletedProcess(command, 28)
         assert kwargs["check"]
+        assert command[command.index("-c") + 1] == str(public / "apt.conf")
+        assert f"Dir::Cache::archives={path.parent}" in command
+        assert path.parent.stat().st_mode & 0o777 == 0o755
         if "--download-only" in command:
             assert not path.exists()
             path.write_bytes(b"package" if valid else b"invalid")
@@ -686,12 +764,12 @@ def test_playwright_partial_download_requires_verified_apt_recovery(tmp_path, mo
     monkeypatch.setattr(subprocess, "run", run)
     monkeypatch.setattr("os.link", protected_link)
     if valid:
-        ci["install"](tmp_path)
+        ci["install"](tmp_path, public / "apt.conf")
         assert installed == [b"package"]
         assert (tmp_path / "pw-debs/fonts.deb").read_bytes() == b"package"
     else:
         with pytest.raises(ValueError, match="校验失败"):
-            ci["install"](tmp_path)
+            ci["install"](tmp_path, public / "apt.conf")
         assert not installed
 
 
@@ -868,11 +946,20 @@ def test_ci_replay_staggers_large_workers_without_changing_manifest(monkeypatch)
     assert right[-1].endswith("::test_real_worker_large_settlement[1000-local]")
     assert set(left).isdisjoint(right)
 
+    left, right = replay_parts(names, 8.6, shared_mysql=True)
+    assert [len(left), len(right)] == [115, 165]
+    assert sorted(left + right) == sorted(names) and set(left).isdisjoint(right)
+    assert left[0].endswith("::test_real_worker_large_settlement[100-local]")
+    assert right[-1].endswith("::test_real_worker_large_settlement[1000-local]")
+    assert right[:15] == [n for n in names if n.endswith("docker]")]
+    assert all("/test_c10_" in n or "/test_c11_" in n for n in right[15:-1])
+    assert any("/test_stage5_acceptance.py::" in n for n in left)
+
     left, right, rest = replay_parts(names, 11, shared_mysql=True)
     assert [len(left), len(right), len(rest)] == [71, 44, 165]
     assert not any("test_stage5_acceptance.py::" in n for n in rest)
     assert "backend/tests/test_c06_mysql.py::test_background_pages_receipts_across_default_limit[50000]" in rest
-    assert [n for n in rest if n.endswith("docker]")] == [n for n in names if n.endswith("docker]")]
+    assert rest[:15] == [n for n in names if n.endswith("docker]")]
     assert all("/test_c03_execution.py::" in n for n in right)
     assert sorted(left + right + rest) == sorted(names)
     assert left[0].endswith("::test_real_worker_large_settlement[100-local]")
@@ -980,7 +1067,8 @@ def test_ci_replay_requires_mysql_durability_and_monitoring(monkeypatch, capsys)
     monkeypatch.syspath_prepend(str(ROOT / "scripts"))
     replay = runpy.run_path(str(ROOT / "scripts/replay-console"))
     wait = replay["wait_for_mysql"]
-    values = ["0", "8388608", "1", "1", "1", "100663296", "0", "+00:00", "0", "134217728", "256", "400"]
+    values = ["0", "8388608", "1", "1", "1", "100663296", "0", "+00:00", "0", "134217728",
+              "1024", "400", "1", "256", "NO"]
     ready_at = 90
 
     def docker(*args, **kwargs):
@@ -1014,13 +1102,20 @@ def test_ci_replay_requires_mysql_durability_and_monitoring(monkeypatch, capsys)
     assert capsys.readouterr().out.split() == ["MYSQL_RUNTIME", "ci", *values]
     with pytest.raises(RuntimeError, match="实机 MySQL"):
         wait("db", suite="extended", runtime_label="result")
-    for index, replacement in ((5, "50331648"), (10, "4000"), (11, "2000")):
+    for index, replacement in (
+        (5, "50331648"), (10, "256"), (11, "2000"), (12, "16"), (13, "10000"),
+        (14, "YES"),
+    ):
         old, values[index] = values[index], replacement
         with pytest.raises(RuntimeError, match="实机 MySQL"):
             wait("db", suite="ci", runtime_label="ci")
         values[index] = old
-    values[5:7] = ["50331648", "1"]
-    del values[10:]
+    values[6] = "1"
+    with pytest.raises(RuntimeError, match="实机 MySQL"):
+        wait("db", suite="scale", runtime_label="scale")
+    values[5] = "50331648"
+    wait("db", suite="scale", runtime_label="scale")
+    assert capsys.readouterr().out.split() == ["MYSQL_RUNTIME", "scale", *values]
     wait("db", suite="extended", runtime_label="result")
     assert capsys.readouterr().out.split() == ["MYSQL_RUNTIME", "result", *values]
     for index, replacement in enumerate(["1", "16777216", "2", "0", "0", "134217728", "0", "SYSTEM", "1", "33554432"]):
@@ -1031,11 +1126,11 @@ def test_ci_replay_requires_mysql_durability_and_monitoring(monkeypatch, capsys)
     assert not capsys.readouterr().out
 
     verify = replay["verify_business_mysql"]
-    values = ["1", "1", "1", "2048", "256", "YES", "NO", "0", "1357"]
+    values = ["1", "1", "1", "2048", "256", "YES", "NO", "16777216", "1", "0", "1357"]
     monkeypatch.setitem(verify.__globals__, "docker", lambda *args: "\t".join(values))
     verify("db", "g2-1", 2048)
     assert capsys.readouterr().out.split() == ["BUSINESS_MYSQL", "g2-1", *values]
-    for index, replacement in enumerate(["2", "0", "0", "10000", "10000", "NO", "YES", "1", "0"]):
+    for index, replacement in enumerate(["2", "0", "0", "10000", "10000", "NO", "YES", "33554432", "16", "1", "0"]):
         old, values[index] = values[index], replacement
         with pytest.raises(RuntimeError, match="业务 MySQL"):
             verify("db", "g2-1", 2048)

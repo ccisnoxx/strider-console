@@ -440,12 +440,29 @@ def test_late_writes_do_not_mix_frozen_sink_scan_with_new_batches(ledger, monkey
 
 @pytest.mark.parametrize("damage", ["commit", "receipt", "both"])
 def test_unlisted_sink_is_not_an_empty_run(ledger, console_engine, damage):
+    from strider_console.adapters.strider.commits import _snapshot_receipt_counts
+
+    def check_counts(expected):
+        # 两种统计都须区分 Run 和 run，拒绝大小写不同的目标。
+        for sinks in ((MAIN, AUX), (AUX, MAIN, "other")):
+            # 单行聚合或越界检查可能提前返回。先关闭流式游标，读完包尾再归还连接。
+            conn, cursor = ledger.reader.get_connection()
+            try:
+                counts = _snapshot_receipt_counts(cursor, "Run", sinks)
+                if counts is not None:
+                    counts = {sink: n for sink, n in counts.items() if n}
+                assert counts == expected
+            finally:
+                ledger.reader.close_connection(conn, cursor)
+
     assert _write(ledger, 1, sink=AUX).ok
     assert _write(ledger, 2, sink=AUX, run="run").ok
+    check_counts({AUX: 1})
     if damage != "receipt":
         _change(ledger, "UPDATE strider_sink_commits SET sink_id='default:Aux' WHERE run_id=%s", "Run")
     if damage != "commit":
         _change(ledger, "UPDATE strider_sink_receipts SET pipeline_name='default:Aux' WHERE run_id=%s", "Run")
+    check_counts(None)
     before = _counts(ledger)
     facts = settlement(ledger.route, ledger.snap, admission=True)
     with console_engine.connect() as conn:
