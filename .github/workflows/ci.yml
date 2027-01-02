@@ -103,7 +103,9 @@ jobs:
           Dir::Etc::sourceparts "$apt_root/sources";
           Dir::State::lists "$apt_root/lists";
           EOF
-          sudo apt-get -c "$APT_CONFIG" -o Acquire::Languages=none update --error-on=any &
+          # Playwright 不查询 shell 的 command-not-found 提示，保留所有 Ubuntu 软件包索引。
+          sudo apt-get -c "$APT_CONFIG" -o Acquire::Languages=none \
+            -o Acquire::IndexTargets::deb::CNF::DefaultEnabled=false update --error-on=any &
           apt_pid=$!
           status=0
           npm --prefix frontend ci --no-audit --no-fund &&
