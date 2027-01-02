@@ -263,7 +263,10 @@ def run_cases(suite, expected, current, output, network, client, mounts, env):
     for case in cases:
         print(f"CASE {suite} {case}", flush=True)
         if is_pytest:
-            options = ["-W", "error::DeprecationWarning", "--durations=12"] if suite in ("ci", "extended") else ["-s"]
+            options = ["-s"]
+            if suite in ("ci", "extended"):
+                options = ["-W", "error::DeprecationWarning", "-W", "error::UserWarning:pymysql.connections",
+                           "--durations=12"]
             command = ["-m", "pytest", "-p", "no:cacheprovider", "--tb=short", "--show-capture=no",
                        "-q", *options, "--junitxml=/tmp/result.xml", *expected]
         else:
