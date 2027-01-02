@@ -43,13 +43,11 @@ def replay_parts(names, scale_seconds=None, *, shared_mysql=False):
             else:
                 first.append(name)
         local.sort(key=lambda n: n.endswith("::test_real_worker_large_settlement[1000-local]"))
+        workers.sort(key=lambda n: not docker_worker_case(n))
         if separate:
-            # 慢档前半段完成 C10/C11，后半段用无需 MySQL 的 Docker 用例与大批量核销并行。
-            workers.sort(key=docker_worker_case)
             return [first, local, workers]
 
         # 快档把 C06 与本地 Worker 放在一起，另一组先跑 Docker，再建库，最后跑大批次。
-        workers.sort(key=lambda n: not docker_worker_case(n))
         first.extend(local[:-1])
         workers.extend(local[-1:])
         return [first, workers]

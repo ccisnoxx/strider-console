@@ -90,7 +90,16 @@ jobs:
         id: apt
         run: |
           test "$RUNNER_ENVIRONMENT" = github-hosted
-          sudo apt-get -o Acquire::Languages=none update --error-on=any &
+          # Chromium 只使用 Ubuntu 发行版源。索引独立，避免刷新或清理运行器的第三方源。
+          test -s /etc/apt/sources.list.d/ubuntu.sources
+          mkdir "$RUNNER_TEMP/pw-sources" "$RUNNER_TEMP/pw-lists"
+          export APT_CONFIG="$RUNNER_TEMP/pw-apt.conf"
+          cat > "$APT_CONFIG" <<EOF
+          Dir::Etc::sourcelist "/etc/apt/sources.list.d/ubuntu.sources";
+          Dir::Etc::sourceparts "$RUNNER_TEMP/pw-sources";
+          Dir::State::lists "$RUNNER_TEMP/pw-lists";
+          EOF
+          sudo apt-get -c "$APT_CONFIG" -o Acquire::Languages=none update --error-on=any &
           apt_pid=$!
           status=0
           npm --prefix frontend ci --no-audit --no-fund &&
@@ -111,6 +120,7 @@ jobs:
 
       - name: Install and verify Chromium dependencies
         run: |
+          export APT_CONFIG="$RUNNER_TEMP/pw-apt.conf"
           python scripts/ci_playwright.py install
           frontend/node_modules/.bin/playwright install-deps --dry-run chromium
           frontend/node_modules/.bin/playwright install --only-shell chromium

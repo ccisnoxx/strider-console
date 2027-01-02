@@ -180,6 +180,12 @@ def test_github_actions_ci_matches_release_manifest_and_security_invariants():
     assert "github.event_name == 'push'" in save["if"] and "github.ref == 'refs/heads/main'" in save["if"]
     e2e_build_step = next(step for step in frontend_e2e_steps if step.get("name") == "Build UI for Playwright")
     e2e_build_run = e2e_build_step["run"]
+    for run in (e2e_build_run, setup["run"]):
+        assert 'export APT_CONFIG="$RUNNER_TEMP/pw-apt.conf"' in run
+    assert 'Dir::Etc::sourcelist "/etc/apt/sources.list.d/ubuntu.sources"' in e2e_build_run
+    assert 'Dir::Etc::sourceparts "$RUNNER_TEMP/pw-sources"' in e2e_build_run
+    assert 'Dir::State::lists "$RUNNER_TEMP/pw-lists"' in e2e_build_run
+    assert 'apt-get -c "$APT_CONFIG"' in e2e_build_run and "update --error-on=any" in e2e_build_run
     assert 'wait "$apt_pid" || status=$?' in e2e_build_run
     assert e2e_build_run.index('exit "$status"') < e2e_build_run.index("ci_playwright.py plan")
     assert e2e_build_run.index("npm --prefix frontend run build") < e2e_build_run.index(
@@ -734,6 +740,7 @@ def test_playwright_partial_download_requires_verified_apt_recovery(tmp_path, mo
             path.write_bytes(b"partial")
             return subprocess.CompletedProcess(command, 28)
         assert kwargs["check"]
+        assert command[command.index("-c") + 1] == str(tmp_path / "pw-apt.conf")
         if "--download-only" in command:
             assert not path.exists()
             path.write_bytes(b"package" if valid else b"invalid")
@@ -943,7 +950,7 @@ def test_ci_replay_staggers_large_workers_without_changing_manifest(monkeypatch)
     assert [len(left), len(right), len(rest)] == [71, 44, 165]
     assert not any("test_stage5_acceptance.py::" in n for n in rest)
     assert "backend/tests/test_c06_mysql.py::test_background_pages_receipts_across_default_limit[50000]" in rest
-    assert rest[-15:] == [n for n in names if n.endswith("docker]")]
+    assert rest[:15] == [n for n in names if n.endswith("docker]")]
     assert all("/test_c03_execution.py::" in n for n in right)
     assert sorted(left + right + rest) == sorted(names)
     assert left[0].endswith("::test_real_worker_large_settlement[100-local]")

@@ -112,7 +112,8 @@ def install(root):
     cache.mkdir()
     ready = root / "pw-archives"
     ready.mkdir(mode=0o755)
-    command = ["sudo", *APT, "-o", f"Dir::Cache::archives={ready}", *packages]
+    # sudo 不依赖继承调用方的 APT_CONFIG。下载和安装都要读与 dry-run 一致的索引。
+    command = ["sudo", *APT, "-c", str(root / "pw-apt.conf"), "-o", f"Dir::Cache::archives={ready}", *packages]
     if prepare(files, restored, ready):
         subprocess.run([*command, "--download-only"], check=True)
         for name, (digest, _) in files.items():
